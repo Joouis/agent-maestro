@@ -23,6 +23,7 @@ import {
   deleteSessionQueueItem,
   discoverDevTunnels,
   enqueueSessionMessage,
+  exportFleetManifest,
   fetchAgentConfigOptions,
   fetchAgents,
   fetchAuthStatus,
@@ -38,6 +39,7 @@ import {
   generateClientRequestId,
   getGlobalEventsUrl,
   getSessionEventsStreamUrl,
+  importFleetManifest,
   installClaudeHook,
   interruptSessionTurn,
   isAuthOrOriginError,
@@ -52,6 +54,7 @@ import {
   testSavedEndpoint,
   uninstallClaudeHook,
   updateEndpoint,
+  updateFleetAwayMode,
   updatePodiumSettings,
   updateSessionConfig,
   updateSessionQueueItem,
@@ -121,6 +124,8 @@ import {
   type EndpointStatus,
   type EndpointStatusEvent,
   type EndpointsListResponse,
+  type FleetAwayModeHostResult,
+  type FleetManifest,
   type InteractionReply,
   type InteractionResolution,
   type NotificationPreferences,
@@ -469,6 +474,10 @@ export function App() {
   );
   const [awayToggling, setAwayToggling] = useState(false);
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [remoteModalInitialEndpointId, setRemoteModalInitialEndpointId] =
+    useState<string | undefined>(undefined);
+  const [remoteModalInitialFleetResults, setRemoteModalInitialFleetResults] =
+    useState<FleetAwayModeHostResult[] | null>(null);
   const [remoteModalReturnFocusSelector, setRemoteModalReturnFocusSelector] =
     useState<string | undefined>(undefined);
   const [doctorModalOpen, setDoctorModalOpen] = useState(false);
@@ -1357,6 +1366,13 @@ export function App() {
                       : {}),
                     ...(ev.hasApiKey !== undefined
                       ? { hasApiKey: ev.hasApiKey }
+                      : {}),
+                    ...(ev.pendingVerification !== undefined
+                      ? {
+                          pendingVerification: ev.pendingVerification
+                            ? true
+                            : undefined,
+                        }
                       : {}),
                     status: ev.status,
                     lastError: ev.lastError,
@@ -4237,7 +4253,7 @@ export function App() {
     ],
   );
 
-  const handleToggleAwayMode = useCallback(
+  const handleToggleLocalAwayMode = useCallback(
     async (nextAwayMode: boolean) => {
       setAwayToggling(true);
       try {
@@ -4253,15 +4269,77 @@ export function App() {
     [applyPodiumSettings, handleControlError],
   );
 
-  const handleInstallClaudeHook = useCallback(async () => {
-    try {
-      const updated = await installClaudeHook();
-      applyPodiumSettings(updated);
-    } catch (err) {
-      handleControlError(err);
-      throw err;
-    }
-  }, [applyPodiumSettings, handleControlError]);
+  const handleToggleAwayMode = useCallback(
+    async (nextAwayMode: boolean) => {
+      setAwayToggling(true);
+      try {
+        const hasEnabledPeers = endpoints.some((ep) => ep.enabled);
+        if (localNode?.authRequired && hasEnabledPeers) {
+          const fleetRes = await updateFleetAwayMode({
+            awayMode: nextAwayMode,
+          });
+          const localRes = fleetRes.results.find(
+            (r) => r.endpointId === "local",
+          );
+          if (localRes?.settings) {
+            applyPodiumSettings(localRes.settings);
+          }
+          const needsHookInstall = fleetRes.results.some(
+            (r) => r.hookNeedsInstall,
+          );
+          const attention = fleetRes.results.filter(
+            (r) =>
+              !r.ok ||
+              r.upgradeRequired ||
+              r.hookNeedsInstall ||
+              r.pendingResponder,
+          );
+          if (attention.length > 0) {
+            setStatusNotice(
+              attention[0]!.message ??
+                `${attention.length} machine(s) need attention in Remote Approvals.`,
+            );
+          }
+          if (nextAwayMode && needsHookInstall) {
+            setRemoteModalInitialEndpointId(undefined);
+            setRemoteModalInitialFleetResults(fleetRes.results);
+            setRemoteModalReturnFocusSelector("[data-remote-approval-trigger]");
+            setRemoteModalOpen(true);
+          }
+          if (localRes && !localRes.ok) {
+            throw new Error(localRes.message ?? "Failed to update Away Mode");
+          }
+          return;
+        }
+        const updated = await updatePodiumSettings(nextAwayMode);
+        applyPodiumSettings(updated);
+      } catch (err) {
+        handleControlError(err);
+        throw err;
+      } finally {
+        setAwayToggling(false);
+      }
+    },
+    [
+      applyPodiumSettings,
+      endpoints,
+      handleControlError,
+      localNode?.authRequired,
+    ],
+  );
+
+  const handleInstallClaudeHook = useCallback(
+    async (options?: { allowPortRepair?: boolean }) => {
+      try {
+        const updated = await installClaudeHook(options);
+        applyPodiumSettings(updated);
+      } catch (err) {
+        handleControlError(err);
+        throw err;
+      }
+    },
+    [applyPodiumSettings, handleControlError],
+  );
 
   const handleUninstallClaudeHook = useCallback(async () => {
     try {
@@ -4272,6 +4350,45 @@ export function App() {
       throw err;
     }
   }, [applyPodiumSettings, handleControlError]);
+
+  const handleExportFleetManifest = useCallback(() => {
+    let sourceBaseUrl: string | undefined;
+    if (typeof window !== "undefined" && window.location?.origin) {
+      const host = window.location.hostname.toLowerCase();
+      const isLoopback =
+        host === "localhost" ||
+        host.startsWith("127.") ||
+        host === "::1" ||
+        host === "[::1]" ||
+        host.endsWith(".localhost");
+      if (
+        !isLoopback &&
+        (window.location.protocol === "https:" ||
+          window.location.protocol === "http:")
+      ) {
+        sourceBaseUrl = window.location.origin;
+      }
+    }
+    return exportFleetManifest({
+      includeSourceNode: true,
+      ...(sourceBaseUrl ? { sourceBaseUrl } : {}),
+    });
+  }, []);
+
+  const handleImportFleetManifest = useCallback(
+    async (manifest: FleetManifest) => {
+      const report = await importFleetManifest(manifest);
+      const hosts = await fetchEndpoints().catch(() => null);
+      if (hosts) {
+        endpointListMutationVersionRef.current += 1;
+        setLocalNode(hosts.local);
+        setEndpointAccess(hosts);
+        setEndpoints(hosts.endpoints);
+      }
+      return report;
+    },
+    [],
+  );
 
   const handleRefreshEnvironment = useCallback(
     async (endpointId?: string) => {
@@ -4572,6 +4689,7 @@ export function App() {
             canLogout={authStatus.authRequired && authStatus.authenticated}
             podiumSettings={podiumSettings}
             awayToggling={awayToggling}
+            fleetAwayEnabled={Boolean(localNode?.authRequired)}
             theme={theme}
             onSelectSession={handleSelectSession}
             onRenameSession={handleRenameSession}
@@ -4591,6 +4709,8 @@ export function App() {
             }}
             onToggleAwayMode={handleToggleAwayMode}
             onOpenRemoteApprovalModal={() => {
+              setRemoteModalInitialEndpointId(undefined);
+              setRemoteModalInitialFleetResults(null);
               setRemoteModalReturnFocusSelector(undefined);
               setRemoteModalOpen(true);
             }}
@@ -4829,8 +4949,10 @@ export function App() {
                 onClearQueue={handleClearQueue}
                 onInterruptTurn={handleInterruptTurn}
                 onRespondInteraction={handleRespondInteraction}
-                onToggleAwayMode={handleToggleAwayMode}
+                onToggleAwayMode={handleToggleLocalAwayMode}
                 onOpenRemoteApprovalModal={() => {
+                  setRemoteModalInitialEndpointId(undefined);
+                  setRemoteModalInitialFleetResults(null);
                   setRemoteModalReturnFocusSelector(undefined);
                   setRemoteModalOpen(true);
                 }}
@@ -4872,12 +4994,15 @@ export function App() {
             pendingInteractions.length > 0
           }
           agents={agents}
+          localNode={localNode}
           endpoints={endpoints}
           agentsByEndpoint={agentsByEndpoint}
           podiumSettings={podiumSettings}
           onClose={() => setDoctorModalOpen(false)}
           onRefresh={handleRefreshEnvironment}
-          onOpenRemoteApprovalModal={() => {
+          onOpenRemoteApprovalModal={(endpointId) => {
+            setRemoteModalInitialEndpointId(endpointId);
+            setRemoteModalInitialFleetResults(null);
             setRemoteModalReturnFocusSelector("[data-doctor-trigger]");
             setRemoteModalOpen(true);
           }}
@@ -4893,6 +5018,8 @@ export function App() {
             federationAllowed={endpointAccess.federationAllowed}
             onClose={() => setEndpointsModalOpen(false)}
             onDiscoverTunnels={discoverDevTunnels}
+            onExportManifest={handleExportFleetManifest}
+            onImportManifest={handleImportFleetManifest}
             onTestCandidate={testCandidateEndpoint}
             onTestSaved={handleTestSavedEndpoint}
             onCreateEndpoint={handleCreateEndpoint}
@@ -5008,14 +5135,21 @@ export function App() {
           <RemoteApprovalModal
             open={remoteModalOpen}
             settings={podiumSettings}
+            localNode={localNode}
+            endpoints={endpoints}
+            initialEndpointId={remoteModalInitialEndpointId}
+            initialFleetResults={remoteModalInitialFleetResults}
             returnFocusSelector={remoteModalReturnFocusSelector}
             onClose={() => {
               setRemoteModalOpen(false);
+              setRemoteModalInitialEndpointId(undefined);
+              setRemoteModalInitialFleetResults(null);
               setRemoteModalReturnFocusSelector(undefined);
             }}
             onInstallHook={handleInstallClaudeHook}
             onUninstallHook={handleUninstallClaudeHook}
-            onToggleAwayMode={handleToggleAwayMode}
+            onToggleAwayMode={handleToggleLocalAwayMode}
+            onLocalSettingsUpdated={applyPodiumSettings}
           />
         </Suspense>
       )}

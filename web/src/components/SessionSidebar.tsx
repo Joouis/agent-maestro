@@ -110,6 +110,7 @@ interface SessionSidebarProps {
   canLogout: boolean;
   podiumSettings: PodiumSettings | null;
   awayToggling: boolean;
+  fleetAwayEnabled?: boolean;
   theme: ThemePreference;
   onSelectSession: (sessionId: string) => void;
   onRenameSession?: (
@@ -323,6 +324,7 @@ export function SessionSidebar({
   canLogout,
   podiumSettings,
   awayToggling,
+  fleetAwayEnabled = false,
   theme,
   onSelectSession,
   onRenameSession,
@@ -482,16 +484,22 @@ export function SessionSidebar({
     }
   }, [presentAgents, selectedAgent, onSelectAgentFilter]);
 
-  // Inspect LOCAL agents & LOCAL sessions only so remote Claude sessions never
-  // surface local-only Away Mode / Claude Hook header controls.
+  const hasEnabledEndpoints = endpoints.some((ep) => ep.enabled);
+  const canFleetAway = fleetAwayEnabled && hasEnabledEndpoints;
+
+  // Show Away Mode entry when local Claude is installed, or when Fleet Away is
+  // available (authenticated Primary with enabled remote endpoints), or while
+  // Away Mode is already ON so users can always turn it off even if peers sleep.
   const claudeInstalled = useMemo(() => {
     const claudeAgent = agents.find((a) => a.id === "claude");
     return Boolean(
       claudeAgent?.installed ||
       claudeAgent?.storageReadable ||
-      sessions.some((s) => !isRemoteSession(s) && s.agentId === "claude"),
+      sessions.some((s) => !isRemoteSession(s) && s.agentId === "claude") ||
+      canFleetAway ||
+      podiumSettings?.awayMode,
     );
-  }, [agents, sessions]);
+  }, [agents, sessions, canFleetAway, podiumSettings?.awayMode]);
 
   const enabledEndpoints = useMemo(
     () => endpoints.filter((ep) => ep.enabled),
@@ -1234,7 +1242,8 @@ export function SessionSidebar({
               {narrow &&
                 podiumSettings?.awayMode &&
                 claudeInstalled &&
-                podiumSettings.claudeHook.state === "installed" && (
+                (podiumSettings.claudeHook.state === "installed" ||
+                  canFleetAway) && (
                   <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
                     Away
                   </span>
@@ -1246,7 +1255,9 @@ export function SessionSidebar({
         <div className="ml-auto flex shrink-0 items-center gap-1">
           {podiumSettings &&
             claudeInstalled &&
-            (podiumSettings.claudeHook.state === "installed" ? (
+            (podiumSettings.claudeHook.state === "installed" ||
+            podiumSettings.awayMode ||
+            canFleetAway ? (
               !narrow && (
                 <>
                   <button
@@ -1348,7 +1359,9 @@ export function SessionSidebar({
             {narrow &&
               podiumSettings &&
               claudeInstalled &&
-              podiumSettings.claudeHook.state === "installed" && (
+              (podiumSettings.claudeHook.state === "installed" ||
+                podiumSettings.awayMode ||
+                canFleetAway) && (
                 <div className="border-b border-slate-200 dark:border-slate-700">
                   <div className="flex min-h-12 items-center gap-2">
                     <button

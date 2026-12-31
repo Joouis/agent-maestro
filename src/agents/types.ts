@@ -156,6 +156,7 @@ export interface PodiumSettings {
   awayModeEffective: boolean;
   activeClients: number;
   pushResponderActive?: boolean;
+  peerResponderActive?: boolean;
   claudeHook: ClaudeHookStatus;
 }
 
@@ -269,6 +270,7 @@ export type AgentControlErrorCode =
   | "turn_not_running"
   | "queue_item_not_found"
   | "queue_conflict"
+  | "port_mismatch"
   | "runtime_unavailable"
   | "endpoint_outcome_unknown";
 
@@ -659,6 +661,13 @@ export interface StoredEndpointRecord {
   platform?: string;
   pathSeparator?: "/" | "\\";
   features?: string[];
+  /**
+   * True when an imported Private Dev Tunnel endpoint with an encrypted API key
+   * has not yet completed pre-auth `/health` `nodeIdHash` + `/podium/node`
+   * identity verification. Persisted across restarts so credentials are never
+   * transmitted to an unverified host.
+   */
+  pendingVerification?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -680,6 +689,7 @@ export interface EndpointPublicView {
   platform?: string;
   pathSeparator?: "/" | "\\";
   features?: string[];
+  pendingVerification?: boolean;
   replacedEndpointId?: string;
   createdAt: string;
   updatedAt: string;
@@ -689,6 +699,7 @@ export interface EndpointStatusEvent {
   privateTunnel?: boolean;
   endpointId: string;
   hasApiKey?: boolean;
+  pendingVerification?: boolean;
   status: EndpointStatus;
   latencyMs?: number;
   lastError?: string;

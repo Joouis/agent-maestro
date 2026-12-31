@@ -243,6 +243,7 @@ export class ProxyServer {
   private sessionHub: SessionHub;
   private readonly connector: CopilotConnector;
   private offClientCountChange?: () => void;
+  private offPeerResponderCountChange?: () => void;
   private offApprovalResponderChange?: () => void;
   private hubDisposed = false;
   private stopping = false;
@@ -305,6 +306,7 @@ export class ProxyServer {
     this.endpointManager = new EndpointManager({
       context: this.context,
       getAuthRequired: () => this.apiKeys.admin.status === "set",
+      getDirectResponderActive: () => this.hasDirectRemoteResponder(),
       platform: this.platformOverride,
       ...(options.endpointManagerOptions ?? {}),
     });
@@ -474,42 +476,6 @@ export class ProxyServer {
       createAdminAuthMiddleware(getApiKeys, this.sessionStore),
     );
 
-    this.app.post("/api/v1/podium/copilot-extension/:action", async (c) => {
-      const action = c.req.param("action");
-      const origin = c.req.header("origin");
-      if (
-        !isDirectLocalRequest(c) ||
-        this.stopping ||
-        !origin ||
-        origin !== new URL(c.req.url).origin
-      ) {
-        return c.json(
-          {
-            code: "workspace_forbidden",
-            message: "Manage the extension from a local Podium window.",
-          },
-          403,
-        );
-      }
-      if (
-        action !== "install" &&
-        action !== "repair" &&
-        action !== "uninstall"
-      ) {
-        return c.json({ message: "Unknown connector action" }, 400);
-      }
-      try {
-        return c.json(await this.connector.configure(action));
-      } catch {
-        return c.json(
-          {
-            message:
-              "Cannot update the Copilot extension. Check the Copilot home, permissions and any existing files.",
-          },
-          409,
-        );
-      }
-    });
     // Register routes under the /api/v1 namespace
     this.app.route("/api/v1", this.getApiV1Routes());
 
@@ -647,10 +613,27 @@ export class ProxyServer {
     };
   }
 
-  private hasActiveRemoteResponder(): boolean {
+  /**
+   * Direct responders attached to THIS host (interactive browser tabs or
+   * verified approval push subscriptions). Strictly excludes peer hubs so
+   * reciprocal A <-> B pairings can never form a responder keep-alive loop.
+   */
+  private hasDirectRemoteResponder(): boolean {
     return (
       this.sessionHub.interactiveGlobalClientCount > 0 ||
       this.notificationManager.hasActiveApprovalPushSubscriber()
+    );
+  }
+
+  /**
+   * Effective responders capable of approving external Claude prompts on THIS
+   * host: direct responders OR a connected 1-hop peer Primary signalling a
+   * live direct responder.
+   */
+  private hasEffectiveRemoteResponder(): boolean {
+    return (
+      this.hasDirectRemoteResponder() ||
+      this.sessionHub.peerResponderClientCount > 0
     );
   }
 
@@ -658,7 +641,7 @@ export class ProxyServer {
     return (
       !this.stopping &&
       this.awayModePreference &&
-      this.hasActiveRemoteResponder()
+      this.hasEffectiveRemoteResponder()
     );
   }
 
@@ -666,7 +649,10 @@ export class ProxyServer {
     if (this.stopping) {
       return;
     }
-    if (this.hasActiveRemoteResponder()) {
+    this.endpointManager.setDirectResponderActive(
+      this.hasDirectRemoteResponder(),
+    );
+    if (this.hasEffectiveRemoteResponder()) {
       this.disconnectEpoch++;
       this.clearDisconnectGraceTimer();
     } else {
@@ -684,6 +670,13 @@ export class ProxyServer {
   private bindSessionHubListeners(hub: SessionHub): void {
     this.offClientCountChange?.();
     this.offClientCountChange = hub.onInteractiveGlobalClientCountChange(() => {
+      if (this.stopping || hub !== this.sessionHub) {
+        return;
+      }
+      this.handleRemoteResponderAvailabilityChanged();
+    });
+    this.offPeerResponderCountChange?.();
+    this.offPeerResponderCountChange = hub.onPeerResponderCountChange(() => {
       if (this.stopping || hub !== this.sessionHub) {
         return;
       }
@@ -787,7 +780,7 @@ export class ProxyServer {
       if (
         this.stopping ||
         epoch !== this.disconnectEpoch ||
-        this.hasActiveRemoteResponder()
+        this.hasEffectiveRemoteResponder()
       ) {
         return;
       }
@@ -852,7 +845,9 @@ export class ProxyServer {
     const activeClients = this.sessionHub.interactiveGlobalClientCount;
     const pushResponderActive =
       this.notificationManager.hasActiveApprovalPushSubscriber();
-    const hasRemoteResponder = activeClients > 0 || pushResponderActive;
+    const peerResponderActive = this.sessionHub.peerResponderClientCount > 0;
+    const hasRemoteResponder =
+      activeClients > 0 || pushResponderActive || peerResponderActive;
     const stoppingAtStart = this.stopping;
     const claudeHook = await inspectClaudePermissionHookStatus({
       claudeHome: this.resolveClaudeHome(),
@@ -867,6 +862,7 @@ export class ProxyServer {
       awayModeEffective: !stoppingAtStart && awayMode && hasRemoteResponder,
       activeClients,
       ...(pushResponderActive ? { pushResponderActive: true } : {}),
+      ...(peerResponderActive ? { peerResponderActive: true } : {}),
       claudeHook,
     };
   }
@@ -900,7 +896,9 @@ export class ProxyServer {
     return settings;
   }
 
-  async installClaudeHook(): Promise<PodiumSettings> {
+  async installClaudeHook(options?: {
+    allowPortRepair?: boolean;
+  }): Promise<PodiumSettings> {
     const secrets = this.context.secrets;
     if (!secrets) {
       throw new AgentControlError(
@@ -928,6 +926,19 @@ export class ProxyServer {
           throw new AgentControlError(
             "unsupported",
             status.warning ?? "Claude settings cannot be modified",
+          );
+        }
+        // Prevent silently hijacking a hook that points to another Agent Maestro
+        // port (including when `secret_locked` masks `port_mismatch`) unless the
+        // caller explicitly confirmed port repair.
+        const hasPortConflict =
+          status.state === "port_mismatch" ||
+          (Boolean(status.configuredUrl) &&
+            status.configuredUrl !== status.expectedUrl);
+        if (hasPortConflict && options?.allowPortRepair !== true) {
+          throw new AgentControlError(
+            "port_mismatch",
+            `Claude hook points to ${status.configuredUrl ?? "another port"} instead of ${status.expectedUrl}. Confirm Repair Hook to update it.`,
           );
         }
 
@@ -1281,6 +1292,23 @@ export class ProxyServer {
       : !c.req.header("cookie");
   }
 
+  private canManageLocalCopilotConnector(c: Context): boolean {
+    if (this.stopping) {
+      return false;
+    }
+    if (this.canMutateHostConfig(c)) {
+      return true;
+    }
+    // Preserve keyless direct localhost browser compatibility when no Admin key is set.
+    const origin = c.req.header("origin");
+    return (
+      this.apiKeys.admin.status === "unset" &&
+      isDirectLocalRequest(c) &&
+      origin !== undefined &&
+      isSameOrigin(origin, c, readConfiguration().proxyServerCorsOrigins)
+    );
+  }
+
   private getApiV1Routes(): OpenAPIHono {
     const routes = new OpenAPIHono();
 
@@ -1296,6 +1324,9 @@ export class ProxyServer {
       checkFederationAccess: (c) => this.checkFederationAccess(c),
       canSetWorkspaceAccess: (c) => this.canMutateHostConfig(c),
       canMutateHostConfig: (c) => this.canMutateHostConfig(c),
+      canManageLocalCopilotConnector: (c) =>
+        this.canManageLocalCopilotConnector(c),
+      configureCopilotConnector: (action) => this.connector.configure(action),
       defaultPort: this.port,
       setAllowOutsideWorkspaceAccess: this.setAllowOutsideWorkspaceAccess,
       canUseExternalReplies: (c) =>
@@ -1319,7 +1350,7 @@ export class ProxyServer {
       settingsController: {
         getPodiumSettings: () => this.getPodiumSettings(),
         setAwayMode: (awayMode) => this.setAwayMode(awayMode),
-        installClaudeHook: () => this.installClaudeHook(),
+        installClaudeHook: (opts) => this.installClaudeHook(opts),
         uninstallClaudeHook: () => this.uninstallClaudeHook(),
       },
     });
@@ -1532,6 +1563,8 @@ export class ProxyServer {
     this.clearDisconnectGraceTimer();
     this.offClientCountChange?.();
     this.offClientCountChange = undefined;
+    this.offPeerResponderCountChange?.();
+    this.offPeerResponderCountChange = undefined;
 
     // Stop port monitoring if active
     this.stopPortMonitoring();

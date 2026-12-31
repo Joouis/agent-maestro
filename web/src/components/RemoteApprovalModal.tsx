@@ -2,6 +2,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   Loader2,
+  RefreshCw,
+  Server,
   Shield,
   ShieldAlert,
   ShieldOff,
@@ -9,21 +11,45 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import type { ClaudeHookState, PodiumSettings } from "../types";
+import {
+  fetchPodiumSettings,
+  installClaudeHook,
+  uninstallClaudeHook,
+  updateFleetAwayMode,
+  updatePodiumSettings,
+} from "../api";
+import type {
+  ClaudeHookState,
+  EndpointPublicView,
+  FleetAwayHookTarget,
+  FleetAwayModeHostResult,
+  PodiumNodeInfo,
+  PodiumSettings,
+} from "../types";
 import { acquireAppRootInert } from "./modalRootInert";
+
+const PEER_RESPONDER_FEATURE = "peer_responder";
+const EMPTY_ENDPOINTS: EndpointPublicView[] = [];
 
 interface RemoteApprovalModalProps {
   open: boolean;
   settings: PodiumSettings | null;
+  localNode?: PodiumNodeInfo | null;
+  endpoints?: EndpointPublicView[];
+  /** Optional initial machine tab (`"local"` or endpointId) when opened from Doctor. */
+  initialEndpointId?: string;
+  /** Optional initial Fleet Away Mode results (e.g., when header toggle found hosts missing hooks). */
+  initialFleetResults?: FleetAwayModeHostResult[] | null;
   /** Preferred fallback focus selector when the original trigger element unmounted (e.g. opened from Doctor). */
   returnFocusSelector?: string;
   onClose: () => void;
-  onInstallHook: () => Promise<void>;
+  onInstallHook: (options?: { allowPortRepair?: boolean }) => Promise<void>;
   onUninstallHook: () => Promise<void>;
   onToggleAwayMode: (awayMode: boolean) => Promise<void>;
+  onLocalSettingsUpdated?: (settings: PodiumSettings) => void;
 }
 
 const FOCUSABLE_SELECTOR =
@@ -84,17 +110,73 @@ function statusBadge(state: ClaudeHookState): {
 export function RemoteApprovalModal({
   open,
   settings,
+  localNode = null,
+  endpoints = EMPTY_ENDPOINTS,
+  initialEndpointId,
+  initialFleetResults = null,
   returnFocusSelector,
   onClose,
   onInstallHook,
   onUninstallHook,
   onToggleAwayMode,
+  onLocalSettingsUpdated,
 }: RemoteApprovalModalProps) {
   const [busyAction, setBusyAction] = useState<
-    "install" | "uninstall" | "toggle" | null
+    | "install"
+    | "uninstall"
+    | "toggle"
+    | "fleet_on"
+    | "fleet_off"
+    | "fleet_remove"
+    | "refresh"
+    | null
   >(null);
+  const [loadingPeers, setLoadingPeers] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [justInstalled, setJustInstalled] = useState(false);
+  const [selectedTarget, setSelectedTarget] = useState<string>("local");
+  const [peerSettingsById, setPeerSettingsById] = useState<
+    Record<string, PodiumSettings | null>
+  >({});
+  const [peerErrorsById, setPeerErrorsById] = useState<Record<string, string>>(
+    {},
+  );
+  const [fleetResults, setFleetResults] = useState<
+    FleetAwayModeHostResult[] | null
+  >(null);
+  const [pendingFleetInstallTargets, setPendingFleetInstallTargets] =
+    useState<Array<{
+      endpointId: string;
+      name: string;
+      ownerNodeId: string;
+      state: ClaudeHookState;
+      allowPortRepair: boolean;
+    }> | null>(null);
+  const [unavailableInstallPeers, setUnavailableInstallPeers] = useState<
+    Array<{ name: string; reason: string }>
+  >([]);
+  const [confirmFleetRemove, setConfirmFleetRemove] = useState(false);
+
+  const enabledEndpoints = useMemo(
+    () => endpoints.filter((ep) => ep.enabled),
+    [endpoints],
+  );
+  const onlineEndpoints = useMemo(
+    () => enabledEndpoints.filter((ep) => ep.status === "connected"),
+    [enabledEndpoints],
+  );
+  const canUseFleet = Boolean(
+    localNode?.authRequired && enabledEndpoints.length > 0,
+  );
+  const effectiveTarget =
+    selectedTarget === "local" ||
+    enabledEndpoints.some((ep) => ep.id === selectedTarget)
+      ? selectedTarget
+      : "local";
+  const selectedPeer =
+    effectiveTarget !== "local"
+      ? (enabledEndpoints.find((ep) => ep.id === effectiveTarget) ?? null)
+      : null;
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -104,12 +186,126 @@ export function RemoteApprovalModal({
   busyActionRef.current = busyAction;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
   // Snapshot the preferred fallback selector while open so clearing the prop
   // alongside `open={false}` does not erase it before close cleanup runs.
   const openReturnFocusSelectorRef = useRef<string | undefined>(undefined);
   if (open) {
     openReturnFocusSelectorRef.current = returnFocusSelector;
   }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const onlineEndpointIdsKey = onlineEndpoints.map((ep) => ep.id).join(",");
+  const onlineEndpointsRef = useRef(onlineEndpoints);
+  onlineEndpointsRef.current = onlineEndpoints;
+  const enabledEndpointsRef = useRef(enabledEndpoints);
+  enabledEndpointsRef.current = enabledEndpoints;
+  const lastAutoLoadedKeyRef = useRef<string>("");
+
+  const refreshOnlinePeerSettings = useCallback(async (): Promise<{
+    settingsById: Record<string, PodiumSettings | null>;
+    errorsById: Record<string, string>;
+  }> => {
+    const currentOnline = onlineEndpointsRef.current;
+    if (!canUseFleet || currentOnline.length === 0) {
+      setLoadingPeers(false);
+      return { settingsById: {}, errorsById: {} };
+    }
+    const seq = ++loadSeqRef.current;
+    setLoadingPeers(true);
+    try {
+      const settled = await Promise.allSettled(
+        currentOnline.map(async (ep) => ({
+          id: ep.id,
+          settings: await fetchPodiumSettings({ endpointId: ep.id }),
+        })),
+      );
+      const nextSettings: Record<string, PodiumSettings | null> = {};
+      const nextErrors: Record<string, string> = {};
+      settled.forEach((res, idx) => {
+        const ep = currentOnline[idx]!;
+        if (res.status === "fulfilled") {
+          nextSettings[ep.id] = res.value.settings;
+        } else {
+          nextSettings[ep.id] = null;
+          nextErrors[ep.id] =
+            res.reason instanceof Error
+              ? res.reason.message
+              : "Failed to read settings";
+        }
+      });
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        setPeerSettingsById(nextSettings);
+        setPeerErrorsById(nextErrors);
+      }
+      return { settingsById: nextSettings, errorsById: nextErrors };
+    } finally {
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        setLoadingPeers(false);
+      }
+    }
+  }, [canUseFleet]);
+
+  useEffect(() => {
+    if (!open) {
+      loadSeqRef.current += 1;
+      lastAutoLoadedKeyRef.current = "";
+      setLoadingPeers(false);
+      setFleetResults(null);
+      setPendingFleetInstallTargets(null);
+      setUnavailableInstallPeers([]);
+      setConfirmFleetRemove(false);
+      setPeerSettingsById((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+      setPeerErrorsById((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+      return;
+    }
+    if (initialFleetResults && initialFleetResults.length > 0) {
+      setFleetResults(initialFleetResults);
+    }
+    if (
+      initialEndpointId &&
+      (initialEndpointId === "local" ||
+        enabledEndpointsRef.current.some((ep) => ep.id === initialEndpointId))
+    ) {
+      setSelectedTarget(initialEndpointId);
+    } else {
+      setSelectedTarget("local");
+    }
+  }, [open, initialEndpointId, initialFleetResults]);
+
+  useEffect(() => {
+    if (lastAutoLoadedKeyRef.current !== onlineEndpointIdsKey) {
+      lastAutoLoadedKeyRef.current = "";
+    }
+    if (!open || !canUseFleet || !onlineEndpointIdsKey) {
+      if (!onlineEndpointIdsKey) {
+        loadSeqRef.current += 1;
+        setLoadingPeers(false);
+      }
+      return;
+    }
+    if (busyAction !== null) {
+      return;
+    }
+    if (lastAutoLoadedKeyRef.current === onlineEndpointIdsKey) {
+      return;
+    }
+    lastAutoLoadedKeyRef.current = onlineEndpointIdsKey;
+    void refreshOnlinePeerSettings();
+  }, [
+    open,
+    canUseFleet,
+    onlineEndpointIdsKey,
+    busyAction,
+    refreshOnlinePeerSettings,
+  ]);
 
   // Manage initial focus, Tab focus trap, Escape dismissal, and focus restoration
   // on close. Reset transient feedback when closed.
@@ -132,7 +328,7 @@ export function RemoteApprovalModal({
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        if (busyActionRef.current === null) {
+        if (!event.isComposing && busyActionRef.current === null) {
           event.preventDefault();
           onCloseRef.current();
         }
@@ -217,6 +413,10 @@ export function RemoteApprovalModal({
     };
   }, [open]);
 
+  const activeSettings = selectedPeer
+    ? (peerSettingsById[selectedPeer.id] ?? null)
+    : settings;
+
   // If an install/uninstall action finishes and unmounts the previously focused
   // button while the modal remains open, keep focus inside the dialog.
   useEffect(() => {
@@ -227,35 +427,66 @@ export function RemoteApprovalModal({
     if (container && !container.contains(document.activeElement)) {
       (doneButtonRef.current ?? closeButtonRef.current ?? container).focus();
     }
-  }, [open, busyAction, settings?.claudeHook.state]);
+  }, [open, busyAction, activeSettings?.claudeHook.state]);
 
   if (!open) {
     return null;
   }
 
-  const hook = settings?.claudeHook;
+  const hook = activeSettings?.claudeHook;
   const state: ClaudeHookState = hook?.state ?? "not_installed";
   const badge = statusBadge(state);
   const BadgeIcon = badge.Icon;
 
+  const remoteCanMutate = Boolean(
+    !selectedPeer ||
+    (localNode?.authRequired &&
+      selectedPeer.status === "connected" &&
+      selectedPeer.nodeId &&
+      selectedPeer.hasApiKey),
+  );
+  const remoteSupportsPeerResponder = Boolean(
+    !selectedPeer || selectedPeer.features?.includes(PEER_RESPONDER_FEATURE),
+  );
+
   const canInstall =
-    settings !== null &&
+    activeSettings !== null &&
+    remoteCanMutate &&
+    remoteSupportsPeerResponder &&
     (state === "not_installed" ||
       state === "port_mismatch" ||
       state === "secret_mismatch" ||
       state === "secret_locked");
   const isRepair = state !== "not_installed";
   const canUninstall =
-    settings !== null &&
+    activeSettings !== null &&
+    remoteCanMutate &&
     (state === "installed" ||
       state === "port_mismatch" ||
       state === "secret_mismatch" ||
       state === "secret_locked");
-  const awayMode = Boolean(settings?.awayMode);
-  const awayEffective = Boolean(settings?.awayModeEffective);
+  const awayMode = Boolean(activeSettings?.awayMode);
+  const awayEffective = Boolean(activeSettings?.awayModeEffective);
+
+  const hasFleetMismatch =
+    canUseFleet &&
+    settings !== null &&
+    onlineEndpoints.some((ep) => {
+      const peerSettings = peerSettingsById[ep.id];
+      return peerSettings !== undefined && peerSettings !== null
+        ? peerSettings.awayMode !== settings.awayMode
+        : false;
+    });
 
   const runAction = async (
-    kind: "install" | "uninstall" | "toggle",
+    kind:
+      | "install"
+      | "uninstall"
+      | "toggle"
+      | "fleet_on"
+      | "fleet_off"
+      | "fleet_remove"
+      | "refresh",
     fn: () => Promise<void>,
   ) => {
     setBusyAction(kind);
@@ -271,6 +502,367 @@ export function RemoteApprovalModal({
       setError(err instanceof Error ? err.message : "Operation failed");
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const invalidatePendingPeerLoads = () => {
+    loadSeqRef.current += 1;
+    setLoadingPeers(false);
+  };
+
+  const handleInstallActiveTarget = async () => {
+    const allowPortRepair =
+      state === "port_mismatch" ||
+      (Boolean(hook?.configuredUrl) &&
+        hook?.configuredUrl !== hook?.expectedUrl);
+    if (!selectedPeer) {
+      await onInstallHook(
+        allowPortRepair ? { allowPortRepair: true } : undefined,
+      );
+      return;
+    }
+    if (!selectedPeer.nodeId) {
+      throw new Error("Remote endpoint identity is not verified yet.");
+    }
+    invalidatePendingPeerLoads();
+    const updated = await installClaudeHook({
+      endpointId: selectedPeer.id,
+      ownerNodeId: selectedPeer.nodeId,
+      ...(allowPortRepair ? { allowPortRepair: true } : {}),
+    });
+    invalidatePendingPeerLoads();
+    setPeerSettingsById((prev) => ({ ...prev, [selectedPeer.id]: updated }));
+  };
+
+  const handleUninstallActiveTarget = async () => {
+    if (!selectedPeer) {
+      await onUninstallHook();
+      return;
+    }
+    if (!selectedPeer.nodeId) {
+      throw new Error("Remote endpoint identity is not verified yet.");
+    }
+    invalidatePendingPeerLoads();
+    const updated = await uninstallClaudeHook({
+      endpointId: selectedPeer.id,
+      ownerNodeId: selectedPeer.nodeId,
+    });
+    invalidatePendingPeerLoads();
+    setPeerSettingsById((prev) => ({ ...prev, [selectedPeer.id]: updated }));
+  };
+
+  const handleToggleActiveTarget = async (nextAwayMode: boolean) => {
+    if (!selectedPeer) {
+      await onToggleAwayMode(nextAwayMode);
+      return;
+    }
+    if (!selectedPeer.nodeId) {
+      throw new Error("Remote endpoint identity is not verified yet.");
+    }
+    invalidatePendingPeerLoads();
+    const updated = await updatePodiumSettings(nextAwayMode, {
+      endpointId: selectedPeer.id,
+      ownerNodeId: selectedPeer.nodeId,
+    });
+    invalidatePendingPeerLoads();
+    setPeerSettingsById((prev) => ({ ...prev, [selectedPeer.id]: updated }));
+  };
+
+  const executeFleetAway = async (
+    nextAwayMode: boolean,
+    hookInstallTargets?: FleetAwayHookTarget[],
+  ) => {
+    // Invalidate any earlier in-flight peer settings GET so stale reads never
+    // overwrite the authoritative mutation response below, and clear
+    // `loadingPeers` since the discarded GET's `finally` will skip clearing it.
+    invalidatePendingPeerLoads();
+    const response = await updateFleetAwayMode({
+      awayMode: nextAwayMode,
+      ...(hookInstallTargets && hookInstallTargets.length > 0
+        ? { hookInstallTargets }
+        : {}),
+    });
+    invalidatePendingPeerLoads();
+    setFleetResults(response.results);
+    setPendingFleetInstallTargets(null);
+    setUnavailableInstallPeers([]);
+    setConfirmFleetRemove(false);
+    const updatedPeers: Record<string, PodiumSettings | null> = {};
+    for (const item of response.results) {
+      if (item.endpointId === "local") {
+        if (item.settings) {
+          onLocalSettingsUpdated?.(item.settings);
+        }
+      } else if (item.settings) {
+        updatedPeers[item.endpointId] = item.settings;
+      }
+    }
+    if (Object.keys(updatedPeers).length > 0) {
+      setPeerSettingsById((prev) => ({ ...prev, ...updatedPeers }));
+    }
+  };
+
+  const handleStartFleetAwayOn = async () => {
+    // Refresh peer settings when any online peer has not loaded yet so initial
+    // clicks cannot silently omit eligible machines from hook confirmation.
+    let currentSettingsById = peerSettingsById;
+    let currentErrorsById = peerErrorsById;
+    const hasUnloadedOnlinePeer = onlineEndpoints.some(
+      (ep) => currentSettingsById[ep.id] === undefined,
+    );
+    if (hasUnloadedOnlinePeer || loadingPeers) {
+      const refreshed = await refreshOnlinePeerSettings();
+      currentSettingsById = refreshed.settingsById;
+      currentErrorsById = refreshed.errorsById;
+    }
+
+    const installableStates = new Set<ClaudeHookState>([
+      "not_installed",
+      "port_mismatch",
+      "secret_mismatch",
+      "secret_locked",
+    ]);
+    const candidates: Array<{
+      endpointId: string;
+      name: string;
+      ownerNodeId: string;
+      state: ClaudeHookState;
+      allowPortRepair: boolean;
+    }> = [];
+    const unavailable: Array<{ name: string; reason: string }> = [];
+
+    if (
+      settings &&
+      localNode?.nodeId &&
+      installableStates.has(settings.claudeHook.state)
+    ) {
+      candidates.push({
+        endpointId: "local",
+        name: `Local (${localNode.hostname})`,
+        ownerNodeId: localNode.nodeId,
+        state: settings.claudeHook.state,
+        allowPortRepair:
+          settings.claudeHook.state === "port_mismatch" ||
+          (Boolean(settings.claudeHook.configuredUrl) &&
+            settings.claudeHook.configuredUrl !==
+              settings.claudeHook.expectedUrl),
+      });
+    }
+    for (const ep of onlineEndpoints) {
+      if (!ep.nodeId || !ep.features?.includes(PEER_RESPONDER_FEATURE)) {
+        continue;
+      }
+      const peerSettings = currentSettingsById[ep.id];
+      if (!peerSettings) {
+        unavailable.push({
+          name: ep.name,
+          reason:
+            currentErrorsById[ep.id] ??
+            "Hook status could not be loaded before enabling Away Mode.",
+        });
+        continue;
+      }
+      if (installableStates.has(peerSettings.claudeHook.state)) {
+        candidates.push({
+          endpointId: ep.id,
+          name: ep.name,
+          ownerNodeId: ep.nodeId,
+          state: peerSettings.claudeHook.state,
+          allowPortRepair:
+            peerSettings.claudeHook.state === "port_mismatch" ||
+            (Boolean(peerSettings.claudeHook.configuredUrl) &&
+              peerSettings.claudeHook.configuredUrl !==
+                peerSettings.claudeHook.expectedUrl),
+        });
+      }
+    }
+    if (candidates.length > 0 || unavailable.length > 0) {
+      setPendingFleetInstallTargets(candidates);
+      setUnavailableInstallPeers(unavailable);
+      setConfirmFleetRemove(false);
+      return;
+    }
+    await executeFleetAway(true);
+  };
+
+  const handleFleetRemoveHooks = async () => {
+    let currentSettingsById = peerSettingsById;
+    if (
+      loadingPeers ||
+      onlineEndpoints.some((ep) => currentSettingsById[ep.id] === undefined)
+    ) {
+      const refreshed = await refreshOnlinePeerSettings();
+      currentSettingsById = refreshed.settingsById;
+    }
+    invalidatePendingPeerLoads();
+    const removableStates = new Set<ClaudeHookState>([
+      "installed",
+      "port_mismatch",
+      "secret_mismatch",
+      "secret_locked",
+    ]);
+    const tasks: Array<Promise<FleetAwayModeHostResult>> = [];
+    if (settings) {
+      if (removableStates.has(settings.claudeHook.state)) {
+        tasks.push(
+          onUninstallHook()
+            .then((): FleetAwayModeHostResult => ({
+              endpointId: "local",
+              name: localNode?.hostname || "Local",
+              ...(localNode?.nodeId ? { nodeId: localNode.nodeId } : {}),
+              ok: true,
+              message: "Claude hook removed and Away Mode turned OFF.",
+            }))
+            .catch((err): FleetAwayModeHostResult => ({
+              endpointId: "local",
+              name: localNode?.hostname || "Local",
+              ...(localNode?.nodeId ? { nodeId: localNode.nodeId } : {}),
+              ok: false,
+              message:
+                err instanceof Error
+                  ? err.message
+                  : "Failed to remove local Claude hook.",
+            })),
+        );
+      } else if (settings.awayMode) {
+        tasks.push(
+          onToggleAwayMode(false)
+            .then((): FleetAwayModeHostResult => ({
+              endpointId: "local",
+              name: localNode?.hostname || "Local",
+              ...(localNode?.nodeId ? { nodeId: localNode.nodeId } : {}),
+              ok: true,
+              message: "Away Mode turned OFF (no Claude hook installed).",
+            }))
+            .catch((err): FleetAwayModeHostResult => ({
+              endpointId: "local",
+              name: localNode?.hostname || "Local",
+              ...(localNode?.nodeId ? { nodeId: localNode.nodeId } : {}),
+              ok: false,
+              message:
+                err instanceof Error
+                  ? err.message
+                  : "Failed to turn local Away Mode OFF.",
+            })),
+        );
+      }
+    }
+    for (const ep of onlineEndpoints) {
+      const peerSettings = currentSettingsById[ep.id];
+      if (!peerSettings) {
+        tasks.push(
+          Promise.resolve({
+            endpointId: ep.id,
+            name: ep.name,
+            ...(ep.nodeId ? { nodeId: ep.nodeId } : {}),
+            ok: false,
+            skipped: true,
+            message:
+              "Skipped because hook status could not be loaded. Refresh and try again.",
+          }),
+        );
+        continue;
+      }
+      const hasRemovableHook = removableStates.has(
+        peerSettings.claudeHook.state,
+      );
+      if (!hasRemovableHook && !peerSettings.awayMode) {
+        continue;
+      }
+      if (!ep.nodeId || !ep.hasApiKey) {
+        tasks.push(
+          Promise.resolve({
+            endpointId: ep.id,
+            name: ep.name,
+            ...(ep.nodeId ? { nodeId: ep.nodeId } : {}),
+            ok: false,
+            skipped: true,
+            message: !ep.nodeId
+              ? "Skipped because machine identity is not yet verified."
+              : "Skipped because no Admin API Key is saved for this endpoint.",
+          }),
+        );
+        continue;
+      }
+      if (hasRemovableHook) {
+        tasks.push(
+          uninstallClaudeHook({
+            endpointId: ep.id,
+            ownerNodeId: ep.nodeId,
+          })
+            .then((updated): FleetAwayModeHostResult => {
+              invalidatePendingPeerLoads();
+              setPeerSettingsById((prev) => ({ ...prev, [ep.id]: updated }));
+              return {
+                endpointId: ep.id,
+                name: ep.name,
+                nodeId: ep.nodeId,
+                ok: true,
+                settings: updated,
+                message: "Claude hook removed and Away Mode turned OFF.",
+              };
+            })
+            .catch((err): FleetAwayModeHostResult => ({
+              endpointId: ep.id,
+              name: ep.name,
+              nodeId: ep.nodeId,
+              ok: false,
+              message:
+                err instanceof Error
+                  ? err.message
+                  : `Failed to remove Claude hook on "${ep.name}".`,
+            })),
+        );
+      } else {
+        tasks.push(
+          updatePodiumSettings(false, {
+            endpointId: ep.id,
+            ownerNodeId: ep.nodeId,
+          })
+            .then((updated): FleetAwayModeHostResult => {
+              invalidatePendingPeerLoads();
+              setPeerSettingsById((prev) => ({ ...prev, [ep.id]: updated }));
+              return {
+                endpointId: ep.id,
+                name: ep.name,
+                nodeId: ep.nodeId,
+                ok: true,
+                settings: updated,
+                message: "Away Mode turned OFF (no Claude hook installed).",
+              };
+            })
+            .catch((err): FleetAwayModeHostResult => ({
+              endpointId: ep.id,
+              name: ep.name,
+              nodeId: ep.nodeId,
+              ok: false,
+              message:
+                err instanceof Error
+                  ? err.message
+                  : `Failed to turn Away Mode OFF on "${ep.name}".`,
+            })),
+        );
+      }
+    }
+    setConfirmFleetRemove(false);
+    if (tasks.length === 0) {
+      setFleetResults([
+        {
+          endpointId: "local",
+          name: "Fleet",
+          ok: true,
+          message: "No installed Claude hooks found on online machines.",
+        },
+      ]);
+      return;
+    }
+    const results = await Promise.all(tasks);
+    setFleetResults(results);
+    const failedMessages = results
+      .filter((r) => !r.ok)
+      .map((r) => `${r.name}: ${r.message ?? "Failed"}`);
+    if (failedMessages.length > 0) {
+      setError(failedMessages.join(" · "));
     }
   };
 
@@ -326,6 +918,356 @@ export function RemoteApprovalModal({
               approval.
             </p>
           </div>
+
+          {canUseFleet && (
+            <section
+              aria-label="Fleet Away Mode"
+              data-testid="fleet-away-section"
+              className="space-y-2.5 rounded-xl border border-indigo-200/80 bg-indigo-50/50 p-3 dark:border-indigo-900/60 dark:bg-indigo-950/30"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-medium text-slate-900 dark:text-slate-100">
+                  <Server className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <span>
+                    Fleet Away Mode ({onlineEndpoints.length + 1}/
+                    {enabledEndpoints.length + 1} online)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={busyAction !== null || loadingPeers}
+                  onClick={() =>
+                    void runAction("refresh", async () => {
+                      await refreshOnlinePeerSettings();
+                    })
+                  }
+                  aria-label="Refresh fleet status"
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-100 disabled:opacity-50 dark:text-indigo-300 dark:hover:bg-indigo-900/50"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${busyAction === "refresh" || loadingPeers ? "animate-spin" : ""}`}
+                  />
+                  Refresh
+                </button>
+              </div>
+
+              {hasFleetMismatch && (
+                <div
+                  role="status"
+                  data-testid="fleet-away-mismatch-banner"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200"
+                >
+                  <span>Online machines have different Away Mode states.</span>
+                  <button
+                    type="button"
+                    data-testid="fleet-apply-all-online"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      void runAction(
+                        settings?.awayMode ? "fleet_on" : "fleet_off",
+                        () =>
+                          settings?.awayMode
+                            ? handleStartFleetAwayOn()
+                            : executeFleetAway(false),
+                      )
+                    }
+                    className="rounded-md bg-amber-600 px-2 py-0.5 text-[11px] font-semibold text-white transition hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    Apply to all online
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="fleet-away-on-button"
+                  disabled={busyAction !== null || loadingPeers}
+                  onClick={() =>
+                    void runAction("fleet_on", handleStartFleetAwayOn)
+                  }
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-2.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  {busyAction === "fleet_on" && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
+                  Turn Away ON (All Online)
+                </button>
+                <button
+                  type="button"
+                  data-testid="fleet-away-off-button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void runAction("fleet_off", () => executeFleetAway(false))
+                  }
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  {busyAction === "fleet_off" && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
+                  Turn Away OFF (All Online)
+                </button>
+                <button
+                  type="button"
+                  data-testid="fleet-remove-hooks-button"
+                  disabled={busyAction !== null || loadingPeers}
+                  onClick={() => {
+                    setPendingFleetInstallTargets(null);
+                    setUnavailableInstallPeers([]);
+                    setConfirmFleetRemove(true);
+                  }}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 text-xs font-medium text-red-700 transition hover:bg-red-100 disabled:opacity-50 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+                >
+                  {busyAction === "fleet_remove" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-3 w-3" />
+                  )}
+                  Remove Hooks (All Online)
+                </button>
+              </div>
+
+              {confirmFleetRemove && (
+                <div
+                  role="region"
+                  data-testid="fleet-remove-confirm-panel"
+                  className="space-y-2 rounded-lg border border-red-200 bg-white p-2.5 text-[11px] dark:border-red-900/60 dark:bg-slate-900"
+                >
+                  <p className="font-medium text-slate-900 dark:text-slate-100">
+                    Remove Claude PermissionRequest hooks and turn Away Mode OFF
+                    on Local and all online machines?
+                  </p>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => setConfirmFleetRemove(false)}
+                      className="rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="fleet-confirm-remove-hooks-button"
+                      disabled={busyAction !== null}
+                      onClick={() =>
+                        void runAction("fleet_remove", handleFleetRemoveHooks)
+                      }
+                      className="rounded-md bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+                    >
+                      Remove Hooks
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {pendingFleetInstallTargets && (
+                <div
+                  role="region"
+                  data-testid="fleet-hook-confirm-panel"
+                  className="space-y-2 rounded-lg border border-indigo-200 bg-white p-2.5 text-[11px] dark:border-indigo-800 dark:bg-slate-900"
+                >
+                  {pendingFleetInstallTargets.length > 0 && (
+                    <>
+                      <p className="font-medium text-slate-900 dark:text-slate-100">
+                        Install or repair Claude PermissionRequest hook on these
+                        verified machines before enabling Fleet Away Mode?
+                      </p>
+                      <ul className="space-y-1 text-slate-600 dark:text-slate-300">
+                        {pendingFleetInstallTargets.map((t) => (
+                          <li key={t.endpointId}>
+                            <strong>{t.name}</strong> ({t.state}
+                            {t.allowPortRepair ? " · will update port URL" : ""}
+                            )
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  )}
+                  {unavailableInstallPeers.length > 0 && (
+                    <div className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200">
+                      <p className="font-medium">
+                        Hook status unavailable for some online machines (they
+                        will NOT be modified automatically):
+                      </p>
+                      <ul className="mt-0.5 space-y-0.5">
+                        {unavailableInstallPeers.map((u) => (
+                          <li key={u.name}>
+                            <strong>{u.name}:</strong> {u.reason}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => {
+                        setPendingFleetInstallTargets(null);
+                        setUnavailableInstallPeers([]);
+                      }}
+                      className="rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="fleet-skip-hook-install-button"
+                      disabled={busyAction !== null}
+                      onClick={() =>
+                        void runAction("fleet_on", () => executeFleetAway(true))
+                      }
+                      className="rounded-md border border-indigo-200 px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 dark:border-indigo-800 dark:text-indigo-300"
+                    >
+                      Away ON Without Installing
+                    </button>
+                    {pendingFleetInstallTargets.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="fleet-confirm-hook-install-button"
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          void runAction("fleet_on", () =>
+                            executeFleetAway(
+                              true,
+                              pendingFleetInstallTargets.map((t) => ({
+                                endpointId: t.endpointId,
+                                ownerNodeId: t.ownerNodeId,
+                                ...(t.allowPortRepair
+                                  ? { allowPortRepair: true }
+                                  : {}),
+                              })),
+                            ),
+                          )
+                        }
+                        className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                      >
+                        Install &amp; Turn Away ON
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {fleetResults && fleetResults.length > 0 && (
+                <ul
+                  data-testid="fleet-away-results"
+                  className="space-y-1 text-[11px]"
+                >
+                  {fleetResults.map((res) => (
+                    <li
+                      key={res.endpointId}
+                      data-fleet-result-tone={
+                        res.ok &&
+                        !res.upgradeRequired &&
+                        !res.pendingResponder &&
+                        !res.hookNeedsInstall
+                          ? "ok"
+                          : "warning"
+                      }
+                      className={`rounded-md border px-2 py-1 ${
+                        res.ok &&
+                        !res.upgradeRequired &&
+                        !res.pendingResponder &&
+                        !res.hookNeedsInstall
+                          ? "border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+                          : "border-amber-200 bg-amber-50/70 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+                      }`}
+                    >
+                      <strong>{res.name}:</strong>{" "}
+                      {res.message ??
+                        (res.ok
+                          ? res.hookNeedsInstall
+                            ? "Away Mode ON — Claude hook still needs installation"
+                            : res.settings?.awayMode
+                              ? "Away Mode ON"
+                              : "Away Mode OFF"
+                          : "Failed")}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
+
+          {enabledEndpoints.length > 0 && (
+            <div
+              role="tablist"
+              aria-label="Remote approval machine"
+              data-testid="remote-approval-machine-tabs"
+              className="flex items-center gap-1 overflow-x-auto pb-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTarget === "local"}
+                onClick={() => {
+                  setSelectedTarget("local");
+                  setJustInstalled(false);
+                  setError(null);
+                }}
+                className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                  effectiveTarget === "local"
+                    ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                    : "text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                }`}
+              >
+                Local
+              </button>
+              {enabledEndpoints.map((ep) => (
+                <button
+                  key={ep.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveTarget === ep.id}
+                  onClick={() => {
+                    setSelectedTarget(ep.id);
+                    setJustInstalled(false);
+                    setError(null);
+                  }}
+                  className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                    effectiveTarget === ep.id
+                      ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                      : "text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  {ep.name}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {selectedPeer && selectedPeer.status !== "connected" && (
+            <div
+              role="status"
+              className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200"
+            >
+              {selectedPeer.name} is currently offline. Hook and Away Mode
+              settings can be managed once it reconnects.
+            </div>
+          )}
+
+          {selectedPeer &&
+            selectedPeer.status === "connected" &&
+            !remoteSupportsPeerResponder && (
+              <div
+                role="status"
+                className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200"
+              >
+                Update Agent Maestro on <strong>{selectedPeer.name}</strong> so
+                remote approvals route through Primary.
+              </div>
+            )}
+
+          {selectedPeer && peerErrorsById[selectedPeer.id] && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+            >
+              {peerErrorsById[selectedPeer.id]}
+            </div>
+          )}
 
           <div className="rounded-xl border border-slate-200/90 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/70">
             <div className="flex items-center justify-between gap-2">
@@ -393,9 +1335,11 @@ export function RemoteApprovalModal({
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
                   {awayEffective
-                    ? settings?.pushResponderActive
-                      ? "Active — forwarded to open Podium tabs and verified push devices (even while locked)"
-                      : "Active — external prompts are forwarded here"
+                    ? activeSettings?.peerResponderActive
+                      ? "Active — forwarded via Primary Podium responder"
+                      : activeSettings?.pushResponderActive
+                        ? "Active — forwarded to open Podium tabs and verified push devices (even while locked)"
+                        : "Active — external prompts are forwarded here"
                     : awayMode
                       ? "Saved ON — activates while Podium is connected or a verified push device is enrolled"
                       : "Off — local Claude prompts stay on your desktop"}
@@ -405,9 +1349,11 @@ export function RemoteApprovalModal({
                 type="button"
                 role="switch"
                 aria-checked={awayMode}
-                disabled={busyAction !== null}
+                disabled={busyAction !== null || !remoteCanMutate}
                 onClick={() =>
-                  void runAction("toggle", () => onToggleAwayMode(!awayMode))
+                  void runAction("toggle", () =>
+                    handleToggleActiveTarget(!awayMode),
+                  )
                 }
                 className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition disabled:opacity-50 ${
                   awayMode
@@ -438,7 +1384,9 @@ export function RemoteApprovalModal({
             <button
               type="button"
               disabled={busyAction !== null}
-              onClick={() => void runAction("uninstall", onUninstallHook)}
+              onClick={() =>
+                void runAction("uninstall", handleUninstallActiveTarget)
+              }
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 text-xs font-medium text-red-700 transition hover:bg-red-100 disabled:opacity-50 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300 dark:hover:bg-red-900/50"
             >
               {busyAction === "uninstall" ? (
@@ -454,7 +1402,9 @@ export function RemoteApprovalModal({
             <button
               type="button"
               disabled={busyAction !== null}
-              onClick={() => void runAction("install", onInstallHook)}
+              onClick={() =>
+                void runAction("install", handleInstallActiveTarget)
+              }
               className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-medium text-white shadow-2xs transition hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-600 dark:hover:bg-indigo-500"
             >
               {busyAction === "install" ? (

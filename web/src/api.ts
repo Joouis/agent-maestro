@@ -16,8 +16,12 @@ import type {
   EndpointsListResponse,
   EnqueueSessionMessageInput,
   EnqueueSessionMessageResult,
+  FleetAwayHookTarget,
+  FleetAwayModeResponse,
+  FleetManifest,
   ForkSessionInput,
   ForkSessionResult,
+  ImportFleetResult,
   InteractionReply,
   ModelChoice,
   ModelPreferences,
@@ -631,15 +635,40 @@ export async function clearSessionQueue(
   return result.queue;
 }
 
-export function configureCopilot(action: "install" | "repair" | "uninstall") {
+export function configureCopilot(
+  action: "install" | "repair" | "uninstall",
+  options?: { endpointId?: string; ownerNodeId?: string },
+) {
+  const hasRemoteTarget =
+    options?.endpointId !== undefined && options.endpointId !== "local";
   return requestJson<AgentInfo["connector"]>(
     "/api/v1/podium/copilot-extension/" + action,
-    { method: "POST" },
+    hasRemoteTarget || options?.ownerNodeId
+      ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(hasRemoteTarget ? { endpointId: options?.endpointId } : {}),
+            ...(options?.ownerNodeId
+              ? { ownerNodeId: options.ownerNodeId }
+              : {}),
+          }),
+        }
+      : { method: "POST" },
   );
 }
 
-export function fetchPodiumSettings(): Promise<PodiumSettings> {
-  return requestJson<PodiumSettings>("/api/v1/podium/settings");
+export function fetchPodiumSettings(options?: {
+  endpointId?: string;
+}): Promise<PodiumSettings> {
+  const params = new URLSearchParams();
+  if (options?.endpointId && options.endpointId !== "local") {
+    params.set("endpointId", options.endpointId);
+  }
+  const qs = params.toString();
+  return requestJson<PodiumSettings>(
+    `/api/v1/podium/settings${qs ? `?${qs}` : ""}`,
+  );
 }
 
 export async function updateWorkspaceAccess(
@@ -671,23 +700,101 @@ export async function updateWorkspaceAccess(
 
 export function updatePodiumSettings(
   awayMode: boolean,
+  options?: { endpointId?: string; ownerNodeId?: string },
 ): Promise<PodiumSettings> {
+  const hasRemoteTarget =
+    options?.endpointId !== undefined && options.endpointId !== "local";
   return requestJson<PodiumSettings>("/api/v1/podium/settings", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ awayMode }),
+    body: JSON.stringify({
+      awayMode,
+      ...(hasRemoteTarget ? { endpointId: options?.endpointId } : {}),
+      ...(options?.ownerNodeId ? { ownerNodeId: options.ownerNodeId } : {}),
+    }),
   });
 }
 
-export function installClaudeHook(): Promise<PodiumSettings> {
+export function updateFleetAwayMode(input: {
+  awayMode: boolean;
+  hookInstallTargets?: FleetAwayHookTarget[];
+}): Promise<FleetAwayModeResponse> {
+  return requestJson<FleetAwayModeResponse>("/api/v1/podium/fleet/away-mode", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export function installClaudeHook(options?: {
+  endpointId?: string;
+  ownerNodeId?: string;
+  allowPortRepair?: boolean;
+}): Promise<PodiumSettings> {
+  const hasRemoteTarget =
+    options?.endpointId !== undefined && options.endpointId !== "local";
+  const hasBody =
+    hasRemoteTarget ||
+    options?.ownerNodeId !== undefined ||
+    options?.allowPortRepair !== undefined;
   return requestJson<PodiumSettings>("/api/v1/podium/hooks/claude/install", {
     method: "POST",
+    ...(hasBody
+      ? {
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(hasRemoteTarget ? { endpointId: options?.endpointId } : {}),
+            ...(options?.ownerNodeId
+              ? { ownerNodeId: options.ownerNodeId }
+              : {}),
+            ...(options?.allowPortRepair !== undefined
+              ? { allowPortRepair: options.allowPortRepair }
+              : {}),
+          }),
+        }
+      : {}),
   });
 }
 
-export function uninstallClaudeHook(): Promise<PodiumSettings> {
-  return requestJson<PodiumSettings>("/api/v1/podium/hooks/claude", {
-    method: "DELETE",
+export function uninstallClaudeHook(options?: {
+  endpointId?: string;
+  ownerNodeId?: string;
+}): Promise<PodiumSettings> {
+  const params = new URLSearchParams();
+  if (options?.endpointId && options.endpointId !== "local") {
+    params.set("endpointId", options.endpointId);
+  }
+  if (options?.ownerNodeId) {
+    params.set("ownerNodeId", options.ownerNodeId);
+  }
+  const qs = params.toString();
+  return requestJson<PodiumSettings>(
+    `/api/v1/podium/hooks/claude${qs ? `?${qs}` : ""}`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+export function exportFleetManifest(options?: {
+  includeSourceNode?: boolean;
+  sourceBaseUrl?: string;
+  sourceName?: string;
+}): Promise<FleetManifest> {
+  return requestJson<FleetManifest>("/api/v1/endpoints/export-manifest", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(options ?? {}),
+  });
+}
+
+export function importFleetManifest(
+  manifest: FleetManifest,
+): Promise<ImportFleetResult> {
+  return requestJson<ImportFleetResult>("/api/v1/endpoints/import-manifest", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(manifest),
   });
 }
 

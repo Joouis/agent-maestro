@@ -167,18 +167,20 @@ export const UpdateSessionConfigRequestSchema =
     },
   ).openapi("UpdateSessionConfigRequest");
 
+export const CopilotConnectorStatusSchema = z
+  .object({
+    status: z.enum(["absent", "installed", "repair"]),
+    connected: z.number().int().nonnegative(),
+  })
+  .openapi("CopilotConnectorStatus");
+
 export const AgentInfoSchema = z
   .object({
     id: AgentIdSchema,
     displayName: z.string(),
     installed: z.boolean(),
     cliAvailable: z.boolean().optional(),
-    connector: z
-      .object({
-        status: z.enum(["absent", "installed", "repair"]),
-        connected: z.number().int().nonnegative(),
-      })
-      .optional(),
+    connector: CopilotConnectorStatusSchema.optional(),
     cliVersion: z.string().optional(),
     storagePath: z.string().optional(),
     storageReadable: z.boolean(),
@@ -679,15 +681,103 @@ export const PodiumSettingsSchema = z
     awayModeEffective: z.boolean(),
     activeClients: z.number().int().nonnegative(),
     pushResponderActive: z.boolean().optional(),
+    peerResponderActive: z.boolean().optional(),
     claudeHook: ClaudeHookStatusSchema,
   })
   .openapi("PodiumSettings");
 
+export const PodiumSettingsQuerySchema = z.object({
+  endpointId: z.string().min(1).max(64).optional(),
+});
+
 export const UpdatePodiumSettingsRequestSchema = z
   .object({
     awayMode: z.boolean(),
+    endpointId: z.string().min(1).max(64).optional(),
+    ownerNodeId: z.string().min(1).max(128).optional(),
   })
   .openapi("UpdatePodiumSettingsRequest");
+
+export const InstallClaudeHookRequestSchema = z
+  .object({
+    endpointId: z.string().min(1).max(64).optional(),
+    ownerNodeId: z.string().min(1).max(128).optional(),
+    allowPortRepair: z.boolean().optional(),
+  })
+  .openapi("InstallClaudeHookRequest");
+
+export const UninstallClaudeHookQuerySchema = z.object({
+  endpointId: z.string().min(1).max(64).optional(),
+  ownerNodeId: z.string().min(1).max(128).optional(),
+});
+
+export const UpdatePeerResponderRequestSchema = z
+  .object({
+    connectionId: z.string().trim().min(1).max(128),
+    active: z.boolean(),
+  })
+  .strict()
+  .openapi("UpdatePeerResponderRequest");
+
+export const UpdatePeerResponderResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    active: z.boolean(),
+  })
+  .openapi("UpdatePeerResponderResponse");
+
+export const FleetAwayHookTargetSchema = z
+  .object({
+    endpointId: z.string().min(1).max(64),
+    ownerNodeId: z.string().min(1).max(128),
+    allowPortRepair: z.boolean().optional(),
+  })
+  .strict();
+
+export const FleetAwayModeRequestSchema = z
+  .object({
+    awayMode: z.boolean(),
+    hookInstallTargets: z.array(FleetAwayHookTargetSchema).max(32).optional(),
+  })
+  .strict()
+  .openapi("FleetAwayModeRequest");
+
+export const FleetAwayModeHostResultSchema = z
+  .object({
+    endpointId: z.string(),
+    name: z.string(),
+    nodeId: z.string().optional(),
+    ok: z.boolean(),
+    skipped: z.boolean().optional(),
+    settings: PodiumSettingsSchema.optional(),
+    hookInstalled: z.boolean().optional(),
+    hookNeedsInstall: z.boolean().optional(),
+    upgradeRequired: z.boolean().optional(),
+    pendingResponder: z.boolean().optional(),
+    outcomeUnknown: z.boolean().optional(),
+    code: z.string().optional(),
+    message: z.string().optional(),
+  })
+  .openapi("FleetAwayModeHostResult");
+
+export const FleetAwayModeResponseSchema = z
+  .object({
+    awayMode: z.boolean(),
+    results: z.array(FleetAwayModeHostResultSchema),
+  })
+  .openapi("FleetAwayModeResponse");
+
+export const ConfigureCopilotConnectorRequestSchema = z
+  .object({
+    endpointId: z.string().min(1).max(64).optional(),
+    ownerNodeId: z.string().min(1).max(128).optional(),
+  })
+  .strict()
+  .openapi("ConfigureCopilotConnectorRequest");
+
+export const CopilotConnectorActionParamsSchema = z.object({
+  action: z.enum(["install", "repair", "uninstall"]),
+});
 
 export const ClaudePermissionHookPayloadSchema = z.object({
   session_id: z.string().min(1),
@@ -748,6 +838,7 @@ export const EndpointPublicViewSchema = z
     platform: z.string().optional(),
     pathSeparator: z.enum(["/", "\\"]).optional(),
     features: z.array(z.string().min(1).max(64)).max(64).optional(),
+    pendingVerification: z.boolean().optional(),
     replacedEndpointId: z.string().optional(),
     createdAt: z.string(),
     updatedAt: z.string(),
@@ -803,6 +894,84 @@ export const WakeEndpointsResponseSchema = z
     wokenIds: z.array(z.string()),
   })
   .openapi("WakeEndpointsResponse");
+
+export const FleetManifestEndpointSchema = z
+  .object({
+    name: z.string().trim().min(1).max(60),
+    baseUrl: z.string().trim().min(1).max(2048),
+    nodeId: z.string().trim().min(1).max(128).optional(),
+    enabled: z.boolean().optional(),
+    privateTunnelId: z
+      .string()
+      .regex(/^[a-z0-9][a-z0-9-]{0,62}\.[a-z0-9]{1,32}$/)
+      .optional(),
+    privateTunnelProvider: z.enum(["github"]).optional(),
+  })
+  .strict();
+
+export const FleetManifestSchema = z
+  .object({
+    format: z.literal("agent-maestro-fleet-manifest"),
+    version: z.literal(1),
+    exportedAt: z.string().min(1).max(64),
+    sourceNode: z
+      .object({
+        nodeId: z.string().trim().min(1).max(128),
+        name: z.string().trim().min(1).max(60),
+        baseUrl: z.string().trim().min(1).max(2048).optional(),
+        privateTunnelId: z
+          .string()
+          .regex(/^[a-z0-9][a-z0-9-]{0,62}\.[a-z0-9]{1,32}$/)
+          .optional(),
+        privateTunnelProvider: z.enum(["github"]).optional(),
+      })
+      .strict()
+      .optional(),
+    endpoints: z.array(FleetManifestEndpointSchema).max(32),
+  })
+  .strict()
+  .openapi("FleetManifest");
+
+export const ExportFleetManifestRequestSchema = z
+  .object({
+    includeSourceNode: z.boolean().optional(),
+    sourceBaseUrl: z.string().trim().min(1).max(2048).optional(),
+    sourceName: z.string().trim().min(1).max(60).optional(),
+  })
+  .strict()
+  .openapi("ExportFleetManifestRequest");
+
+export const FleetImportItemOutcomeSchema = z.enum([
+  "imported",
+  "imported_needs_key",
+  "skipped_self",
+  "skipped_duplicate",
+  "skipped_no_url",
+  "failed",
+]);
+
+export const FleetImportItemReportSchema = z
+  .object({
+    name: z.string(),
+    baseUrl: z.string(),
+    nodeId: z.string().optional(),
+    endpointId: z.string().optional(),
+    outcome: FleetImportItemOutcomeSchema,
+    pendingVerification: z.boolean().optional(),
+    message: z.string().optional(),
+  })
+  .openapi("FleetImportItemReport");
+
+export const ImportFleetResultSchema = z
+  .object({
+    importedCount: z.number().int().nonnegative(),
+    needsKeyCount: z.number().int().nonnegative(),
+    skippedSelfCount: z.number().int().nonnegative(),
+    skippedDuplicateCount: z.number().int().nonnegative(),
+    failedCount: z.number().int().nonnegative(),
+    items: z.array(FleetImportItemReportSchema),
+  })
+  .openapi("ImportFleetResult");
 
 export const EndpointTestResponseSchema = z
   .union([

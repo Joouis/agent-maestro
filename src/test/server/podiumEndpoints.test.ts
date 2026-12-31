@@ -7329,4 +7329,1459 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       sseMock.mock.restore();
     }
   });
+
+  test("M4 fleet parity: non-disruptive peer responder signaling (SSE headers + PUT, reciprocal loop-free), Fleet Away Mode with owner-pinned hook install & port_mismatch guard, and remote Copilot connector", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "am-m4-fleet-"));
+    const claudeHomeA = path.join(tmpDir, "claude-a");
+    const claudeHomeB = path.join(tmpDir, "claude-b");
+    const copilotHomeA = path.join(tmpDir, "copilot-a");
+    const copilotHomeB = path.join(tmpDir, "copilot-b");
+    await Promise.all([
+      fs.mkdir(claudeHomeA, { recursive: true }),
+      fs.mkdir(claudeHomeB, { recursive: true }),
+      fs.mkdir(copilotHomeA, { recursive: true }),
+      fs.mkdir(copilotHomeB, { recursive: true }),
+    ]);
+
+    const portA = await findFreePort();
+    const portB = await findFreePort();
+    const fakeA = createFakeContext("1111aaaa-1111-4111-8111-111111111111");
+    const fakeB = createFakeContext("2222bbbb-2222-4222-8222-222222222222");
+
+    const proxyA = new ProxyServer(portA, fakeA.context, {
+      getClaudeHome: () => claudeHomeA,
+      getCopilotHome: () => copilotHomeA,
+      queueHome: path.join(tmpDir, "q-a"),
+      webDistDir: tmpDir,
+      awayDisconnectGraceMs: 50,
+      podiumSseKeepAliveMs: 250,
+      getMultiEndpoint: () => true,
+      endpointManagerOptions: {
+        hostname: "primary-a",
+        upstreamIdleGraceMs: 0,
+        probeErrorFloorMs: 0,
+      },
+    });
+    const proxyB = new ProxyServer(portB, fakeB.context, {
+      getClaudeHome: () => claudeHomeB,
+      getCopilotHome: () => copilotHomeB,
+      queueHome: path.join(tmpDir, "q-b"),
+      webDistDir: tmpDir,
+      awayDisconnectGraceMs: 50,
+      podiumSseKeepAliveMs: 250,
+      getMultiEndpoint: () => true,
+      endpointManagerOptions: {
+        hostname: "peer-b",
+        upstreamIdleGraceMs: 0,
+        probeErrorFloorMs: 0,
+      },
+    });
+    proxyA.setAdminApiKey(PRIMARY_KEY);
+    proxyB.setAdminApiKey(PEER_B_KEY);
+
+    const authA = {
+      Authorization: `Bearer ${PRIMARY_KEY}`,
+      "Content-Type": "application/json",
+    };
+    const authB = {
+      Authorization: `Bearer ${PEER_B_KEY}`,
+      "Content-Type": "application/json",
+    };
+
+    try {
+      await proxyA.start();
+      await proxyB.start();
+
+      // 1. Local node info advertises M4 features.
+      const nodeBRes = await fetch(
+        `http://127.0.0.1:${portB}/api/v1/podium/node`,
+        {
+          headers: authB,
+        },
+      );
+      assert.strictEqual(nodeBRes.status, 200);
+      const nodeB = (await nodeBRes.json()) as {
+        nodeId: string;
+        features?: string[];
+      };
+      assert.ok(nodeB.features?.includes("peer_responder"));
+      assert.ok(nodeB.features?.includes("remote_copilot_connector"));
+
+      // Pair B on A and A on B (reciprocal) to verify loop-free responder propagation.
+      const addBRes = await fetch(
+        `http://127.0.0.1:${portA}/api/v1/endpoints`,
+        {
+          method: "POST",
+          headers: authA,
+          body: JSON.stringify({
+            name: "Peer B",
+            baseUrl: `http://127.0.0.1:${portB}`,
+            apiKey: PEER_B_KEY,
+          }),
+        },
+      );
+      assert.strictEqual(addBRes.status, 201);
+      const epB = (await addBRes.json()) as { id: string; nodeId: string };
+
+      const addARes = await fetch(
+        `http://127.0.0.1:${portB}/api/v1/endpoints`,
+        {
+          method: "POST",
+          headers: authB,
+          body: JSON.stringify({
+            name: "Primary A",
+            baseUrl: `http://127.0.0.1:${portA}`,
+            apiKey: PRIMARY_KEY,
+          }),
+        },
+      );
+      assert.strictEqual(addARes.status, 201);
+
+      // Strict 1-hop enforcement on PUT /api/v1/podium/peer-responder:
+      const badHop = await fetch(
+        `http://127.0.0.1:${portB}/api/v1/podium/peer-responder`,
+        {
+          method: "PUT",
+          headers: { ...authB, "X-AM-Peer-Hop": "2" },
+          body: JSON.stringify({ connectionId: "fake", active: true }),
+        },
+      );
+      assert.strictEqual(badHop.status, 403);
+      const missingConn = await fetch(
+        `http://127.0.0.1:${portB}/api/v1/podium/peer-responder`,
+        {
+          method: "PUT",
+          headers: { ...authB, "X-AM-Peer-Hop": "1" },
+          body: JSON.stringify({ connectionId: "nonexistent", active: true }),
+        },
+      );
+      assert.strictEqual(missingConn.status, 404);
+
+      // Open an interactive browser SSE stream on Primary A (no browser on Peer B).
+      const sseAbort = new AbortController();
+      const sseRes = await fetch(`http://127.0.0.1:${portA}/api/v1/events`, {
+        headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+        signal: sseAbort.signal,
+      });
+      assert.strictEqual(sseRes.status, 200);
+      const reader = sseRes.body!.getReader();
+      await reader.read();
+
+      const waitForPeerResponder = async (expected: boolean) => {
+        const deadline = Date.now() + 3_000;
+        while (Date.now() < deadline) {
+          const s = await proxyB.getPodiumSettings();
+          if (Boolean(s.peerResponderActive) === expected) {
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        const finalSettings = await proxyB.getPodiumSettings();
+        assert.strictEqual(
+          Boolean(finalSettings.peerResponderActive),
+          expected,
+        );
+      };
+
+      // Peer B must observe peerResponderActive = true without having any local browser tab.
+      await waitForPeerResponder(true);
+
+      // 2. Port-mismatch guard on installClaudeHook: write a hook pointing to a
+      //    different port in Peer B's Claude settings.json and confirm default
+      //    install rejects with 409 port_mismatch while allowPortRepair: true succeeds.
+      await fs.writeFile(
+        path.join(claudeHomeB, "settings.json"),
+        JSON.stringify({
+          hooks: {
+            PermissionRequest: [
+              {
+                hooks: [
+                  {
+                    type: "http",
+                    url: "http://127.0.0.1:29999/api/v1/hooks/claude/permission-request",
+                    headers: {
+                      "X-Agent-Maestro-Hook-Managed": "1",
+                      "X-Agent-Maestro-Hook-Secret": "stale",
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+        "utf8",
+      );
+      const blockedRepair = await fetch(
+        `http://127.0.0.1:${portA}/api/v1/podium/hooks/claude/install`,
+        {
+          method: "POST",
+          headers: authA,
+          body: JSON.stringify({
+            endpointId: epB.id,
+            ownerNodeId: epB.nodeId,
+          }),
+        },
+      );
+      assert.strictEqual(blockedRepair.status, 409);
+      const blockedBody = (await blockedRepair.json()) as { code?: string };
+      assert.strictEqual(blockedBody.code, "port_mismatch");
+
+      // 3. Fleet Away Mode ON with explicit owner-pinned targets (including allowPortRepair on B).
+      //    Verify peer-hop requests are rejected with 400 peer_hop_forbidden.
+      const fleetHop = await fetch(
+        `http://127.0.0.1:${portA}/api/v1/podium/fleet/away-mode`,
+        {
+          method: "POST",
+          headers: { ...authA, "X-AM-Peer-Hop": "1" },
+          body: JSON.stringify({ awayMode: true }),
+        },
+      );
+      assert.strictEqual(fleetHop.status, 400);
+
+      const fleetOnRes = await fetch(
+        `http://127.0.0.1:${portA}/api/v1/podium/fleet/away-mode`,
+        {
+          method: "POST",
+          headers: authA,
+          body: JSON.stringify({
+            awayMode: true,
+            hookInstallTargets: [
+              {
+                endpointId: "local",
+                ownerNodeId: "1111aaaa-1111-4111-8111-111111111111",
+              },
+              {
+                endpointId: epB.id,
+                ownerNodeId: epB.nodeId,
+                allowPortRepair: true,
+              },
+            ],
+          }),
+        },
+      );
+      assert.strictEqual(fleetOnRes.status, 200);
+      const fleetOn = (await fleetOnRes.json()) as {
+        awayMode: boolean;
+        results: Array<{
+          endpointId: string;
+          ok: boolean;
+          hookInstalled?: boolean;
+          settings?: {
+            awayMode: boolean;
+            awayModeEffective: boolean;
+            peerResponderActive?: boolean;
+            claudeHook: { state: string };
+          };
+        }>;
+      };
+      const resLocal = fleetOn.results.find((r) => r.endpointId === "local");
+      const resPeer = fleetOn.results.find((r) => r.endpointId === epB.id);
+      assert.strictEqual(resLocal?.ok, true);
+      assert.strictEqual(resLocal?.hookInstalled, true);
+      assert.strictEqual(resLocal?.settings?.awayModeEffective, true);
+      assert.strictEqual(resPeer?.ok, true);
+      assert.strictEqual(resPeer?.hookInstalled, true);
+      assert.strictEqual(resPeer?.settings?.awayMode, true);
+      assert.strictEqual(resPeer?.settings?.awayModeEffective, true);
+      assert.strictEqual(resPeer?.settings?.peerResponderActive, true);
+      assert.strictEqual(resPeer?.settings?.claudeHook.state, "installed");
+
+      // Turning Fleet Away OFF disables Away Mode while preserving installed hooks.
+      const fleetOffRes = await fetch(
+        `http://127.0.0.1:${portA}/api/v1/podium/fleet/away-mode`,
+        {
+          method: "POST",
+          headers: authA,
+          body: JSON.stringify({ awayMode: false }),
+        },
+      );
+      assert.strictEqual(fleetOffRes.status, 200);
+      const bAfterOff = await proxyB.getPodiumSettings();
+      assert.strictEqual(bAfterOff.awayMode, false);
+      assert.strictEqual(bAfterOff.claudeHook.state, "installed");
+
+      // Closing Primary A's browser SSE tears down peer responder on Peer B (no reciprocal loop).
+      sseAbort.abort();
+      await waitForPeerResponder(false);
+      // Primary A must also have no peer responder (reciprocal loop-free).
+      const aFinal = await proxyA.getPodiumSettings();
+      assert.strictEqual(aFinal.peerResponderActive, undefined);
+
+      // 4. Remote Copilot connector management via Primary A with ownerNodeId pinning.
+      const wrongOwnerConn = await fetch(
+        `http://127.0.0.1:${portA}/api/v1/podium/copilot-extension/install`,
+        {
+          method: "POST",
+          headers: authA,
+          body: JSON.stringify({
+            endpointId: epB.id,
+            ownerNodeId: "wrong-node-id",
+          }),
+        },
+      );
+      assert.strictEqual(wrongOwnerConn.status, 409);
+
+      const installConn = await fetch(
+        `http://127.0.0.1:${portA}/api/v1/podium/copilot-extension/install`,
+        {
+          method: "POST",
+          headers: authA,
+          body: JSON.stringify({
+            endpointId: epB.id,
+            ownerNodeId: epB.nodeId,
+          }),
+        },
+      );
+      assert.strictEqual(installConn.status, 200);
+      const connStatus = (await installConn.json()) as {
+        status: string;
+        connected: number;
+      };
+      assert.strictEqual(connStatus.status, "installed");
+
+      const uninstallConn = await fetch(
+        `http://127.0.0.1:${portA}/api/v1/podium/copilot-extension/uninstall`,
+        {
+          method: "POST",
+          headers: authA,
+          body: JSON.stringify({
+            endpointId: epB.id,
+            ownerNodeId: epB.nodeId,
+          }),
+        },
+      );
+      assert.strictEqual(uninstallConn.status, 200);
+      assert.strictEqual(
+        ((await uninstallConn.json()) as { status: string }).status,
+        "absent",
+      );
+    } finally {
+      await proxyA.stop().catch(() => undefined);
+      await proxyB.stop().catch(() => undefined);
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("M5 Primary switch: metadata-only manifest routes, encrypted bundle import with self/duplicate skip, atomic capacity check, non-tunnel key exclusion, and pendingVerification nodeIdHash gate", async () => {
+    const tunnelOrigin = "https://migpeer-23333.usw2.devtunnels.ms";
+    const legacyOrigin = "https://legacy-23333.usw2.devtunnels.ms";
+    const mismatchOrigin = "https://mismatch-23333.usw2.devtunnels.ms";
+    const lanOrigin = "http://192.168.50.10:23333";
+
+    const peerNodeId = "3333cccc-3333-4333-8333-333333333333";
+    const legacyNodeId = "4444dddd-4444-4444-8444-444444444444";
+    const mismatchNodeId = "5555eeee-5555-4555-8555-555555555555";
+    const targetNodeId = "9999ffff-9999-4999-8999-999999999999";
+
+    const sentAuthToOrigins: string[] = [];
+    const fakeProvider = {
+      async issue(origin: string) {
+        return { token: `tok-${origin}`, expiresAt: Date.now() + 3_600_000 };
+      },
+      async listActive() {
+        return [
+          {
+            origin: tunnelOrigin,
+            port: 23333,
+            cluster: "usw2",
+            tunnelId: "migpeer",
+            id: "migpeer.usw2",
+            provider: "github" as const,
+          },
+          {
+            origin: legacyOrigin,
+            port: 23333,
+            cluster: "usw2",
+            tunnelId: "legacy",
+            id: "legacy.usw2",
+            provider: "github" as const,
+          },
+          {
+            origin: mismatchOrigin,
+            port: 23333,
+            cluster: "usw2",
+            tunnelId: "mismatch",
+            id: "mismatch.usw2",
+            provider: "github" as const,
+          },
+        ];
+      },
+    };
+
+    const jsonMock = mock.method(
+      transport,
+      "safePeerJsonRequest",
+      async (input: transport.PeerJsonRequestInput) => {
+        if (input.headers?.Authorization) {
+          sentAuthToOrigins.push(`${input.baseUrl}${input.path}`);
+        }
+        const target = normalizeAndValidateEndpointUrl(input.baseUrl);
+        if (input.path === "/health") {
+          if (input.baseUrl === tunnelOrigin) {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              bodyText: JSON.stringify({
+                name: "Agent Maestro",
+                nodeIdHash: computeNodeIdHash(peerNodeId),
+              }),
+              target,
+            };
+          }
+          if (input.baseUrl === legacyOrigin) {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              bodyText: JSON.stringify({ name: "Agent Maestro" }),
+              target,
+            };
+          }
+          if (input.baseUrl === mismatchOrigin) {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              bodyText: JSON.stringify({
+                name: "Agent Maestro",
+                nodeIdHash: computeNodeIdHash(
+                  "ffffffff-ffff-4fff-8fff-ffffffffffff",
+                ),
+              }),
+              target,
+            };
+          }
+        }
+        if (input.path === "/api/v1/podium/node") {
+          const nodeId =
+            input.baseUrl === tunnelOrigin
+              ? peerNodeId
+              : input.baseUrl === legacyOrigin
+                ? legacyNodeId
+                : mismatchNodeId;
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify({
+              nodeId,
+              hostname: "migrated-peer",
+              version: "3.3.0",
+              platform: "linux",
+              pathSeparator: "/",
+              protocolVersion: 1,
+              authRequired: true,
+              features: ["peer_responder", "remote_copilot_connector"],
+            }),
+            target,
+          };
+        }
+        return {
+          status: 404,
+          headers: { "content-type": "text/plain" },
+          bodyText: "404 Not Found",
+          target,
+        };
+      },
+    );
+
+    const ctx = createFakeContext(targetNodeId);
+    const manager = new EndpointManager({
+      context: ctx.context,
+      getAuthRequired: () => true,
+      tunnelProvider: fakeProvider,
+      probeErrorFloorMs: 0,
+      upstreamIdleGraceMs: 0,
+      responderRetryBaseMs: 25,
+    });
+    manager.resume(true);
+
+    try {
+      // 1. Encrypted bundle import (`allowSecrets: true`) skips self, excludes LAN
+      //    keys, and marks Private Dev Tunnel records `pendingVerification: true`.
+      const report = await manager.importFleetEntries(
+        [
+          {
+            name: "Self Primary",
+            baseUrl: "https://self-23333.usw2.devtunnels.ms",
+            nodeId: targetNodeId,
+            privateTunnelId: "self.usw2",
+            apiKey: "self-secret",
+          },
+          {
+            name: "Migrated Tunnel",
+            baseUrl: tunnelOrigin,
+            nodeId: peerNodeId,
+            privateTunnelId: "migpeer.usw2",
+            apiKey: "imported-tunnel-key-1234",
+          },
+          {
+            name: "Legacy Tunnel",
+            baseUrl: legacyOrigin,
+            nodeId: legacyNodeId,
+            privateTunnelId: "legacy.usw2",
+            apiKey: "legacy-tunnel-key-1234",
+          },
+          {
+            name: "Mismatch Tunnel",
+            baseUrl: mismatchOrigin,
+            nodeId: mismatchNodeId,
+            privateTunnelId: "mismatch.usw2",
+            apiKey: "mismatch-tunnel-key-1234",
+          },
+          {
+            name: "LAN Peer",
+            baseUrl: lanOrigin,
+            nodeId: "6666aaaa-6666-4666-8666-666666666666",
+            apiKey: "lan-secret-must-not-be-stored",
+          },
+          {
+            name: "Duplicate Peer",
+            baseUrl: tunnelOrigin,
+            nodeId: peerNodeId,
+            privateTunnelId: "migpeer.usw2",
+            apiKey: "dup-key",
+          },
+        ],
+        { allowSecrets: true },
+      );
+
+      assert.strictEqual(report.skippedSelfCount, 1);
+      assert.strictEqual(report.skippedDuplicateCount, 1);
+      assert.strictEqual(report.importedCount, 3);
+      assert.strictEqual(report.needsKeyCount, 1);
+
+      const list = manager.listPublicEndpoints();
+      const migEp = list.find((e) => e.baseUrl === tunnelOrigin)!;
+      const legacyEp = list.find((e) => e.baseUrl === legacyOrigin)!;
+      const mismatchEp = list.find((e) => e.baseUrl === mismatchOrigin)!;
+      const lanEp = list.find((e) => e.baseUrl === lanOrigin)!;
+
+      assert.strictEqual(migEp.pendingVerification, true);
+      assert.strictEqual(migEp.hasApiKey, true);
+      assert.strictEqual(
+        lanEp.hasApiKey,
+        false,
+        "non-tunnel keys must never be stored on import",
+      );
+
+      // Reload from persisted globalState to verify `pendingVerification` survives restart.
+      await manager.stop();
+      manager.resume(true);
+      assert.strictEqual(
+        manager.listPublicEndpoints().find((e) => e.id === migEp.id)
+          ?.pendingVerification,
+        true,
+      );
+
+      // 2. Mismatch Tunnel: `/health` nodeIdHash mismatch rejects with node_mismatch
+      //    BEFORE sending Authorization header!
+      const mismatchTest = await manager.testSavedEndpoint(mismatchEp.id);
+      assert.strictEqual(mismatchTest.ok, false);
+      assert.strictEqual(mismatchTest.code, "node_mismatch");
+      assert.ok(
+        !sentAuthToOrigins.some((u) => u.startsWith(mismatchOrigin)),
+        "credentials must NEVER be transmitted on pendingVerification nodeIdHash mismatch",
+      );
+
+      // 3. Legacy Tunnel (no nodeIdHash): returns terminal `confirmation_required`
+      //    BEFORE sending Authorization header, and manual key re-entry clears it!
+      const legacyTest = await manager.testSavedEndpoint(legacyEp.id);
+      assert.strictEqual(legacyTest.ok, false);
+      assert.strictEqual(legacyTest.code, "confirmation_required");
+      assert.strictEqual(
+        manager.listPublicEndpoints().find((e) => e.id === legacyEp.id)?.status,
+        "auth_error",
+      );
+      assert.ok(
+        !sentAuthToOrigins.some((u) => u.startsWith(legacyOrigin)),
+        "credentials must NEVER be transmitted when legacy peer omits nodeIdHash",
+      );
+
+      // Explicit manual key re-entry via updateEndpoint confirms & clears pendingVerification.
+      const confirmedLegacy = await manager.updateEndpoint(legacyEp.id, {
+        apiKey: "legacy-tunnel-key-1234",
+      });
+      assert.strictEqual(confirmedLegacy.pendingVerification, undefined);
+      assert.strictEqual(confirmedLegacy.status, "connected");
+
+      // 4. Matching Migrated Tunnel: `/health` nodeIdHash matches -> sends key,
+      //    completes `/podium/node` verification, and clears `pendingVerification`.
+      const migTest = await manager.testSavedEndpoint(migEp.id);
+      assert.strictEqual(migTest.ok, true);
+      assert.strictEqual(
+        manager.listPublicEndpoints().find((e) => e.id === migEp.id)
+          ?.pendingVerification,
+        undefined,
+      );
+
+      // 5. Browser metadata-only manifest routes require `canMutateHostConfig`
+      //    and never include secrets.
+      const { registerPodiumRoutes } =
+        await import("../../server/routes/podiumRoutes");
+      const hub = new SessionHub([], { idleGraceMs: 0 });
+      let canMutate = false;
+      const podiumApp = new OpenAPIHono();
+      registerPodiumRoutes(podiumApp, {
+        hub,
+        endpointManager: manager,
+        checkFederationAccess: () => true,
+        canMutateHostConfig: () => canMutate,
+      });
+      const app = new OpenAPIHono();
+      app.route("/api/v1", podiumApp);
+
+      const deniedExport = await app.request(
+        "/api/v1/endpoints/export-manifest",
+        {
+          method: "POST",
+        },
+      );
+      assert.strictEqual(deniedExport.status, 403);
+
+      canMutate = true;
+      const exportRes = await app.request("/api/v1/endpoints/export-manifest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ includeSourceNode: true }),
+      });
+      assert.strictEqual(exportRes.status, 200);
+      const manifestText = await exportRes.text();
+      assert.ok(!manifestText.includes("imported-tunnel-key-1234"));
+      assert.ok(!manifestText.includes("legacy-tunnel-key-1234"));
+      const manifest = JSON.parse(manifestText) as {
+        format: string;
+        endpoints: Array<{ name: string }>;
+      };
+      assert.strictEqual(manifest.format, "agent-maestro-fleet-manifest");
+      assert.strictEqual(manifest.endpoints.length, 4);
+
+      // Importing the same manifest skips all duplicates cleanly.
+      const reimportRes = await app.request(
+        "/api/v1/endpoints/import-manifest",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: manifestText,
+        },
+      );
+      assert.strictEqual(reimportRes.status, 200);
+      const reimport = (await reimportRes.json()) as {
+        importedCount: number;
+        needsKeyCount: number;
+        skippedDuplicateCount: number;
+      };
+      assert.strictEqual(reimport.importedCount, 0);
+      assert.strictEqual(reimport.needsKeyCount, 0);
+      assert.strictEqual(reimport.skippedDuplicateCount, 4);
+
+      // 6. Manifest export/import 256 KiB cap, X-AM-Peer-Hop rejection, and
+      //    sourceNode without baseUrl reported explicitly as skipped_no_url.
+      const hugeBody = JSON.stringify({
+        sourceName: "x".repeat(260 * 1024),
+      });
+      const hugeExport = await app.request(
+        "/api/v1/endpoints/export-manifest",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: hugeBody,
+        },
+      );
+      assert.strictEqual(hugeExport.status, 413);
+
+      const hugeImport = await app.request(
+        "/api/v1/endpoints/import-manifest",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            format: "agent-maestro-fleet-manifest",
+            version: 1,
+            exportedAt: "2026-12-31T00:00:00.000Z",
+            endpoints: [
+              {
+                name: "Big",
+                baseUrl: `https://${"a".repeat(260 * 1024)}.example.com`,
+              },
+            ],
+          }),
+        },
+      );
+      assert.strictEqual(hugeImport.status, 413);
+
+      const peerHopImport = await app.request(
+        "/api/v1/endpoints/import-manifest",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-AM-Peer-Hop": "1",
+          },
+          body: manifestText,
+        },
+      );
+      assert.strictEqual(peerHopImport.status, 400);
+
+      const noUrlImport = await app.request(
+        "/api/v1/endpoints/import-manifest",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            format: "agent-maestro-fleet-manifest",
+            version: 1,
+            exportedAt: "2026-12-31T00:00:00.000Z",
+            sourceNode: {
+              nodeId: "7777aaaa-7777-4777-8777-777777777777",
+              name: "Old Localhost Primary",
+            },
+            endpoints: [],
+          }),
+        },
+      );
+      assert.strictEqual(noUrlImport.status, 200);
+      const noUrlBody = (await noUrlImport.json()) as {
+        items: Array<{ outcome: string; name: string }>;
+      };
+      assert.strictEqual(noUrlBody.items[0]?.outcome, "skipped_no_url");
+      assert.strictEqual(noUrlBody.items[0]?.name, "Old Localhost Primary");
+    } finally {
+      await manager.stop();
+      jsonMock.mock.restore();
+    }
+  });
+
+  test("M4/M5 regression: live SSE in-place PUT false->true->false, transient backoff + unknown sentResponder + tunnel ticket renewal, legacy 501 hook guard, fleet outcomeUnknown & offline target, import cluster validation, MAX_ENDPOINTS, and SecretStorage rollback", async function () {
+    this.timeout(15_000);
+    // 1. Live SSE in-place PUT (false -> true -> false -> transient 500 backoff -> recovery
+    //    + Dev Tunnel expired-ticket renewal without disabling PUT sync).
+    const tunnelOrigin = "https://respbox-23333.usw2.devtunnels.ms";
+    const peerNodeId = "1212aaaa-1212-4121-8121-121212121212";
+    const primaryNodeId = "3434bbbb-3434-4343-8343-343434343434";
+    let issuedTickets = 0;
+    let currentIssuedToken = "tok-initial";
+    let currentTicketExpiresAt = Date.now() + 3_600_000;
+    let sseOpenCount = 0;
+    const putCalls: Array<{
+      active: boolean;
+      connectionId: string;
+      tunnelAuth?: string;
+      at: number;
+    }> = [];
+    let failNextPutsWith500 = 0;
+    let rejectOldTicketOnce = false;
+    let failHealthDisambiguationCount = 0;
+    let sseKeepOpenResolve: (() => void) | undefined;
+
+    const fakeProvider = {
+      async issue() {
+        issuedTickets++;
+        currentIssuedToken = `tok-${issuedTickets}`;
+        return {
+          token: currentIssuedToken,
+          expiresAt: currentTicketExpiresAt,
+        };
+      },
+    };
+
+    const jsonMock = mock.method(
+      transport,
+      "safePeerJsonRequest",
+      async (input: transport.PeerJsonRequestInput) => {
+        const target = normalizeAndValidateEndpointUrl(input.baseUrl);
+        if (input.path === "/health") {
+          if (failHealthDisambiguationCount > 0) {
+            failHealthDisambiguationCount--;
+            return {
+              status: 429,
+              headers: { "content-type": "application/json" },
+              bodyText: JSON.stringify({ message: "Rate limited" }),
+              target,
+            };
+          }
+          if (
+            rejectOldTicketOnce &&
+            input.headers?.["X-Tunnel-Authorization"] === "tunnel tok-1"
+          ) {
+            return {
+              status: 401,
+              headers: { "content-type": "text/plain" },
+              bodyText: "Tunnel unauthorized",
+              target,
+            };
+          }
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify({
+              name: "Agent Maestro",
+              nodeIdHash: computeNodeIdHash(peerNodeId),
+            }),
+            target,
+          };
+        }
+        if (input.path === "/api/v1/podium/node") {
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify({
+              nodeId: peerNodeId,
+              hostname: "resp-peer",
+              version: "3.3.0",
+              platform: "linux",
+              pathSeparator: "/",
+              protocolVersion: 1,
+              authRequired: true,
+              features: ["peer_responder", "remote_copilot_connector"],
+            }),
+            target,
+          };
+        }
+        if (
+          input.path === "/api/v1/sessions" ||
+          input.path.startsWith("/api/v1/sessions?")
+        ) {
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: "[]",
+            target,
+          };
+        }
+        if (
+          input.path === "/api/v1/podium/peer-responder" &&
+          input.method === "PUT"
+        ) {
+          const body = input.body as { connectionId: string; active: boolean };
+          putCalls.push({
+            active: body.active,
+            connectionId: body.connectionId,
+            tunnelAuth: input.headers?.["X-Tunnel-Authorization"],
+            at: Date.now(),
+          });
+          if (
+            rejectOldTicketOnce &&
+            input.headers?.["X-Tunnel-Authorization"] === "tunnel tok-1"
+          ) {
+            return {
+              status: 401,
+              headers: { "content-type": "text/plain" },
+              bodyText: "Tunnel token expired",
+              target,
+            };
+          }
+          if (failNextPutsWith500 > 0) {
+            failNextPutsWith500--;
+            return {
+              status: 500,
+              headers: { "content-type": "application/json" },
+              bodyText: JSON.stringify({ message: "Transient error" }),
+              target,
+            };
+          }
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify({
+              ok: true,
+              active: body.active,
+            }),
+            target,
+          };
+        }
+        return {
+          status: 404,
+          headers: { "content-type": "text/plain" },
+          bodyText: "Not found",
+          target,
+        };
+      },
+    );
+
+    const sseMock = mock.method(
+      transport,
+      "safePeerSseRequest",
+      async (input: transport.PeerSseRequestInput) => {
+        sseOpenCount++;
+        input.onOpen?.(
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+          { pause() {}, resume() {} },
+        );
+        await new Promise<void>((resolve) => {
+          sseKeepOpenResolve = resolve;
+          input.signal?.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+        });
+      },
+    );
+
+    let directActive = false;
+    const ctx = createFakeContext(primaryNodeId);
+    const manager = new EndpointManager({
+      context: ctx.context,
+      getAuthRequired: () => true,
+      getDirectResponderActive: () => directActive,
+      tunnelProvider: fakeProvider,
+      probeErrorFloorMs: 0,
+      upstreamIdleGraceMs: 0,
+      responderRetryBaseMs: 25,
+    });
+    manager.resume(true);
+
+    try {
+      const importRes = await manager.importFleetEntries(
+        [
+          {
+            name: "Responder Peer",
+            baseUrl: tunnelOrigin,
+            nodeId: peerNodeId,
+            privateTunnelId: "respbox.usw2",
+            apiKey: PEER_B_KEY,
+          },
+        ],
+        { allowSecrets: true },
+      );
+      const epId = importRes.items[0]!.endpointId!;
+
+      // Track endpoint_status broadcasts to verify pendingVerification: false is broadcast.
+      const statusEvents: Array<{
+        endpointId: string;
+        pendingVerification?: boolean;
+      }> = [];
+      const unsubscribe = manager.subscribeFederatedEvents((ev) => {
+        if (ev.event === "endpoint_status") {
+          statusEvents.push({
+            endpointId: ev.data.endpointId,
+            pendingVerification: ev.data.pendingVerification,
+          });
+        }
+      });
+
+      const waitUntil = async (fn: () => boolean, timeoutMs = 3_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (fn()) {
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.ok(fn(), "Condition timed out");
+      };
+
+      await waitUntil(() => sseOpenCount === 1);
+      // Clearing pendingVerification on live handshake must emit pendingVerification: false.
+      assert.ok(
+        statusEvents.some(
+          (e) => e.endpointId === epId && e.pendingVerification === false,
+        ),
+        "clearing pendingVerification must broadcast via endpoint_status",
+      );
+
+      // Flip false -> true -> false on the SAME open SSE connection (zero SSE restarts).
+      directActive = true;
+      manager.setDirectResponderActive(true);
+      await waitUntil(() => putCalls.some((c) => c.active === true));
+      assert.strictEqual(sseOpenCount, 1, "SSE must stay open without restart");
+
+      // Simulate 401 while /health disambiguation returns non-HTML 429 twice (covering
+      // both pre- and post-classification probes): must NOT mark responderPutUnsupported;
+      // must back off and then renew ticket & succeed on retry.
+      const beforeInconclusive = putCalls.length;
+      rejectOldTicketOnce = true;
+      failHealthDisambiguationCount = 2;
+      directActive = false;
+      manager.setDirectResponderActive(false);
+      await waitUntil(() =>
+        putCalls
+          .slice(beforeInconclusive)
+          .some((c) => c.active === false && c.tunnelAuth === "tunnel tok-2"),
+      );
+      const inconclusiveSlice = putCalls.slice(beforeInconclusive);
+      assert.ok(
+        inconclusiveSlice.length >= 3,
+        "must back off after inconclusive /health 429 and retry before ticket renewal",
+      );
+      assert.ok(
+        inconclusiveSlice[1]!.at - inconclusiveSlice[0]!.at >= 15,
+        "inconclusive health probe must schedule backoff rather than spinning immediately",
+      );
+      assert.strictEqual(
+        sseOpenCount,
+        1,
+        "Ticket renewal on PUT must not restart SSE",
+      );
+      rejectOldTicketOnce = false;
+
+      // Exercise > 4 consecutive 500s (beyond old 4-retry ceiling) with controlled 25ms base backoff:
+      // assert actual increasing backoff elapsed time (catching any 0ms spin loop) and recovery.
+      const beforeFailCount = putCalls.length;
+      failNextPutsWith500 = 6;
+      directActive = true;
+      manager.setDirectResponderActive(true);
+      await waitUntil(() => putCalls.length >= beforeFailCount + 7, 5_000);
+      const retrySlice = putCalls.slice(beforeFailCount, beforeFailCount + 7);
+      // 6 backoffs at 25, 50, 100, 200, 400, 800 ms => theoretical 1575 ms; assert >= 800ms
+      // and late gap (>4th retry) >= 150ms so 0ms tight loops always fail.
+      const totalRetryElapsed = retrySlice[6]!.at - retrySlice[0]!.at;
+      const postFourthGap = retrySlice[6]!.at - retrySlice[5]!.at;
+      assert.ok(
+        totalRetryElapsed >= 800,
+        `expected exponential backoff across 6 failures (>=800ms), got ${totalRetryElapsed}ms`,
+      );
+      assert.ok(
+        postFourthGap >= 150,
+        `expected backed-off gap after 4th failure (>=150ms), got ${postFourthGap}ms`,
+      );
+      const afterRecoveryCount = putCalls.length;
+      await new Promise((r) => setTimeout(r, 150));
+      assert.strictEqual(
+        putCalls.length,
+        afterRecoveryCount,
+        "confirmed 200 { ok: true } PUT after >4 retries must converge and stop retrying",
+      );
+
+      // Simulate an ambiguous failure on true -> false, then revert desired BACK to true
+      // BEFORE recovery: because sentResponder became undefined on the failed false attempt,
+      // reverting desired back to true must STILL dispatch PUT(true)!
+      const beforeRevertCount = putCalls.length;
+      failNextPutsWith500 = 1;
+      directActive = false;
+      manager.setDirectResponderActive(false);
+      await waitUntil(() => putCalls.length >= beforeRevertCount + 1, 2_000);
+      // Immediately revert desired back to true while failed false is pending retry.
+      directActive = true;
+      manager.setDirectResponderActive(true);
+      await waitUntil(
+        () => putCalls.slice(beforeRevertCount).length >= 2,
+        2_000,
+      );
+      const revertSlice = putCalls.slice(beforeRevertCount);
+      assert.deepStrictEqual(
+        revertSlice.slice(0, 2).map((c) => c.active),
+        [false, true],
+        "reversing desired state before recovery must immediately dispatch PUT(true) without retrying PUT(false)",
+      );
+      const settledPutCount = putCalls.length;
+      await new Promise((r) => setTimeout(r, 150));
+      assert.strictEqual(
+        putCalls.length,
+        settledPutCount,
+        "post-revert confirmed PUT(true) must converge with zero further retries",
+      );
+
+      sseKeepOpenResolve?.();
+      unsubscribe();
+    } finally {
+      await manager.stop();
+      jsonMock.mock.restore();
+      sseMock.mock.restore();
+    }
+
+    // 2. Import validation: mismatched privateTunnelId cluster fails before persist,
+    //    MAX_ENDPOINTS pre-check rejects atomically, and globalState.update failure rolls back SecretStorage.
+    const ctx2 = createFakeContext("5656cccc-5656-4565-8565-565656565656");
+    let failGlobalUpdate = false;
+    const origUpdate = ctx2.context.globalState.update.bind(
+      ctx2.context.globalState,
+    );
+    ctx2.context.globalState.update = async (key: string, value: unknown) => {
+      if (failGlobalUpdate) {
+        throw new Error("Simulated globalState write failure");
+      }
+      return origUpdate(key, value);
+    };
+    const mgr2 = new EndpointManager({
+      context: ctx2.context,
+      getAuthRequired: () => true,
+      probeErrorFloorMs: 0,
+      upstreamIdleGraceMs: 0,
+      responderRetryBaseMs: 25,
+    });
+    mgr2.resume(true);
+    try {
+      const badCluster = await mgr2.importFleetEntries(
+        [
+          {
+            name: "Bad Cluster",
+            baseUrl: "https://box-23333.usw2.devtunnels.ms",
+            nodeId: "7878dddd-7878-4787-8787-787878787878",
+            privateTunnelId: "box.aue",
+            apiKey: "should-not-store",
+          },
+        ],
+        { allowSecrets: true },
+      );
+      assert.strictEqual(badCluster.failedCount, 1);
+      assert.strictEqual(mgr2.listPublicEndpoints().length, 0);
+      assert.strictEqual(ctx2.secretStore.size, 0);
+
+      // MAX_ENDPOINTS pre-check rejects batch atomically before writing anything.
+      const seventeen = Array.from({ length: 17 }, (_, i) => ({
+        name: `Host ${i}`,
+        baseUrl: `http://192.168.10.${i + 1}:23333`,
+      }));
+      await assert.rejects(
+        () => mgr2.importFleetEntries(seventeen, { allowSecrets: false }),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string }).code === "max_endpoints_reached",
+      );
+      assert.strictEqual(mgr2.listPublicEndpoints().length, 0);
+
+      // SecretStorage rollback when globalState.update throws.
+      failGlobalUpdate = true;
+      await assert.rejects(() =>
+        mgr2.importFleetEntries(
+          [
+            {
+              name: "Rollback Tunnel",
+              baseUrl: "https://rb-23333.usw2.devtunnels.ms",
+              nodeId: "8989eeee-8989-4898-8898-898989898989",
+              privateTunnelId: "rb.usw2",
+              apiKey: "must-roll-back-secret",
+            },
+          ],
+          { allowSecrets: true },
+        ),
+      );
+      assert.strictEqual(mgr2.listPublicEndpoints().length, 0);
+      assert.strictEqual(
+        ctx2.secretStore.size,
+        0,
+        "SecretStorage entries must be rolled back when globalState.update fails",
+      );
+    } finally {
+      await mgr2.stop();
+    }
+
+    // 3. Legacy peer without `peer_responder` rejects single-host proxyInstallClaudeHook with 501,
+    //    and Fleet Away Mode reconciles `endpoint_outcome_unknown` on hook install + reports offline target.
+    const { registerPodiumRoutes } =
+      await import("../../server/routes/podiumRoutes");
+    const legacyCtx = createFakeContext("abab1111-abab-4aba-8aba-abababababab");
+    const legacyPeerId = "cdcd2222-cdcd-4cdc-8cdc-cdcdcdcdcdcd";
+    const modernPeerId = "efef3333-efef-4efe-8efe-efefefefefef";
+    const legacyOrigin = "http://192.168.77.10:23333";
+    const modernOrigin = "http://192.168.77.11:23333";
+    const offlineOrigin = "http://192.168.77.12:23333";
+    let downgradeModernPeer = false;
+
+    const routeJsonMock = mock.method(
+      transport,
+      "safePeerJsonRequest",
+      async (input: transport.PeerJsonRequestInput) => {
+        const target = normalizeAndValidateEndpointUrl(input.baseUrl);
+        if (input.path === "/health") {
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify({ name: "Agent Maestro" }),
+            target,
+          };
+        }
+        if (input.path === "/api/v1/podium/node") {
+          const isLegacy = input.baseUrl === legacyOrigin;
+          const features =
+            isLegacy || (input.baseUrl === modernOrigin && downgradeModernPeer)
+              ? undefined
+              : ["peer_responder"];
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify({
+              nodeId: isLegacy ? legacyPeerId : modernPeerId,
+              hostname: isLegacy ? "legacy-host" : "modern-host",
+              version: isLegacy ? "3.2.0" : "3.3.0",
+              platform: "linux",
+              pathSeparator: "/",
+              protocolVersion: 1,
+              authRequired: true,
+              ...(features ? { features } : {}),
+            }),
+            target,
+          };
+        }
+        if (
+          input.baseUrl === modernOrigin &&
+          input.path === "/api/v1/podium/hooks/claude/install"
+        ) {
+          throw new PeerTransportError("timeout", "Request timed out", {
+            afterDispatch: true,
+          });
+        }
+        if (
+          input.baseUrl === modernOrigin &&
+          input.path === "/api/v1/podium/settings" &&
+          input.method === "GET"
+        ) {
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify({
+              serverInstanceId: "peer-modern",
+              version: 1,
+              awayMode: false,
+              awayModeEffective: false,
+              activeClients: 0,
+              claudeHook: {
+                installed: true,
+                state: "installed",
+                settingsPath: "/home/user/.claude/settings.json",
+                expectedUrl:
+                  "http://127.0.0.1:23333/api/v1/hooks/claude/permission-request",
+              },
+            }),
+            target,
+          };
+        }
+        if (
+          (input.baseUrl === legacyOrigin || input.baseUrl === modernOrigin) &&
+          input.path === "/api/v1/podium/settings" &&
+          input.method === "PUT"
+        ) {
+          const isLegacy = input.baseUrl === legacyOrigin;
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify({
+              serverInstanceId: isLegacy ? "peer-legacy" : "peer-modern",
+              version: 1,
+              awayMode: true,
+              awayModeEffective: false,
+              activeClients: 0,
+              claudeHook: {
+                installed: !isLegacy,
+                state: isLegacy ? "not_installed" : "installed",
+                settingsPath: "/home/user/.claude/settings.json",
+                expectedUrl:
+                  "http://127.0.0.1:23333/api/v1/hooks/claude/permission-request",
+              },
+            }),
+            target,
+          };
+        }
+        return {
+          status: 404,
+          headers: { "content-type": "text/plain" },
+          bodyText: "Not found",
+          target,
+        };
+      },
+    );
+
+    const routeMgr = new EndpointManager({
+      context: legacyCtx.context,
+      getAuthRequired: () => true,
+      probeErrorFloorMs: 0,
+      upstreamIdleGraceMs: 0,
+      responderRetryBaseMs: 25,
+    });
+    routeMgr.resume(true);
+    try {
+      const legacyEp = await routeMgr.createEndpoint({
+        name: "Legacy Peer",
+        baseUrl: legacyOrigin,
+        apiKey: PEER_B_KEY,
+      });
+      const modernEp = await routeMgr.createEndpoint({
+        name: "Modern Peer",
+        baseUrl: modernOrigin,
+        apiKey: PEER_B_KEY,
+      });
+      const offlineImported = await routeMgr.importFleetEntries(
+        [{ name: "Offline Peer", baseUrl: offlineOrigin }],
+        { allowSecrets: false },
+      );
+      const offlineEpId = offlineImported.items[0]!.endpointId!;
+
+      // Single-host proxyInstallClaudeHook must return 501 for legacy peer without peer_responder,
+      // AND also re-check features from the fresh forced handshake if a modern peer downgraded.
+      await assert.rejects(
+        () =>
+          routeMgr.proxyInstallClaudeHook(legacyEp.id, {
+            ownerNodeId: legacyPeerId,
+          }),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { status?: number; code?: string }).status === 501 &&
+          (err as { code?: string }).code === "endpoint_feature_unsupported",
+      );
+      downgradeModernPeer = true;
+      await assert.rejects(
+        () =>
+          routeMgr.proxyInstallClaudeHook(modernEp.id, {
+            ownerNodeId: modernPeerId,
+          }),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { status?: number; code?: string }).status === 501 &&
+          (err as { code?: string }).code === "endpoint_feature_unsupported",
+      );
+      downgradeModernPeer = false;
+      // Restore cached modernPeer features via testSavedEndpoint before Fleet Away Mode check.
+      await routeMgr.testSavedEndpoint(modernEp.id);
+
+      // Fleet Away Mode reconciles hook-install timeout as outcomeUnknown with refreshed settings,
+      // flags legacy peer upgradeRequired + hookNeedsInstall, and reports offline target as skipped.
+      const hub = new SessionHub([], { idleGraceMs: 0 });
+      const podiumApp = new OpenAPIHono();
+      const localSettings = {
+        serverInstanceId: "test-server",
+        version: 1,
+        awayMode: true,
+        awayModeEffective: true,
+        activeClients: 1,
+        claudeHook: {
+          installed: false,
+          state: "not_installed" as const,
+          settingsPath: "/tmp/settings.json",
+          expectedUrl:
+            "http://127.0.0.1:23333/api/v1/hooks/claude/permission-request",
+        },
+      };
+      registerPodiumRoutes(podiumApp, {
+        hub,
+        endpointManager: routeMgr,
+        checkFederationAccess: () => true,
+        canMutateHostConfig: () => true,
+        settingsController: {
+          getPodiumSettings: async () => localSettings,
+          setAwayMode: async () => localSettings,
+          installClaudeHook: async () => localSettings,
+          uninstallClaudeHook: async () => localSettings,
+        },
+      });
+      const app = new OpenAPIHono();
+      app.route("/api/v1", podiumApp);
+
+      const fleetRes = await app.request("/api/v1/podium/fleet/away-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          awayMode: true,
+          hookInstallTargets: [
+            { endpointId: modernEp.id, ownerNodeId: modernPeerId },
+            { endpointId: legacyEp.id, ownerNodeId: legacyPeerId },
+            {
+              endpointId: offlineEpId,
+              ownerNodeId: "00000000-0000-4000-8000-000000000000",
+            },
+          ],
+        }),
+      });
+      assert.strictEqual(fleetRes.status, 200);
+      const fleetBody = (await fleetRes.json()) as {
+        results: Array<{
+          endpointId: string;
+          ok: boolean;
+          skipped?: boolean;
+          outcomeUnknown?: boolean;
+          upgradeRequired?: boolean;
+          hookNeedsInstall?: boolean;
+          message?: string;
+          settings?: { claudeHook: { state: string } };
+        }>;
+      };
+      const localRes = fleetBody.results.find((r) => r.endpointId === "local");
+      const modernRes = fleetBody.results.find(
+        (r) => r.endpointId === modernEp.id,
+      );
+      const legacyRes = fleetBody.results.find(
+        (r) => r.endpointId === legacyEp.id,
+      );
+      const offlineRes = fleetBody.results.find(
+        (r) => r.endpointId === offlineEpId,
+      );
+
+      assert.strictEqual(localRes?.hookNeedsInstall, true);
+      assert.ok(
+        localRes?.message?.includes("Claude hook still needs installation"),
+        "hookNeedsInstall must populate an explicit warning message",
+      );
+      assert.strictEqual(modernRes?.ok, false);
+      assert.strictEqual(modernRes?.outcomeUnknown, true);
+      assert.strictEqual(modernRes?.settings?.claudeHook.state, "installed");
+      assert.strictEqual(legacyRes?.upgradeRequired, true);
+      assert.strictEqual(legacyRes?.hookNeedsInstall, true);
+      assert.strictEqual(offlineRes?.skipped, true);
+
+      // Downgrade modernPeer (omitting `features`) while cached features still hold
+      // `peer_responder`: Fleet Away Mode without hook target must detect the downgrade
+      // from proxySetAwayMode's forced handshake and report upgradeRequired without pendingResponder.
+      downgradeModernPeer = true;
+      const downgradedFleetRes = await app.request(
+        "/api/v1/podium/fleet/away-mode",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ awayMode: true }),
+        },
+      );
+      assert.strictEqual(downgradedFleetRes.status, 200);
+      const downgradedBody = (await downgradedFleetRes.json()) as {
+        results: Array<{
+          endpointId: string;
+          ok: boolean;
+          upgradeRequired?: boolean;
+          pendingResponder?: boolean;
+        }>;
+      };
+      const downgradedModern = downgradedBody.results.find(
+        (r) => r.endpointId === modernEp.id,
+      );
+      assert.strictEqual(downgradedModern?.ok, true);
+      assert.strictEqual(downgradedModern?.upgradeRequired, true);
+      assert.strictEqual(downgradedModern?.pendingResponder, undefined);
+      downgradeModernPeer = false;
+    } finally {
+      await routeMgr.stop();
+      routeJsonMock.mock.restore();
+    }
+
+    // 4. secret_locked masks port_mismatch on installClaudeHook without allowPortRepair.
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "am-hook-locked-"));
+    const claudeHome = path.join(tmpDir, "claude");
+    await fs.mkdir(claudeHome, { recursive: true });
+    await fs.writeFile(
+      path.join(claudeHome, "settings.json"),
+      JSON.stringify({
+        hooks: {
+          PermissionRequest: [
+            {
+              hooks: [
+                {
+                  type: "http",
+                  url: "http://127.0.0.1:29999/api/v1/hooks/claude/permission-request",
+                  headers: {
+                    "X-Agent-Maestro-Hook-Managed": "1",
+                    "X-Agent-Maestro-Hook-Secret": "existing-secret",
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    const lockedPort = await findFreePort();
+    const lockedCtx = createFakeContext("f0f04444-f0f0-4f0f-8f0f-f0f0f0f0f0f0");
+    lockedCtx.setSecretLocked(true);
+    const lockedProxy = new ProxyServer(lockedPort, lockedCtx.context, {
+      getClaudeHome: () => claudeHome,
+      queueHome: path.join(tmpDir, "q"),
+      webDistDir: tmpDir,
+    });
+    try {
+      await lockedProxy.start();
+      await assert.rejects(
+        () => lockedProxy.installClaudeHook(),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "port_mismatch",
+        "installClaudeHook must reject port_mismatch even when SecretStorage is locked",
+      );
+    } finally {
+      await lockedProxy.stop().catch(() => undefined);
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

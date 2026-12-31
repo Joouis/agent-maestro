@@ -193,6 +193,16 @@
         "category": "Agent Maestro"
       },
       {
+        "command": "agent-maestro.exportFleetBundle",
+        "title": "Export Podium Fleet Bundle",
+        "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.importFleetBundle",
+        "title": "Import Podium Fleet Bundle",
+        "category": "Agent Maestro"
+      },
+      {
         "command": "agent-maestro.openPodiumOnPhone",
         "title": "Set Up Podium Anywhere",
         "category": "Agent Maestro"
@@ -232,6 +242,14 @@
         },
         {
           "command": "agent-maestro.disconnectPrivateDevTunnel",
+          "when": "config.agent-maestro.experimental.multiEndpoint"
+        },
+        {
+          "command": "agent-maestro.exportFleetBundle",
+          "when": "config.agent-maestro.experimental.multiEndpoint"
+        },
+        {
+          "command": "agent-maestro.importFleetBundle",
           "when": "config.agent-maestro.experimental.multiEndpoint"
         },
         {

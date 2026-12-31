@@ -22,27 +22,32 @@ import {
   isAgentInstalled,
   isHookDegraded,
 } from "../agentMeta";
-import { configureCopilot } from "../api";
+import { configureCopilot, fetchPodiumSettings } from "../api";
 import type {
   AgentInfo,
   ClaudeHookState,
   EndpointPublicView,
+  PodiumNodeInfo,
   PodiumSettings,
 } from "../types";
 import { acquireAppRootInert } from "./modalRootInert";
 import { podiumBuild } from "./usePodiumUpdate";
+
+const REMOTE_COPILOT_CONNECTOR_FEATURE = "remote_copilot_connector";
+const EMPTY_ENDPOINTS: EndpointPublicView[] = [];
 
 interface DoctorModalProps {
   open: boolean;
   updateAvailable?: boolean;
   confirmReload?: boolean;
   agents: AgentInfo[];
+  localNode?: PodiumNodeInfo | null;
   endpoints?: EndpointPublicView[];
   agentsByEndpoint?: Record<string, AgentInfo[]>;
   podiumSettings: PodiumSettings | null;
   onClose: () => void;
   onRefresh: (endpointId?: string) => Promise<void>;
-  onOpenRemoteApprovalModal: () => void;
+  onOpenRemoteApprovalModal: (endpointId?: string) => void;
 }
 
 const FOCUSABLE_SELECTOR =
@@ -138,7 +143,8 @@ export function DoctorModal({
   updateAvailable = false,
   confirmReload = false,
   agents,
-  endpoints = [],
+  localNode = null,
+  endpoints = EMPTY_ENDPOINTS,
   agentsByEndpoint,
   podiumSettings,
   onClose,
@@ -148,6 +154,9 @@ export function DoctorModal({
   const [selectedTab, setSelectedTab] = useState<string>("local");
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [remoteSettingsById, setRemoteSettingsById] = useState<
+    Record<string, PodiumSettings | null>
+  >({});
 
   const enabledEndpoints = endpoints.filter((ep) => ep.enabled);
   const effectiveTab =
@@ -156,9 +165,15 @@ export function DoctorModal({
       ? selectedTab
       : "local";
   const isRemoteTab = effectiveTab !== "local";
+  const selectedEndpoint = isRemoteTab
+    ? (enabledEndpoints.find((ep) => ep.id === effectiveTab) ?? null)
+    : null;
   const displayedAgents = isRemoteTab
     ? (agentsByEndpoint?.[effectiveTab] ?? [])
     : agents;
+  const activeTabSettings = isRemoteTab
+    ? (remoteSettingsById[effectiveTab] ?? null)
+    : podiumSettings;
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -292,32 +307,83 @@ export function DoctorModal({
   const hasRemoteAgents = Boolean(
     isRemoteTab && agentsByEndpoint && effectiveTab in agentsByEndpoint,
   );
+  const hasRemoteSettings = Boolean(
+    isRemoteTab && effectiveTab in remoteSettingsById,
+  );
+
+  useEffect(() => {
+    if (!open) {
+      setRemoteSettingsById((prev) =>
+        Object.keys(prev).length > 0 ? {} : prev,
+      );
+    }
+  }, [open]);
 
   useEffect(() => {
     tabRefreshEpochRef.current += 1;
     setRefreshError(null);
     setRefreshing(false);
-    if (!open || !isRemoteTab || hasRemoteAgents) {
+    if (!open || !isRemoteTab) {
       return;
     }
     const epoch = tabRefreshEpochRef.current;
-    setRefreshing(true);
-    void onRefresh(effectiveTab)
-      .catch((err) => {
-        if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
-          setRefreshError(
-            err instanceof Error
-              ? err.message
-              : "Failed to check remote environment",
-          );
-        }
-      })
-      .finally(() => {
-        if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
-          setRefreshing(false);
-        }
-      });
-  }, [open, isRemoteTab, effectiveTab, hasRemoteAgents, onRefresh]);
+    const needsAgents = !hasRemoteAgents;
+    const needsSettings = !hasRemoteSettings;
+    if (!needsAgents && !needsSettings) {
+      return;
+    }
+    if (needsAgents) {
+      setRefreshing(true);
+    }
+    const tasks: Promise<void>[] = [];
+    if (needsAgents) {
+      tasks.push(
+        onRefresh(effectiveTab).catch((err) => {
+          if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
+            setRefreshError(
+              err instanceof Error
+                ? err.message
+                : "Failed to check remote environment",
+            );
+          }
+        }),
+      );
+    }
+    if (needsSettings && localNode?.authRequired) {
+      tasks.push(
+        fetchPodiumSettings({ endpointId: effectiveTab })
+          .then((settings) => {
+            if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
+              setRemoteSettingsById((prev) => ({
+                ...prev,
+                [effectiveTab]: settings,
+              }));
+            }
+          })
+          .catch(() => {
+            if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
+              setRemoteSettingsById((prev) => ({
+                ...prev,
+                [effectiveTab]: null,
+              }));
+            }
+          }),
+      );
+    }
+    void Promise.all(tasks).finally(() => {
+      if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
+        setRefreshing(false);
+      }
+    });
+  }, [
+    open,
+    isRemoteTab,
+    effectiveTab,
+    hasRemoteAgents,
+    hasRemoteSettings,
+    localNode?.authRequired,
+    onRefresh,
+  ]);
 
   if (!open) {
     return null;
@@ -340,6 +406,17 @@ export function DoctorModal({
     setRefreshError(null);
     try {
       await onRefresh(isRemoteTab ? effectiveTab : undefined);
+      if (isRemoteTab && localNode?.authRequired) {
+        const remoteSettings = await fetchPodiumSettings({
+          endpointId: effectiveTab,
+        }).catch(() => null);
+        if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
+          setRemoteSettingsById((prev) => ({
+            ...prev,
+            [effectiveTab]: remoteSettings,
+          }));
+        }
+      }
     } catch (err) {
       if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
         setRefreshError(
@@ -353,10 +430,7 @@ export function DoctorModal({
     }
   };
 
-  const warnings = hasDoctorWarnings(
-    installedAgents,
-    isRemoteTab ? null : podiumSettings,
-  );
+  const warnings = hasDoctorWarnings(installedAgents, activeTabSettings);
   const build = podiumBuild();
   const reload = () => {
     if (
@@ -513,12 +587,37 @@ export function DoctorModal({
                 const mode = capabilitySummary(agent);
                 const pills = capabilityPills(agent);
                 const claudeHook =
-                  !isRemoteTab && agent.id === "claude"
-                    ? podiumSettings?.claudeHook
+                  agent.id === "claude"
+                    ? (activeTabSettings?.claudeHook ?? null)
                     : null;
                 const hookBadge = claudeHook
                   ? claudeHookSummary(claudeHook.state)
                   : null;
+                const isLocalhostOrigin = [
+                  "localhost",
+                  "127.0.0.1",
+                  "[::1]",
+                ].includes(window.location.hostname);
+                const canManageLocalConnector =
+                  !isRemoteTab &&
+                  (isLocalhostOrigin || Boolean(localNode?.authRequired));
+                const remoteSupportsConnector = Boolean(
+                  selectedEndpoint?.features?.includes(
+                    REMOTE_COPILOT_CONNECTOR_FEATURE,
+                  ),
+                );
+                const canManageRemoteConnector = Boolean(
+                  isRemoteTab &&
+                  localNode?.authRequired &&
+                  selectedEndpoint &&
+                  selectedEndpoint.status === "connected" &&
+                  selectedEndpoint.nodeId &&
+                  selectedEndpoint.hasApiKey &&
+                  remoteSupportsConnector,
+                );
+                const canManageConnector = isRemoteTab
+                  ? canManageRemoteConnector
+                  : canManageLocalConnector;
 
                 return (
                   <section
@@ -620,7 +719,9 @@ export function DoctorModal({
                             onClick={() => {
                               skipFocusRestoreRef.current = true;
                               onClose();
-                              onOpenRemoteApprovalModal();
+                              onOpenRemoteApprovalModal(
+                                isRemoteTab ? effectiveTab : "local",
+                              );
                             }}
                           >
                             Configure
@@ -651,10 +752,7 @@ export function DoctorModal({
                                 : "Installed"}{" "}
                             · {agent.connector.connected} connected
                           </span>
-                          {!isRemoteTab &&
-                            ["localhost", "127.0.0.1", "[::1]"].includes(
-                              window.location.hostname,
-                            ) &&
+                          {canManageConnector &&
                             (["install", "repair", "uninstall"] as const)
                               .filter((a) =>
                                 agent.connector?.status === "absent"
@@ -668,19 +766,34 @@ export function DoctorModal({
                                   disabled={refreshing}
                                   className="font-semibold text-indigo-600 dark:text-indigo-400"
                                   onClick={async () => {
+                                    const targetLabel =
+                                      isRemoteTab && selectedEndpoint
+                                        ? ` on ${selectedEndpoint.name}`
+                                        : "";
                                     if (
                                       !window.confirm(
                                         a === "uninstall"
-                                          ? "Remove the Agent Maestro extension and revoke its local connection?"
-                                          : "Write the Agent Maestro extension in your Copilot home for Desktop and CLI? Approve it in Copilot and reopen the session if needed.",
+                                          ? `Remove the Agent Maestro extension and revoke its connection${targetLabel}?`
+                                          : `Write the Agent Maestro extension in your Copilot home${targetLabel} for Desktop and CLI? Approve it in Copilot and reopen the session if needed.`,
                                       )
                                     )
                                       return;
                                     setRefreshing(true);
                                     setRefreshError(null);
                                     try {
-                                      await configureCopilot(a);
-                                      await onRefresh();
+                                      await configureCopilot(
+                                        a,
+                                        isRemoteTab && selectedEndpoint?.nodeId
+                                          ? {
+                                              endpointId: selectedEndpoint.id,
+                                              ownerNodeId:
+                                                selectedEndpoint.nodeId,
+                                            }
+                                          : undefined,
+                                      );
+                                      await onRefresh(
+                                        isRemoteTab ? effectiveTab : undefined,
+                                      );
                                     } catch (err) {
                                       setRefreshError(
                                         err instanceof Error
@@ -695,13 +808,20 @@ export function DoctorModal({
                                   {a.charAt(0).toUpperCase() + a.slice(1)}
                                 </button>
                               ))}
-                          {!isRemoteTab &&
-                            agent.connector.status !== "absent" && (
-                              <span>
-                                Approve the extension in Copilot. CLI may
-                                require /settings experimental on and a restart.
+                          {isRemoteTab &&
+                            selectedEndpoint &&
+                            !remoteSupportsConnector && (
+                              <span className="text-amber-700 dark:text-amber-300">
+                                Update Agent Maestro on {selectedEndpoint.name}{" "}
+                                to manage Copilot connector remotely.
                               </span>
                             )}
+                          {agent.connector.status !== "absent" && (
+                            <span>
+                              Approve the extension in Copilot. CLI may require
+                              /settings experimental on and a restart.
+                            </span>
+                          )}
                         </div>
                       )}
                       {agent.warnings.map((warning, idx) => (
