@@ -534,6 +534,10 @@ export class ManagedBackgroundTaskTracker {
     return this.tasks.size;
   }
 
+  get lastActivityAt(): number {
+    return this.lastRuntimeActivityAt;
+  }
+
   hasActiveWork(): boolean {
     return (
       this.autonomousTurnActive ||

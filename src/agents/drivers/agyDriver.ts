@@ -13,6 +13,12 @@ import {
   terminateChildProcess,
 } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
+import {
+  DEFAULT_BACKGROUND_IDLE_MAX_MS,
+  ManagedBackgroundTaskTracker,
+  type ManagedBackgroundTaskTrackerOptions,
+  activitySummariesEqual,
+} from "../backgroundTasks";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
@@ -28,11 +34,13 @@ import {
   type AssistantMessagePhase,
   type CreateSessionInput,
   type CreateSessionResult,
+  type DeleteSessionOptions,
   type DriverForkSessionInput,
   type InteractionReply,
   type PendingInteraction,
   type SendMessageInput,
   type SendMessageResult,
+  type SessionActivitySummary,
   type SessionConfig,
   type SessionConfigOption,
   type SessionConfigOptions,
@@ -41,6 +49,7 @@ import {
   type SessionLockState,
   type SessionStatus,
   type SessionStreamEvent,
+  type SessionTaskState,
   type ToolKind,
   type TurnFinishedEvent,
   type UnifiedEvent,
@@ -344,6 +353,28 @@ const TRANSCRIPT_TIMESTAMP_HEADER_PATTERN =
   /^(?:Created At:[^\n]*\r?\n)?(?:Completed At:[^\n]*\r?\n)?/;
 const COMMAND_EXIT_CODE_PATTERN = /^Command exited with code\s+(\d+)\./m;
 const ANNOTATION_TITLE_PATTERN = /^title:\s*"((?:[^"\\]|\\.)*)"/m;
+const AGY_SYSTEM_MESSAGE_BLOCK_PATTERN =
+  /(?:^|\r?\n)<SYSTEM_MESSAGE>\s*([\s\S]*?)\s*<\/SYSTEM_MESSAGE>/i;
+const AGY_SYSTEM_MESSAGE_HEADER_PATTERN =
+  /^\[Message\]\s+(?:timestamp=\S+\s+)?sender=(\S+)\s+(?:priority=\S+\s+)?content=([\s\S]*)$/;
+const AGY_RUNNING_TASK_ID_PATTERN = /\btask id:\s*([^\s/]+)\/task-(\d+)\b/i;
+const AGY_TASK_DESCRIPTION_PATTERN = /^Task Description:\s*(.+)$/m;
+const AGY_SUBAGENT_CREATED_PREFIX = "Created the following subagent:";
+const AGY_SENDER_TASK_PATTERN = /^([^/\s]+)\/task-(\d+)$/i;
+const AGY_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const AGY_TASK_LOG_NAME_PATTERN = /^task-\d+\.log$/;
+const AGY_CHILD_TRANSCRIPT_PREFIX = "child-transcript:";
+const AGY_STOP_ALL_TASKS_PATTERN =
+  /\b(?:all\s+(?:background\s+)?tasks?\s+(?:were\s+)?(?:stopped|terminated|canceled|cancelled)|server\s+restarted[\s\S]*?(?:stopped|terminated|canceled|cancelled)\s+(?:all\s+)?(?:running\s+)?tasks?)\b/i;
+const AGY_TERMINAL_GENERIC_STATUSES = new Set([
+  "DONE",
+  "ERROR",
+  "CANCELED",
+  "INVALID",
+]);
+const ACTIVITY_UPSERT_DEBOUNCE_MS = 500;
+const MAX_CONSECUTIVE_IDLE_POLL_FAILURES = 3;
 
 export interface AgyDriverOptions {
   /** Resolves the Antigravity CLI data dir (defaults to `~/.gemini/antigravity-cli`). */
@@ -397,6 +428,34 @@ export interface AgyDriverOptions {
     args: string[],
     timeoutMs: number,
   ) => Promise<{ code: number | null; stdout: string; stderr: string }>;
+  /** Override background-task inactivity ceiling (ms) before releasing an idle runtime (default 30 min). */
+  backgroundIdleMaxMs?: number;
+  /** Optional clock override for deterministic background-task deferral tests. */
+  now?: () => number;
+  /** Optional stat probe override for task log growth checks in tests. */
+  probeTaskLogActivity?: ManagedBackgroundTaskTrackerOptions["probeLogActivity"];
+}
+
+interface AgyBackgroundRuntimeState {
+  tracker: ManagedBackgroundTaskTracker;
+  /** Only steps with `step_index > floorStepIndex` belong to this live managed runtime. */
+  floorStepIndex: number;
+  /** True when the initial disk baseline poll failed on an existing non-empty transcript. */
+  baselineUnverified: boolean;
+  /** Step keys (`step_index:type:status`) already observed by this tracker (prevents duplicates on full<->compact switches without dropping out-of-order steps). */
+  observedStepKeys: Set<string>;
+  /** Subagent conversation IDs spawned during this runtime (used to re-track `send_message` wake-ups). */
+  knownSubagentIds: Set<string>;
+  /** True after a post-floor completion notice woke follow-up steps (`PLANNER_RESPONSE` with tool calls or `GENERIC`) that have not yet reached `planner_final` or `error`. */
+  postNoticeFollowUpPending: boolean;
+  /** Whether a post-floor background/subagent completion `SYSTEM_MESSAGE` has been seen in this idle window. */
+  sawCompletionNotice: boolean;
+  /** True after an interrupted turn or idle `session/cancel` until a verified disk poll reconciles killed shell tasks. */
+  pendingShellCancelReconcile: boolean;
+  /** Consecutive transcript refresh failures while deferring idle release. */
+  consecutivePollFailures: number;
+  activityEmitTimer?: NodeJS.Timeout;
+  lastEmittedActivity?: SessionActivitySummary;
 }
 
 interface AgySharedCatalog {
@@ -444,6 +503,10 @@ interface AgyNormalizerState {
   createdAt?: string;
   model?: string;
   effort?: string;
+  /** Highest numeric `step_index` observed in the transcript (used for runtime background-task floors). */
+  maxStepIndex?: number;
+  /** Historical subagent conversation IDs observed in the transcript (restored across runtime reloads without marking them active). */
+  knownSubagentIds?: Set<string>;
   lastStepKind?:
     | "user"
     | "planner_tools"
@@ -597,13 +660,7 @@ export function classifyAgyToolKind(toolName: string): ToolKind {
   ) {
     return "web";
   }
-  if (
-    lower === "invoke_subagent" ||
-    lower === "define_subagent" ||
-    lower === "manage_subagents" ||
-    lower === "send_message" ||
-    lower === "run_workflow"
-  ) {
+  if (lower === "invoke_subagent" || lower === "run_workflow") {
     return "subagent";
   }
   if (lower.startsWith("mcp_")) {
@@ -616,6 +673,59 @@ function summarizeAgyToolCall(
   toolName: string,
   args: Record<string, unknown> | undefined,
 ): string | undefined {
+  const lower = toolName.toLowerCase();
+  if (lower === "manage_task") {
+    const action = asString(args?.Action)?.toLowerCase();
+    const taskId = asString(args?.TaskId);
+    if (action === "list") {
+      return "Listed tasks";
+    }
+    if (action === "kill") {
+      return taskId ? truncateTitle(`Stopped task ${taskId}`) : "Stopped task";
+    }
+    if (action === "send_input") {
+      return taskId
+        ? truncateTitle(`Sent input to task ${taskId}`)
+        : "Sent task input";
+    }
+    if (action === "status") {
+      return taskId ? truncateTitle(`Checked task ${taskId}`) : "Checked task";
+    }
+    return "Managed task";
+  }
+  if (lower === "schedule") {
+    const prompt = asString(args?.Prompt);
+    const cron = asString(args?.CronExpression);
+    if (prompt) {
+      return truncateTitle(`Scheduled reminder: ${prompt}`);
+    }
+    if (cron) {
+      return truncateTitle(`Scheduled reminder (${cron})`);
+    }
+    return "Scheduled reminder";
+  }
+  if (lower === "manage_subagents") {
+    const action = asString(args?.Action)?.toLowerCase();
+    if (action === "list") {
+      return "Checked subagents";
+    }
+    if (action === "kill" || action === "kill_all") {
+      return "Stopped subagent";
+    }
+    return "Managed subagents";
+  }
+  if (lower === "send_message") {
+    const recipient = asString(args?.Recipient);
+    return recipient
+      ? truncateTitle(`Messaged agent ${recipient}`)
+      : "Messaged agent";
+  }
+  if (lower === "define_subagent") {
+    const name = asString(args?.Name);
+    return name
+      ? truncateTitle(`Defined subagent ${name}`)
+      : "Defined subagent";
+  }
   if (!args) {
     return toolName;
   }
@@ -629,6 +739,173 @@ function summarizeAgyToolCall(
     asString(args.Url) ??
     asString(args.Role);
   return summary ? truncateTitle(summary) : toolName;
+}
+
+interface ParsedAgySystemNotice {
+  origin: "background_task" | "subagent";
+  taskId?: string;
+  status: SessionTaskState;
+  label?: string;
+  text: string;
+  stopAllShellTasks?: boolean;
+}
+
+/**
+ * Extracts `conversationId` from Antigravity's `Created the following subagent: {...}`
+ * output, handling nested JSON objects cleanly via balanced-brace scanning.
+ */
+function extractAgyCreatedSubagentId(rawContent: string): string | undefined {
+  const prefixIdx = rawContent.indexOf(AGY_SUBAGENT_CREATED_PREFIX);
+  if (prefixIdx < 0) {
+    return undefined;
+  }
+  const start = rawContent.indexOf(
+    "{",
+    prefixIdx + AGY_SUBAGENT_CREATED_PREFIX.length,
+  );
+  if (start < 0) {
+    return undefined;
+  }
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < rawContent.length; i++) {
+    const ch = rawContent[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          const obj = asRecord(JSON.parse(rawContent.slice(start, i + 1)));
+          const childId = asString(obj?.conversationId);
+          return childId && isSafeNativeId(childId) ? childId : undefined;
+        } catch {
+          return undefined;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Classifies Antigravity task completion notice status without letting arbitrary
+ * command stdout override an explicit exit code:
+ * 1. Explicit `Command exited with code N.` is authoritative (`0` -> `completed`, non-zero -> `failed`).
+ * 2. Otherwise inspect only the header line(s) before command output for cancellation / failure keywords.
+ */
+function classifyAgyTaskNoticeStatus(cleanedBody: string): SessionTaskState {
+  const exitMatch = COMMAND_EXIT_CODE_PATTERN.exec(cleanedBody);
+  if (exitMatch) {
+    return Number(exitMatch[1]) === 0 ? "completed" : "failed";
+  }
+  const headerPart =
+    cleanedBody.split(/\r?\n\r?\n|Output:|Stdout:|Stderr:/i)[0] ?? cleanedBody;
+  const firstLine = headerPart.split(/\r?\n/)[0] ?? headerPart;
+  if (/\b(?:canceled|cancelled|killed|stopped|terminated)\b/i.test(firstLine)) {
+    return "cancelled";
+  }
+  if (/\b(?:failed|error)\b/i.test(firstLine)) {
+    return "failed";
+  }
+  return "completed";
+}
+
+/**
+ * Parses Antigravity `SYSTEM_MESSAGE` records carrying structured `[Message]`
+ * background-task completion / cancellation notices or subagent replies.
+ * Returns `undefined` for ordinary system prompts and internal briefs so they
+ * remain skipped.
+ */
+export function parseAgySystemMessageNotice(
+  rawContent: string,
+): ParsedAgySystemNotice | undefined {
+  const blockMatch = AGY_SYSTEM_MESSAGE_BLOCK_PATTERN.exec(rawContent);
+  if (!blockMatch) {
+    return undefined;
+  }
+  const inner = blockMatch[1].trim();
+  if (!inner) {
+    return undefined;
+  }
+  const headerMatch = AGY_SYSTEM_MESSAGE_HEADER_PATTERN.exec(inner);
+  if (!headerMatch) {
+    if (AGY_STOP_ALL_TASKS_PATTERN.test(inner)) {
+      return {
+        origin: "background_task",
+        status: "cancelled",
+        text: inner,
+        stopAllShellTasks: true,
+      };
+    }
+    return undefined;
+  }
+
+  const sender = headerMatch[1].trim();
+  const body = headerMatch[2].trim();
+  const cleanedBody = body.replace(/\r?\nLog:\s*file:\/\/[^\n]+/gi, "").trim();
+
+  const taskSenderMatch = AGY_SENDER_TASK_PATTERN.exec(sender);
+  if (taskSenderMatch) {
+    const taskNum = taskSenderMatch[2];
+    const status = classifyAgyTaskNoticeStatus(cleanedBody);
+    return {
+      origin: "background_task",
+      taskId: `shell-task-${taskNum}`,
+      status,
+      text: cleanedBody || `Background task ${taskNum} ${status}`,
+    };
+  }
+
+  if (sender.toLowerCase() === "system") {
+    if (AGY_STOP_ALL_TASKS_PATTERN.test(cleanedBody)) {
+      return {
+        origin: "background_task",
+        status: "cancelled",
+        text: cleanedBody || "Background tasks stopped",
+        stopAllShellTasks: true,
+      };
+    }
+    const bodyTaskMatch = AGY_RUNNING_TASK_ID_PATTERN.exec(cleanedBody);
+    if (bodyTaskMatch) {
+      const taskNum = bodyTaskMatch[2];
+      const status = classifyAgyTaskNoticeStatus(cleanedBody);
+      return {
+        origin: "background_task",
+        taskId: `shell-task-${taskNum}`,
+        status,
+        text: cleanedBody || `Background task ${taskNum} ${status}`,
+      };
+    }
+    return undefined;
+  }
+
+  // Subagent reply: `sender=<childConversationId>` (UUID conversation ID, so
+  // non-subagent system senders like `scheduler`, `cron`, `timer`, `user`, or
+  // `parent` are not misclassified as subagents).
+  if (AGY_UUID_PATTERN.test(sender)) {
+    return {
+      origin: "subagent",
+      taskId: `sub-${sender}`,
+      status: "completed",
+      text: cleanedBody || `Subagent ${sender.slice(0, 8)} replied`,
+    };
+  }
+
+  return undefined;
 }
 
 // Retire positional matches without discarding an outstanding native ID.
@@ -689,6 +966,12 @@ export function normalizeAgyTranscriptLine(
   const ts = asString(entry.created_at) ?? new Date().toISOString();
   const stepIndex =
     typeof entry.step_index === "number" ? entry.step_index : state.seq + 1;
+  if (
+    typeof entry.step_index === "number" &&
+    Number.isSafeInteger(entry.step_index)
+  ) {
+    state.maxStepIndex = Math.max(state.maxStepIndex ?? -1, entry.step_index);
+  }
 
   if (!state.createdAt) {
     state.createdAt = ts;
@@ -881,6 +1164,12 @@ export function normalizeAgyTranscriptLine(
           ? "agy-batch-" + state.batch + "-result-" + stepIndex
           : "agy-result-" + stepIndex);
       const rawContent = typeof entry.content === "string" ? entry.content : "";
+      if (status === "DONE") {
+        const createdChildId = extractAgyCreatedSubagentId(rawContent);
+        if (createdChildId) {
+          (state.knownSubagentIds ??= new Set()).add(createdChildId);
+        }
+      }
       const cleaned = rawContent
         .replace(TRANSCRIPT_TIMESTAMP_HEADER_PATTERN, "")
         .trim();
@@ -938,10 +1227,30 @@ export function normalizeAgyTranscriptLine(
       break;
     }
 
-    case "SYSTEM_MESSAGE":
+    case "SYSTEM_MESSAGE": {
+      const rawContent = typeof entry.content === "string" ? entry.content : "";
+      const notice = parseAgySystemMessageNotice(rawContent);
+      if (!notice) {
+        break;
+      }
+      // Passive `agent_notice` (`opensTurn` omitted): deliberately do NOT
+      // mutate `hasPrompt`, `lastStepKind`, `contentStep`, or `finalStep`.
+      push({
+        ts,
+        type: "agent_notice",
+        id: `agy-notice-${stepIndex}`,
+        origin: notice.origin,
+        ...(notice.taskId ? { taskId: notice.taskId } : {}),
+        status: notice.status,
+        ...(notice.label ? { label: notice.label } : {}),
+        text: notice.text,
+      });
+      break;
+    }
+
     case "CHECKPOINT":
     default:
-      // Skip internal system/compaction messages.
+      // Skip internal compaction/unknown records.
       break;
   }
 
@@ -1118,6 +1427,9 @@ export class AgyDriver implements AgentDriver {
     timeoutMs: number,
   ) => Promise<{ code: number | null; stdout: string; stderr: string }>;
   private readonly deleteTimeoutMs: number;
+  private readonly backgroundIdleMaxMs: number;
+  private readonly now: () => number;
+  private readonly probeTaskLogActivityOverride?: ManagedBackgroundTaskTrackerOptions["probeLogActivity"];
   private readonly deleteGeneration = new Map<string, number>();
   private readonly closingDeleteHelpers = new Map<string, Set<Promise<void>>>();
   private readonly fetchAcpSessionListOverride?: () => Promise<
@@ -1189,6 +1501,11 @@ export class AgyDriver implements AgentDriver {
   private readonly lastErrorBySession = new Map<string, string>();
   /** Shared option lists discovered from ACP (never leaks per-session `current` into other sessions). */
   private latestAcpCatalog?: AgySharedCatalog;
+  /** Per-managed-runtime background task tracker (active ONLY while an ACP child is open). */
+  private readonly backgroundTrackers = new Map<
+    string,
+    AgyBackgroundRuntimeState
+  >();
   private cliModelsCache?: {
     fetchedAt: number;
     models: SessionConfigOption[];
@@ -1250,6 +1567,10 @@ export class AgyDriver implements AgentDriver {
     this.runDeleteCommandOverride = options.runDeleteCommand;
     this.execFileFn = options.execFileFn ?? runExecFile;
     this.deleteTimeoutMs = options.deleteTimeoutMs ?? AGY_CLEAN_TIMEOUT_MS;
+    this.backgroundIdleMaxMs =
+      options.backgroundIdleMaxMs ?? DEFAULT_BACKGROUND_IDLE_MAX_MS;
+    this.now = options.now ?? (() => Date.now());
+    this.probeTaskLogActivityOverride = options.probeTaskLogActivity;
     if (options.flockAvailable !== undefined) {
       this.flockAvailableCache = options.flockAvailable;
     }
@@ -1559,6 +1880,7 @@ export class AgyDriver implements AgentDriver {
             });
           }
         }
+        await this.initBackgroundRuntimeTracker(nativeId, false);
       },
       afterCreate: async (nativeId, info) => {
         // Apply notifications received BEFORE `session/new` reply first, then
@@ -1701,6 +2023,7 @@ export class AgyDriver implements AgentDriver {
           createdAt: new Date().toISOString(),
           ...(effectiveConfig ? { config: effectiveConfig } : {}),
         });
+        await this.initBackgroundRuntimeTracker(nativeId, true);
       },
       onCreateCommitted: (nativeId) => {
         const staged = this.stagedCreatedSessions.get(nativeId);
@@ -1980,9 +2303,62 @@ export class AgyDriver implements AgentDriver {
       onTurnStart: (nativeId) => {
         this.lastErrorBySession.delete(nativeId);
         this.lockProbeCache.delete(nativeId);
+        const bgState = this.backgroundTrackers.get(nativeId);
+        if (bgState) {
+          bgState.sawCompletionNotice = false;
+          bgState.postNoticeFollowUpPending = false;
+          // Any shell launched in this new turn belongs to the new turn, not
+          // an earlier cancelled turn.
+          bgState.pendingShellCancelReconcile = false;
+        }
       },
       onTurnEnded: (nativeId) => {
         this.lockProbeCache.delete(nativeId);
+        const bgState = this.backgroundTrackers.get(nativeId);
+        if (bgState) {
+          bgState.sawCompletionNotice = false;
+          bgState.postNoticeFollowUpPending = false;
+        }
+      },
+      onAfterTurnPoll: (nativeId, outcome, pollVerified) => {
+        const bgState = this.backgroundTrackers.get(nativeId);
+        if (!bgState) {
+          return;
+        }
+        // Notices polled during or at the end of a foreground turn belong to
+        // that foreground turn, not to a post-idle autonomous follow-up.
+        bgState.sawCompletionNotice = false;
+        bgState.postNoticeFollowUpPending = false;
+        if (bgState.baselineUnverified) {
+          // Keep the inactivity ceiling anchored to the latest foreground turn
+          // completion rather than initial `session/load` time.
+          bgState.tracker.touchActivity();
+        }
+        // Phase 0a Exp 5 showed `session/cancel` kills Antigravity normal and
+        // daemon `run_command` shell tasks without necessarily appending a
+        // `SYSTEM_MESSAGE` notice. Reconcile tracked shell tasks AFTER the
+        // post-turn disk poll; if that poll was unverified, retain
+        // `pendingShellCancelReconcile` until the next verified idle poll so a
+        // late-polled `RUNNING` record cannot revive a killed shell task.
+        if (outcome === "interrupted") {
+          const res = bgState.tracker.reconcileTasks([], new Set(["shell"]));
+          if (res.changed) {
+            this.scheduleActivityUpdate(nativeId);
+          }
+          bgState.pendingShellCancelReconcile = !pollVerified;
+        }
+      },
+      onIdleCancel: (nativeId) => {
+        const bgState = this.backgroundTrackers.get(nativeId);
+        if (!bgState) {
+          return;
+        }
+        const res = bgState.tracker.reconcileTasks([], new Set(["shell"]));
+        if (res.changed) {
+          this.scheduleActivityUpdate(nativeId);
+        }
+        bgState.pendingShellCancelReconcile = true;
+        void this.pollSessionTail(nativeId, true).catch(() => undefined);
       },
       onPromptDispatched: (nativeId) => {
         const toConsume = this.pendingDispatchConsume.get(nativeId);
@@ -1996,9 +2372,15 @@ export class AgyDriver implements AgentDriver {
         }
         this.idleConfigs.forget(nativeId);
       },
-      // Closing the idle ACP process cancels ask_question while the user is reading it.
-      shouldDeferIdleRelease: (nativeId) =>
-        this.viewedNativeIds.has(nativeId) && this.hasPendingQuestion(nativeId),
+      isSendAdmitted: (nativeId) =>
+        (this.sendAdmissions.get(nativeId) ?? 0) > 0,
+      // Watcher-independent idle-release evaluation:
+      // 1. External owner always wins (never hold a second writer on the session).
+      // 2. Actively poll the transcript even after `stopWatching()`.
+      // 3. Keep runtime alive while a viewer is reading an `ask_question` prompt
+      //    or runtime-tracked background tasks/subagents remain active (up to the
+      //    hard 30-minute inactivity ceiling counting task log growth).
+      evaluateIdleRelease: (nativeId) => this.evaluateIdleRelease(nativeId),
       prepareIdleRelease: (nativeId) => {
         const revision = this.getPersistedTailRevision(nativeId);
         return () => {
@@ -2029,6 +2411,7 @@ export class AgyDriver implements AgentDriver {
         return { fileless: false };
       },
       onRuntimeClosed: async (nativeId, _pid, terminalError, closeOpts) => {
+        this.clearBackgroundRuntimeTracker(nativeId);
         const confirmedPerm = this.confirmedLivePermission.get(nativeId);
         this.confirmedLivePermission.delete(nativeId);
         const replayed = this.unconfirmedReplayConfig.get(nativeId);
@@ -2867,6 +3250,7 @@ export class AgyDriver implements AgentDriver {
         const wantsBypass =
           pendingBeforeTurn.permissionMode === AGY_BYPASS_PERMISSION_MODE;
         if (wantsBypass !== currentRuntimeBypass) {
+          await this.assertNoManagedBackgroundWorkForRestart(nativeId);
           const prevAcpCurrent = this.acpConfigBySession.get(nativeId)?.current;
           const carryBase: SessionConfig = {
             ...(prevAcpCurrent?.model ? { model: prevAcpCurrent.model } : {}),
@@ -2891,6 +3275,7 @@ export class AgyDriver implements AgentDriver {
       if (remaining <= 0) {
         this.sendAdmissions.delete(nativeId);
         if (!this.disposed) {
+          this.managed.rescheduleIdleRelease(nativeId, false);
           void this.emitSessionUpdate(nativeId);
         }
       } else {
@@ -3402,10 +3787,14 @@ export class AgyDriver implements AgentDriver {
     this.acpConfigBySession.delete(nativeId);
     this.lastErrorBySession.delete(nativeId);
     this.idleConfigs.forget(nativeId);
+    this.clearBackgroundRuntimeTracker(nativeId);
     this.acpListCache = undefined;
   }
 
-  async deleteSession(nativeId: string): Promise<void> {
+  async deleteSession(
+    nativeId: string,
+    options?: DeleteSessionOptions,
+  ): Promise<void> {
     if (this.disposed) {
       throw new AgentControlError(
         "runtime_unavailable",
@@ -3506,6 +3895,71 @@ export class AgyDriver implements AgentDriver {
     }
 
     const hadRuntime = this.managed.hasRuntime(nativeId);
+    if (hadRuntime) {
+      if (this.managed.hasClosingRuntime(nativeId)) {
+        throw new AgentControlError(
+          "session_busy",
+          "Previous session process is still closing; wait a moment before delete",
+        );
+      }
+      if (
+        (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+        this.managed.hasActiveTurn(nativeId) ||
+        this.managed.getPendingInteractions(nativeId).length > 0
+      ) {
+        throw new AgentControlError(
+          "turn_in_progress",
+          "Cannot delete a session while a turn or pending request is active",
+        );
+      }
+      const transcriptState = await this.inspectDiskTranscriptState(nativeId);
+      const hasDisk = transcriptState !== "absent";
+      let polled =
+        transcriptState === "present"
+          ? await this.pollSessionTail(nativeId, false).catch(() => false)
+          : transcriptState === "absent";
+      if (!polled && transcriptState === "present") {
+        polled = await this.pollSessionTail(nativeId, false).catch(() => false);
+      }
+      if (this.managed.hasClosingRuntime(nativeId)) {
+        throw new AgentControlError(
+          "session_busy",
+          "Previous session process is still closing; wait a moment before delete",
+        );
+      }
+      if (
+        (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+        this.managed.hasActiveTurn(nativeId) ||
+        this.managed.getPendingInteractions(nativeId).length > 0
+      ) {
+        throw new AgentControlError(
+          "turn_in_progress",
+          "Cannot delete a session while a turn or pending request is active",
+        );
+      }
+      const baselineUnverified =
+        this.backgroundTrackers.get(nativeId)?.baselineUnverified === true;
+      if (
+        ((hasDisk && !polled) || baselineUnverified) &&
+        !options?.confirmBackgroundStop
+      ) {
+        throw new AgentControlError(
+          "background_tasks_running",
+          "Unable to verify Antigravity background task state; confirm deletion to stop the managed runtime and remove the session",
+        );
+      }
+      if (
+        this.hasActiveManagedBackgroundWork(nativeId) &&
+        !options?.confirmBackgroundStop
+      ) {
+        this.flushActivityUpdate(nativeId);
+        throw new AgentControlError(
+          "background_tasks_running",
+          this.formatBackgroundTasksRunningMessage(nativeId),
+        );
+      }
+    }
+
     const released = await this.managed.releaseIdleRuntime(nativeId, "delete", {
       silent: true,
     });
@@ -3806,6 +4260,9 @@ export class AgyDriver implements AgentDriver {
     this.createdCwdBySession.clear();
     this.lastErrorBySession.clear();
     this.pendingTails.clear();
+    for (const id of Array.from(this.backgroundTrackers.keys())) {
+      this.clearBackgroundRuntimeTracker(id);
+    }
     this.latestAcpCatalog = undefined;
     this.cliModelsCache = undefined;
     this.cliModelsInFlight = undefined;
@@ -3905,6 +4362,22 @@ export class AgyDriver implements AgentDriver {
         void this.emitSessionUpdate(nativeId);
       }
     }
+  }
+
+  private async inspectDiskTranscriptState(
+    nativeId: string,
+  ): Promise<"present" | "absent" | "unreadable"> {
+    const [full, compact] = await Promise.all([
+      this.inspectTranscript(nativeId, "full"),
+      this.inspectTranscript(nativeId, "compact"),
+    ]);
+    if ((full && full.stat.size > 0) || (compact && compact.stat.size > 0)) {
+      return "present";
+    }
+    if (full === null || compact === null) {
+      return "unreadable";
+    }
+    return "absent";
   }
 
   private async hasDiskTranscript(nativeId: string): Promise<boolean> {
@@ -4576,8 +5049,12 @@ export class AgyDriver implements AgentDriver {
     } else if (needsRuntimeRestartForBypass) {
       // `--dangerously-skip-permissions` is a process-level CLI flag on `agy acp`,
       // so toggling into or out of `bypassPermissions` requires closing the idle
-      // ACP child BEFORE persisting any fork marker (so a rejected/timed-out
-      // release never leaves a broader mode written to `.podium-fork.json`).
+      // ACP child. Refuse with `409 session_busy` while managed background work
+      // is active (or cannot be verified) rather than silently killing tasks.
+      await this.assertNoManagedBackgroundWorkForRestart(nativeId);
+      // Close the idle ACP child BEFORE persisting any fork marker (so a
+      // rejected/timed-out release never leaves a broader mode written to
+      // `.podium-fork.json`).
       const prevAcpCurrent = this.acpConfigBySession.get(nativeId)?.current;
       await this.managed.releaseIdleRuntime(
         nativeId,
@@ -5594,15 +6071,27 @@ export class AgyDriver implements AgentDriver {
     nativeId: string,
     emitEvents: boolean,
   ): Promise<boolean> {
-    const tail = await this.ensureTail(nativeId);
-    if (!tail) {
-      return false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const tail = await this.ensureTail(nativeId);
+      if (!tail) {
+        return false;
+      }
+      // An overlapping watcher may have sampled the file before the final append.
+      if (tail.polling) {
+        await tail.polling;
+      }
+      if (this.activeTails.get(nativeId) !== tail) {
+        continue;
+      }
+      const outcome = await this.pollTailInternal(tail, emitEvents);
+      if (outcome === "verified") {
+        return true;
+      }
+      if (outcome === "unverified" && this.activeTails.get(nativeId) === tail) {
+        return false;
+      }
     }
-    // An overlapping watcher may have sampled the file before the final append.
-    if (tail.polling) {
-      await tail.polling;
-    }
-    return this.pollTail(tail, emitEvents);
+    return false;
   }
 
   // Null marks a known incomplete copy. An unavailable read (undefined)
@@ -5699,6 +6188,7 @@ export class AgyDriver implements AgentDriver {
       reader,
       fileStat: transcript.stat,
       normalizer,
+      lines: result.lines,
       events,
       reset,
       incomplete,
@@ -5711,12 +6201,19 @@ export class AgyDriver implements AgentDriver {
     tail: AgySessionTail,
     emitEvents: boolean,
   ): Promise<boolean> {
+    return (await this.pollTailInternal(tail, emitEvents)) === "verified";
+  }
+
+  private async pollTailInternal(
+    tail: AgySessionTail,
+    emitEvents: boolean,
+  ): Promise<"verified" | "contended" | "unverified"> {
     if (emitEvents) {
       tail.pendingEmitEvents = true;
     }
     if (tail.polling) {
       await tail.polling;
-      return false;
+      return "contended";
     }
     let verified = false;
     const run = async () => {
@@ -5782,6 +6279,30 @@ export class AgyDriver implements AgentDriver {
           this.onEventCb?.(tail.nativeId, { kind: "reset" });
         }
       }
+      if (update.lines.length > 0 && this.managed.hasRuntime(tail.nativeId)) {
+        const bgState = this.backgroundTrackers.get(tail.nativeId);
+        if (bgState) {
+          if (bgState.baselineUnverified) {
+            bgState.tracker.touchActivity();
+          }
+          const { changed, becameEmpty, followUpSettled } =
+            this.observeAgyDiskLinesForBackgroundTasks(
+              tail.nativeId,
+              bgState,
+              update.lines,
+            );
+          if (changed) {
+            this.scheduleActivityUpdate(tail.nativeId);
+          }
+          if (becameEmpty || followUpSettled) {
+            // Restart the full 60s idle timer AND refresh the captured idle
+            // revision (the managed background completion wrote to our own
+            // transcript, so keeping the pre-completion mtime would discard
+            // saved Plan mode in `idleConfigs` on reload).
+            this.managed.rescheduleIdleRelease(tail.nativeId, true);
+          }
+        }
+      }
       for (const ev of update.events) {
         tail.events.push(ev);
         if (shouldEmit) {
@@ -5792,7 +6313,43 @@ export class AgyDriver implements AgentDriver {
         sourceChecked &&
         update.stable &&
         !update.incomplete &&
+        !update.reader.hasPartialLine &&
         update.reader.offset === update.fileStat.size;
+      if (verified) {
+        const bgState = this.backgroundTrackers.get(tail.nativeId);
+        if (bgState) {
+          if (tail.normalizer.knownSubagentIds) {
+            for (const childId of tail.normalizer.knownSubagentIds) {
+              bgState.knownSubagentIds.add(childId);
+            }
+          }
+          if (
+            bgState.baselineUnverified &&
+            this.managed.getRuntimeTurnSeq(tail.nativeId) === 0 &&
+            !this.managed.hasForegroundTurn(tail.nativeId)
+          ) {
+            // Recover an initially unverified baseline ONLY before the
+            // runtime's first turn dispatches (`turnSeq === 0`). Once a turn
+            // has started without a verified baseline, keep `baselineUnverified`
+            // set so Delete/restart/idle-release stay fail-closed instead of
+            // swallowing tasks launched by that turn.
+            bgState.floorStepIndex = tail.normalizer.maxStepIndex ?? -1;
+            bgState.baselineUnverified = false;
+          }
+          if (
+            bgState.pendingShellCancelReconcile &&
+            !this.managed.hasForegroundTurn(tail.nativeId)
+          ) {
+            // Finalize shell-task reconciliation after an interrupted turn or
+            // idle `session/cancel` whose initial post-cancel poll was unverified.
+            bgState.pendingShellCancelReconcile = false;
+            const res = bgState.tracker.reconcileTasks([], new Set(["shell"]));
+            if (res.changed) {
+              this.scheduleActivityUpdate(tail.nativeId);
+            }
+          }
+        }
+      }
       tail.journal.reconcile(
         this.id,
         tail.events,
@@ -5805,7 +6362,10 @@ export class AgyDriver implements AgentDriver {
       tail.polling = undefined;
     });
     await tail.polling;
-    return verified && this.activeTails.get(tail.nativeId) === tail;
+    if (this.activeTails.get(tail.nativeId) !== tail) {
+      return "contended";
+    }
+    return verified ? "verified" : "unverified";
   }
 
   private isConfirmedNestedSubagent(
@@ -6108,6 +6668,10 @@ export class AgyDriver implements AgentDriver {
           })
         : rawSessionConfig;
 
+    const activity = runtime
+      ? this.backgroundTrackers.get(nativeId)?.tracker.toActivitySummary()
+      : undefined;
+
     return {
       id: makeSessionId(this.id, nativeId),
       agentId: this.id,
@@ -6125,6 +6689,7 @@ export class AgyDriver implements AgentDriver {
       ...(observedRequestId ? { observedRequestId } : {}),
       ...(lastError && status === "error" ? { lastError } : {}),
       ...(pendingInteractions.length > 0 ? { pendingInteractions } : {}),
+      ...(activity ? { activity } : {}),
       createdAt,
       updatedAt,
     };
@@ -6192,6 +6757,10 @@ export class AgyDriver implements AgentDriver {
       session.observedRequestId,
       session.pendingInteractions?.map((p) => p.requestId),
       this.hasPendingQuestion(nativeId),
+      session.activity?.backgroundRunning ?? 0,
+      session.activity?.subagentsRunning ?? 0,
+      session.activity?.unknown ?? 0,
+      session.activity?.evidence ?? "",
     ]);
     const previous = this.lastEmittedState.get(nativeId);
     if (previous === fingerprint) {
@@ -6310,6 +6879,553 @@ export class AgyDriver implements AgentDriver {
         this.pendingConfigOverrides.delete(nativeId);
       }
     }
+  }
+
+  private async probeAgyTaskLogActivity(
+    nativeId: string,
+    logPath: string,
+  ): Promise<{ size: number; mtimeMs: number } | undefined> {
+    if (this.probeTaskLogActivityOverride) {
+      return this.probeTaskLogActivityOverride(logPath);
+    }
+    let canonicalAgyHome: string;
+    try {
+      canonicalAgyHome = await fsPromises.realpath(this.getAgyHome());
+    } catch {
+      return undefined;
+    }
+
+    if (logPath.startsWith(AGY_CHILD_TRANSCRIPT_PREFIX)) {
+      const childId = logPath.slice(AGY_CHILD_TRANSCRIPT_PREFIX.length);
+      if (!isSafeNativeId(childId)) {
+        return undefined;
+      }
+      const logsDir = path.join(
+        canonicalAgyHome,
+        "brain",
+        childId,
+        ".system_generated",
+        "logs",
+      );
+      try {
+        const { canonicalDir } = await assertSafeDescendantDir(
+          canonicalAgyHome,
+          logsDir,
+          this.platform,
+        );
+        let found = false;
+        let totalSize = 0;
+        let maxMtimeMs = 0;
+        for (const fileName of ["transcript_full.jsonl", "transcript.jsonl"]) {
+          const candidatePath = path.join(canonicalDir, fileName);
+          try {
+            const st = await fsPromises.lstat(candidatePath);
+            if (st.isFile() && !st.isSymbolicLink()) {
+              found = true;
+              totalSize += st.size;
+              if (st.mtimeMs > maxMtimeMs) {
+                maxMtimeMs = st.mtimeMs;
+              }
+            }
+          } catch {
+            // Try sibling transcript file.
+          }
+        }
+        return found ? { size: totalSize, mtimeMs: maxMtimeMs } : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+
+    const baseName = path.basename(logPath);
+    if (!AGY_TASK_LOG_NAME_PATTERN.test(baseName)) {
+      return undefined;
+    }
+    const tasksDir = path.join(
+      canonicalAgyHome,
+      "brain",
+      nativeId,
+      ".system_generated",
+      "tasks",
+    );
+    try {
+      const { canonicalDir } = await assertSafeDescendantDir(
+        canonicalAgyHome,
+        tasksDir,
+        this.platform,
+      );
+      const candidatePath = path.join(canonicalDir, baseName);
+      const st = await fsPromises.lstat(candidatePath);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return undefined;
+      }
+      return { size: st.size, mtimeMs: st.mtimeMs };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async readHistoricalSubagentIds(
+    nativeId: string,
+  ): Promise<Set<string>> {
+    const known = new Set<string>();
+    const tailIds = this.activeTails.get(nativeId)?.normalizer.knownSubagentIds;
+    if (tailIds) {
+      for (const childId of tailIds) {
+        known.add(childId);
+      }
+    }
+    const subagentsDir = path.join(
+      this.getAgyHome(),
+      "brain",
+      nativeId,
+      ".system_generated",
+      "subagents",
+    );
+    try {
+      const entries = await fsPromises.readdir(subagentsDir, {
+        withFileTypes: true,
+      });
+      for (const entry of entries) {
+        if (!entry.name.endsWith(".json") || entry.isSymbolicLink()) {
+          continue;
+        }
+        const childId = entry.name.slice(0, -".json".length);
+        if (AGY_UUID_PATTERN.test(childId)) {
+          known.add(childId);
+        }
+      }
+    } catch {
+      // No subagents directory or unreadable; rely on transcript-derived IDs.
+    }
+    return known;
+  }
+
+  private async initBackgroundRuntimeTracker(
+    nativeId: string,
+    isNewSession: boolean,
+  ): Promise<void> {
+    this.clearBackgroundRuntimeTracker(nativeId);
+    let floorStepIndex = -1;
+    let baselineUnverified = false;
+    if (!isNewSession) {
+      const transcriptState = await this.inspectDiskTranscriptState(nativeId);
+      const polled =
+        transcriptState === "present"
+          ? await this.pollSessionTail(nativeId, false).catch(() => false)
+          : false;
+      const tail = this.activeTails.get(nativeId);
+      if (polled && tail) {
+        floorStepIndex = tail.normalizer.maxStepIndex ?? -1;
+      } else if (transcriptState !== "absent") {
+        // Keep floor at infinity so historical lines cannot be imported as live
+        // on a subsequent read, while failing closed on unconfirmed Delete and
+        // bypass-restart until a fresh runtime establishes a verified baseline.
+        floorStepIndex = Number.MAX_SAFE_INTEGER;
+        baselineUnverified = true;
+      }
+    }
+    const knownSubagentIds = isNewSession
+      ? new Set<string>()
+      : await this.readHistoricalSubagentIds(nativeId);
+    this.backgroundTrackers.set(nativeId, {
+      tracker: new ManagedBackgroundTaskTracker({
+        maxInactivityMs: this.backgroundIdleMaxMs,
+        now: this.now,
+        probeLogActivity: (logPath) =>
+          this.probeAgyTaskLogActivity(nativeId, logPath),
+      }),
+      floorStepIndex,
+      baselineUnverified,
+      observedStepKeys: new Set(),
+      knownSubagentIds,
+      postNoticeFollowUpPending: false,
+      sawCompletionNotice: false,
+      pendingShellCancelReconcile: false,
+      consecutivePollFailures: 0,
+    });
+  }
+
+  private async assertNoManagedBackgroundWorkForRestart(
+    nativeId: string,
+  ): Promise<void> {
+    const transcriptState = await this.inspectDiskTranscriptState(nativeId);
+    const hasDisk = transcriptState !== "absent";
+    let polled =
+      transcriptState === "present"
+        ? await this.pollSessionTail(nativeId, false).catch(() => false)
+        : transcriptState === "absent";
+    if (!polled && transcriptState === "present") {
+      polled = await this.pollSessionTail(nativeId, false).catch(() => false);
+    }
+    const baselineUnverified =
+      this.backgroundTrackers.get(nativeId)?.baselineUnverified === true;
+    if (
+      this.hasActiveManagedBackgroundWork(nativeId) ||
+      (hasDisk && !polled) ||
+      baselineUnverified
+    ) {
+      this.flushActivityUpdate(nativeId);
+      throw new AgentControlError(
+        "session_busy",
+        "Cannot switch Antigravity permission mode while managed background tasks or subagents are active; wait for completion first",
+      );
+    }
+  }
+
+  private clearBackgroundRuntimeTracker(nativeId: string): void {
+    const state = this.backgroundTrackers.get(nativeId);
+    if (!state) {
+      return;
+    }
+    if (state.activityEmitTimer) {
+      clearTimeout(state.activityEmitTimer);
+      state.activityEmitTimer = undefined;
+    }
+    state.tracker.clear();
+    this.backgroundTrackers.delete(nativeId);
+  }
+
+  private isActivePostNoticeFollowUp(
+    state: AgyBackgroundRuntimeState | undefined,
+  ): boolean {
+    return (
+      state?.postNoticeFollowUpPending === true &&
+      this.now() - state.tracker.lastActivityAt < this.backgroundIdleMaxMs
+    );
+  }
+
+  private hasActiveManagedBackgroundWork(nativeId: string): boolean {
+    if (!this.managed.hasRuntime(nativeId)) {
+      return false;
+    }
+    const state = this.backgroundTrackers.get(nativeId);
+    if (!state) {
+      return false;
+    }
+    return (
+      state.tracker.hasActiveWork() || this.isActivePostNoticeFollowUp(state)
+    );
+  }
+
+  private formatBackgroundTasksRunningMessage(nativeId: string): string {
+    const state = this.backgroundTrackers.get(nativeId);
+    const summary = state?.tracker.toActivitySummary();
+    const parts: string[] = [];
+    if (summary && summary.backgroundRunning > 0) {
+      parts.push(
+        summary.backgroundRunning === 1
+          ? "1 background command"
+          : `${summary.backgroundRunning} background commands`,
+      );
+    }
+    if (summary && summary.subagentsRunning > 0) {
+      parts.push(
+        summary.subagentsRunning === 1
+          ? "1 subagent"
+          : `${summary.subagentsRunning} subagents`,
+      );
+    }
+    if (parts.length === 0 && this.isActivePostNoticeFollowUp(state)) {
+      parts.push("an active background follow-up");
+    }
+    const detail = parts.length > 0 ? parts.join(" and ") : "background tasks";
+    return `Session has ${detail} still running in the managed Antigravity runtime; confirm deletion to stop them and remove the session`;
+  }
+
+  private scheduleActivityUpdate(nativeId: string): void {
+    const state = this.backgroundTrackers.get(nativeId);
+    if (!state || !this.watching || !this.onSessionCb) {
+      return;
+    }
+    const next = state.tracker.toActivitySummary();
+    if (activitySummariesEqual(state.lastEmittedActivity, next)) {
+      return;
+    }
+    if (state.activityEmitTimer) {
+      return;
+    }
+    state.activityEmitTimer = setTimeout(() => {
+      state.activityEmitTimer = undefined;
+      this.flushActivityUpdate(nativeId);
+    }, ACTIVITY_UPSERT_DEBOUNCE_MS);
+    state.activityEmitTimer.unref();
+  }
+
+  private flushActivityUpdate(nativeId: string): void {
+    const state = this.backgroundTrackers.get(nativeId);
+    if (!state) {
+      return;
+    }
+    if (state.activityEmitTimer) {
+      clearTimeout(state.activityEmitTimer);
+      state.activityEmitTimer = undefined;
+    }
+    const next = state.tracker.toActivitySummary();
+    if (activitySummariesEqual(state.lastEmittedActivity, next)) {
+      return;
+    }
+    state.lastEmittedActivity = next ? { ...next } : undefined;
+    if (this.watching && this.onSessionCb) {
+      void this.emitSessionUpdate(nativeId);
+    }
+  }
+
+  private observeAgyDiskLinesForBackgroundTasks(
+    nativeId: string,
+    state: AgyBackgroundRuntimeState,
+    rawLines: string[],
+  ): { changed: boolean; becameEmpty: boolean; followUpSettled: boolean } {
+    let changed = false;
+    let becameEmpty = false;
+    let followUpSettled = false;
+    let sawNewStep = false;
+    // Use `hasForegroundTurn` (not `hasActiveTurn`) so an idle-time subagent
+    // permission request does not suppress post-notice follow-up tracking.
+    const isIdleFromForeground = !this.managed.hasForegroundTurn(nativeId);
+    for (const rawLine of rawLines) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawLine);
+      } catch {
+        continue;
+      }
+      const entry = asRecord(parsed);
+      if (!entry) {
+        continue;
+      }
+      const rawStep = entry.step_index;
+      if (typeof rawStep !== "number" || !Number.isSafeInteger(rawStep)) {
+        continue;
+      }
+      if (rawStep <= state.floorStepIndex) {
+        continue;
+      }
+      const type = asString(entry.type);
+      const status = asString(entry.status);
+      const stepKey = `${rawStep}:${type ?? ""}:${status ?? ""}`;
+      if (state.observedStepKeys.has(stepKey)) {
+        continue;
+      }
+      state.observedStepKeys.add(stepKey);
+      sawNewStep = true;
+      const rawContent = typeof entry.content === "string" ? entry.content : "";
+
+      if (type === "PLANNER_RESPONSE") {
+        const rawTools = Array.isArray(entry.tool_calls)
+          ? entry.tool_calls
+          : [];
+        for (const rawTool of rawTools) {
+          const tc = asRecord(rawTool);
+          if (asString(tc?.name) !== "send_message") {
+            continue;
+          }
+          const args = unwrapAgyToolArgs(tc?.args);
+          const recipient = asString(args?.Recipient);
+          if (recipient && state.knownSubagentIds.has(recipient)) {
+            if (
+              state.tracker.upsertTask({
+                id: `sub-${recipient}`,
+                kind: "subagent",
+                logPath: `${AGY_CHILD_TRANSCRIPT_PREFIX}${recipient}`,
+              })
+            ) {
+              changed = true;
+            }
+          }
+        }
+        if (isIdleFromForeground && state.sawCompletionNotice) {
+          if (rawTools.length > 0) {
+            state.postNoticeFollowUpPending = true;
+          } else if (rawContent.trim().length > 0 && status === "DONE") {
+            followUpSettled = true;
+            state.postNoticeFollowUpPending = false;
+            state.sawCompletionNotice = false;
+          }
+        }
+      } else if (type === "GENERIC" && status === "RUNNING") {
+        if (isIdleFromForeground && state.sawCompletionNotice) {
+          state.postNoticeFollowUpPending = true;
+        }
+        const taskMatch = AGY_RUNNING_TASK_ID_PATTERN.exec(rawContent);
+        if (taskMatch) {
+          const taskNum = taskMatch[2];
+          const descMatch = AGY_TASK_DESCRIPTION_PATTERN.exec(rawContent);
+          const label = descMatch?.[1]?.trim();
+          const logPath = path.join(
+            this.getAgyHome(),
+            "brain",
+            nativeId,
+            ".system_generated",
+            "tasks",
+            `task-${taskNum}.log`,
+          );
+          if (
+            state.tracker.upsertTask({
+              id: `shell-task-${taskNum}`,
+              kind: "shell",
+              ...(label ? { label: truncateTitle(label) } : {}),
+              logPath,
+            })
+          ) {
+            changed = true;
+          }
+        }
+      } else if (
+        type === "GENERIC" &&
+        status &&
+        AGY_TERMINAL_GENERIC_STATUSES.has(status)
+      ) {
+        // If a running `run_command` step transitions directly to a terminal
+        // status (e.g. crash/cancel without a separate `SYSTEM_MESSAGE`), clear
+        // `shell-task-<step_index>` proactively.
+        const shellDone = state.tracker.completeTask(`shell-task-${rawStep}`, {
+          kind: "shell",
+        });
+        if (shellDone.removed) {
+          changed = true;
+        }
+        if (shellDone.becameEmpty) {
+          becameEmpty = true;
+        }
+        if (status === "DONE") {
+          const childId = extractAgyCreatedSubagentId(rawContent);
+          if (childId) {
+            state.knownSubagentIds.add(childId);
+            if (
+              state.tracker.upsertTask({
+                id: `sub-${childId}`,
+                kind: "subagent",
+                logPath: `${AGY_CHILD_TRANSCRIPT_PREFIX}${childId}`,
+              })
+            ) {
+              changed = true;
+            }
+          }
+        }
+      } else if (type === "ERROR_MESSAGE") {
+        if (
+          isIdleFromForeground &&
+          (state.postNoticeFollowUpPending || state.sawCompletionNotice)
+        ) {
+          followUpSettled = true;
+        }
+        state.postNoticeFollowUpPending = false;
+        state.sawCompletionNotice = false;
+      } else if (type === "SYSTEM_MESSAGE") {
+        const notice = parseAgySystemMessageNotice(rawContent);
+        if (!notice) {
+          continue;
+        }
+        if (isIdleFromForeground) {
+          state.sawCompletionNotice = true;
+        }
+        if (notice.stopAllShellTasks) {
+          const res = state.tracker.reconcileTasks([], new Set(["shell"]));
+          if (res.changed) {
+            changed = true;
+          }
+          if (res.becameEmpty) {
+            becameEmpty = true;
+          }
+        } else if (notice.taskId) {
+          const res = state.tracker.completeTask(notice.taskId, {
+            kind: notice.origin === "subagent" ? "subagent" : "shell",
+          });
+          if (res.removed) {
+            changed = true;
+          }
+          if (res.becameEmpty) {
+            becameEmpty = true;
+          }
+        }
+      }
+    }
+    if (
+      sawNewStep &&
+      (state.tracker.hasActiveWork() || state.postNoticeFollowUpPending)
+    ) {
+      state.tracker.touchActivity();
+    }
+    return { changed, becameEmpty, followUpSettled };
+  }
+
+  private async evaluateIdleRelease(
+    nativeId: string,
+  ): Promise<"release" | "defer" | "external_lock"> {
+    // External ownership always wins: never keep a second writer open.
+    // Re-check active turn / send admission after awaiting because `agy acp`
+    // acquires `presence/<id>.lock` during our own turn; do NOT mutate
+    // `backgroundTrackers` or `pendingConfigOverrides` here because the
+    // controller validates idle state after `await` and performs cleanup in
+    // `onRuntimeClosed`.
+    if (await this.checkPresenceLocked(nativeId, true)) {
+      if (
+        this.managed.hasActiveTurn(nativeId) ||
+        (this.sendAdmissions.get(nativeId) ?? 0) > 0
+      ) {
+        return "defer";
+      }
+      return "external_lock";
+    }
+
+    const bgState = this.backgroundTrackers.get(nativeId);
+    const transcriptState = await this.inspectDiskTranscriptState(nativeId);
+    let pollExhausted = false;
+    if (transcriptState !== "absent") {
+      let polled =
+        transcriptState === "present"
+          ? await this.pollSessionTail(nativeId, false).catch(() => false)
+          : false;
+      if (!polled && transcriptState === "present") {
+        polled = await this.pollSessionTail(nativeId, false).catch(() => false);
+      }
+      if (!polled) {
+        if (bgState) {
+          bgState.consecutivePollFailures += 1;
+          if (
+            bgState.consecutivePollFailures < MAX_CONSECUTIVE_IDLE_POLL_FAILURES
+          ) {
+            return "defer";
+          }
+          // Bounded poll failures exhausted: allow release (unless a viewed
+          // `ask_question` or tracked background work below still needs the runtime).
+          pollExhausted = true;
+        }
+      } else if (bgState) {
+        bgState.consecutivePollFailures = 0;
+      }
+    }
+
+    // Closing the idle ACP process cancels ask_question while the user is reading it.
+    // Keep this guard independent of transcript poll failures.
+    if (
+      this.viewedNativeIds.has(nativeId) &&
+      this.hasPendingQuestion(nativeId)
+    ) {
+      return "defer";
+    }
+
+    if (
+      bgState &&
+      (bgState.tracker.hasActiveWork() ||
+        bgState.postNoticeFollowUpPending ||
+        bgState.baselineUnverified)
+    ) {
+      const exceeded = bgState.tracker.hasActiveWork()
+        ? await bgState.tracker.isInactivityCeilingExceeded()
+        : this.now() - bgState.tracker.lastActivityAt >=
+          this.backgroundIdleMaxMs;
+      if (!exceeded) {
+        return "defer";
+      }
+    }
+
+    if (pollExhausted) {
+      return "release";
+    }
+
+    return "release";
   }
 
   private pruneInactiveTails(keepIds?: Set<string>): void {
