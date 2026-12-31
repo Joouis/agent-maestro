@@ -113,7 +113,7 @@ On the host, open a busy Claude session in Podium and choose **Enable remote app
 
 ### Copilot external replies
 
-In local **Environment Doctor → GitHub Copilot**, choose **Install**. Allow the extension in Copilot and reopen the session if needed. Wait for a local turn to finish. [Connector setup, repair and removal](docs/user-guide.md#copilot-external-replies)
+In **Environment Doctor → GitHub Copilot**, choose **Install** on the local machine or on a paired machine (when signed in to an Admin-protected Primary). Allow the extension in Copilot and reopen the session if needed. Wait for a local turn to finish. [Connector setup, repair and removal](docs/user-guide.md#copilot-external-replies)
 
 ### Install Podium and enable notifications
 
@@ -121,7 +121,7 @@ On iPhone or iPad with iOS or iPadOS 16.4 or later, open Podium in Safari and ch
 
 ### Connect another machine
 
-**Experimental.** Pair another Agent Maestro host to see sessions from both computers together. Check the destination before approving a command or opening a file. Each computer applies its own permissions. [Pairing and recovery](docs/user-guide.md#connect-another-machine)
+Pair other Agent Maestro hosts from **Endpoints** in the Podium sidebar to manage sessions across machines in one browser — using VS Code Private Dev Tunnels (with automatic GitHub account discovery and mobile **Scan QR**), LAN, or Tailscale. Check the destination before approving a command or opening a file; each computer applies its own permissions. [Pairing, Fleet Away Mode, and Primary switching](docs/user-guide.md#connect-another-machine) · [Architecture & protocol reference](docs/podium/endpoints.md)
 
 ## Access and authentication
 

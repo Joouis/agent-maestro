@@ -266,8 +266,15 @@ export function App() {
     useState<
       Pick<EndpointsListResponse, "federationAllowed" | "federationReason">
     >();
-  const singleHost = endpointAccess?.federationReason === "disabled";
-  const showEndpoints = endpointAccess && !singleHost;
+  // Guard against a rolled-back pre-GA host returning a non-GA federation denial
+  // (e.g. `federationReason: "disabled"`) so the browser hides peer controls
+  // instead of showing a misleading "Admin API Key required" alert.
+  const hostFederationUnsupported = Boolean(
+    endpointAccess &&
+    !endpointAccess.federationAllowed &&
+    endpointAccess.federationReason !== "admin_key_required",
+  );
+  const showEndpoints = Boolean(endpointAccess) && !hostFederationUnsupported;
   const [selectedEndpointFilter, setSelectedEndpointFilter] =
     useState<string>("all");
   const [newChatEndpointId, setNewChatEndpointId] = useState<string>("local");
@@ -1690,9 +1697,9 @@ export function App() {
             ep.enabled &&
             ep.nodeId === selectedPeer.nodeId,
         )));
-  // After sign-out or opt-out, wait for fresh discovery before showing any peer controls.
+  // After sign-out or rollback to a pre-GA host without federation, clear peer state.
   useLayoutEffect(() => {
-    if (!singleHost && !signedOut) return;
+    if (!hostFederationUnsupported && !signedOut) return;
     endpointScope.current++;
     endpointListMutationVersionRef.current++;
     remoteAgentsEpochRef.current = {};
@@ -1703,12 +1710,12 @@ export function App() {
       rows.filter((row) => getSessionEndpointId(row) === "local"),
     );
     setSelectedEndpointFilter("all");
-  }, [singleHost, signedOut]);
+  }, [hostFederationUnsupported, signedOut]);
   useLayoutEffect(() => {
-    if (singleHost || (selectedPeer && !selectedPeer.enabled))
+    if (hostFederationUnsupported || (selectedPeer && !selectedPeer.enabled))
       clearDisabledEndpointSelections(selectedSessionEndpointId);
   }, [
-    singleHost,
+    hostFederationUnsupported,
     selectedSessionEndpointId,
     selectedPeer,
     clearDisabledEndpointSelections,
@@ -5023,7 +5030,7 @@ export function App() {
         />
       )}
 
-      {showEndpoints && endpointsModalOpen && (
+      {showEndpoints && endpointAccess && endpointsModalOpen && (
         <Suspense fallback={null}>
           <EndpointsModal
             open={endpointsModalOpen}

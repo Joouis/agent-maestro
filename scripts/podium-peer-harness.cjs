@@ -32,7 +32,6 @@ function parseArgs(argv) {
     nodeId: randomUUID(),
     allowOutside: false,
     allowLoopbackPush: false,
-    multiEndpoint: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
@@ -87,9 +86,6 @@ function parseArgs(argv) {
         break;
       case "--allow-loopback-push":
         args.allowLoopbackPush = true;
-        break;
-      case "--multi-endpoint":
-        args.multiEndpoint = true;
         break;
       default:
         break;
@@ -246,7 +242,6 @@ const server = new ProxyServer(config.port, fakeContext, {
   getCopilotHome: () => copilotHome,
   getAgyHome: () => agyHome,
   queueHome,
-  getMultiEndpoint: () => config.multiEndpoint,
   getWorkspaceFolders: () =>
     workspaceFolders.map((w) => ({ name: w.name, path: w.uri.fsPath })),
   getAllowOutsideWorkspaceAccess: () => config.allowOutside,

@@ -133,7 +133,7 @@ Run **Agent Maestro: Select Fallback Model** to choose a model for requests whos
 
 ## Configuration
 
-The proxy port can be set per workspace. The experimental multi-endpoint setting applies to this machine. The remaining VS Code settings have application scope.
+The proxy port can be set per workspace. The remaining VS Code settings have application scope.
 
 | Setting                                     | Default | Purpose                                                                                                                      |
 | ------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------- |
@@ -145,7 +145,6 @@ The proxy port can be set per workspace. The experimental multi-endpoint setting
 | `agent-maestro.claudeHome`                  | `""`    | Optional override for Claude Code home directory (defaults to `CLAUDE_CONFIG_DIR` or `~/.claude`)                            |
 | `agent-maestro.copilotHome`                 | `""`    | Optional override for GitHub Copilot CLI home directory (defaults to `COPILOT_HOME` or `~/.copilot`)                         |
 | `agent-maestro.agyHome`                     | `""`    | Optional override for Antigravity CLI data directory (defaults to `~/.gemini/antigravity-cli`)                               |
-| `agent-maestro.experimental.multiEndpoint`  | `false` | Manage other Agent Maestro hosts from this Podium. Reload the VS Code window after changing this setting.                    |
 
 The `AGENT_MAESTRO_PROXY_PORT` environment variable overrides the port setting. Restart the extension host after changing the port.
 
@@ -248,13 +247,11 @@ In the sample login session, open [the file beside the conversation](../website/
 
 ### Connect another machine
 
-**Experimental.** Podium shows sessions from the serving computer by default. To manage other computers, enable `agent-maestro.experimental.multiEndpoint` in VS Code Settings on the computer serving Podium, run **Developer: Reload Window**, then refresh Podium. Leave the setting off on other computers unless they also manage peers. **Podium Anywhere** works with either setting.
+Podium supports managing multiple Agent Maestro hosts out of the box. With no remote endpoints paired, the sidebar stays uncluttered (no machine filter strip, no session machine badges, and zero background peer connections).
 
-If you used an earlier v3 preview, your saved pairings return when you enable this setting. Turning it off pauses outgoing connections and keeps those pairings.
+The computer serving Podium (the **Primary**) needs network reachability to each remote host over **Private VS Code Dev Tunnels**, a LAN, or Tailscale. Before using SSH port forwarding, [set both the Admin and LLM keys](#access-and-authentication) on the remote host because forwarded requests can appear local.
 
-The computer serving Podium needs a connection to each remote host. You can use a LAN or Tailscale. Before using SSH port forwarding, [set both the Admin and LLM keys](#access-and-authentication) on the remote host because forwarded requests can appear local.
-
-Open **Endpoints** in the sidebar footer and pair each remote Agent Maestro using its Admin API Key.
+Open **Endpoints** in the sidebar footer and pair each remote Agent Maestro using its Admin API Key. See the [multi-endpoint reference](podium/endpoints.md) for full architecture, mixed-version compatibility, and security details.
 
 **Private VS Code Dev Tunnels.** Keep the forwarded port **Private**. Pairing uses VS Code's built-in GitHub sign-in on the computer serving Podium. No separate Dev Tunnels CLI installation is required.
 
@@ -282,7 +279,7 @@ On iOS or iPadOS 16.4+, open Podium in Safari and finish any private tunnel sign
 
 ### Copilot external replies
 
-1. Open Podium directly on the machine running Copilot. In **Environment Doctor → GitHub Copilot**, choose **Install**. A user extension is written to `extensions/agent-maestro/extension.mjs` under the configured Copilot home (normally `~/.copilot`). Desktop and CLI can use the same installation if they share that home.
+1. Open Podium on the machine running Copilot (or on an Admin-protected Primary paired with it). In **Environment Doctor → GitHub Copilot**, choose **Install**. A user extension is written to `extensions/agent-maestro/extension.mjs` under the configured Copilot home (normally `~/.copilot`) on the target machine. Desktop and CLI can use the same installation if they share that home.
 2. Allow the extension in the original client. In CLI, enable experimental features if needed with `/settings experimental on`. This setting persists. Reopen the session if needed. Wait for a local turn to finish so the connector observes idle. The packaged connector has been tested end to end on macOS with both Copilot CLI and GitHub Copilot Desktop.
 3. Select the conversation in Podium. An eligible idle session shows an enabled reply field. **Repair** reinstalls the managed files and rotates the local credential. **Uninstall** revokes the credential and removes AM’s connector files. Copilot preferences and prior approvals stay under your control.
 
@@ -405,6 +402,8 @@ Use these Command Palette actions to manage the extension:
 
 - **Agent Maestro: Start API Server**, **Stop API Server**, **Restart API Server**, **Get API Server Status**.
 - **Agent Maestro: Set Up Podium Anywhere** to [set up port forwarding and get a link or QR code](#remote-access).
+- **Agent Maestro: Connect Private Dev Tunnel** and **Disconnect Private Dev Tunnel** to sign in to GitHub for Private Dev Tunnels, pre-authorize a single URL, or retire a local tunnel grant.
+- **Agent Maestro: Export Podium Fleet Bundle** and **Import Podium Fleet Bundle** to transfer encrypted fleet pairings (including Private Dev Tunnel keys) locally when switching Primary.
 - **Agent Maestro: Set LLM API Key** and **Set Admin API Key** to configure server authentication; see [Access and Authentication](#access-and-authentication).
 - **Agent Maestro: Regenerate Podium Node ID** to rotate this machine's Podium peer identity (useful after cloning a VM or VS Code profile).
 - **Agent Maestro: Set Exa API Key** to configure or clear an optional search-provider key.

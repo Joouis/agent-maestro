@@ -2262,20 +2262,18 @@ export function registerPodiumRoutes(
         400,
       );
     }
-    // A draining server has no authoritative peer list. An empty list would retire browser drafts.
+    // A draining or non-owning server has no authoritative peer list. An empty list would retire browser drafts.
     if (!endpointManager || endpointManager.stopped) {
       return c.json({ message: "Multi-endpoint manager is unavailable" }, 503);
     }
     const local = endpointManager.getLocalNodeInfo();
-    if (!endpointManager.multiEndpointEnabled || !checkFederationAccess(c)) {
+    if (!checkFederationAccess(c)) {
       return c.json(
         {
           local,
           endpoints: [],
           federationAllowed: false,
-          federationReason: endpointManager.multiEndpointEnabled
-            ? ("admin_key_required" as const)
-            : ("disabled" as const),
+          federationReason: "admin_key_required" as const,
         },
         200,
       );

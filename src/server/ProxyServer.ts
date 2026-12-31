@@ -134,8 +134,6 @@ export interface ProxyServerOptions {
   awayDisconnectGraceMs?: number;
   /** Override platform for cross-OS hook checks (useful in tests). */
   platform?: NodeJS.Platform;
-  /** Read the machine setting when this window takes ownership of the port. */
-  getMultiEndpoint?: () => boolean;
   /** Override EndpointManager options (timeouts, DNS resolver, idle grace in tests). */
   endpointManagerOptions?: Partial<
     Omit<EndpointManagerOptions, "context" | "getAuthRequired" | "platform">
@@ -236,7 +234,6 @@ export class ProxyServer {
   private readonly podiumSseKeepAliveMs?: number;
   private readonly podiumSseStallTimeoutMs?: number;
   private readonly serverInstanceId = randomUUID();
-  private readonly getMultiEndpoint: () => boolean;
   private readonly endpointManager: EndpointManager;
   private readonly notificationManager: NotificationManager;
   private readonly clientSseClosers = new Map<() => void, string | undefined>();
@@ -301,8 +298,6 @@ export class ProxyServer {
         PODIUM_AWAY_MODE_STATE_KEY,
         false,
       ) ?? false;
-    this.getMultiEndpoint =
-      options.getMultiEndpoint ?? (() => DEFAULT_CONFIG.multiEndpoint);
     this.endpointManager = new EndpointManager({
       context: this.context,
       getAuthRequired: () => this.apiKeys.admin.status === "set",
@@ -1501,7 +1496,7 @@ export class ProxyServer {
           );
           server.once("error", onBindError);
           await boundPromise;
-          this.endpointManager.resume(this.getMultiEndpoint());
+          this.endpointManager.resume();
           this.server = server;
           this.isRunning = true;
           this.podiumStatusChanged.fire();

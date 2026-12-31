@@ -12,15 +12,13 @@ export function registerPrivateTunnelCommands(
 ): void {
   const manager = proxy.getEndpointManager();
   function localHost() {
-    if (vscode.env.remoteName || !proxy.getStatus().isRunning) {
+    if (
+      vscode.env.remoteName ||
+      !proxy.getStatus().isRunning ||
+      !manager.multiEndpointEnabled
+    ) {
       void vscode.window.showInformationMessage(
         "Run this command in the local VS Code window serving Podium.",
-      );
-      return false;
-    }
-    if (!manager.multiEndpointEnabled) {
-      void vscode.window.showInformationMessage(
-        "Enable agent-maestro.experimental.multiEndpoint and reload the VS Code window to manage private endpoints.",
       );
       return false;
     }

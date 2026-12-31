@@ -15,7 +15,7 @@ A developer can leave coding agents running on a computer and use [Podium](../..
 
 - **Hosts and browsers.** Agent Maestro (AM) serves Podium at `/podium` on its local server (default port `23333`). The primary hosts are VS Code on macOS and Windows, with basic Linux support. Podium targets desktop browsers, iOS Safari and Android Chrome.
 - **Remote access.** [Podium Anywhere](../../README.md#remote-access) uses VS Code port forwarding for HTTPS access to a single host. Remote access requires AM Admin sign-in, including through private tunnels. [Model access](../../README.md#access-and-authentication) is separate. Setting only an Admin key leaves direct local model calls available without a key.
-- **Multiple computers.** Podium shows the serving host's sessions by default. The experimental `agent-maestro.experimental.multiEndpoint` setting lets that host [manage peers](endpoints.md). Only the managing host needs to opt in. Environment Doctor can inspect paired machines. Installation changes stay on the owning computer.
+- **Multiple computers.** Podium supports [managing paired peers](endpoints.md) by default while staying uncluttered when no peers are paired. Environment Doctor inspects paired machines and (when signed in with Admin credentials on a supported host) can manage remote Claude approval hooks and Copilot connectors with machine identity pinning.
 - **Sessions.** The owner applies workspace rules and client permissions when creating, resuming or forking sessions. The driver decides whether the current turn accepts replies, steering, approvals, answers or interruption. The browser preserves the selected destination, drafts and reading position during navigation.
 
 ### Boundaries
