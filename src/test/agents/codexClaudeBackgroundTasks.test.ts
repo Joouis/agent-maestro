@@ -2990,6 +2990,284 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
             driver.dispose();
           }
         });
+
+        // 4. PR #367 R5 Copilot regressions:
+        //    (a) Reverse stdout/disk ordering: untracked subagent A completes on stdout
+        //        BEFORE the disk poll reads an earlier `turn_duration(pendingBackgroundAgentCount: 1)`
+        //        -> disk count reconciles against completions newer than the snapshot so finished work
+        //        is NOT resurrected and unconfirmed Delete succeeds!
+        //    (b) Autonomous wake-up (`system/init` or `assistant` fallback) arriving while `sendMessage`
+        //        is awaiting a pending config flush (`runtime.dispatching = true`) MUST still be tracked:
+        //        - post-flush check rejects the human prompt with `turn_in_progress`, AND
+        //        - a `set_permission_mode` timeout during that autonomous turn preserves the runtime
+        //          rather than evicting an active autonomous turn!
+        await withTempDir(async (claudeHome) => {
+          // Part (a): tracker unit check + full ClaudeDriver reverse stdout/disk ordering.
+          const tracker = new ManagedBackgroundTaskTracker({
+            now: () => Date.parse("2026-12-31T12:10:05.000Z"),
+          });
+          tracker.completeTask("a_done_before_disk", {
+            kind: "subagent",
+            completedAtMs: Date.parse("2026-12-31T12:10:05.000Z"),
+          });
+          tracker.setPendingBackgroundAgentCount(1, {
+            snapshotTimestampMs: Date.parse("2026-12-31T12:10:01.000Z"),
+          });
+          assert.strictEqual(
+            tracker.toActivitySummary(),
+            undefined,
+            "older disk count of 1 must be reconciled against subagent completed after snapshot",
+          );
+          // A newer count of 2 when 1 agent completed earlier (12:10:05 < 12:10:10) stays 2.
+          tracker.setPendingBackgroundAgentCount(2, {
+            snapshotTimestampMs: Date.parse("2026-12-31T12:10:10.000Z"),
+          });
+          assert.strictEqual(tracker.toActivitySummary()?.subagentsRunning, 2);
+
+          const sid = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+          const cwd = path.join(claudeHome, "workspace");
+          await fs.mkdir(cwd, { recursive: true });
+          const jsonlPath = await writeClaudeSession(claudeHome, sid, {
+            cwd,
+            title:
+              "Reverse stdout/disk + autonomous wake-up during config flush",
+          });
+
+          let fakeNow = Date.parse("2026-12-31T12:10:00.000Z");
+          let holdSetModel: (() => void) | undefined;
+          let dropNextPermissionMode = false;
+          let emitWakeupOnPerm = false;
+          let transportRef: ScriptedClaudeTransport | undefined;
+
+          const { driver, transports } = makeClaudeDriver(claudeHome, {
+            managedIdleTimeoutMs: 500,
+            backgroundIdleMaxMs: 10_000,
+            requestTimeoutMs: 40,
+            now: () => fakeNow,
+            createTransport: (idx) =>
+              new ScriptedClaudeTransport({
+                pid: 9970 + idx,
+                initializePid: 9980 + idx,
+                autoConfig: true,
+                onControlSend: (req, reqId, t) => {
+                  if (
+                    req.subtype === "set_model" &&
+                    holdSetModel === undefined &&
+                    transportRef
+                  ) {
+                    holdSetModel = () => {
+                      t.emit({
+                        type: "control_response",
+                        response: {
+                          subtype: "success",
+                          request_id: reqId,
+                          response: { model: req.model },
+                        },
+                      });
+                    };
+                    // Emit autonomous wake-up `system/init` WHILE `sendMessage` is awaiting `set_model`!
+                    t.emit({
+                      type: "system",
+                      subtype: "init",
+                      written_at: "2026-12-31T12:10:20.000Z",
+                      session_id: sid,
+                    });
+                    return true;
+                  }
+                  if (
+                    req.subtype === "set_permission_mode" &&
+                    dropNextPermissionMode
+                  ) {
+                    dropNextPermissionMode = false;
+                    if (emitWakeupOnPerm) {
+                      emitWakeupOnPerm = false;
+                      // Emit autonomous wake-up via `assistant` fallback while permission flush is in flight!
+                      t.emit({
+                        type: "assistant",
+                        parent_tool_use_id: null,
+                        timestamp: "2026-12-31T12:10:30.000Z",
+                        session_id: sid,
+                        message: {
+                          role: "assistant",
+                          content: [
+                            {
+                              type: "text",
+                              text: "Autonomous reply during perm flush",
+                            },
+                          ],
+                        },
+                      });
+                    }
+                    return true;
+                  }
+                  return false;
+                },
+              }),
+          });
+
+          try {
+            await driver.sendMessage(sid, {
+              text: "Spawn untracked subagent A",
+            });
+            const transport = transports[0];
+            const u1 = String(
+              transport.sent.find((m) => m.type === "user")?.uuid ?? "",
+            );
+            transport.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              stop_reason: "end_turn",
+              terminal_reason: "completed",
+              user_message_uuid: u1,
+              origin: { kind: "human" },
+            });
+
+            // Reverse ordering: A completes on stdout at 12:10:05 BEFORE disk poll reads
+            // Turn 1's earlier `turn_duration(pendingBackgroundAgentCount: 1)` written at 12:10:02!
+            fakeNow = Date.parse("2026-12-31T12:10:05.000Z");
+            transport.emit({
+              type: "system",
+              subtype: "task_updated",
+              task_id: "a1111222233334444",
+              patch: { status: "completed" },
+              written_at: "2026-12-31T12:10:05.000Z",
+              session_id: sid,
+            });
+            await fs.appendFile(
+              jsonlPath,
+              JSON.stringify({
+                type: "system",
+                subtype: "turn_duration",
+                durationMs: 300,
+                pendingBackgroundAgentCount: 1,
+                timestamp: "2026-12-31T12:10:02.000Z",
+                sessionId: sid,
+              }) + "\n",
+              "utf8",
+            );
+            await driver.getEvents(sid);
+            // Paired terminal notification arrives afterward -> count must stay 0!
+            transport.emit({
+              type: "system",
+              subtype: "task_notification",
+              task_id: "a1111222233334444",
+              status: "completed",
+              summary: "Done",
+              written_at: "2026-12-31T12:10:05.100Z",
+              session_id: sid,
+            });
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity,
+              undefined,
+              "lagging disk turn_duration must not resurrect subagent already completed on stdout",
+            );
+
+            // Part (b1): Queue a pending model override (via a running turn), then finish the turn
+            // and trigger `sendMessage` -> while `set_model` is in flight (`dispatching = true`),
+            // an autonomous `system/init` arrives -> `sendMessage` MUST reject with `turn_in_progress`
+            // without writing a second human prompt into the autonomous turn!
+            transport.emit({
+              type: "system",
+              subtype: "init",
+              written_at: "2026-12-31T12:10:15.000Z",
+              session_id: sid,
+            });
+            await driver.updateSessionConfig(sid, {
+              model: "claude-sonnet-4-6",
+            });
+            transport.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              stop_reason: "end_turn",
+              terminal_reason: "completed",
+              origin: { kind: "task-notification" },
+              session_id: sid,
+            });
+            const sentUserCountBefore = transport.sent.filter(
+              (m) => m.type === "user",
+            ).length;
+            transportRef = transport;
+            const sendPromise = driver.sendMessage(sid, {
+              text: "Should not enter autonomous turn",
+            });
+            const waitDeadline = Date.now() + 1000;
+            while (!holdSetModel && Date.now() < waitDeadline) {
+              await sleep(5);
+            }
+            assert.ok(holdSetModel, "expected set_model flush to start");
+            holdSetModel();
+            await assert.rejects(
+              () => sendPromise,
+              (err: unknown) =>
+                err instanceof AgentControlError &&
+                err.code === "turn_in_progress",
+              "post-flush check must block human prompt when autonomous wake-up started during config flush",
+            );
+            assert.strictEqual(
+              transport.sent.filter((m) => m.type === "user").length,
+              sentUserCountBefore,
+              "must not write human prompt into active autonomous turn",
+            );
+            assert.strictEqual(
+              (await driver.getSession(sid))?.status,
+              "running",
+            );
+
+            // Part (b2): Queue pending permissionMode while that autonomous turn is running, finish it,
+            // then during `sendMessage`'s `set_permission_mode` timeout an autonomous `assistant`
+            // fallback wakes -> runtime MUST be preserved (NOT evicted)!
+            await driver.updateSessionConfig(sid, {
+              permissionMode: "acceptEdits",
+            });
+            transport.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              stop_reason: "end_turn",
+              terminal_reason: "completed",
+              origin: { kind: "task-notification" },
+              session_id: sid,
+            });
+            dropNextPermissionMode = true;
+            emitWakeupOnPerm = true;
+            await assert.rejects(
+              () =>
+                driver.sendMessage(sid, { text: "Trigger perm flush timeout" }),
+              (err: unknown) =>
+                err instanceof AgentControlError && err.code === "session_busy",
+            );
+            assert.strictEqual(
+              transport.closed,
+              false,
+              "permission timeout during autonomous wake-up must NOT evict the active autonomous turn",
+            );
+            assert.strictEqual(
+              (await driver.getSession(sid))?.status,
+              "running",
+            );
+
+            // End the autonomous turn cleanly and confirm unconfirmed Delete succeeds (no stuck count).
+            transport.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              stop_reason: "end_turn",
+              terminal_reason: "completed",
+              origin: { kind: "task-notification" },
+              session_id: sid,
+            });
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity,
+              undefined,
+            );
+            await driver.deleteSession(sid);
+            assert.strictEqual(transport.closed, true);
+          } finally {
+            driver.dispose();
+          }
+        });
       });
     },
   );

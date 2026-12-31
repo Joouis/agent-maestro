@@ -120,6 +120,7 @@ export class ManagedBackgroundTaskTracker {
     }
     this.touchActivity(ts);
     this.completedTaskIds.delete(input.id);
+    this.completedSubagentTimestamps.delete(input.id);
     this.foregroundTaskIds.delete(input.id);
     this.pendingCountSubagentIds.delete(input.id);
     this.tasks.set(input.id, {
@@ -157,13 +158,27 @@ export class ManagedBackgroundTaskTracker {
    */
   completeTask(
     id: string,
-    options?: { kind?: ManagedBackgroundTaskKind },
+    options?: {
+      kind?: ManagedBackgroundTaskKind;
+      /**
+       * Optional producer timestamp (ms) of the completion frame (e.g. Claude
+       * `written_at`/`timestamp`). When omitted, falls back to `this.now()`.
+       * Used by `setPendingBackgroundAgentCount` to reconcile older disk
+       * `turn_duration` counts that arrive AFTER an untracked subagent already
+       * completed on stdout.
+       */
+      completedAtMs?: number;
+    },
   ): { removed: boolean; becameEmpty: boolean } {
+    const completionTs = options?.completedAtMs ?? this.now();
     const existing = this.tasks.get(id);
     if (existing) {
       this.tasks.delete(id);
       this.foregroundTaskIds.delete(id);
       this.completedTaskIds.add(id);
+      if (existing.kind === "subagent") {
+        this.recordSubagentCompletion(id, completionTs);
+      }
       const includedInPendingSnapshot = this.pendingCountSubagentIds.delete(id);
       if (
         existing.kind === "subagent" &&
@@ -188,8 +203,11 @@ export class ManagedBackgroundTaskTracker {
       }
       // Always record terminal subagent IDs even when `pendingBackgroundAgentCount`
       // is currently 0 so a subsequent paired terminal frame (`task_updated` /
-      // `task_notification`) cannot consume an unrelated count loaded in between.
+      // `task_notification`) cannot consume an unrelated count loaded in between,
+      // and so an older disk `turn_duration` arriving AFTER stdout completion
+      // subtracts already-completed subagents instead of restoring finished work.
       this.completedTaskIds.add(id);
+      this.recordSubagentCompletion(id, completionTs);
       if (this.pendingBackgroundAgentCount > 0) {
         this.pendingBackgroundAgentCount -= 1;
         this.touchActivity();
@@ -274,6 +292,7 @@ export class ManagedBackgroundTaskTracker {
         }
       } else {
         this.completedTaskIds.delete(entry.id);
+        this.completedSubagentTimestamps.delete(entry.id);
         this.foregroundTaskIds.delete(entry.id);
         this.pendingCountSubagentIds.delete(entry.id);
         this.tasks.set(entry.id, {
@@ -306,17 +325,43 @@ export class ManagedBackgroundTaskTracker {
   private readonly pendingCountSubagentIds = new Set<string>();
   /** Terminal task IDs already reconciled against this tracker (deduplicates paired `task_updated` + `task_notification` frames for count-only subagents). */
   private readonly completedTaskIds = new Set<string>();
+  /** Completion timestamps (ms) for completed subagents, keyed by task ID, so an older disk `turn_duration` arriving after stdout completion reconciles against completions newer than the disk snapshot. */
+  private readonly completedSubagentTimestamps = new Map<string, number>();
   /** Known foreground-only task IDs that must never decrement count-only `pendingBackgroundAgentCount`. */
   private readonly foregroundTaskIds = new Set<string>();
 
-  /** Update runtime-reported pending background agent count (non-negative integer). */
-  setPendingBackgroundAgentCount(count: number): {
+  private recordSubagentCompletion(id: string, completedAtMs: number): void {
+    if (!this.completedSubagentTimestamps.has(id)) {
+      this.completedSubagentTimestamps.set(id, completedAtMs);
+    }
+  }
+
+  /**
+   * Update runtime-reported pending background agent count (non-negative
+   * integer). When `options.snapshotTimestampMs` is provided (e.g. disk
+   * `turn_duration.timestamp`), any subagent completions recorded at or after
+   * that snapshot timestamp are subtracted so a lagging disk read arriving
+   * after stdout completion cannot resurrect already-finished work.
+   */
+  setPendingBackgroundAgentCount(
+    count: number,
+    options?: { snapshotTimestampMs?: number },
+  ): {
     changed: boolean;
     becameEmpty: boolean;
   } {
     const hadAny = this.tasks.size > 0 || this.pendingBackgroundAgentCount > 0;
-    const normalized =
+    let normalized =
       Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+    if (normalized > 0 && options?.snapshotTimestampMs !== undefined) {
+      let completedAfterSnapshot = 0;
+      for (const completedAtMs of this.completedSubagentTimestamps.values()) {
+        if (completedAtMs >= options.snapshotTimestampMs) {
+          completedAfterSnapshot += 1;
+        }
+      }
+      normalized = Math.max(0, normalized - completedAfterSnapshot);
+    }
     const snapshotIds = new Set<string>();
     if (normalized > 0) {
       for (const [id, task] of this.tasks) {
@@ -400,6 +445,7 @@ export class ManagedBackgroundTaskTracker {
     this.tasks.clear();
     this.pendingCountSubagentIds.clear();
     this.completedTaskIds.clear();
+    this.completedSubagentTimestamps.clear();
     this.foregroundTaskIds.clear();
     this.autonomousTurnActive = false;
     this.pendingBackgroundAgentCount = 0;

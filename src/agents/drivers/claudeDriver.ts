@@ -462,6 +462,8 @@ interface ClaudeRuntimeState {
   interruptRequested: boolean;
   /** True while `sendMessage` is flushing deferred config overrides before writing the prompt. */
   dispatching?: boolean;
+  /** True only while `sendMessage` is actively writing a human prompt frame (never set during config flushing so autonomous wake-ups during config RPCs are still tracked). */
+  sendingHumanTurn?: boolean;
   /** UUID of the active human turn dispatched by Agent Maestro (used to ignore unrelated background results). */
   activeUserMessageUuid?: string;
   /** True after a human turn or background task notification has completed on this runtime, distinguishing autonomous wake-up `system/init` from initial human-turn `system/init`. */
@@ -2831,10 +2833,16 @@ export class ClaudeDriver implements AgentDriver {
           if (id && isClaudeTerminalTaskStatus(patchStatus)) {
             runtime.hadPriorTurnOrTaskEvent = true;
             const kind = inferClaudeTaskKindFromFrame(id, message);
+            const completedAtMs = parseClaudeProducerTimestampMs(message);
             const { removed, becameEmpty } =
               runtime.backgroundTasks.completeTask(
                 id,
-                kind ? { kind } : undefined,
+                kind || completedAtMs !== undefined
+                  ? {
+                      ...(kind ? { kind } : {}),
+                      ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+                    }
+                  : undefined,
               );
             if (
               becameEmpty &&
@@ -2853,10 +2861,16 @@ export class ClaudeDriver implements AgentDriver {
           runtime.hadPriorTurnOrTaskEvent = true;
           if (id) {
             const kind = inferClaudeTaskKindFromFrame(id, message);
+            const completedAtMs = parseClaudeProducerTimestampMs(message);
             const { removed, becameEmpty } =
               runtime.backgroundTasks.completeTask(
                 id,
-                kind ? { kind } : undefined,
+                kind || completedAtMs !== undefined
+                  ? {
+                      ...(kind ? { kind } : {}),
+                      ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+                    }
+                  : undefined,
               );
             if (
               becameEmpty &&
@@ -2875,7 +2889,7 @@ export class ClaudeDriver implements AgentDriver {
           runtime.hadPriorTurnOrTaskEvent &&
           runtime.status !== "running" &&
           !runtime.activeUserMessageUuid &&
-          !runtime.dispatching
+          !runtime.sendingHumanTurn
         ) {
           // Autonomous follow-up turn woken by a background task completion on an idle managed child.
           runtime.turnEpoch += 1;
@@ -2930,7 +2944,7 @@ export class ClaudeDriver implements AgentDriver {
         if (
           runtime.status !== "running" &&
           !runtime.activeUserMessageUuid &&
-          !runtime.dispatching
+          !runtime.sendingHumanTurn
         ) {
           runtime.turnEpoch += 1;
           const assistantProducerTs = parseClaudeProducerTimestampMs(message);
@@ -5199,13 +5213,14 @@ export class ClaudeDriver implements AgentDriver {
           }
         } catch (error) {
           runtime.dispatching = false;
-          if (
-            this.runtimes.get(nativeId) !== runtime ||
-            !runtime.client.isOpen
-          ) {
+          const postErrorRuntime = this.runtimes.get(nativeId);
+          if (postErrorRuntime !== runtime || !postErrorRuntime.client.isOpen) {
             restoreUnconfirmedFlush();
-          } else if (this.getPendingInteractions(nativeId).length === 0) {
-            this.scheduleIdleRelease(runtime, false);
+          } else if (
+            postErrorRuntime.status !== "running" &&
+            this.getPendingInteractions(nativeId).length === 0
+          ) {
+            this.scheduleIdleRelease(postErrorRuntime, false);
           }
           throw error;
         }
@@ -5241,6 +5256,7 @@ export class ClaudeDriver implements AgentDriver {
         this.now(),
       );
       runtime.interruptRequested = false;
+      runtime.sendingHumanTurn = true;
       runtime.status = "running";
       runtime.activeUserMessageUuid = turnUuid;
       try {
@@ -5281,6 +5297,8 @@ export class ClaudeDriver implements AgentDriver {
           error instanceof Error ? error.message : String(error),
           uncertain ? { uncertainDispatch: true } : undefined,
         );
+      } finally {
+        runtime.sendingHumanTurn = false;
       }
 
       void this.emitSessionUpdateForThread(nativeId);
@@ -7860,7 +7878,8 @@ export class ClaudeDriver implements AgentDriver {
             }
             const preserveForBgWork =
               this.runtimes.get(nativeId) === runtime &&
-              (runtime.backgroundTasks.hasActiveWork() ||
+              (runtime.status === "running" ||
+                runtime.backgroundTasks.hasActiveWork() ||
                 (!tailOk &&
                   (await this.resolveFilePath(nativeId)) !== undefined));
             if (preserveForBgWork) {
@@ -7921,7 +7940,8 @@ export class ClaudeDriver implements AgentDriver {
           }
           const preserveForBgWork =
             this.runtimes.get(nativeId) === runtime &&
-            (runtime.backgroundTasks.hasActiveWork() ||
+            (runtime.status === "running" ||
+              runtime.backgroundTasks.hasActiveWork() ||
               (!tailOk &&
                 (await this.resolveFilePath(nativeId)) !== undefined));
           if (preserveForBgWork) {
@@ -10018,6 +10038,12 @@ export class ClaudeDriver implements AgentDriver {
             const countRes =
               liveRuntime.backgroundTasks.setPendingBackgroundAgentCount(
                 diskEvidence.pendingBackgroundAgentCount,
+                diskEvidence.pendingBackgroundAgentTimestampMs !== undefined
+                  ? {
+                      snapshotTimestampMs:
+                        diskEvidence.pendingBackgroundAgentTimestampMs,
+                    }
+                  : undefined,
               );
             if (
               countRes.becameEmpty &&
