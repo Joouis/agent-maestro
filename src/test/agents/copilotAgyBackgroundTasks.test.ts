@@ -3881,6 +3881,35 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
         (await copDriver2.getSession(copId2))?.activity?.subagentsRunning,
         1,
       );
+
+      // Step 4: a delayed vendor duplicate of invocation 1's `agent_idle`
+      // (matching disk timestamp `12:00:02.1Z`, or even an older timestamp
+      // `12:00:02.2Z` before `call-norm-2`'s `12:00:03Z` start) arrives while
+      // `call-norm-2` is active -> MUST NOT complete `call-norm-2`!
+      copTransport2.emit({
+        jsonrpc: "2.0",
+        method: "github.com/copilot/sessionEvent",
+        params: {
+          sessionId: copId2,
+          type: "system.notification",
+          timestamp: "2026-12-31T12:00:02.1Z",
+          data: { kind: { type: "agent_idle", agentId: normalAgentId } },
+        },
+      });
+      copTransport2.emit({
+        jsonrpc: "2.0",
+        method: "github.com/copilot/sessionEvent",
+        params: {
+          sessionId: copId2,
+          type: "system.notification",
+          timestamp: "2026-12-31T12:00:02.2Z",
+          data: { kind: { type: "agent_idle", agentId: normalAgentId } },
+        },
+      });
+      assert.strictEqual(
+        (await copDriver2.getSession(copId2))?.activity?.subagentsRunning,
+        1,
+      );
       await assert.rejects(
         () => copDriver2.deleteSession(copId2),
         (err: unknown) =>

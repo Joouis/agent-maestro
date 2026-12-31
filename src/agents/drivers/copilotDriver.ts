@@ -426,6 +426,21 @@ interface CopilotBackgroundRuntimeState {
   completedSubagentCallIds: Set<string>;
   /** `agentId`s whose terminal event arrived before its `subagent.started` was mapped; consumed once by the matching delayed `subagent.started` (or cleared when a new invocation starts). */
   unmatchedCompletedAgentIds: Map<string, number>;
+  /**
+   * Deduplication keys for agent-only `system.notification` events
+   * (`agent_idle`/`agent_completed`/`agent_failed`) already processed on disk
+   * or vendor streams, keyed by `eventId` (when present) or
+   * `<kindType>:<agentId>:<timestamp>` (when timestamp is present). Prevents a
+   * delayed vendor duplicate of an earlier invocation's `agent_idle` from
+   * completing a newer resumed invocation of the same `agentId`.
+   */
+  seenAgentNotificationKeys: Set<string>;
+  /**
+   * Timestamp (ms) of the latest active invocation start per `agentId`, when
+   * known from `subagent.started.timestamp`, used to reject older delayed
+   * agent-only notifications that carry an earlier timestamp than `call2`.
+   */
+  activeStartMsByAgentId: Map<string, number>;
   /** Root async shell calls seen on disk awaiting `tool.execution_complete` to learn `shellId`. */
   asyncShellCalls: Map<string, { label?: string }>;
   activityEmitTimer?: NodeJS.Timeout;
@@ -6900,6 +6915,8 @@ export class CopilotDriver implements AgentDriver {
       activeCallIdByAgentId: new Map(),
       completedSubagentCallIds: new Set(),
       unmatchedCompletedAgentIds: new Map(),
+      seenAgentNotificationKeys: new Set(),
+      activeStartMsByAgentId: new Map(),
       asyncShellCalls: new Map(),
     });
   }
@@ -7007,6 +7024,9 @@ export class CopilotDriver implements AgentDriver {
     const eventType = asString(params.type) ?? asString(eventRec?.type);
     const data = asRecord(params.data) ?? asRecord(eventRec?.data) ?? {};
     const agentId = asString(params.agentId) ?? asString(eventRec?.agentId);
+    const eventId = asString(params.id) ?? asString(eventRec?.id);
+    const timestamp =
+      asString(params.timestamp) ?? asString(eventRec?.timestamp);
     if (!eventType) {
       return;
     }
@@ -7014,14 +7034,24 @@ export class CopilotDriver implements AgentDriver {
     if (eventType === "session.background_tasks_changed") {
       state.tracker.touchActivity();
     } else if (eventType === "subagent.started") {
-      changed = this.recordCopilotSubagentStarted(state, data, agentId);
+      changed = this.recordCopilotSubagentStarted(
+        state,
+        data,
+        agentId,
+        timestamp,
+      );
     } else if (
       eventType === "subagent.completed" ||
       eventType === "subagent.failed"
     ) {
       changed = this.recordCopilotSubagentTerminal(state, data, agentId);
     } else if (eventType === "system.notification") {
-      changed = this.recordCopilotSystemNotificationCompletion(state, data);
+      changed = this.recordCopilotSystemNotificationCompletion(
+        state,
+        data,
+        eventId,
+        timestamp,
+      );
     }
     if (changed) {
       this.scheduleActivityUpdate(nativeId);
@@ -7032,6 +7062,7 @@ export class CopilotDriver implements AgentDriver {
     state: CopilotBackgroundRuntimeState,
     data: Record<string, unknown>,
     agentId?: string,
+    timestamp?: string,
   ): boolean {
     if (asString(data.executionMode)?.toLowerCase() === "foreground") {
       return false;
@@ -7144,9 +7175,15 @@ export class CopilotDriver implements AgentDriver {
       asString(data.agentDescription) ??
       asString(data.agentName);
     let changed = false;
+    const parsedStartMs = timestamp ? Date.parse(timestamp) : Number.NaN;
     if (toolCallId && resolvedAgentId) {
       state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
       state.activeCallIdByAgentId.set(resolvedAgentId, toolCallId);
+      if (Number.isFinite(parsedStartMs)) {
+        state.activeStartMsByAgentId.set(resolvedAgentId, parsedStartMs);
+      } else {
+        state.activeStartMsByAgentId.delete(resolvedAgentId);
+      }
       const prevKey = state.subagentKeyByToolCallId.get(toolCallId);
       if (prevKey && prevKey !== canonicalKey) {
         // Reconcile the temporary vendor-notification `sub-call-<toolCallId>` key
@@ -7155,6 +7192,12 @@ export class CopilotDriver implements AgentDriver {
         changed = true;
       }
       state.subagentKeyByToolCallId.set(toolCallId, canonicalKey);
+    } else if (resolvedAgentId) {
+      if (Number.isFinite(parsedStartMs)) {
+        state.activeStartMsByAgentId.set(resolvedAgentId, parsedStartMs);
+      } else {
+        state.activeStartMsByAgentId.delete(resolvedAgentId);
+      }
     } else if (toolCallId) {
       const existingKey = state.subagentKeyByToolCallId.get(toolCallId);
       if (existingKey && existingKey !== canonicalKey) {
@@ -7291,6 +7334,8 @@ export class CopilotDriver implements AgentDriver {
   private recordCopilotSystemNotificationCompletion(
     state: CopilotBackgroundRuntimeState,
     data: Record<string, unknown>,
+    eventId?: string,
+    timestamp?: string,
   ): boolean {
     const kind = asRecord(data.kind);
     const kindType = asString(kind?.type);
@@ -7321,6 +7366,31 @@ export class CopilotDriver implements AgentDriver {
       if (!agentId) {
         return false;
       }
+      const dedupeKeys: string[] = [];
+      if (eventId) {
+        dedupeKeys.push(`id:${eventId}`);
+      }
+      if (timestamp) {
+        dedupeKeys.push(`ts:${kindType}:${agentId}:${timestamp}`);
+      }
+      if (dedupeKeys.some((k) => state.seenAgentNotificationKeys.has(k))) {
+        return false;
+      }
+      for (const k of dedupeKeys) {
+        state.seenAgentNotificationKeys.add(k);
+      }
+      // If a newer invocation for `agentId` is currently active with a known
+      // start timestamp strictly after this agent-only notification's timestamp,
+      // reject the stale delayed notification without completing the new run.
+      const noticeMs = timestamp ? Date.parse(timestamp) : Number.NaN;
+      const activeStartMs = state.activeStartMsByAgentId.get(agentId);
+      if (
+        Number.isFinite(noticeMs) &&
+        activeStartMs !== undefined &&
+        noticeMs < activeStartMs
+      ) {
+        return false;
+      }
       return this.recordCopilotSubagentTerminal(state, {}, agentId);
     }
     return false;
@@ -7346,19 +7416,26 @@ export class CopilotDriver implements AgentDriver {
     }
     const data = asRecord(record.data) ?? {};
     const agentId = asString(record.agentId);
+    const eventId = asString(record.id);
+    const timestamp = asString(record.timestamp);
 
     if (type === "session.shutdown") {
       state.asyncShellCalls.clear();
       return false;
     }
     if (type === "subagent.started") {
-      return this.recordCopilotSubagentStarted(state, data, agentId);
+      return this.recordCopilotSubagentStarted(state, data, agentId, timestamp);
     }
     if (type === "subagent.completed" || type === "subagent.failed") {
       return this.recordCopilotSubagentTerminal(state, data, agentId);
     }
     if (type === "system.notification") {
-      return this.recordCopilotSystemNotificationCompletion(state, data);
+      return this.recordCopilotSystemNotificationCompletion(
+        state,
+        data,
+        eventId,
+        timestamp,
+      );
     }
     if (isCopilotSubagentRecord(record, data)) {
       return false;
