@@ -27,6 +27,25 @@ export const thinkingPartText = (part: ThinkingPart): string =>
       ? part.value
       : "";
 
+export class ChatCompletionsThoughtBuffer {
+  private pending = "";
+
+  pushUnencrypted(part: ThinkingPart): void {
+    if (part.metadata?.vscode_thinking_origin_api === "chatCompletions") {
+      this.pending += thinkingPartText(part);
+    }
+  }
+
+  consumeFor(part: ThinkingPart): string {
+    if (part.metadata?.vscode_thinking_origin_api !== "chatCompletions") {
+      return "";
+    }
+    const text = this.pending + thinkingPartText(part);
+    this.pending = "";
+    return text;
+  }
+}
+
 export function hasEncryptedThinking(
   part: ThinkingPart,
 ): part is ThinkingPart & {

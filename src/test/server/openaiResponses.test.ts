@@ -987,15 +987,23 @@ suite("OpenAI Responses Conversion Utils Test Suite", () => {
         warnings.push(message);
       };
       try {
-        for (const failure of ["metadata", "id", "ciphertext", "origin"]) {
+        for (const failure of [
+          "metadata",
+          "id",
+          "ciphertext",
+          "origin",
+          "value",
+        ]) {
           runtime.Thinking = class {
             readonly id?: string;
+            readonly value: string | string[];
             readonly metadata: Readonly<Record<string, unknown>>;
             constructor(
-              readonly value: string | string[],
+              value: string | string[],
               id?: string,
               metadata?: Readonly<Record<string, unknown>>,
             ) {
+              this.value = failure === "value" ? "rewritten" : value;
               this.id = failure === "id" ? "rewritten" : id;
               this.metadata =
                 failure === "metadata"
@@ -1014,24 +1022,43 @@ suite("OpenAI Responses Conversion Utils Test Suite", () => {
           assert.throws(
             () =>
               convertResponsesInputToVSCode([
-                {
-                  type: "reasoning",
-                  id: "provider-id",
-                  summary: [],
-                  encrypted_content: "private-ciphertext",
-                },
+                failure === "value"
+                  ? {
+                      type: "reasoning",
+                      id: "provider-id",
+                      summary: [],
+                      encrypted_content:
+                        "am_reasoning_v2:chatCompletions:11:provider-idprivate-ciphertext",
+                      content: [
+                        {
+                          type: "reasoning_text",
+                          text: "private-plaintext-thought",
+                        },
+                      ],
+                    }
+                  : {
+                      type: "reasoning",
+                      id: "provider-id",
+                      summary: [],
+                      encrypted_content: "private-ciphertext",
+                    },
               ]),
             (error: unknown) => {
               assert.ok(error instanceof ResponsesReasoningError);
               assert.strictEqual(error.code, "reasoning_unavailable");
               assert.ok(!error.message.includes("private-ciphertext"));
+              assert.ok(!error.message.includes("private-plaintext-thought"));
               return true;
             },
           );
         }
-        assert.strictEqual(warnings.length, 4);
+        assert.strictEqual(warnings.length, 5);
         assert.ok(
-          warnings.every((message) => !message.includes("private-ciphertext")),
+          warnings.every(
+            (message) =>
+              !message.includes("private-ciphertext") &&
+              !message.includes("private-plaintext-thought"),
+          ),
         );
       } finally {
         runtime.Thinking = originalThinking;
@@ -1498,6 +1525,77 @@ suite("OpenAI Responses Conversion Utils Test Suite", () => {
         ["thinking:gemini-sig-1", "call:call_boundary"],
       );
 
+      // Empty assistant items (either before or after a call) must not steal a trailing chatCompletions signature from real commentary.
+      for (const emptyPlacement of ["beforeCall", "afterCall"] as const) {
+        const withEmptyAssistant = convertResponsesInputToVSCode([
+          { role: "user", content: "Inspect" },
+          { role: "assistant", content: "Real commentary." },
+          ...(emptyPlacement === "beforeCall"
+            ? [{ role: "assistant", content: [] }]
+            : []),
+          {
+            type: "function_call",
+            id: "fc_empty",
+            call_id: "call_empty",
+            name: "lookup",
+            arguments: "{}",
+          },
+          ...(emptyPlacement === "afterCall"
+            ? [{ role: "assistant", content: [] }]
+            : []),
+          sig1,
+          { type: "function_call_output", call_id: "call_empty", output: "ok" },
+        ] as any);
+        assert.strictEqual(withEmptyAssistant.length, 3);
+        assert.deepStrictEqual(
+          withEmptyAssistant[1].content.map((part) => {
+            if (part instanceof runtime.Thinking) {
+              return `thinking:${(part as unknown as ThinkingPart).id}`;
+            }
+            if (part instanceof vscode.LanguageModelTextPart) {
+              return `text:${part.value}`;
+            }
+            return `call:${(part as vscode.LanguageModelToolCallPart).callId}`;
+          }),
+          ["thinking:gemini-sig-1", "text:Real commentary.", "call:call_empty"],
+        );
+      }
+
+      // Empty user message resets merge state so a later tool call does not attach to a prior signed assistant turn.
+      const acrossEmptyUser = convertResponsesInputToVSCode([
+        { role: "user", content: "Turn 1" },
+        { role: "assistant", content: "Prior answer." },
+        sig1,
+        { role: "user", content: [] },
+        {
+          type: "function_call",
+          id: "fc_after_empty_user",
+          call_id: "call_after_empty_user",
+          name: "lookup",
+          arguments: "{}",
+        },
+        {
+          type: "function_call_output",
+          call_id: "call_after_empty_user",
+          output: "ok",
+        },
+      ] as any);
+      assert.strictEqual(acrossEmptyUser.length, 4);
+      assert.deepStrictEqual(
+        acrossEmptyUser[1].content.map((part) =>
+          part instanceof runtime.Thinking
+            ? `thinking:${(part as unknown as ThinkingPart).id}`
+            : `text:${(part as vscode.LanguageModelTextPart).value}`,
+        ),
+        ["thinking:gemini-sig-1", "text:Prior answer."],
+      );
+      assert.deepStrictEqual(
+        acrossEmptyUser[2].content.map(
+          (part) => `call:${(part as vscode.LanguageModelToolCallPart).callId}`,
+        ),
+        ["call:call_after_empty_user"],
+      );
+
       // Responses-origin reasoning after [message, function_call] keeps its original non-regrouped ordering.
       const responsesOrigin = convertResponsesInputToVSCode([
         { role: "user", content: "Run" },
@@ -1532,12 +1630,21 @@ suite("OpenAI Responses Conversion Utils Test Suite", () => {
       );
     });
 
-    test("rejects non-array reasoning.content for chatCompletions reasoning items", () => {
+    test("rejects malformed reasoning.content arrays and entries for both origins and rejects conflicting duplicate thought text", () => {
       const runtime = getThinkingRuntime()!;
-      const valid = thinkingToResponseReasoning(
-        new runtime.Thinking("thought", "gem-invalid-content", {
+      const chatReasoning = thinkingToResponseReasoning(
+        new runtime.Thinking(["thought ", "parts"], "gem-invalid-content", {
           encrypted_content: "sig-bytes",
           vscode_thinking_origin_api: "chatCompletions",
+        }),
+      )!;
+      assert.deepStrictEqual(chatReasoning.content, [
+        { type: "reasoning_text", text: "thought parts" },
+      ]);
+      const responsesReasoning = thinkingToResponseReasoning(
+        new runtime.Thinking("", "rs-invalid-content", {
+          encrypted_content: "opaque-bytes",
+          vscode_thinking_origin_api: "responses",
         }),
       )!;
       const warnings: string[] = [];
@@ -1546,27 +1653,118 @@ suite("OpenAI Responses Conversion Utils Test Suite", () => {
         warnings.push(message);
       };
       try {
-        for (const badContent of [
+        const badContents: unknown[] = [
           "not-an-array",
           { type: "reasoning_text", text: "x" },
           123,
           true,
-        ]) {
-          assert.throws(
-            () =>
-              convertResponsesItemToVSCode({
-                ...valid,
-                content: badContent,
-              } as any),
-            (error: unknown) => {
-              assert.ok(error instanceof ResponsesReasoningError);
-              assert.strictEqual(error.code, "invalid_reasoning");
-              assert.strictEqual(error.param, "input");
-              return true;
-            },
-          );
+          [123],
+          [null],
+          [{ type: "text", text: "secret-thought" }],
+          [{ type: "unknown", text: "secret-thought" }],
+          [{ type: "reasoning_text", text: 42 }],
+        ];
+        for (const base of [chatReasoning, responsesReasoning]) {
+          for (const badContent of badContents) {
+            assert.throws(
+              () =>
+                convertResponsesItemToVSCode({
+                  ...base,
+                  content: badContent,
+                } as any),
+              (error: unknown) => {
+                assert.ok(error instanceof ResponsesReasoningError);
+                assert.strictEqual(error.code, "invalid_reasoning");
+                assert.strictEqual(error.param, "input");
+                assert.ok(!error.message.includes("secret-thought"));
+                return true;
+              },
+            );
+          }
         }
-        assert.strictEqual(warnings.length, 4);
+        // Valid reasoning.content on a responses-origin item is accepted without restoring plaintext.
+        const restoredResponses = convertResponsesItemToVSCode({
+          ...responsesReasoning,
+          content: [{ type: "reasoning_text", text: "ignored-text" }],
+        } as any)!.content[0] as unknown as ThinkingPart;
+        assert.strictEqual(restoredResponses.value, "");
+
+        // Duplicate chatCompletions ID with identical encrypted_content but conflicting thought text is rejected.
+        assert.throws(
+          () =>
+            convertResponsesInputToVSCode([
+              chatReasoning,
+              {
+                ...chatReasoning,
+                content: [{ type: "reasoning_text", text: "different text" }],
+              },
+            ]),
+          (error: unknown) =>
+            error instanceof ResponsesReasoningError &&
+            error.code === "invalid_reasoning",
+        );
+        // Benign duplicate signature-only carrier (without repeated plaintext) deduplicates cleanly in both provider and input paths.
+        const benignDupOutput = buildResponseOutputFromParts(
+          [
+            new runtime.Thinking("single thought", undefined, {
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new runtime.Thinking("", "gem-dup-benign", {
+              encrypted_content: "same-sig",
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new runtime.Thinking("", "gem-dup-benign", {
+              encrypted_content: "same-sig",
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+          ],
+          new Map(),
+        );
+        assert.strictEqual(benignDupOutput.length, 1);
+        assert.deepStrictEqual(
+          benignDupOutput[0].type === "reasoning"
+            ? benignDupOutput[0].content
+            : undefined,
+          [{ type: "reasoning_text", text: "single thought" }],
+        );
+        const benignDupInput = convertResponsesInputToVSCode([
+          chatReasoning,
+          { ...chatReasoning, content: undefined },
+        ]);
+        assert.strictEqual(benignDupInput.length, 1);
+        assert.strictEqual(
+          (benignDupInput[0].content[0] as unknown as ThinkingPart).value,
+          "thought parts",
+        );
+
+        // Provider-side duplicate carrier with conflicting buffered thought text throws ProviderReasoningError.
+        assert.throws(
+          () =>
+            buildResponseOutputFromParts(
+              [
+                new runtime.Thinking("first thought", undefined, {
+                  vscode_thinking_origin_api: "chatCompletions",
+                }),
+                new runtime.Thinking("", "gem-dup-conflict", {
+                  encrypted_content: "same-sig",
+                  vscode_thinking_origin_api: "chatCompletions",
+                }),
+                new runtime.Thinking("second thought", undefined, {
+                  vscode_thinking_origin_api: "chatCompletions",
+                }),
+                new runtime.Thinking("", "gem-dup-conflict", {
+                  encrypted_content: "same-sig",
+                  vscode_thinking_origin_api: "chatCompletions",
+                }),
+              ],
+              new Map(),
+            ),
+          ProviderReasoningError,
+        );
+        assert.strictEqual(warnings.length, badContents.length * 2 + 2);
+        assert.ok(
+          warnings.every((message) => !message.includes("secret-thought")),
+        );
       } finally {
         logger.warn = originalWarn;
       }

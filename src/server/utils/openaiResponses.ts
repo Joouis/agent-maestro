@@ -32,6 +32,7 @@ import * as vscode from "vscode";
 import { logger } from "../../utils/logger";
 import { mimeForVscodeLm } from "./imageMime";
 import {
+  ChatCompletionsThoughtBuffer,
   EncryptedThinkingOriginApi,
   ThinkingPart,
   createModelMessage,
@@ -106,13 +107,21 @@ export class ResponsesToolSearchError extends Error {
 }
 
 export class ReasoningItems {
-  private readonly seen = new Map<string, string>();
+  private readonly seen = new Map<
+    string,
+    { encrypted: string; thoughtText: string }
+  >();
   constructor(private readonly source: "input" | "provider") {}
 
-  accept(id: string, encrypted: string): boolean {
+  accept(id: string, encrypted: string, thoughtText = ""): boolean {
     const previous = this.seen.get(id);
     if (previous !== undefined) {
-      if (previous !== encrypted) {
+      if (
+        previous.encrypted !== encrypted ||
+        (previous.thoughtText !== "" &&
+          thoughtText !== "" &&
+          previous.thoughtText !== thoughtText)
+      ) {
         logger.warn(
           "Rejecting Responses reasoning: conflicting state for duplicate ID",
         );
@@ -122,9 +131,12 @@ export class ReasoningItems {
         }
         throw new ResponsesReasoningError(message, "invalid_reasoning");
       }
+      if (!previous.thoughtText && thoughtText) {
+        previous.thoughtText = thoughtText;
+      }
       return false;
     }
-    this.seen.set(id, encrypted);
+    this.seen.set(id, { encrypted, thoughtText });
     return true;
   }
 }
@@ -223,16 +235,22 @@ function extractReasoningContentText(content: unknown): string {
   }
   let text = "";
   for (const entry of content) {
-    if (!entry || typeof entry !== "object") {
-      continue;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      logger.warn("Rejecting Responses reasoning: malformed content entry");
+      throw new ResponsesReasoningError(
+        'Reasoning content entries must be objects of type "reasoning_text" with string text',
+        "invalid_reasoning",
+      );
     }
     const typed = entry as { type?: unknown; text?: unknown };
-    if (
-      (typed.type === "reasoning_text" || typed.type === "text") &&
-      typeof typed.text === "string"
-    ) {
-      text += typed.text;
+    if (typed.type !== "reasoning_text" || typeof typed.text !== "string") {
+      logger.warn("Rejecting Responses reasoning: malformed content entry");
+      throw new ResponsesReasoningError(
+        'Reasoning content entries must be objects of type "reasoning_text" with string text',
+        "invalid_reasoning",
+      );
     }
+    text += typed.text;
   }
   return text;
 }
@@ -277,7 +295,7 @@ export function restoreReasoningPart(
 
 export const thinkingToResponseReasoning = (
   part: ThinkingPart,
-  precedingChatCompletionsText = "",
+  chatCompletionsThoughtText?: string,
 ): (ResponseReasoningItem & { encrypted_content: string }) | undefined => {
   if (!hasEncryptedThinking(part)) {
     return undefined;
@@ -291,7 +309,7 @@ export const thinkingToResponseReasoning = (
   const originApi = part.metadata.vscode_thinking_origin_api;
   const thoughtText =
     originApi === "chatCompletions"
-      ? precedingChatCompletionsText + thinkingPartText(part)
+      ? (chatCompletionsThoughtText ?? thinkingPartText(part))
       : "";
   // Keep Responses-origin envelopes in v1 for backwards compatibility; use v2
   // with explicit originApi for chatCompletions (e.g. Gemini thoughtSignature).
@@ -350,7 +368,7 @@ export const buildResponseOutputFromParts = (
   const reasoning = new ReasoningItems("provider");
   let text = "";
   let fallbackWhitespace = "";
-  let pendingChatCompletionsThought = "";
+  const chatCompletionsThoughts = new ChatCompletionsThoughtBuffer();
   const flushText = (dropWhitespaceOnly: boolean) => {
     if (!text) {
       return;
@@ -372,19 +390,15 @@ export const buildResponseOutputFromParts = (
     } else if (isThinkingPart(part)) {
       flushText(true);
       if (!hasEncryptedThinking(part)) {
-        if (part.metadata?.vscode_thinking_origin_api === "chatCompletions") {
-          pendingChatCompletionsThought += thinkingPartText(part);
-        }
+        chatCompletionsThoughts.pushUnencrypted(part);
         continue;
       }
-      const item = thinkingToResponseReasoning(
-        part,
-        pendingChatCompletionsThought,
-      );
-      if (part.metadata.vscode_thinking_origin_api === "chatCompletions") {
-        pendingChatCompletionsThought = "";
-      }
-      if (item && reasoning.accept(item.id, item.encrypted_content)) {
+      const thoughtText = chatCompletionsThoughts.consumeFor(part);
+      const item = thinkingToResponseReasoning(part, thoughtText);
+      if (
+        item &&
+        reasoning.accept(item.id, item.encrypted_content, thoughtText)
+      ) {
         output.push(item);
       }
     } else {
@@ -423,6 +437,17 @@ export const writeReasoningOutputItem = async (
   });
   for (const [contentIndex, part] of contentParts.entries()) {
     await writeSSE({
+      event: "response.content_part.added",
+      data: JSON.stringify({
+        type: "response.content_part.added",
+        item_id: item.id,
+        output_index: outputIndex,
+        content_index: contentIndex,
+        part: { type: "reasoning_text", text: "" },
+        sequence_number: sequenceNumberRef.value++,
+      }),
+    });
+    await writeSSE({
       event: "response.reasoning_text.delta",
       data: JSON.stringify({
         type: "response.reasoning_text.delta",
@@ -441,6 +466,17 @@ export const writeReasoningOutputItem = async (
         output_index: outputIndex,
         content_index: contentIndex,
         text: part.text,
+        sequence_number: sequenceNumberRef.value++,
+      }),
+    });
+    await writeSSE({
+      event: "response.content_part.done",
+      data: JSON.stringify({
+        type: "response.content_part.done",
+        item_id: item.id,
+        output_index: outputIndex,
+        content_index: contentIndex,
+        part: { type: "reasoning_text", text: part.text },
         sequence_number: sequenceNumberRef.value++,
       }),
     });
@@ -1107,10 +1143,9 @@ export const convertResponsesItemToVSCode = (
       );
     }
     const { id, encrypted, originApi } = decodeReasoningState(typedItem);
+    const extractedThoughtText = extractReasoningContentText(typedItem.content);
     const thoughtText =
-      originApi === "chatCompletions"
-        ? extractReasoningContentText(typedItem.content)
-        : "";
+      originApi === "chatCompletions" ? extractedThoughtText : "";
     return createModelMessage(vscode.LanguageModelChatMessageRole.Assistant, [
       restoreReasoningPart(
         {
@@ -1427,6 +1462,10 @@ export const convertResponsesInputToVSCode = (
               !reasoning.accept(
                 part.part.id,
                 part.part.metadata.encrypted_content,
+                part.part.metadata.vscode_thinking_origin_api ===
+                  "chatCompletions"
+                  ? thinkingPartText(part.part)
+                  : "",
               )
             ) {
               logger.debug("Skipping Responses reasoning: duplicate ID");
@@ -1465,29 +1504,34 @@ export const convertResponsesInputToVSCode = (
     // call-only items — so one model turn stays a single signed assistant
     // message instead of an unsigned text turn plus a standalone signature.
     if (isChatCompletionsReasoningOnly) {
-      let callRunStart = mergedHistory.length;
-      while (callRunStart > 0) {
-        const candidate = mergedHistory[callRunStart - 1];
-        if (
-          candidate.role === "assistant" &&
-          !candidate.boundary &&
-          candidate.parts.length > 0 &&
-          candidate.parts.every((part) => part.kind === "call")
-        ) {
-          callRunStart--;
-        } else {
+      let scanIndex = mergedHistory.length;
+      let firstCallIndex = -1;
+      while (scanIndex > 0) {
+        const candidate = mergedHistory[scanIndex - 1];
+        if (candidate.role !== "assistant" || candidate.boundary) {
           break;
         }
+        if (candidate.parts.length === 0) {
+          scanIndex--;
+          continue;
+        }
+        if (candidate.parts.every((part) => part.kind === "call")) {
+          scanIndex--;
+          firstCallIndex = scanIndex;
+          continue;
+        }
+        break;
       }
       const preceding =
-        callRunStart > 0 ? mergedHistory[callRunStart - 1] : undefined;
+        scanIndex > 0 ? mergedHistory[scanIndex - 1] : undefined;
       const target =
         preceding?.role === "assistant" &&
         !preceding.boundary &&
+        preceding.parts.length > 0 &&
         !preceding.parts.some((part) => part.kind === "reasoning")
           ? preceding
-          : callRunStart < mergedHistory.length
-            ? mergedHistory[callRunStart]
+          : firstCallIndex >= 0
+            ? mergedHistory[firstCallIndex]
             : undefined;
       if (target) {
         target.parts.unshift(...message.parts);

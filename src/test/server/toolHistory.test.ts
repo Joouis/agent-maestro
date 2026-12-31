@@ -1143,4 +1143,40 @@ suite("Tool history normalizer", () => {
     }));
     assert.deepStrictEqual(toolHistoryToVSCode(roundtrip, "Test"), once);
   });
+  test("dropped empty call messages do not flip merge state onto an intervening plain assistant message", () => {
+    const messages = toolHistoryToVSCode(
+      [
+        model(call("missing_1")),
+        {
+          role: "assistant",
+          continuesAssistantTurn: true,
+          parts: [
+            {
+              kind: "content",
+              parts: [new vscode.LanguageModelTextPart("Mid-turn note")],
+            },
+          ],
+        },
+        model(call("missing_2")),
+        model(call("paired")),
+        user(result("paired")),
+      ],
+      "Test",
+    );
+    assert.strictEqual(messages.length, 4);
+    assert.deepStrictEqual(
+      messages[1].content.map(
+        (part) => (part as vscode.LanguageModelTextPart).value,
+      ),
+      ["Mid-turn note"],
+    );
+    assert.deepStrictEqual(
+      calls([messages[2]]).map((part) => part.callId),
+      ["paired"],
+    );
+    assert.deepStrictEqual(
+      results([messages[3]]).map((part) => part.callId),
+      ["paired"],
+    );
+  });
 });

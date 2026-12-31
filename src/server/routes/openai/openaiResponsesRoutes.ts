@@ -29,10 +29,10 @@ import {
   interruptibleLanguageModelStream,
 } from "../../utils/languageModelRequestLifecycle";
 import {
+  ChatCompletionsThoughtBuffer,
   encryptedThinkingOptions,
   hasEncryptedThinking,
   isThinkingPart,
-  thinkingPartText,
 } from "../../utils/languageModelThinking";
 import { extractOpenAIResponsesUsage } from "../../utils/openai";
 import {
@@ -634,7 +634,8 @@ export function registerOpenaiResponsesRoutes(
                   // Defer closing an open message across thinking parts until the
                   // next output arrives or the stream ends so `phase` is exact.
                   let pendingThinkingBoundary = false;
-                  let pendingChatCompletionsThought = "";
+                  const chatCompletionsThoughts =
+                    new ChatCompletionsThoughtBuffer();
                   const pendingReasoningItems: Array<
                     NonNullable<ReturnType<typeof thinkingToResponseReasoning>>
                   > = [];
@@ -810,28 +811,22 @@ export function registerOpenaiResponsesRoutes(
                         pendingThinkingBoundary = true;
                       }
                       if (!hasEncryptedThinking(chunk)) {
-                        if (
-                          chunk.metadata?.vscode_thinking_origin_api ===
-                          "chatCompletions"
-                        ) {
-                          pendingChatCompletionsThought +=
-                            thinkingPartText(chunk);
-                        }
+                        chatCompletionsThoughts.pushUnencrypted(chunk);
                         continue;
                       }
+                      const thoughtText =
+                        chatCompletionsThoughts.consumeFor(chunk);
                       const item = thinkingToResponseReasoning(
                         chunk,
-                        pendingChatCompletionsThought,
+                        thoughtText,
                       );
                       if (
-                        chunk.metadata.vscode_thinking_origin_api ===
-                        "chatCompletions"
-                      ) {
-                        pendingChatCompletionsThought = "";
-                      }
-                      if (
                         !item ||
-                        !reasoning.accept(item.id, item.encrypted_content)
+                        !reasoning.accept(
+                          item.id,
+                          item.encrypted_content,
+                          thoughtText,
+                        )
                       ) {
                         continue;
                       }

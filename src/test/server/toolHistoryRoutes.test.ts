@@ -1033,6 +1033,7 @@ suite("Normalized history through official SDKs", () => {
       let firstOutput: OpenAI.Responses.ResponseOutputItem[] = [];
       const donePhases: Array<string | null | undefined> = [];
       const streamedReasoningDeltas: string[] = [];
+      const reasoningEventTypes: string[] = [];
       if ("output" in firstResponse) {
         firstOutput = firstResponse.output;
       } else {
@@ -1042,13 +1043,32 @@ suite("Normalized history through official SDKs", () => {
             event.item.type === "message"
           ) {
             donePhases.push(event.item.phase);
+          } else if (
+            event.type === "response.content_part.added" &&
+            event.part.type === "reasoning_text"
+          ) {
+            reasoningEventTypes.push(event.type);
           } else if (event.type === "response.reasoning_text.delta") {
+            reasoningEventTypes.push(event.type);
             streamedReasoningDeltas.push(event.delta);
+          } else if (event.type === "response.reasoning_text.done") {
+            reasoningEventTypes.push(event.type);
+          } else if (
+            event.type === "response.content_part.done" &&
+            event.part.type === "reasoning_text"
+          ) {
+            reasoningEventTypes.push(event.type);
           } else if (event.type === "response.completed") {
             firstOutput = event.response.output;
           }
         }
         assert.deepStrictEqual(donePhases, ["commentary"]);
+        assert.deepStrictEqual(reasoningEventTypes, [
+          "response.content_part.added",
+          "response.reasoning_text.delta",
+          "response.reasoning_text.done",
+          "response.content_part.done",
+        ]);
         assert.strictEqual(
           streamedReasoningDeltas.join(""),
           "First check lookup status.",
@@ -1322,6 +1342,70 @@ suite("Normalized history through official SDKs", () => {
     }
   });
 
+  test("Responses client.responses.stream().finalResponse() accumulates chatCompletions reasoning_text", async () => {
+    const runtime = getThinkingRuntime()!;
+    const model = {
+      ...modelMetadata,
+      id: "gemini-4-neon",
+      family: "gemini-4-neon",
+      sendRequest: async () => ({
+        stream: (async function* () {
+          yield new runtime.Thinking("Plan ", undefined, {
+            vscode_thinking_origin_api: "chatCompletions",
+          });
+          yield new runtime.Thinking("response.", undefined, {
+            vscode_thinking_origin_api: "chatCompletions",
+          });
+          yield new vscode.LanguageModelTextPart("Final answer.");
+          yield new runtime.Thinking("", "gem-stream-sig", {
+            encrypted_content: "opaque-stream-sig",
+            vscode_thinking_origin_api: "chatCompletions",
+          });
+        })(),
+        text: (async function* () {})(),
+      }),
+    } as unknown as vscode.LanguageModelChat;
+
+    const app = responsesApp(model);
+    const client = responsesClient(app);
+    const stream = client.responses.stream({
+      model: model.id,
+      input: "Hello",
+    });
+    const events: OpenAI.Responses.ResponseStreamEvent[] = [];
+    stream.on("event", (event) => {
+      events.push(event);
+    });
+    const final = await stream.finalResponse();
+    assert.strictEqual(final.output_text, "Final answer.");
+    const reasoning = final.output.find(
+      (item): item is OpenAI.Responses.ResponseReasoningItem =>
+        item.type === "reasoning",
+    );
+    assert.ok(reasoning);
+    assert.deepStrictEqual(reasoning.content, [
+      { type: "reasoning_text", text: "Plan response." },
+    ]);
+    assert.deepStrictEqual(
+      events
+        .filter(
+          (event) =>
+            event.type === "response.reasoning_text.delta" ||
+            event.type === "response.reasoning_text.done" ||
+            ((event.type === "response.content_part.added" ||
+              event.type === "response.content_part.done") &&
+              event.part.type === "reasoning_text"),
+        )
+        .map((event) => event.type),
+      [
+        "response.content_part.added",
+        "response.reasoning_text.delta",
+        "response.reasoning_text.done",
+        "response.content_part.done",
+      ],
+    );
+  });
+
   test("Responses matches JSON and SSE whitespace handling across repeated thinking boundaries", async () => {
     const runtime = getThinkingRuntime()!;
     const scenarios: Array<{
@@ -1444,31 +1528,37 @@ suite("Normalized history through official SDKs", () => {
         assert.strictEqual(result.error.param, "input");
         assert.strictEqual(requests, 0);
       }
-      const badContentResponse = await app.request("/v1/responses", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          model: model.id,
-          stream,
-          input: [
-            {
-              type: "reasoning",
-              id: "gem-sig",
-              encrypted_content:
-                "am_reasoning_v2:chatCompletions:7:gem-sigopaque",
-              summary: [],
-              content: "not-an-array",
-            },
-          ],
-        }),
-      });
-      assert.strictEqual(badContentResponse.status, 400);
-      const badContentResult = (await badContentResponse.json()) as {
-        error: { code: string; param: string };
-      };
-      assert.strictEqual(badContentResult.error.code, "invalid_reasoning");
-      assert.strictEqual(badContentResult.error.param, "input");
-      assert.strictEqual(requests, 0);
+      for (const badContent of [
+        "not-an-array",
+        [{ type: "reasoning_text", text: 42 }],
+        [{ type: "text", text: "bad-type" }],
+      ]) {
+        const badContentResponse = await app.request("/v1/responses", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: model.id,
+            stream,
+            input: [
+              {
+                type: "reasoning",
+                id: "gem-sig",
+                encrypted_content:
+                  "am_reasoning_v2:chatCompletions:7:gem-sigopaque",
+                summary: [],
+                content: badContent,
+              },
+            ],
+          }),
+        });
+        assert.strictEqual(badContentResponse.status, 400);
+        const badContentResult = (await badContentResponse.json()) as {
+          error: { code: string; param: string };
+        };
+        assert.strictEqual(badContentResult.error.code, "invalid_reasoning");
+        assert.strictEqual(badContentResult.error.param, "input");
+        assert.strictEqual(requests, 0);
+      }
     }
   });
   test("Responses rejects metadata-discarding hosts before dispatch in JSON and SSE", async () => {

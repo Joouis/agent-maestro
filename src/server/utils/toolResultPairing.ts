@@ -489,6 +489,7 @@ export function toolHistoryToVSCode(
           (previousHadCalls || previousHadChatCompletionsReasoning)) ||
           (reasoningOnly && previousHadCalls));
       if (
+        output.length > 0 &&
         ((hasResults && previousHadResults) || canMergeAssistant) &&
         !message.boundary
       ) {
@@ -519,14 +520,12 @@ export function toolHistoryToVSCode(
         previousHadChatCompletionsReasoning =
           hasChatCompletionsReasoning && !message.boundary;
       }
-    } else {
-      previousHadResults = hasResults && !message.boundary;
-      previousHadCalls = (hasCalls || reasoningOnly) && !message.boundary;
-      previousHadChatCompletionsReasoning =
-        (hasChatCompletionsReasoning ||
-          (previousHadChatCompletionsReasoning &&
-            (hasCalls || reasoningOnly))) &&
-        !message.boundary;
+    } else if (message.boundary || message.parts.length === 0) {
+      previousHadResults = false;
+      if (message.boundary || !message.continuesAssistantTurn) {
+        previousHadCalls = false;
+        previousHadChatCompletionsReasoning = false;
+      }
     }
   }
   const { retainedPairs: _pairs, ...recoveries } = diagnostics;
