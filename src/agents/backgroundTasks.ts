@@ -120,6 +120,7 @@ export class ManagedBackgroundTaskTracker {
     }
     this.touchActivity(ts);
     this.completedTaskIds.delete(input.id);
+    this.foregroundTaskIds.delete(input.id);
     this.tasks.set(input.id, {
       id: input.id,
       kind: input.kind,
@@ -132,11 +133,20 @@ export class ManagedBackgroundTaskTracker {
   }
 
   /**
+   * Mark a task ID as known foreground-only (e.g. Claude `task_started` with
+   * `is_backgrounded: false`) so its later terminal frame never decrements
+   * count-only `pendingBackgroundAgentCount`.
+   */
+  markForegroundTask(id: string): void {
+    this.foregroundTaskIds.add(id);
+  }
+
+  /**
    * Mark a tracked task finished. When `options.kind` is `"subagent"`, also
    * reconciles disk-only `pendingBackgroundAgentCount` fallback evidence even
-   * if the subagent was never individually upserted, deduplicating duplicate
-   * terminal frames (e.g. `task_updated` followed by `task_notification`) via
-   * `completedTaskIds`.
+   * if the subagent was never individually upserted, excluding known
+   * foreground-only tasks and deduplicating duplicate terminal frames (e.g.
+   * `task_updated` followed by `task_notification`) via `completedTaskIds`.
    */
   completeTask(
     id: string,
@@ -145,6 +155,7 @@ export class ManagedBackgroundTaskTracker {
     const existing = this.tasks.get(id);
     if (existing) {
       this.tasks.delete(id);
+      this.foregroundTaskIds.delete(id);
       this.completedTaskIds.add(id);
       if (
         existing.kind === "subagent" &&
@@ -158,6 +169,9 @@ export class ManagedBackgroundTaskTracker {
         becameEmpty:
           this.tasks.size === 0 && this.pendingBackgroundAgentCount === 0,
       };
+    }
+    if (this.foregroundTaskIds.has(id)) {
+      return { removed: false, becameEmpty: false };
     }
     if (
       options?.kind === "subagent" &&
@@ -246,6 +260,7 @@ export class ManagedBackgroundTaskTracker {
         }
       } else {
         this.completedTaskIds.delete(entry.id);
+        this.foregroundTaskIds.delete(entry.id);
         this.tasks.set(entry.id, {
           id: entry.id,
           kind: entry.kind,
@@ -274,6 +289,8 @@ export class ManagedBackgroundTaskTracker {
   private pendingBackgroundAgentCount = 0;
   /** Terminal task IDs already reconciled against this tracker (deduplicates paired `task_updated` + `task_notification` frames for count-only subagents). */
   private readonly completedTaskIds = new Set<string>();
+  /** Known foreground-only task IDs that must never decrement count-only `pendingBackgroundAgentCount`. */
+  private readonly foregroundTaskIds = new Set<string>();
 
   /** Update runtime-reported pending background agent count (non-negative integer). */
   setPendingBackgroundAgentCount(count: number): {
@@ -353,6 +370,7 @@ export class ManagedBackgroundTaskTracker {
       this.pendingBackgroundAgentCount > 0;
     this.tasks.clear();
     this.completedTaskIds.clear();
+    this.foregroundTaskIds.clear();
     this.autonomousTurnActive = false;
     this.pendingBackgroundAgentCount = 0;
     return had;

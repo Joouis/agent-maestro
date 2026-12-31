@@ -482,6 +482,14 @@ interface ClaudeRuntimeState {
   turnEpoch: number;
   /** Turn epoch of the most recent authoritative `system/background_tasks_changed` snapshot. */
   authoritativeBgSnapshotTurnEpoch?: number;
+  /**
+   * High-water transcript timestamp (ms) of the most recent authoritative live
+   * `system/background_tasks_changed` or live turn boundary (`sendMessage`,
+   * autonomous `init`/assistant entry). Disk `turn_duration` records whose
+   * `timestamp` is older than this watermark belong to an earlier turn and must
+   * not restore cleared counts even after `turnEpoch` advances.
+   */
+  liveBgEvidenceWatermarkMs?: number;
   /** Consecutive idle-release transcript refresh failures (bounded retry before releasing an unverified runtime). */
   idleTailErrorCount?: number;
   activityEmitTimer?: NodeJS.Timeout;
@@ -908,6 +916,7 @@ function extractClaudeToolUseResultTaskEvidence(
 interface ClaudeRuntimeDiskEvidence {
   shellLogPaths: Array<{ taskId: string; logPath: string }>;
   pendingBackgroundAgentCount?: number;
+  pendingBackgroundAgentTimestampMs?: number;
 }
 
 function extractClaudeDiskLineEvidence(
@@ -940,6 +949,11 @@ function extractClaudeDiskLineEvidence(
     const pending = rec.pendingBackgroundAgentCount;
     if (typeof pending === "number" && Number.isFinite(pending)) {
       out.pendingBackgroundAgentCount = Math.max(0, Math.floor(pending));
+      const tsStr = asString(rec.timestamp);
+      const tsMs = tsStr ? Date.parse(tsStr) : Number.NaN;
+      if (Number.isFinite(tsMs)) {
+        out.pendingBackgroundAgentTimestampMs = tsMs;
+      }
     }
     return;
   }
@@ -2687,6 +2701,10 @@ export class ClaudeDriver implements AgentDriver {
             });
           }
           runtime.authoritativeBgSnapshotTurnEpoch = runtime.turnEpoch;
+          runtime.liveBgEvidenceWatermarkMs = Math.max(
+            runtime.liveBgEvidenceWatermarkMs ?? 0,
+            this.now(),
+          );
           const reconciled = runtime.backgroundTasks.reconcileTasks(entries);
           const countUpdate =
             runtime.backgroundTasks.setPendingBackgroundAgentCount(0);
@@ -2708,23 +2726,27 @@ export class ClaudeDriver implements AgentDriver {
           }
         } else if (subtype === "task_started") {
           const id = asString(message.task_id)?.trim();
-          if (id && message.is_backgrounded !== false) {
-            const taskType = asString(message.task_type)?.toLowerCase();
-            const kind = taskType === "local_agent" ? "subagent" : "shell";
-            const label = asString(message.description)?.trim();
-            const outputFile =
-              kind === "shell"
-                ? asString(message.output_file)?.trim()
-                : undefined;
-            runtime.hadPriorTurnOrTaskEvent = true;
-            const changed = runtime.backgroundTasks.upsertTask({
-              id,
-              kind,
-              ...(label ? { label: trimSummary(label, 80) } : {}),
-              ...(outputFile ? { logPath: outputFile } : {}),
-            });
-            if (changed) {
-              this.scheduleActivitySessionEmit(runtime);
+          if (id) {
+            if (message.is_backgrounded === false) {
+              runtime.backgroundTasks.markForegroundTask(id);
+            } else {
+              const taskType = asString(message.task_type)?.toLowerCase();
+              const kind = taskType === "local_agent" ? "subagent" : "shell";
+              const label = asString(message.description)?.trim();
+              const outputFile =
+                kind === "shell"
+                  ? asString(message.output_file)?.trim()
+                  : undefined;
+              runtime.hadPriorTurnOrTaskEvent = true;
+              const changed = runtime.backgroundTasks.upsertTask({
+                id,
+                kind,
+                ...(label ? { label: trimSummary(label, 80) } : {}),
+                ...(outputFile ? { logPath: outputFile } : {}),
+              });
+              if (changed) {
+                this.scheduleActivitySessionEmit(runtime);
+              }
             }
           }
         } else if (subtype === "task_progress") {
@@ -2799,6 +2821,10 @@ export class ClaudeDriver implements AgentDriver {
         ) {
           // Autonomous follow-up turn woken by a background task completion on an idle managed child.
           runtime.turnEpoch += 1;
+          runtime.liveBgEvidenceWatermarkMs = Math.max(
+            runtime.liveBgEvidenceWatermarkMs ?? 0,
+            this.now(),
+          );
           runtime.backgroundTasks.setAutonomousTurnActive(true);
           runtime.status = "running";
           runtime.interruptRequested = false;
@@ -2846,6 +2872,10 @@ export class ClaudeDriver implements AgentDriver {
           !runtime.dispatching
         ) {
           runtime.turnEpoch += 1;
+          runtime.liveBgEvidenceWatermarkMs = Math.max(
+            runtime.liveBgEvidenceWatermarkMs ?? 0,
+            this.now(),
+          );
           runtime.backgroundTasks.setAutonomousTurnActive(true);
           runtime.status = "running";
           runtime.interruptRequested = false;
@@ -5141,6 +5171,10 @@ export class ClaudeDriver implements AgentDriver {
       const turnUuid = randomUUID();
       runtime.journal = this.beginTurn(nativeId, text, refreshed);
       runtime.turnEpoch += 1;
+      runtime.liveBgEvidenceWatermarkMs = Math.max(
+        runtime.liveBgEvidenceWatermarkMs ?? 0,
+        this.now(),
+      );
       runtime.interruptRequested = false;
       runtime.status = "running";
       runtime.activeUserMessageUuid = turnUuid;
@@ -8438,8 +8472,10 @@ export class ClaudeDriver implements AgentDriver {
       this.pendingConfigOverrides.delete(nativeId);
     }
 
-    const initialTailOffset =
-      this.activeTails.get(nativeId)?.tailer.offset ?? indexed.size ?? 0;
+    const initialTailOffset = Math.max(
+      this.activeTails.get(nativeId)?.tailer.offset ?? 0,
+      indexed.size ?? 0,
+    );
     const runtime: ClaudeRuntimeState = {
       nativeId,
       client,
@@ -9818,6 +9854,8 @@ export class ClaudeDriver implements AgentDriver {
             ) {
               diskEvidence.pendingBackgroundAgentCount =
                 lineEvidence.pendingBackgroundAgentCount;
+              diskEvidence.pendingBackgroundAgentTimestampMs =
+                lineEvidence.pendingBackgroundAgentTimestampMs;
             }
           }
           approxBytePos = lineEndPos;
@@ -9836,13 +9874,20 @@ export class ClaudeDriver implements AgentDriver {
           for (const { taskId, logPath } of diskEvidence.shellLogPaths) {
             liveRuntime.backgroundTasks.attachTaskLogPath(taskId, logPath);
           }
-          // Only apply disk `turn_duration.pendingBackgroundAgentCount` when no
-          // authoritative live `system/background_tasks_changed` snapshot has
-          // already reconciled the current turn epoch, so delayed disk reads
-          // cannot restore a stale count while later turns still benefit from
-          // disk fallback evidence.
+          // Only apply disk `turn_duration.pendingBackgroundAgentCount` when:
+          // 1. no authoritative live `system/background_tasks_changed` snapshot
+          //    has already reconciled the current turn epoch, AND
+          // 2. the `turn_duration` record is not older than the live boundary
+          //    watermark (e.g. a delayed previous-turn `turn_duration` read
+          //    completing after stdout cleared agents and started a new turn).
+          const isStalePriorTurnRecord =
+            liveRuntime.liveBgEvidenceWatermarkMs !== undefined &&
+            diskEvidence.pendingBackgroundAgentTimestampMs !== undefined &&
+            diskEvidence.pendingBackgroundAgentTimestampMs <
+              liveRuntime.liveBgEvidenceWatermarkMs;
           if (
             grewPastFloor &&
+            !isStalePriorTurnRecord &&
             liveRuntime.authoritativeBgSnapshotTurnEpoch !==
               liveRuntime.turnEpoch &&
             diskEvidence.pendingBackgroundAgentCount !== undefined

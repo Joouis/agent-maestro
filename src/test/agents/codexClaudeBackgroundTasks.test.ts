@@ -1851,6 +1851,7 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
             managedIdleTimeoutMs: 40,
             backgroundIdleMaxMs: 10_000,
             requestTimeoutMs: 35,
+            now: () => Date.parse("2026-12-31T11:13:35.000Z"),
             createTransport: (idx) =>
               new ScriptedClaudeTransport({
                 pid: 9810 + idx,
@@ -2294,6 +2295,7 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
           const { driver, transports } = makeClaudeDriver(claudeHome, {
             managedIdleTimeoutMs: 45,
             backgroundIdleMaxMs: 10_000,
+            now: () => Date.parse("2026-12-31T11:13:45.000Z"),
             createTransport: (idx) =>
               new ScriptedClaudeTransport({
                 pid: 9850 + idx,
@@ -2393,6 +2395,276 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
             );
             await sleep(90);
             assert.strictEqual(transport.closed, true);
+          } finally {
+            driver.dispose();
+          }
+        });
+      });
+
+      test("PR #367 R2 Copilot regressions: excludes foreground Claude agents from count-only completion, floors initial diskReadFloorOffset at indexed.size, ignores delayed prior-turn turn_duration after autonomous init, serializes/drains Codex child polls, and handles SubAgentActivity interrupted", async () => {
+        // 1. Known foreground Claude agent completion must NOT decrement count-only pendingBackgroundAgentCount.
+        const tracker = new ManagedBackgroundTaskTracker({ now: () => 1000 });
+        tracker.setPendingBackgroundAgentCount(1);
+        tracker.markForegroundTask("a_foreground_only");
+        assert.deepStrictEqual(
+          tracker.completeTask("a_foreground_only", { kind: "subagent" }),
+          { removed: false, becameEmpty: false },
+        );
+        assert.strictEqual(tracker.pendingAgentCount, 1);
+
+        // 2. Claude: lagging activeTail offset before spawn must floor diskReadFloorOffset at indexed.size,
+        //    AND a delayed previous-turn turn_duration completing after stdout clears agents + starts autonomous init
+        //    must NOT restore the stale count.
+        await withTempDir(async (claudeHome) => {
+          const sid = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+          const cwd = path.join(claudeHome, "workspace");
+          await fs.mkdir(cwd, { recursive: true });
+          const jsonlPath = await writeClaudeSession(claudeHome, sid, {
+            cwd,
+            title: "Lagging tail + delayed turn_duration test",
+          });
+
+          let fakeNow = Date.parse("2026-12-31T11:20:00.000Z");
+          const { driver, transports } = makeClaudeDriver(claudeHome, {
+            managedIdleTimeoutMs: 500,
+            backgroundIdleMaxMs: 10_000,
+            now: () => fakeNow,
+            createTransport: (idx) =>
+              new ScriptedClaudeTransport({
+                pid: 9910 + idx,
+                initializePid: 9920 + idx,
+              }),
+          });
+
+          try {
+            // Prime an active tail at the initial file size, then simulate an external CLI appending
+            // a historical turn_duration(pendingBackgroundAgentCount: 3) BEFORE Podium spawns its runtime.
+            await driver.getEvents(sid);
+            await fs.appendFile(
+              jsonlPath,
+              JSON.stringify({
+                type: "system",
+                subtype: "turn_duration",
+                durationMs: 250,
+                pendingBackgroundAgentCount: 3,
+                timestamp: "2026-12-31T11:19:50.000Z",
+                sessionId: sid,
+              }) + "\n",
+              "utf8",
+            );
+
+            // Spawning managed runtime floors diskReadFloorOffset at Math.max(tailOffset, indexed.size),
+            // so the historical turn_duration(3) is NOT imported as live work!
+            await driver.sendMessage(sid, {
+              text: "Resume after external CLI",
+            });
+            const transport = transports[0];
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity,
+              undefined,
+              "pre-runtime pendingBackgroundAgentCount from lagging tail must not be imported as live work",
+            );
+
+            // Finish turn 1 while stdout clears background tasks and immediately starts an autonomous turn (`init`),
+            // advancing turnEpoch & liveBgEvidenceWatermarkMs BEFORE turn 1's older turn_duration is read from disk.
+            const u1 = String(
+              transport.sent.find((m) => m.type === "user")?.uuid ?? "",
+            );
+            fakeNow = Date.parse("2026-12-31T11:20:05.000Z");
+            transport.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              stop_reason: "end_turn",
+              terminal_reason: "completed",
+              user_message_uuid: u1,
+              origin: { kind: "human" },
+            });
+            fakeNow = Date.parse("2026-12-31T11:20:10.000Z");
+            transport.emit({
+              type: "system",
+              subtype: "background_tasks_changed",
+              tasks: [],
+              session_id: sid,
+            });
+            transport.emit({
+              type: "system",
+              subtype: "init",
+              session_id: sid,
+            });
+            // Now turn 1's earlier turn_duration (timestamp 11:20:05 < watermark 11:20:10) flushes to disk!
+            await fs.appendFile(
+              jsonlPath,
+              JSON.stringify({
+                type: "system",
+                subtype: "turn_duration",
+                durationMs: 500,
+                pendingBackgroundAgentCount: 2,
+                timestamp: "2026-12-31T11:20:05.000Z",
+                sessionId: sid,
+              }) + "\n",
+              "utf8",
+            );
+            await driver.getEvents(sid);
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity,
+              undefined,
+              "delayed prior-turn turn_duration must not restore cleared counts after autonomous init",
+            );
+
+            // Foreground-only agent (`is_backgrounded: false`) completing must NOT clear a real disk count.
+            fakeNow = Date.parse("2026-12-31T11:20:20.000Z");
+            await fs.appendFile(
+              jsonlPath,
+              JSON.stringify({
+                type: "system",
+                subtype: "turn_duration",
+                durationMs: 200,
+                pendingBackgroundAgentCount: 1,
+                timestamp: "2026-12-31T11:20:25.000Z",
+                sessionId: sid,
+              }) + "\n",
+              "utf8",
+            );
+            await driver.getEvents(sid);
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity?.subagentsRunning,
+              1,
+            );
+            transport.emit({
+              type: "system",
+              subtype: "task_started",
+              task_id: "a_fg_agent_1",
+              task_type: "local_agent",
+              is_backgrounded: false,
+              session_id: sid,
+            });
+            transport.emit({
+              type: "system",
+              subtype: "task_notification",
+              task_id: "a_fg_agent_1",
+              status: "completed",
+              summary: "Foreground agent done",
+              session_id: sid,
+            });
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity?.subagentsRunning,
+              1,
+              "completing a known foreground agent must not decrement count-only background subagents",
+            );
+          } finally {
+            driver.dispose();
+          }
+        });
+
+        // 3. Codex: SubAgentActivity kind "interrupted" completes child task,
+        //    and a child thread discovered mid-poll is polled before reconciliation so its shell is not missed.
+        await withTempDir(async (codexHome) => {
+          const parentId = "019d9200-0000-7000-8000-000000000201";
+          const child1Id = "019d9200-0000-7000-8000-000000000202";
+          const child2Id = "019d9200-0000-7000-8000-000000000203";
+          await writeCodexRollout(codexHome, parentId, {
+            title: "Codex interrupted + mid-poll child test",
+          });
+
+          let injectedChild2 = false;
+          let transportRef:
+            | {
+                emitNotification: (
+                  m: string,
+                  p: Record<string, unknown>,
+                ) => void;
+              }
+            | undefined;
+          const { driver, transports } = makeCodexDriver(codexHome, {
+            managedIdleTimeoutMs: 500,
+            routes: {
+              "thread/queue/list": () => EMPTY_QUEUE_LIST,
+              "thread/backgroundTerminals/list": async (params) => {
+                const tid = (params as { threadId?: string })?.threadId;
+                if (tid === parentId && !injectedChild2) {
+                  injectedChild2 = true;
+                  // Discover child2 mid-poll (it starts and finishes leaving a shell running).
+                  transportRef?.emitNotification("turn/started", {
+                    threadId: child2Id,
+                    turn: { id: "c2-t1" },
+                  });
+                  transportRef?.emitNotification("turn/completed", {
+                    threadId: child2Id,
+                    turn: { id: "c2-t1", status: "completed" },
+                  });
+                }
+                if (tid === child2Id) {
+                  return {
+                    result: {
+                      data: [
+                        {
+                          itemId: "shell_c2",
+                          command: "pnpm watch",
+                        },
+                      ],
+                      nextCursor: null,
+                    },
+                  };
+                }
+                return { result: { data: [], nextCursor: null } };
+              },
+              "thread/backgroundTerminals/clean": () => ({ result: {} }),
+              "thread/delete": () => ({ result: {} }),
+            },
+          });
+
+          try {
+            await driver.sendMessage(parentId, { text: "Spawn child" });
+            const t = transports[0];
+            transportRef = t;
+
+            // child1 started & interrupted via parent SubAgentActivity -> must clear subagentsRunning!
+            t.emitNotification("item/completed", {
+              threadId: parentId,
+              item: {
+                type: "subAgentActivity",
+                kind: "started",
+                agentThreadId: child1Id,
+                agentPath: "/root/interrupt-me",
+              },
+            });
+            assert.strictEqual(
+              (await driver.getSession(parentId))?.activity?.subagentsRunning,
+              1,
+            );
+            t.emitNotification("item/completed", {
+              threadId: parentId,
+              item: {
+                type: "subAgentActivity",
+                kind: "interrupted",
+                agentThreadId: child1Id,
+                agentPath: "/root/interrupt-me",
+              },
+            });
+            assert.strictEqual(
+              (await driver.getSession(parentId))?.activity,
+              undefined,
+              "SubAgentActivity kind 'interrupted' must clear active child subagent",
+            );
+
+            // Finish parent turn -> deleteSession polls parent, discovers child2 mid-poll,
+            // drains child2's terminal list before reconciling, and rejects unconfirmed delete!
+            t.emitNotification("turn/completed", {
+              threadId: parentId,
+              turn: { id: "p-t1", status: "completed" },
+            });
+            await assert.rejects(
+              () => driver.deleteSession(parentId),
+              (err: unknown) =>
+                err instanceof AgentControlError &&
+                err.code === "background_tasks_running",
+            );
+            assert.strictEqual(
+              (await driver.getSession(parentId))?.activity?.backgroundRunning,
+              1,
+              "child discovered during terminal poll must be polled before reconciliation",
+            );
           } finally {
             driver.dispose();
           }

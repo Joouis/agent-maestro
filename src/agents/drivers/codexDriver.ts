@@ -608,6 +608,8 @@ interface ThreadRuntimeState {
   bgPollErrorCount?: number;
   /** Timestamp of the last successful `thread/backgroundTerminals/list` probe (bounds prolonged RPC outages on confirmed shells). */
   lastBgPollSuccessAtMs?: number;
+  /** Serialized in-flight `thread/backgroundTerminals/list` poll promise for this runtime so overlapping polls never reconcile stale snapshots out of order. */
+  bgPollChain?: Promise<unknown>;
   /** Runtime-confirmed background shells & child subagent threads owned by this managed runtime. */
   backgroundTasks: ManagedBackgroundTaskTracker;
   /** Live child subagent threads observed over this managed runtime's notifications/requests. */
@@ -4045,14 +4047,61 @@ export class CodexDriver implements AgentDriver {
       return { status: "error", changed: false, becameEmpty: false };
     }
 
+    // Serialize terminal polls per runtime so an older poll cannot overwrite
+    // newer shell evidence with a stale snapshot.
+    const prev = runtime.bgPollChain ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(() => this.runCodexBackgroundTerminalsPoll(runtime));
+    runtime.bgPollChain = run;
+    try {
+      return await run;
+    } finally {
+      if (runtime.bgPollChain === run) {
+        runtime.bgPollChain = undefined;
+      }
+    }
+  }
+
+  private async runCodexBackgroundTerminalsPoll(
+    runtime: ThreadRuntimeState,
+  ): Promise<{
+    status: "ok" | "unsupported" | "error";
+    changed: boolean;
+    becameEmpty: boolean;
+  }> {
+    if (runtime.mode !== "managed") {
+      return { status: "ok", changed: false, becameEmpty: false };
+    }
+    if (runtime.bgTerminalsUnsupported) {
+      return { status: "unsupported", changed: false, becameEmpty: false };
+    }
+    if (
+      this.disposed ||
+      this.runtimes.get(runtime.nativeId) !== runtime ||
+      !runtime.client.isOpen
+    ) {
+      return { status: "error", changed: false, becameEmpty: false };
+    }
+
     const entries: Array<{ id: string; kind: "shell"; label?: string }> = [];
     const seenIds = new Set<string>();
-    const threadIdsToPoll = [
+    const polledThreads = new Set<string>();
+    const queue: string[] = [
       runtime.nativeId,
       ...Array.from(runtime.childThreads.keys()),
     ];
+    let head = 0;
 
-    for (const targetThreadId of threadIdsToPoll) {
+    // Drain both the initial thread set and any child threads discovered while
+    // polling was in flight so a newly spawned child's shells are never omitted
+    // from reconciliation.
+    while (head < queue.length) {
+      const targetThreadId = queue[head++];
+      if (polledThreads.has(targetThreadId)) {
+        continue;
+      }
+      polledThreads.add(targetThreadId);
       let cursor: string | undefined;
 
       for (let page = 0; page < CODEX_BG_TERMINALS_MAX_PAGES; page++) {
@@ -4139,6 +4188,21 @@ export class CodexDriver implements AgentDriver {
           break;
         }
         cursor = nextCursor;
+      }
+
+      // Enqueue any child threads discovered during this thread's awaited RPCs.
+      for (const childId of runtime.childThreads.keys()) {
+        if (!polledThreads.has(childId)) {
+          queue.push(childId);
+        }
+      }
+    }
+
+    // Final safety check: if yet another child thread appeared just before
+    // reconciliation, treat this snapshot as unverified so callers retry.
+    for (const childId of runtime.childThreads.keys()) {
+      if (!polledThreads.has(childId)) {
+        return { status: "error", changed: false, becameEmpty: false };
       }
     }
 
@@ -9873,7 +9937,8 @@ export class CodexDriver implements AgentDriver {
               kind === "completed" ||
               kind === "failed" ||
               kind === "cancelled" ||
-              kind === "canceled"
+              kind === "canceled" ||
+              kind === "interrupted"
             ) {
               existingChild?.fileChangePathsByItemId.clear();
               runtime.childThreads.set(childId, {
