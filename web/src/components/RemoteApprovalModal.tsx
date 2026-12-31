@@ -325,6 +325,7 @@ export function RemoteApprovalModal({
     canUseFleet,
     onlineEndpointIdsKey,
     busyAction,
+    loadingPeers,
     hasMissingOnlinePeerSettings,
     refreshOnlinePeerSettings,
   ]);
