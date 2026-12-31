@@ -413,6 +413,15 @@ interface CopilotBackgroundRuntimeState {
   subagentKeyByToolCallId: Map<string, string>;
   /** Maps Copilot `agentId` -> latest `toolCallId` when learned from `subagent.started`. */
   toolCallIdByAgentId: Map<string, string>;
+  /**
+   * `agentId`s currently tracked as active (owns `sub-<agentId>` via an active
+   * invocation). Distinct from `toolCallIdByAgentId` so a follow-up agent-only
+   * `system.notification` (`agent_idle`/`agent_completed`/`agent_failed`) right
+   * after `subagent.completed(callId, agentId)` still sees the completed
+   * invocation instead of queueing an unmatched token that would later eat a
+   * resumed invocation (`call2`).
+   */
+  activeCallIdByAgentId: Map<string, string>;
   /** Invocation-scoped completed `toolCallId`s (suppresses late disk `subagent.started` for that specific invocation without blocking future resumptions of the same `agentId`). */
   completedSubagentCallIds: Set<string>;
   /** `agentId`s whose terminal event arrived before its `subagent.started` was mapped; consumed once by the matching delayed `subagent.started` (or cleared when a new invocation starts). */
@@ -6888,6 +6897,7 @@ export class CopilotDriver implements AgentDriver {
       baselineUnverified,
       subagentKeyByToolCallId: new Map(),
       toolCallIdByAgentId: new Map(),
+      activeCallIdByAgentId: new Map(),
       completedSubagentCallIds: new Set(),
       unmatchedCompletedAgentIds: new Map(),
       asyncShellCalls: new Map(),
@@ -7056,12 +7066,13 @@ export class CopilotDriver implements AgentDriver {
             );
           }
         }
-        // Preserve ownership of `sub-<agentId>` if a newer invocation is now
-        // active for this agent; only bind `toolCallIdByAgentId` when no other
-        // invocation currently owns `resolvedAgentId`.
-        const currentOwner = state.toolCallIdByAgentId.get(resolvedAgentId);
-        if (!currentOwner || currentOwner === toolCallId) {
+        // Preserve active ownership of `sub-<agentId>` if a newer invocation is
+        // currently running; only update `toolCallIdByAgentId` when no newer
+        // active invocation owns `resolvedAgentId`.
+        const activeOwner = state.activeCallIdByAgentId.get(resolvedAgentId);
+        if (!activeOwner || activeOwner === toolCallId) {
           state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
+          state.activeCallIdByAgentId.delete(resolvedAgentId);
         }
         if (
           callKey &&
@@ -7103,9 +7114,10 @@ export class CopilotDriver implements AgentDriver {
       let cleanedOrphan = false;
       if (toolCallId) {
         state.completedSubagentCallIds.add(toolCallId);
-        const currentOwner = state.toolCallIdByAgentId.get(resolvedAgentId);
-        if (!currentOwner || currentOwner === toolCallId) {
+        const activeOwner = state.activeCallIdByAgentId.get(resolvedAgentId);
+        if (!activeOwner || activeOwner === toolCallId) {
           state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
+          state.activeCallIdByAgentId.delete(resolvedAgentId);
         }
         if (
           callKey &&
@@ -7134,6 +7146,7 @@ export class CopilotDriver implements AgentDriver {
     let changed = false;
     if (toolCallId && resolvedAgentId) {
       state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
+      state.activeCallIdByAgentId.set(resolvedAgentId, toolCallId);
       const prevKey = state.subagentKeyByToolCallId.get(toolCallId);
       if (prevKey && prevKey !== canonicalKey) {
         // Reconcile the temporary vendor-notification `sub-call-<toolCallId>` key
@@ -7189,37 +7202,70 @@ export class CopilotDriver implements AgentDriver {
         (mappedKey?.startsWith("sub-") && !mappedKey.startsWith("sub-call-")
           ? mappedKey.slice("sub-".length)
           : undefined);
-      const currentOwner = canonicalAgentId
-        ? state.toolCallIdByAgentId.get(canonicalAgentId)
+      const activeOwner = canonicalAgentId
+        ? state.activeCallIdByAgentId.get(canonicalAgentId)
         : undefined;
+      if (canonicalAgentId) {
+        // Keep `toolCallIdByAgentId` populated for the just-completed invocation
+        // (unless a newer invocation currently owns `activeCallIdByAgentId`) so
+        // the paired `system.notification(agent_idle, agentId)` emitted right
+        // after `subagent.completed` deduplicates against this completed call
+        // instead of creating a stale unmatched token.
+        if (!activeOwner || activeOwner === toolCallId) {
+          state.toolCallIdByAgentId.set(canonicalAgentId, toolCallId);
+        }
+      }
       if (
         !alreadyCompleted &&
         canonicalAgentId &&
-        (!currentOwner || currentOwner === toolCallId)
+        (!activeOwner || activeOwner === toolCallId)
       ) {
         keys.add(`sub-${canonicalAgentId}`);
       } else if (
         mappedKey &&
         mappedKey !== `sub-call-${toolCallId}` &&
-        (!canonicalAgentId || !currentOwner || currentOwner === toolCallId)
+        (!canonicalAgentId || !activeOwner || activeOwner === toolCallId)
       ) {
         keys.add(mappedKey);
       }
-      if (canonicalAgentId && currentOwner === toolCallId) {
-        state.toolCallIdByAgentId.delete(canonicalAgentId);
+      if (canonicalAgentId && activeOwner === toolCallId) {
+        state.activeCallIdByAgentId.delete(canonicalAgentId);
       }
     } else if (resolvedAgentId) {
-      keys.add(`sub-${resolvedAgentId}`);
-      const mappedCall = state.toolCallIdByAgentId.get(resolvedAgentId);
-      if (mappedCall) {
-        matchedCallId = mappedCall;
-        state.completedSubagentCallIds.add(mappedCall);
-        keys.add(`sub-call-${mappedCall}`);
-        const mappedKey = state.subagentKeyByToolCallId.get(mappedCall);
+      const activeOwner = state.activeCallIdByAgentId.get(resolvedAgentId);
+      const lastKnownCall = state.toolCallIdByAgentId.get(resolvedAgentId);
+      if (activeOwner) {
+        matchedCallId = activeOwner;
+        state.completedSubagentCallIds.add(activeOwner);
+        state.activeCallIdByAgentId.delete(resolvedAgentId);
+        keys.add(`sub-${resolvedAgentId}`);
+        keys.add(`sub-call-${activeOwner}`);
+        const mappedKey = state.subagentKeyByToolCallId.get(activeOwner);
         if (mappedKey) {
           keys.add(mappedKey);
         }
-        state.toolCallIdByAgentId.delete(resolvedAgentId);
+      } else if (
+        lastKnownCall &&
+        state.completedSubagentCallIds.has(lastKnownCall)
+      ) {
+        // Already completed via `subagent.completed`/`subagent.failed` for this
+        // agent's latest invocation (or its vendor/disk duplicate): treat the
+        // paired agent-only `system.notification` as a duplicate no-op rather
+        // than queueing a stale unmatched completion token.
+        matchedCallId = lastKnownCall;
+        keys.add(`sub-${resolvedAgentId}`);
+        keys.add(`sub-call-${lastKnownCall}`);
+      } else {
+        keys.add(`sub-${resolvedAgentId}`);
+        if (lastKnownCall) {
+          matchedCallId = lastKnownCall;
+          state.completedSubagentCallIds.add(lastKnownCall);
+          keys.add(`sub-call-${lastKnownCall}`);
+          const mappedKey = state.subagentKeyByToolCallId.get(lastKnownCall);
+          if (mappedKey) {
+            keys.add(mappedKey);
+          }
+        }
       }
     }
 

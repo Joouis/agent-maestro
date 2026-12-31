@@ -3777,5 +3777,119 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
     } finally {
       copDriver.dispose();
     }
+
+    // 3. Copilot: already-polled start (`subagent.started(call1, agentA)`) followed
+    //    by BOTH `subagent.completed(call1, agentA)` and `system.notification(agent_idle, agentA)`
+    //    (including both vendor and disk copies) must NOT leave an unmatched completion
+    //    token that eats the resumed `subagent.started(call2, agentA)`.
+    const copId2 = "36363636-1111-4222-8333-444444444444";
+    const normalAgentId = "resumable-agent-04";
+    await seedCopilotSession(tmpDir, copId2, workspaceDir);
+    const copEventsPath2 = path.join(
+      tmpDir,
+      "session-state",
+      copId2,
+      "events.jsonl",
+    );
+    const copTransport2 = new ScriptedAcpTransport({ pid: 5548 });
+    const copDriver2 = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      idleTimeoutMs: 5_000,
+      createTransport: () => copTransport2,
+    });
+    try {
+      await copDriver2.sendMessage(copId2, {
+        text: "Normal started -> completed -> agent_idle (vendor + disk) -> resumed call2",
+      });
+      // Step 1: invocation 1 start is already polled from disk.
+      await fs.appendFile(
+        copEventsPath2,
+        jsonl({
+          type: "subagent.started",
+          id: "norm-c1-start",
+          timestamp: "2026-12-31T12:00:01Z",
+          agentId: normalAgentId,
+          data: { toolCallId: "call-norm-1", agentName: "worker" },
+        }),
+      );
+      assert.strictEqual(
+        (await copDriver2.getSession(copId2))?.activity?.subagentsRunning,
+        1,
+      );
+
+      // Step 2: vendor + disk `subagent.completed(call1, agentA)` followed by
+      // vendor + disk `system.notification(agent_idle, agentA)`.
+      copTransport2.emit({
+        jsonrpc: "2.0",
+        method: "github.com/copilot/sessionEvent",
+        params: {
+          sessionId: copId2,
+          type: "subagent.completed",
+          agentId: normalAgentId,
+          data: { toolCallId: "call-norm-1" },
+        },
+      });
+      copTransport2.emit({
+        jsonrpc: "2.0",
+        method: "github.com/copilot/sessionEvent",
+        params: {
+          sessionId: copId2,
+          type: "system.notification",
+          data: { kind: { type: "agent_idle", agentId: normalAgentId } },
+        },
+      });
+      await fs.appendFile(
+        copEventsPath2,
+        jsonl(
+          {
+            type: "subagent.completed",
+            id: "norm-c1-end",
+            timestamp: "2026-12-31T12:00:02Z",
+            agentId: normalAgentId,
+            data: { toolCallId: "call-norm-1" },
+          },
+          {
+            type: "system.notification",
+            id: "norm-c1-idle",
+            timestamp: "2026-12-31T12:00:02.1Z",
+            data: { kind: { type: "agent_idle", agentId: normalAgentId } },
+          },
+        ),
+      );
+      assert.strictEqual(
+        (await copDriver2.getSession(copId2))?.activity,
+        undefined,
+      );
+
+      // Step 3: resume `normalAgentId` with `call-norm-2` -> MUST stay running
+      // and guard unconfirmed Delete!
+      await fs.appendFile(
+        copEventsPath2,
+        jsonl({
+          type: "subagent.started",
+          id: "norm-c2-start",
+          timestamp: "2026-12-31T12:00:03Z",
+          agentId: normalAgentId,
+          data: { toolCallId: "call-norm-2", agentName: "worker" },
+        }),
+      );
+      copTransport2.resolvePrompt("end_turn");
+      await waitFor(() => !copDriver2.hasActiveManagedTurn(copId2));
+      assert.strictEqual(
+        (await copDriver2.getSession(copId2))?.activity?.subagentsRunning,
+        1,
+      );
+      await assert.rejects(
+        () => copDriver2.deleteSession(copId2),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "background_tasks_running",
+      );
+      assert.strictEqual(copTransport2.closed, false);
+    } finally {
+      copDriver2.dispose();
+    }
   });
 });
