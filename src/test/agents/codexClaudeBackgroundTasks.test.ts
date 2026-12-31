@@ -2492,14 +2492,16 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
               type: "system",
               subtype: "background_tasks_changed",
               tasks: [],
+              written_at: "2026-12-31T11:20:10.000Z",
               session_id: sid,
             });
             transport.emit({
               type: "system",
               subtype: "init",
+              written_at: "2026-12-31T11:20:10.050Z",
               session_id: sid,
             });
-            // Now turn 1's earlier turn_duration (timestamp 11:20:05 < watermark 11:20:10) flushes to disk!
+            // Now turn 1's earlier turn_duration (timestamp 11:20:05 < producer watermark 11:20:10) flushes to disk!
             await fs.appendFile(
               jsonlPath,
               JSON.stringify({
@@ -2520,7 +2522,36 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
             );
 
             // Foreground-only agent (`is_backgrounded: false`) completing must NOT clear a real disk count.
-            fakeNow = Date.parse("2026-12-31T11:20:20.000Z");
+            // Also verify buffered autonomous stdout arriving AFTER the autonomous turn already wrote its JSONL:
+            // receipt-time `fakeNow` is 11:20:40, while the autonomous turn's disk `turn_duration` timestamp is 11:20:25!
+            fakeNow = Date.parse("2026-12-31T11:20:40.000Z");
+            transport.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              stop_reason: "end_turn",
+              terminal_reason: "completed",
+              origin: { kind: "task-notification" },
+              session_id: sid,
+            });
+            // Buffered autonomous turn 2 arrives late at receipt time 11:20:40, carrying producer `written_at: 11:20:20`,
+            // while its JSONL `turn_duration` (with `pendingBackgroundAgentCount: 1`) was already written at 11:20:25.
+            transport.emit({
+              type: "system",
+              subtype: "init",
+              written_at: "2026-12-31T11:20:20.000Z",
+              session_id: sid,
+            });
+            transport.emit({
+              type: "assistant",
+              parent_tool_use_id: null,
+              timestamp: "2026-12-31T11:20:22.000Z",
+              session_id: sid,
+              message: {
+                role: "assistant",
+                content: [{ type: "text", text: "Spawning follow-up agent" }],
+              },
+            });
             await fs.appendFile(
               jsonlPath,
               JSON.stringify({
@@ -2537,6 +2568,7 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
             assert.strictEqual(
               (await driver.getSession(sid))?.activity?.subagentsRunning,
               1,
+              "buffered stdout arriving at receipt time 11:20:40 must not discard current-turn disk count written at 11:20:25",
             );
             transport.emit({
               type: "system",
@@ -2814,6 +2846,140 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
               "paired terminal frame for earlier untracked subagent X must not decrement Y's count",
             );
             // Unconfirmed delete must still fail closed because Y is still active!
+            await assert.rejects(
+              () => driver.deleteSession(sid),
+              (err: unknown) =>
+                err instanceof AgentControlError &&
+                err.code === "background_tasks_running",
+            );
+          } finally {
+            driver.dispose();
+          }
+        });
+
+        // 3. PR #367 R4 Copilot regression:
+        //    Buffered autonomous stdout arriving AFTER the autonomous turn already wrote its JSONL
+        //    (receipt-time `this.now()` is later than disk `turn_duration.timestamp`, AND frames omit `written_at`)
+        //    must NOT discard the current autonomous turn's `pendingBackgroundAgentCount`, while a delayed
+        //    prior-turn `turn_duration` arriving after an unstamped empty snapshot WITHOUT a new disk turn opener
+        //    still gets rejected.
+        await withTempDir(async (claudeHome) => {
+          const sid = "88888888-9999-4aaa-8bbb-cccccccccccc";
+          const cwd = path.join(claudeHome, "workspace");
+          await fs.mkdir(cwd, { recursive: true });
+          const jsonlPath = await writeClaudeSession(claudeHome, sid, {
+            cwd,
+            title: "Buffered stdout after current-turn JSONL write",
+          });
+
+          let fakeNow = Date.parse("2026-12-31T12:00:00.000Z");
+          const { driver, transports } = makeClaudeDriver(claudeHome, {
+            managedIdleTimeoutMs: 500,
+            backgroundIdleMaxMs: 10_000,
+            now: () => fakeNow,
+            createTransport: (idx) =>
+              new ScriptedClaudeTransport({
+                pid: 9950 + idx,
+                initializePid: 9960 + idx,
+              }),
+          });
+
+          try {
+            await driver.sendMessage(sid, { text: "Start initial turn" });
+            const transport = transports[0];
+            const u1 = String(
+              transport.sent.find((m) => m.type === "user")?.uuid ?? "",
+            );
+            // Turn 1 finishes on stdout, emits an unstamped authoritative empty snapshot.
+            transport.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              stop_reason: "end_turn",
+              terminal_reason: "completed",
+              user_message_uuid: u1,
+              origin: { kind: "human" },
+            });
+            transport.emit({
+              type: "system",
+              subtype: "background_tasks_changed",
+              tasks: [],
+              session_id: sid,
+            });
+            // First: a delayed prior-turn `turn_duration` arrives AFTER autonomous `init`
+            // (unstamped) with NO subsequent disk turn opener — it MUST be rejected so cleared
+            // counts from Turn 1 are not restored.
+            fakeNow = Date.parse("2026-12-31T12:00:30.000Z");
+            transport.emit({
+              type: "system",
+              subtype: "init",
+              session_id: sid,
+            });
+            await fs.appendFile(
+              jsonlPath,
+              JSON.stringify({
+                type: "system",
+                subtype: "turn_duration",
+                durationMs: 250,
+                pendingBackgroundAgentCount: 3,
+                timestamp: "2026-12-31T12:00:02.000Z",
+                sessionId: sid,
+              }) + "\n",
+              "utf8",
+            );
+            await driver.getEvents(sid);
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity,
+              undefined,
+              "delayed prior-turn turn_duration without a new disk turn opener after unstamped snapshot must be rejected",
+            );
+
+            // Next: Autonomous turn 2 writes its disk opener + `turn_duration(pendingBackgroundAgentCount: 2)`
+            // at 12:00:05, while stdout (`assistant` + `result`) was buffered until receipt time 12:00:30!
+            await fs.appendFile(
+              jsonlPath,
+              [
+                JSON.stringify({
+                  ...CLAUDE_BACKGROUND_TASK_FIXTURES.parentDiskJsonlRecords[4],
+                  sessionId: sid,
+                  timestamp: "2026-12-31T12:00:04.000Z",
+                }),
+                JSON.stringify({
+                  type: "system",
+                  subtype: "turn_duration",
+                  durationMs: 400,
+                  pendingBackgroundAgentCount: 2,
+                  timestamp: "2026-12-31T12:00:05.000Z",
+                  sessionId: sid,
+                }),
+              ].join("\n") + "\n",
+              "utf8",
+            );
+            transport.emit({
+              type: "assistant",
+              parent_tool_use_id: null,
+              session_id: sid,
+              message: {
+                role: "assistant",
+                content: [{ type: "text", text: "Started two agents" }],
+              },
+            });
+            transport.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              stop_reason: "end_turn",
+              terminal_reason: "completed",
+              origin: { kind: "task-notification" },
+              session_id: sid,
+            });
+
+            await driver.getEvents(sid);
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity?.subagentsRunning,
+              2,
+              "buffered autonomous stdout arriving after JSONL write must not discard current-turn pendingBackgroundAgentCount",
+            );
             await assert.rejects(
               () => driver.deleteSession(sid),
               (err: unknown) =>

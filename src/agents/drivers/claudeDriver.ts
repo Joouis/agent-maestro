@@ -12,6 +12,7 @@ import {
   ManagedBackgroundTaskTracker,
   type ManagedBackgroundTaskTrackerOptions,
   activitySummariesEqual,
+  isTurnOpener,
 } from "../backgroundTasks";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
@@ -483,13 +484,45 @@ interface ClaudeRuntimeState {
   /** Turn epoch of the most recent authoritative `system/background_tasks_changed` snapshot. */
   authoritativeBgSnapshotTurnEpoch?: number;
   /**
-   * High-water transcript timestamp (ms) of the most recent authoritative live
-   * `system/background_tasks_changed` or live turn boundary (`sendMessage`,
-   * autonomous `init`/assistant entry). Disk `turn_duration` records whose
-   * `timestamp` is older than this watermark belong to an earlier turn and must
-   * not restore cleared counts even after `turnEpoch` advances.
+   * Producer timestamp (ms) of the most recent authoritative live
+   * `system/background_tasks_changed` frame (`written_at` / `timestamp`), when
+   * supplied by the CLI.
+   */
+  authoritativeBgSnapshotTimestampMs?: number;
+  /**
+   * Producer timestamp (ms) of the latest observed turn boundary (producer
+   * `written_at`/`timestamp` on autonomous `system/init` / `assistant` frames,
+   * or `sendMessage` dispatch time). Autonomous stdout frames never stamp
+   * receipt-time `this.now()` here so buffered stdout arriving after a
+   * current-turn disk write cannot discard valid counts.
    */
   liveBgEvidenceWatermarkMs?: number;
+  /**
+   * Highest disk `turn_duration` timestamp (ms) already observed past
+   * `diskReadFloorOffset`, used as a floor when an unstamped
+   * `system/background_tasks_changed` snapshot arrives so a delayed prior-turn
+   * `turn_duration` (with an older or equal timestamp) cannot restore cleared
+   * counts while a newer turn's `turn_duration` is still honored.
+   */
+  lastObservedDiskTurnDurationMs?: number;
+  /**
+   * Highest `diskTurnOpenersObserved` count reached at the time of the most
+   * recent authoritative `system/background_tasks_changed` snapshot that did
+   * NOT carry a producer timestamp (`written_at`/`timestamp`), or `undefined`
+   * when none is active (cleared whenever a producer-timestamped snapshot
+   * supersedes it).
+   */
+  diskTurnOpenersAtLastUnstampedBgSnapshot?: number;
+  /** Total disk turn openers observed past `diskReadFloorOffset` during this runtime lifetime. */
+  diskTurnOpenersObserved: number;
+  /** Turn epoch of the most recent unstamped `system/background_tasks_changed` snapshot. */
+  unstampedBgSnapshotTurnEpoch?: number;
+  /**
+   * Disk `turn_duration` timestamp (ms) floor captured when an unstamped
+   * `system/background_tasks_changed` arrived (if at least one `turn_duration`
+   * had already been read from disk).
+   */
+  unstampedBgSnapshotDiskTimestampFloorMs?: number;
   /** Consecutive idle-release transcript refresh failures (bounded retry before releasing an unverified runtime). */
   idleTailErrorCount?: number;
   activityEmitTimer?: NodeJS.Timeout;
@@ -917,6 +950,19 @@ interface ClaudeRuntimeDiskEvidence {
   shellLogPaths: Array<{ taskId: string; logPath: string }>;
   pendingBackgroundAgentCount?: number;
   pendingBackgroundAgentTimestampMs?: number;
+  /** Snapshot of `runtime.diskTurnOpenersObserved` at the point the latest `turn_duration` line was observed. */
+  pendingBackgroundAgentDiskOpenerCount?: number;
+}
+
+function parseClaudeProducerTimestampMs(
+  rec: Record<string, unknown>,
+): number | undefined {
+  const raw = asString(rec.written_at) ?? asString(rec.timestamp);
+  if (!raw) {
+    return undefined;
+  }
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 function extractClaudeDiskLineEvidence(
@@ -2701,10 +2747,22 @@ export class ClaudeDriver implements AgentDriver {
             });
           }
           runtime.authoritativeBgSnapshotTurnEpoch = runtime.turnEpoch;
-          runtime.liveBgEvidenceWatermarkMs = Math.max(
-            runtime.liveBgEvidenceWatermarkMs ?? 0,
-            this.now(),
-          );
+          const bgProducerTs = parseClaudeProducerTimestampMs(message);
+          if (bgProducerTs !== undefined) {
+            runtime.authoritativeBgSnapshotTimestampMs = Math.max(
+              runtime.authoritativeBgSnapshotTimestampMs ?? 0,
+              bgProducerTs,
+            );
+            runtime.unstampedBgSnapshotTurnEpoch = undefined;
+            runtime.diskTurnOpenersAtLastUnstampedBgSnapshot = undefined;
+            runtime.unstampedBgSnapshotDiskTimestampFloorMs = undefined;
+          } else {
+            runtime.unstampedBgSnapshotTurnEpoch = runtime.turnEpoch;
+            runtime.diskTurnOpenersAtLastUnstampedBgSnapshot =
+              runtime.diskTurnOpenersObserved;
+            runtime.unstampedBgSnapshotDiskTimestampFloorMs =
+              runtime.lastObservedDiskTurnDurationMs;
+          }
           const reconciled = runtime.backgroundTasks.reconcileTasks(entries);
           const countUpdate =
             runtime.backgroundTasks.setPendingBackgroundAgentCount(0);
@@ -2821,10 +2879,13 @@ export class ClaudeDriver implements AgentDriver {
         ) {
           // Autonomous follow-up turn woken by a background task completion on an idle managed child.
           runtime.turnEpoch += 1;
-          runtime.liveBgEvidenceWatermarkMs = Math.max(
-            runtime.liveBgEvidenceWatermarkMs ?? 0,
-            this.now(),
-          );
+          const initProducerTs = parseClaudeProducerTimestampMs(message);
+          if (initProducerTs !== undefined) {
+            runtime.liveBgEvidenceWatermarkMs = Math.max(
+              runtime.liveBgEvidenceWatermarkMs ?? 0,
+              initProducerTs,
+            );
+          }
           runtime.backgroundTasks.setAutonomousTurnActive(true);
           runtime.status = "running";
           runtime.interruptRequested = false;
@@ -2872,10 +2933,13 @@ export class ClaudeDriver implements AgentDriver {
           !runtime.dispatching
         ) {
           runtime.turnEpoch += 1;
-          runtime.liveBgEvidenceWatermarkMs = Math.max(
-            runtime.liveBgEvidenceWatermarkMs ?? 0,
-            this.now(),
-          );
+          const assistantProducerTs = parseClaudeProducerTimestampMs(message);
+          if (assistantProducerTs !== undefined) {
+            runtime.liveBgEvidenceWatermarkMs = Math.max(
+              runtime.liveBgEvidenceWatermarkMs ?? 0,
+              assistantProducerTs,
+            );
+          }
           runtime.backgroundTasks.setAutonomousTurnActive(true);
           runtime.status = "running";
           runtime.interruptRequested = false;
@@ -4846,6 +4910,7 @@ export class ClaudeDriver implements AgentDriver {
         backgroundTasks: this.createManagedBackgroundTracker(),
         diskReadFloorOffset: 0,
         turnEpoch: 1,
+        diskTurnOpenersObserved: 0,
       };
 
       this.crashedSessions.delete(nativeId);
@@ -8488,6 +8553,7 @@ export class ClaudeDriver implements AgentDriver {
       backgroundTasks: this.createManagedBackgroundTracker(),
       diskReadFloorOffset: initialTailOffset,
       turnEpoch: 0,
+      diskTurnOpenersObserved: 0,
     };
     this.runtimes.set(nativeId, runtime);
     void this.emitSessionUpdateForThread(nativeId);
@@ -9833,12 +9899,20 @@ export class ClaudeDriver implements AgentDriver {
         const diskEvidence: ClaudeRuntimeDiskEvidence = { shellLogPaths: [] };
         for (const line of result.lines) {
           const produced = state.normalizer.feedLine(line);
+          const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+          const lineEndPos = approxBytePos + lineBytes;
           for (const ev of produced) {
             state.events.push(ev);
             newEvents.push(ev);
+            if (
+              liveRuntime &&
+              grewPastFloor &&
+              lineEndPos > floor &&
+              isTurnOpener(ev)
+            ) {
+              liveRuntime.diskTurnOpenersObserved += 1;
+            }
           }
-          const lineBytes = Buffer.byteLength(line, "utf8") + 1;
-          const lineEndPos = approxBytePos + lineBytes;
           if (liveRuntime) {
             const lineEvidence: ClaudeRuntimeDiskEvidence = {
               shellLogPaths: [],
@@ -9856,6 +9930,8 @@ export class ClaudeDriver implements AgentDriver {
                 lineEvidence.pendingBackgroundAgentCount;
               diskEvidence.pendingBackgroundAgentTimestampMs =
                 lineEvidence.pendingBackgroundAgentTimestampMs;
+              diskEvidence.pendingBackgroundAgentDiskOpenerCount =
+                liveRuntime.diskTurnOpenersObserved;
             }
           }
           approxBytePos = lineEndPos;
@@ -9863,6 +9939,11 @@ export class ClaudeDriver implements AgentDriver {
         if (liveRuntime) {
           if (result.truncated) {
             liveRuntime.diskReadFloorOffset = state.tailer.offset;
+            liveRuntime.diskTurnOpenersObserved = 0;
+            liveRuntime.diskTurnOpenersAtLastUnstampedBgSnapshot = undefined;
+            liveRuntime.unstampedBgSnapshotTurnEpoch = undefined;
+            liveRuntime.unstampedBgSnapshotDiskTimestampFloorMs = undefined;
+            liveRuntime.lastObservedDiskTurnDurationMs = undefined;
           } else if (state.tailer.offset > liveRuntime.diskReadFloorOffset) {
             liveRuntime.diskReadFloorOffset = state.tailer.offset;
           }
@@ -9874,17 +9955,59 @@ export class ClaudeDriver implements AgentDriver {
           for (const { taskId, logPath } of diskEvidence.shellLogPaths) {
             liveRuntime.backgroundTasks.attachTaskLogPath(taskId, logPath);
           }
+          const prevObservedDiskTurnDurationMs =
+            liveRuntime.lastObservedDiskTurnDurationMs;
+          if (diskEvidence.pendingBackgroundAgentTimestampMs !== undefined) {
+            liveRuntime.lastObservedDiskTurnDurationMs = Math.max(
+              prevObservedDiskTurnDurationMs ?? 0,
+              diskEvidence.pendingBackgroundAgentTimestampMs,
+            );
+          }
           // Only apply disk `turn_duration.pendingBackgroundAgentCount` when:
           // 1. no authoritative live `system/background_tasks_changed` snapshot
           //    has already reconciled the current turn epoch, AND
-          // 2. the `turn_duration` record is not older than the live boundary
-          //    watermark (e.g. a delayed previous-turn `turn_duration` read
-          //    completing after stdout cleared agents and started a new turn).
-          const isStalePriorTurnRecord =
-            liveRuntime.liveBgEvidenceWatermarkMs !== undefined &&
+          // 2. the `turn_duration` record is not older than the latest
+          //    producer-timestamped live boundary (`written_at`/`timestamp` on
+          //    `background_tasks_changed`/autonomous `init`/`assistant`, or
+          //    `sendMessage` dispatch time). Because autonomous stdout frames
+          //    never stamp receipt-time `this.now()`, buffered stdout arriving
+          //    after a current-turn JSONL write cannot discard valid counts.
+          // 3. When an authoritative `background_tasks_changed` occurred in an
+          //    earlier epoch without a producer timestamp (minimal frame),
+          //    require EITHER a subsequent disk turn opener (`user_message` or
+          //    autonomous `agent_notice`) OR a strictly newer disk
+          //    `turn_duration.timestamp` than any already-observed turn_duration
+          //    at the snapshot boundary (when a prior turn_duration was seen).
+          //    If no prior turn_duration was seen before the unstamped snapshot,
+          //    require a subsequent disk turn opener so a delayed prior-turn
+          //    `turn_duration` cannot restore cleared counts.
+          const producerWatermarkMs = Math.max(
+            liveRuntime.authoritativeBgSnapshotTimestampMs ?? 0,
+            liveRuntime.liveBgEvidenceWatermarkMs ?? 0,
+          );
+          const isStaleByProducerWatermark =
+            producerWatermarkMs > 0 &&
             diskEvidence.pendingBackgroundAgentTimestampMs !== undefined &&
             diskEvidence.pendingBackgroundAgentTimestampMs <
-              liveRuntime.liveBgEvidenceWatermarkMs;
+              producerWatermarkMs;
+          const sawNewerDiskOpenerSinceUnstamped =
+            diskEvidence.pendingBackgroundAgentDiskOpenerCount !== undefined &&
+            liveRuntime.diskTurnOpenersAtLastUnstampedBgSnapshot !==
+              undefined &&
+            diskEvidence.pendingBackgroundAgentDiskOpenerCount >
+              liveRuntime.diskTurnOpenersAtLastUnstampedBgSnapshot;
+          const sawStrictlyNewerTurnDurationSinceUnstamped =
+            liveRuntime.unstampedBgSnapshotDiskTimestampFloorMs !== undefined &&
+            diskEvidence.pendingBackgroundAgentTimestampMs !== undefined &&
+            diskEvidence.pendingBackgroundAgentTimestampMs >
+              liveRuntime.unstampedBgSnapshotDiskTimestampFloorMs;
+          const isStaleByUnstampedSnapshotBoundary =
+            liveRuntime.unstampedBgSnapshotTurnEpoch !== undefined &&
+            liveRuntime.unstampedBgSnapshotTurnEpoch < liveRuntime.turnEpoch &&
+            !sawNewerDiskOpenerSinceUnstamped &&
+            !sawStrictlyNewerTurnDurationSinceUnstamped;
+          const isStalePriorTurnRecord =
+            isStaleByProducerWatermark || isStaleByUnstampedSnapshotBoundary;
           if (
             grewPastFloor &&
             !isStalePriorTurnRecord &&
