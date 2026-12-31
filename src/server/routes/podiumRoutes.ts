@@ -110,6 +110,7 @@ import {
   UpdateWorkspaceAccessSchema,
   UpsertPushSubscriptionRequestSchema,
   VapidKeyResponseSchema,
+  WakeEndpointsResponseSchema,
   WorkspaceAccessSchema,
 } from "../schemas/podium";
 import {
@@ -302,6 +303,23 @@ const discoverDevTunnelsRoute = createRoute({
       },
       description:
         "Active Dev Tunnels discovered from the host VS Code account",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const wakeOfflineEndpointsRoute = createRoute({
+  method: "post",
+  path: "/endpoints/wake",
+  tags: ["Podium"],
+  summary:
+    "Trigger an immediate throttled reconnect check for enabled remote endpoints currently offline",
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: WakeEndpointsResponseSchema },
+      },
+      description: "IDs of offline endpoints whose reconnect check was woken",
     },
     ...FEDERATION_ERROR_RESPONSES,
   },
@@ -2295,6 +2313,21 @@ export function registerPodiumRoutes(
         error,
         "Failed to discover active Dev Tunnels",
         "Failed to discover Dev Tunnels",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(wakeOfflineEndpointsRoute, (c) => {
+    try {
+      const manager = requireEndpointManagementAccess(c);
+      const wokenIds = manager.wakeOfflineEndpoints();
+      return c.json({ wokenIds }, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to wake offline endpoints",
+        "Failed to wake offline endpoints",
       );
       return c.json(err.body, err.status);
     }

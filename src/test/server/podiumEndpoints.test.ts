@@ -6648,4 +6648,685 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       });
     },
   );
+
+  test("sleeping Private Dev Tunnel maps to retryable tunnel_offline (both expired and cached-ticket HTML 502), auto-recovers with full snapshot sync, distinguishes recreated tunnelId mismatch, and POST /api/v1/endpoints/wake enforces cooldown and auth", async function () {
+    this.timeout(15_000);
+    const sleepOrigin = "https://sleepy-23333.usw2.devtunnels.ms";
+    let currentTunnelId = "sleepy1.usw2";
+    let portActive = true;
+    let html502Health = false;
+    let html404Node = false;
+    let html404Read = false;
+    let html404Sse = false;
+    let failHealthWithProxyEnv = false;
+    let healthCallCount = 0;
+    let requireSignIn = false;
+    let issueCalls = 0;
+    let nowMs = 1_000_000;
+
+    const fakeProvider = {
+      async issue(
+        origin: string,
+        id: string,
+        _signal: AbortSignal,
+      ): Promise<{ token: string; expiresAt: number }> {
+        issueCalls += 1;
+        const { TunnelAccessError } =
+          await import("../../server/endpoints/devTunnelAccess");
+        if (requireSignIn) {
+          throw new TunnelAccessError(
+            "tunnel_sign_in_required",
+            "Sign in required in VS Code.",
+          );
+        }
+        if (!portActive || origin !== sleepOrigin) {
+          throw new TunnelAccessError(
+            "tunnel_port_not_found",
+            "No active forwarded port matched this address.",
+          );
+        }
+        if (id !== currentTunnelId) {
+          throw new TunnelAccessError(
+            "tunnel_address_mismatch",
+            "No active forwarded port matched this address.",
+          );
+        }
+        return {
+          token: `tok-sleep-${issueCalls}`,
+          expiresAt: nowMs + 3_600_000,
+        };
+      },
+      async resolveAndIssueSilent(origin: string) {
+        const ticket = await fakeProvider.issue(
+          origin,
+          currentTunnelId,
+          new AbortController().signal,
+        );
+        return {
+          id: currentTunnelId,
+          provider: "github" as const,
+          ticket,
+        };
+      },
+    };
+
+    const peerNode = {
+      nodeId: "bbbb2222-2222-4222-8222-222222222222",
+      hostname: "sleepy-laptop",
+      version: "3.3.0",
+      platform: "darwin",
+      pathSeparator: "/",
+      protocolVersion: 1,
+      authRequired: true,
+    };
+    const peerSessions: UnifiedSession[] = [
+      {
+        id: "codex:sleep-1",
+        agentId: "codex",
+        nativeId: "sleep-1",
+        title: "Sleeping Laptop Task",
+        cwd: "/Users/dev/repo",
+        source: "cli",
+        controlMode: "discovered",
+        status: "idle",
+        capabilities: {
+          discoverSessions: true,
+          liveTail: true,
+          sendMessage: true,
+          steerTurn: false,
+          approveInteraction: false,
+          interruptTurn: false,
+          forkSession: false,
+          renameSession: false,
+          configureSession: false,
+          createSession: true,
+        },
+        createdAt: "2026-12-30T00:00:00.000Z",
+        updatedAt: "2026-12-30T00:01:00.000Z",
+      },
+    ];
+
+    const jsonMock = mock.method(
+      transport,
+      "safePeerJsonRequest",
+      async (input: transport.PeerJsonRequestInput) => {
+        if (
+          input.baseUrl === sleepOrigin &&
+          !input.headers?.["X-Tunnel-Authorization"]
+        ) {
+          return {
+            status: 401,
+            headers: { "www-authenticate": "tunnel" },
+            bodyText: "",
+            target: normalizeAndValidateEndpointUrl(input.baseUrl),
+          };
+        }
+        if (input.path === "/health") {
+          healthCallCount += 1;
+          if (failHealthWithProxyEnv) {
+            throw new PeerTransportError(
+              "network_error",
+              "Sleeping laptop connection refused",
+            );
+          }
+          if (html502Health) {
+            return {
+              status: 502,
+              headers: { "content-type": "text/html; charset=utf-8" },
+              bodyText: "<html><body>502 Bad Gateway</body></html>",
+              target: normalizeAndValidateEndpointUrl(input.baseUrl),
+            };
+          }
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify({
+              name: "Agent Maestro",
+              nodeIdHash: computeNodeIdHash(peerNode.nodeId),
+            }),
+            target: normalizeAndValidateEndpointUrl(input.baseUrl),
+          };
+        }
+        if (input.path === "/api/v1/podium/node") {
+          if (html404Node) {
+            return {
+              status: 404,
+              headers: { "content-type": "text/html; charset=utf-8" },
+              bodyText: "<html><body>404 Tunnel Port Closed</body></html>",
+              target: normalizeAndValidateEndpointUrl(input.baseUrl),
+            };
+          }
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify(peerNode),
+            target: normalizeAndValidateEndpointUrl(input.baseUrl),
+          };
+        }
+        if (input.path.startsWith("/api/v1/sessions")) {
+          if (html404Read) {
+            return {
+              status: 404,
+              headers: { "content-type": "text/html; charset=utf-8" },
+              bodyText: "<html><body>404 Tunnel Port Closed</body></html>",
+              target: normalizeAndValidateEndpointUrl(input.baseUrl),
+            };
+          }
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify(peerSessions),
+            target: normalizeAndValidateEndpointUrl(input.baseUrl),
+          };
+        }
+        return {
+          status: 404,
+          headers: { "content-type": "text/plain" },
+          bodyText: "404 Not Found",
+          target: normalizeAndValidateEndpointUrl(input.baseUrl),
+        };
+      },
+    );
+    let sseOpenCount = 0;
+    let activeSseFail: (() => void) | undefined;
+    const sseMock = mock.method(
+      transport,
+      "safePeerSseRequest",
+      async (input: transport.PeerSseRequestInput) => {
+        sseOpenCount += 1;
+        if (html404Sse) {
+          throw new PeerSseStatusError(
+            404,
+            { "content-type": "text/html; charset=utf-8" },
+            "<html><body>404 Tunnel Port Closed</body></html>",
+          );
+        }
+        input.onOpen?.(
+          { status: 200, headers: {} },
+          { pause() {}, resume() {} },
+        );
+        await new Promise<void>((resolve, reject) => {
+          activeSseFail = () =>
+            reject(
+              new PeerTransportError("network_error", "Laptop entered sleep"),
+            );
+          input.signal?.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+        });
+      },
+    );
+
+    const ctx = createFakeContext("aaaa1111-1111-4111-8111-111111111111");
+    const manager = new EndpointManager({
+      context: ctx.context,
+      getAuthRequired: () => true,
+      tunnelProvider: fakeProvider,
+      transportOptions: {
+        env: { HTTPS_PROXY: "http://proxy.corp.local:8080" },
+      },
+      probeErrorFloorMs: 0,
+      reconnectBackoffBaseMs: 30,
+      wakeCooldownMs: 5_000,
+      now: () => nowMs,
+    });
+    manager.resume(true);
+
+    const wakeCtx = createFakeContext("cccc3333-3333-4333-8333-333333333333");
+    const wakeManager = new EndpointManager({
+      context: wakeCtx.context,
+      getAuthRequired: () => true,
+      tunnelProvider: fakeProvider,
+      probeErrorFloorMs: 0,
+      reconnectBackoffBaseMs: 60_000,
+      wakeCooldownMs: 5_000,
+      now: () => nowMs,
+    });
+    wakeManager.resume(true);
+
+    try {
+      // 1. Pair the private Dev Tunnel endpoint while laptop is awake.
+      const created = await manager.createEndpoint(
+        {
+          name: "Sleepy Laptop",
+          baseUrl: sleepOrigin,
+          apiKey: PEER_B_KEY,
+        },
+        { allowSilentTunnelObo: true },
+      );
+      assert.strictEqual(created.privateTunnel, true);
+
+      // 2. Laptop sleeps while ticket is expired: port absent maps to retryable
+      //    unreachable/tunnel_offline (including on explicit Test) and keeps retrying.
+      portActive = false;
+      nowMs += 4_000_000;
+      const callsBeforeSleep = issueCalls;
+      let syncedSessionTitles: string[] = [];
+      const off = manager.subscribeFederatedEvents((frame) => {
+        if (
+          frame.event === "endpoint_sessions_sync" &&
+          frame.data.endpointId === created.id &&
+          !frame.data.isCachedReplay
+        ) {
+          syncedSessionTitles = frame.data.sessions.map((s) => s.title);
+        }
+      });
+      try {
+        await waitForCondition(() => {
+          const view = manager
+            .listPublicEndpoints()
+            .find((e) => e.id === created.id);
+          return (
+            view?.status === "unreachable" &&
+            view.lastErrorCode === "tunnel_offline" &&
+            issueCalls >= callsBeforeSleep + 2
+          );
+        }, 2_000);
+        const sleepingView = manager
+          .listPublicEndpoints()
+          .find((e) => e.id === created.id);
+        assert.strictEqual(sleepingView?.status, "unreachable");
+        assert.strictEqual(sleepingView?.lastErrorCode, "tunnel_offline");
+        assert.match(sleepingView?.lastError ?? "", /Machine may be offline/i);
+
+        // Explicit ordinary Test while laptop is asleep MUST keep it retryable
+        // tunnel_offline instead of flipping to terminal auth_error.
+        const sleepTest = await manager.testSavedEndpoint(created.id);
+        assert.strictEqual(sleepTest.ok, false);
+        assert.strictEqual(sleepTest.code, "tunnel_offline");
+        assert.strictEqual(
+          manager.listPublicEndpoints().find((e) => e.id === created.id)
+            ?.status,
+          "unreachable",
+        );
+
+        // Foreground on-demand read while asleep also surfaces retryable tunnel_offline.
+        await assert.rejects(
+          () => manager.proxyGetSession(created.id, "codex:sleep-1"),
+          (err: unknown) =>
+            err instanceof Error &&
+            "code" in err &&
+            (err as { code?: string }).code === "tunnel_offline",
+        );
+
+        // 3. Laptop wakes up: background backoff automatically recovers AND completes
+        //    a full valid `endpoint_sessions_sync` snapshot containing the peer session.
+        portActive = true;
+        await waitForCondition(
+          () =>
+            manager.listPublicEndpoints().find((e) => e.id === created.id)
+              ?.status === "connected" &&
+            syncedSessionTitles.includes("Sleeping Laptop Task"),
+          2_000,
+        );
+
+        // 3b. Cached-ticket HTML 502 on /health, HTML 404 on /podium/node (step 2),
+        //     HTML 404 on authenticated JSON read, and HTML 404 on global SSE open
+        //     MUST all classify as retryable `tunnel_offline` (never terminal
+        //     `tunnel_page`, `endpoint_incompatible`, or `501 endpoint_feature_unsupported`).
+        html502Health = true;
+        activeSseFail?.();
+        await waitForCondition(() => {
+          const view = manager
+            .listPublicEndpoints()
+            .find((e) => e.id === created.id);
+          return (
+            view?.status === "unreachable" &&
+            view.lastErrorCode === "tunnel_offline"
+          );
+        }, 2_000);
+        html502Health = false;
+        syncedSessionTitles = [];
+        await waitForCondition(
+          () =>
+            manager.listPublicEndpoints().find((e) => e.id === created.id)
+              ?.status === "connected" &&
+            syncedSessionTitles.includes("Sleeping Laptop Task"),
+          2_000,
+        );
+
+        // Step 2 (/api/v1/podium/node) HTML 404 -> retryable tunnel_offline (not endpoint_incompatible).
+        html404Node = true;
+        activeSseFail?.();
+        await waitForCondition(() => {
+          const view = manager
+            .listPublicEndpoints()
+            .find((e) => e.id === created.id);
+          return (
+            view?.status === "unreachable" &&
+            view.lastErrorCode === "tunnel_offline"
+          );
+        }, 2_000);
+        html404Node = false;
+        syncedSessionTitles = [];
+        await waitForCondition(
+          () =>
+            manager.listPublicEndpoints().find((e) => e.id === created.id)
+              ?.status === "connected" &&
+            syncedSessionTitles.includes("Sleeping Laptop Task"),
+          2_000,
+        );
+
+        // Global SSE open HTML 404 -> retryable tunnel_offline (not connected + endpoint_feature_unsupported).
+        html404Sse = true;
+        activeSseFail?.();
+        await waitForCondition(() => {
+          const view = manager
+            .listPublicEndpoints()
+            .find((e) => e.id === created.id);
+          return (
+            view?.status === "unreachable" &&
+            view.lastErrorCode === "tunnel_offline"
+          );
+        }, 2_000);
+        html404Sse = false;
+        syncedSessionTitles = [];
+        await waitForCondition(
+          () =>
+            manager.listPublicEndpoints().find((e) => e.id === created.id)
+              ?.status === "connected" &&
+            syncedSessionTitles.includes("Sleeping Laptop Task"),
+          2_000,
+        );
+
+        // Authenticated read HTML 404 while global SSE stays live -> marks unreachable
+        // (not 501), and wakeOfflineEndpoints() recovers `connected` via coalesced refresh
+        // without restarting SSE!
+        const opensBeforeReadDrop = sseOpenCount;
+        html404Read = true;
+        await assert.rejects(
+          () => manager.listRemoteEndpointSessions(created.id),
+          (err: unknown) =>
+            err instanceof Error &&
+            "code" in err &&
+            (err as { code?: string }).code === "tunnel_offline",
+        );
+        assert.strictEqual(
+          manager.listPublicEndpoints().find((e) => e.id === created.id)
+            ?.status,
+          "unreachable",
+        );
+        // Clear outage and confirm backed-off live-read recovery restores `connected`
+        // automatically without any manual Refresh/Retry or SSE restart — even if
+        // the first force-verified recovery handshake fails with a retryable
+        // verification error (`proxy_unsupported` / `endpoint_unreachable`).
+        html404Read = false;
+        failHealthWithProxyEnv = true;
+        const healthCallsBeforeRetry = healthCallCount;
+        await waitForCondition(() => {
+          const view = manager
+            .listPublicEndpoints()
+            .find((e) => e.id === created.id);
+          return (
+            healthCallCount > healthCallsBeforeRetry &&
+            view?.status === "unreachable" &&
+            view.lastErrorCode === "proxy_unsupported"
+          );
+        }, 2_000);
+        // Once HTTP recovers, a subsequent scheduled live-read recovery attempt
+        // MUST still fire and restore `connected` without restarting SSE.
+        failHealthWithProxyEnv = false;
+        await waitForCondition(
+          () =>
+            manager.listPublicEndpoints().find((e) => e.id === created.id)
+              ?.status === "connected",
+          2_000,
+        );
+        assert.strictEqual(
+          sseOpenCount,
+          opensBeforeReadDrop,
+          "live-read recovery must restore connected without restarting SSE",
+        );
+
+        // Also verify wakeOfflineEndpoints() accelerates a live-SSE read outage immediately.
+        html404Read = true;
+        await assert.rejects(() =>
+          manager.listRemoteEndpointSessions(created.id),
+        );
+        html404Read = false;
+        assert.deepStrictEqual(manager.wakeOfflineEndpoints(), [created.id]);
+        await waitForCondition(
+          () =>
+            manager.listPublicEndpoints().find((e) => e.id === created.id)
+              ?.status === "connected",
+          2_000,
+        );
+        assert.strictEqual(
+          sseOpenCount,
+          opensBeforeReadDrop,
+          "wakeOfflineEndpoints must recover a live-SSE read outage without restarting SSE",
+        );
+
+        // 3b-proxy. Transport failure with HTTPS_PROXY set (`proxy_unsupported`)
+        //           MUST remain retryable so sleeping peers still auto-recover.
+        failHealthWithProxyEnv = true;
+        activeSseFail?.();
+        await waitForCondition(() => {
+          const view = manager
+            .listPublicEndpoints()
+            .find((e) => e.id === created.id);
+          return (
+            view?.status === "unreachable" &&
+            view.lastErrorCode === "proxy_unsupported"
+          );
+        }, 2_000);
+        failHealthWithProxyEnv = false;
+        syncedSessionTitles = [];
+        await waitForCondition(
+          () =>
+            manager.listPublicEndpoints().find((e) => e.id === created.id)
+              ?.status === "connected" &&
+            syncedSessionTitles.includes("Sleeping Laptop Task"),
+          2_000,
+        );
+
+        // 3c. Recreated tunnel under the same alias (different tunnelId) STILL maps
+        //     to Action Required `auth_error` / `tunnel_address_mismatch` so Reconnect surfaces.
+        currentTunnelId = "sleepy2-recreated.usw2";
+        nowMs += 4_000_000;
+        activeSseFail?.();
+        await waitForCondition(() => {
+          const view = manager
+            .listPublicEndpoints()
+            .find((e) => e.id === created.id);
+          return (
+            view?.status === "auth_error" &&
+            view.lastErrorCode === "tunnel_address_mismatch"
+          );
+        }, 2_000);
+        currentTunnelId = "sleepy1.usw2";
+        const restoreTest = await manager.testSavedEndpoint(created.id);
+        assert.strictEqual(restoreTest.ok, true);
+        await waitForCondition(
+          () =>
+            manager.listPublicEndpoints().find((e) => e.id === created.id)
+              ?.status === "connected",
+          2_000,
+        );
+
+        // 4. Sign-in expiration (`tunnel_sign_in_required`) STILL maps immediately
+        //    to terminal `auth_error` and stops retrying.
+        requireSignIn = true;
+        nowMs += 4_000_000;
+        activeSseFail?.();
+        await waitForCondition(() => {
+          const view = manager
+            .listPublicEndpoints()
+            .find((e) => e.id === created.id);
+          return (
+            view?.status === "auth_error" &&
+            view.lastErrorCode === "tunnel_sign_in_required"
+          );
+        }, 2_000);
+        const callsAtAuthError = issueCalls;
+        await new Promise((r) => setTimeout(r, 150));
+        assert.strictEqual(
+          issueCalls,
+          callsAtAuthError,
+          "tunnel_sign_in_required must remain non-retryable",
+        );
+        nowMs += 10_000;
+        assert.deepStrictEqual(
+          manager.wakeOfflineEndpoints(),
+          [],
+          "wakeOfflineEndpoints must never wake auth_error peers",
+        );
+      } finally {
+        off();
+      }
+
+      // 5. Verify POST /api/v1/endpoints/wake cooldown while peer stays offline,
+      //    recovery on wake, and authorization / peer-hop boundaries.
+      requireSignIn = false;
+      portActive = true;
+      const wakeEp = await wakeManager.createEndpoint(
+        {
+          name: "Wake Target",
+          baseUrl: sleepOrigin,
+          apiKey: PEER_B_KEY,
+        },
+        { allowSilentTunnelObo: true },
+      );
+      const { registerPodiumRoutes } =
+        await import("../../server/routes/podiumRoutes");
+      const hub = new SessionHub([], { idleGraceMs: 0 });
+      let federationAllowed = true;
+      const podiumApp = new OpenAPIHono();
+      registerPodiumRoutes(podiumApp, {
+        hub,
+        endpointManager: wakeManager,
+        checkFederationAccess: () => federationAllowed,
+      });
+      const app = new OpenAPIHono();
+      app.route("/api/v1", podiumApp);
+
+      portActive = false;
+      nowMs += 4_000_000;
+      let wakeSyncedTitles: string[] = [];
+      const offWake = wakeManager.subscribeFederatedEvents((frame) => {
+        if (
+          frame.event === "endpoint_sessions_sync" &&
+          frame.data.endpointId === wakeEp.id &&
+          !frame.data.isCachedReplay
+        ) {
+          wakeSyncedTitles = frame.data.sessions.map((s) => s.title);
+        }
+      });
+      try {
+        await waitForCondition(() => {
+          const view = wakeManager
+            .listPublicEndpoints()
+            .find((e) => e.id === wakeEp.id);
+          return (
+            view?.status === "unreachable" &&
+            view.lastErrorCode === "tunnel_offline" &&
+            wakeManager.activeUpstreamSseCount === 0
+          );
+        }, 2_000);
+
+        // Keep peer OFFLINE and verify cooldown explicitly (not masked by active/connected state):
+        const callsBeforeCooldownWake = issueCalls;
+        const wakeOffline1 = await app.request("/api/v1/endpoints/wake", {
+          method: "POST",
+        });
+        assert.strictEqual(wakeOffline1.status, 200);
+        assert.deepStrictEqual(await wakeOffline1.json(), {
+          wokenIds: [wakeEp.id],
+        });
+        // Wait for that offline wake attempt to finish and re-enter backoff.
+        await waitForCondition(
+          () =>
+            issueCalls > callsBeforeCooldownWake &&
+            wakeManager.activeUpstreamSseCount === 0,
+          2_000,
+        );
+        // Within 5s cooldown -> must be throttled even though sseAbort is undefined & status is unreachable.
+        nowMs += 4_999;
+        const wakeThrottled = await app.request("/api/v1/endpoints/wake", {
+          method: "POST",
+        });
+        assert.strictEqual(wakeThrottled.status, 200);
+        assert.deepStrictEqual(await wakeThrottled.json(), { wokenIds: [] });
+
+        // Advance past 5s cooldown and verify that SSE open + failing snapshot
+        // preserves the 5s wake cooldown instead of clearing it prematurely.
+        nowMs += 1;
+        portActive = true;
+        html404Read = true;
+        const wakeSnapshotFail = await app.request("/api/v1/endpoints/wake", {
+          method: "POST",
+        });
+        assert.strictEqual(wakeSnapshotFail.status, 200);
+        assert.deepStrictEqual(await wakeSnapshotFail.json(), {
+          wokenIds: [wakeEp.id],
+        });
+        await waitForCondition(
+          () =>
+            wakeManager.listPublicEndpoints().find((e) => e.id === wakeEp.id)
+              ?.status === "unreachable" &&
+            wakeManager.activeUpstreamSseCount === 0,
+          2_000,
+        );
+        nowMs += 2_000;
+        const wakeStillThrottled = await app.request("/api/v1/endpoints/wake", {
+          method: "POST",
+        });
+        assert.strictEqual(wakeStillThrottled.status, 200);
+        assert.deepStrictEqual(await wakeStillThrottled.json(), {
+          wokenIds: [],
+        });
+
+        // Advance past 5s cooldown and allow snapshot to succeed -> syncs full snapshot.
+        nowMs += 3_000;
+        html404Read = false;
+        const wakeAfterCooldown = await app.request("/api/v1/endpoints/wake", {
+          method: "POST",
+        });
+        assert.strictEqual(wakeAfterCooldown.status, 200);
+        assert.deepStrictEqual(await wakeAfterCooldown.json(), {
+          wokenIds: [wakeEp.id],
+        });
+        await waitForCondition(
+          () =>
+            wakeManager.listPublicEndpoints().find((e) => e.id === wakeEp.id)
+              ?.status === "connected" &&
+            wakeSyncedTitles.includes("Sleeping Laptop Task"),
+          2_000,
+        );
+      } finally {
+        offWake();
+      }
+
+      // Auth & peer-hop checks on POST /api/v1/endpoints/wake:
+      const peerHopRes = await app.request("/api/v1/endpoints/wake", {
+        method: "POST",
+        headers: { "X-AM-Peer-Hop": "1" },
+      });
+      assert.strictEqual(peerHopRes.status, 400);
+      const peerHopBody = (await peerHopRes.json()) as { code?: string };
+      assert.strictEqual(peerHopBody.code, "peer_hop_forbidden");
+
+      federationAllowed = false;
+      const deniedRes = await app.request("/api/v1/endpoints/wake", {
+        method: "POST",
+      });
+      assert.strictEqual(deniedRes.status, 403);
+      const deniedBody = (await deniedRes.json()) as { code?: string };
+      assert.strictEqual(deniedBody.code, "federation_admin_key_required");
+      federationAllowed = true;
+
+      // Disabled multiEndpoint manager rejects wake with 503.
+      await wakeManager.stop();
+      wakeManager.resume(false);
+      const disabledRes = await app.request("/api/v1/endpoints/wake", {
+        method: "POST",
+      });
+      assert.strictEqual(disabledRes.status, 503);
+    } finally {
+      manager.stop();
+      wakeManager.stop();
+      jsonMock.mock.restore();
+      sseMock.mock.restore();
+    }
+  });
 });

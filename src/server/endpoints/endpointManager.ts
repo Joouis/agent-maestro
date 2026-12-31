@@ -136,6 +136,9 @@ const PROBE_RATE_LIMIT_CAPACITY = 15;
 const PROBE_RATE_LIMIT_WINDOW_MS = 60_000;
 const RECONNECT_BACKOFF_BASE_MS = 1_000;
 const RECONNECT_BACKOFF_MAX_MS = 30_000;
+const DEFAULT_WAKE_COOLDOWN_MS = 5_000;
+const SAVED_TUNNEL_OFFLINE_MESSAGE =
+  "Machine may be offline or its forwarded port stopped. Will retry automatically; if the URL changed, edit the endpoint.";
 
 export type PeerHttpStatus =
   400 | 403 | 404 | 409 | 429 | 501 | 502 | 503 | 504;
@@ -201,6 +204,18 @@ export function tunnelProblem(
       .toLowerCase()
       .startsWith("text/html")
   ) {
+    // 404/5xx HTML error pages from the Dev Tunnels gateway (e.g. a sleeping
+    // laptop whose forwarded port stopped while its cached ticket is still
+    // valid) are transient outages — return a retryable 502 error instead of
+    // terminal `tunnel_page` (or letting HTML 404 fall through to legacy
+    // plain-text 404 -> `501 endpoint_feature_unsupported` / `endpoint_incompatible`).
+    if (status === 404 || status >= 500) {
+      return new EndpointOperationError(
+        502,
+        "endpoint_unreachable",
+        "The Dev Tunnel could not reach Agent Maestro. The machine may be offline or its forwarded port stopped.",
+      );
+    }
     return new EndpointOperationError(
       502,
       "tunnel_page",
@@ -220,6 +235,8 @@ interface EndpointRuntimeState {
   record: StoredEndpointRecord;
   generation: number;
   syncVersion: number;
+  /** Incremented only when the upstream global SSE stream opens (actual recovery). */
+  sseOpenEpoch: number;
   status: EndpointStatus;
   lastError?: string;
   lastErrorCode?: string;
@@ -233,7 +250,11 @@ interface EndpointRuntimeState {
   inFlightSessionsRefresh?: Promise<UnifiedSession[]>;
   sseAbort?: AbortController;
   reconnectTimer?: NodeJS.Timeout;
+  /** Backed-off HTTP recovery timer when a foreground read failed while global SSE stayed open. */
+  liveReadRecoveryTimer?: NodeJS.Timeout;
+  liveReadRecoveryAttempt: number;
   reconnectAttempt: number;
+  lastWakeAttemptAt?: number;
   sseConnected: boolean;
   syncingSnapshot: boolean;
   syncBuffer: Array<{ delta: SessionDelta; bytes: number }>;
@@ -277,6 +298,8 @@ export interface EndpointManagerOptions {
   sseIdleTimeoutMs?: number;
   /** Reconnect backoff base (default 1_000ms). */
   reconnectBackoffBaseMs?: number;
+  /** Minimum cooldown per endpoint for `wakeOfflineEndpoints()` (default 5_000ms). */
+  wakeCooldownMs?: number;
   /** Clock override for deterministic tests. */
   now?: () => number;
 }
@@ -433,6 +456,7 @@ export class EndpointManager {
   private readonly sseConnectTimeoutMs: number;
   private readonly sseIdleTimeoutMs: number;
   private readonly reconnectBackoffBaseMs: number;
+  private readonly wakeCooldownMs: number;
   private readonly now: () => number;
 
   private readonly tunnels: DevTunnelAccess;
@@ -479,6 +503,7 @@ export class EndpointManager {
       options.sseIdleTimeoutMs ?? DEFAULT_SSE_IDLE_TIMEOUT_MS;
     this.reconnectBackoffBaseMs =
       options.reconnectBackoffBaseMs ?? RECONNECT_BACKOFF_BASE_MS;
+    this.wakeCooldownMs = options.wakeCooldownMs ?? DEFAULT_WAKE_COOLDOWN_MS;
     this.now = options.now ?? (() => Date.now());
 
     this.tunnels = new DevTunnelAccess(
@@ -614,9 +639,11 @@ export class EndpointManager {
           record,
           generation: 1,
           syncVersion: 0,
+          sseOpenEpoch: 0,
           status: record.enabled ? "connecting" : "disabled",
           version: record.version,
           sessionsCache: [],
+          liveReadRecoveryAttempt: 0,
           reconnectAttempt: 0,
           sseConnected: false,
           syncingSnapshot: false,
@@ -684,6 +711,66 @@ export class EndpointManager {
     if (this.federatedListeners.size > 0 && !this.stopped) {
       this.restartUpstreamSse(state);
     }
+  }
+
+  /**
+   * Immediately retries enabled endpoints currently in `unreachable` state
+   * (e.g., sleeping laptops after wake or tab visibility return).
+   * - If waiting in backoff (`!state.sseAbort`), cancels the timer, resets
+   *   `reconnectAttempt = 0`, and starts upstream immediately.
+   * - If global SSE stayed open during a transient HTTP read error
+   *   (`state.sseConnected && !state.syncingSnapshot`), triggers a coalesced
+   *   background refresh that restores `connected` on success without
+   *   restarting the live stream.
+   * Enforces a per-endpoint cooldown, merges with active connect attempts,
+   * and never touches non-retryable / action-required or disabled endpoints.
+   */
+  wakeOfflineEndpoints(): string[] {
+    if (
+      this.stopped ||
+      !this.multiEndpointEnabled ||
+      this.federatedListeners.size === 0
+    ) {
+      return [];
+    }
+    const now = this.now();
+    const wokenIds: string[] = [];
+    for (const state of this.endpoints.values()) {
+      if (!state.record.enabled || state.status !== "unreachable") {
+        continue;
+      }
+      if (this.isNonRetryableErrorCode(state.lastErrorCode)) {
+        continue;
+      }
+      if (
+        state.lastWakeAttemptAt !== undefined &&
+        now - state.lastWakeAttemptAt < this.wakeCooldownMs
+      ) {
+        continue;
+      }
+      if (state.sseAbort) {
+        // If global SSE stayed open across a transient HTTP read failure,
+        // verify reachability via a coalesced list refresh without restarting SSE.
+        if (state.sseConnected && !state.syncingSnapshot) {
+          state.lastWakeAttemptAt = now;
+          if (state.liveReadRecoveryTimer) {
+            clearTimeout(state.liveReadRecoveryTimer);
+            state.liveReadRecoveryTimer = undefined;
+          }
+          state.liveReadRecoveryAttempt = 0;
+          void this.fetchUnfilteredPeerSessions(state, {
+            forceVerify: true,
+          }).catch(() => undefined);
+          wokenIds.push(state.record.id);
+        }
+        continue;
+      }
+      state.lastWakeAttemptAt = now;
+      state.reconnectAttempt = 0;
+      this.startEndpointUpstream(state, true);
+      wokenIds.push(state.record.id);
+    }
+    return wokenIds;
   }
 
   /** Number of active interactive federated browser `/api/v1/events` subscribers. */
@@ -861,7 +948,13 @@ export class EndpointManager {
       active = await this.tunnels.listActive(combinedSignal);
     } catch (err) {
       if (err instanceof TunnelAccessError) {
-        throw new EndpointOperationError(502, err.code, err.message);
+        throw new EndpointOperationError(
+          502,
+          err.code === "tunnel_port_not_found"
+            ? "tunnel_access_unavailable"
+            : err.code,
+          err.message,
+        );
       }
       throw this.mapTransportError(err, false);
     }
@@ -1046,6 +1139,16 @@ export class EndpointManager {
     if (details?.latencyMs !== undefined) {
       state.latencyMs = details.latencyMs;
     }
+    if (status === "disabled") {
+      state.lastWakeAttemptAt = undefined;
+    }
+    if (status === "connected" || status === "disabled") {
+      if (state.liveReadRecoveryTimer) {
+        clearTimeout(state.liveReadRecoveryTimer);
+        state.liveReadRecoveryTimer = undefined;
+      }
+      state.liveReadRecoveryAttempt = 0;
+    }
     if (status !== "connected") {
       // Require a fresh §3.4 handshake before transmitting credentials again
       // after any degraded, offline, auth, or disabled transition.
@@ -1202,11 +1305,29 @@ export class EndpointManager {
     }
   }
 
-  private async tunnelTicket(origin: string, rejected?: TunnelTicket) {
+  private async tunnelTicket(
+    origin: string,
+    rejected?: TunnelTicket,
+    savedPrivateTunnel = false,
+  ) {
     try {
       return await this.tunnels.ticket(origin, rejected);
     } catch (err) {
       if (err instanceof TunnelAccessError) {
+        if (err.code === "tunnel_port_not_found") {
+          if (savedPrivateTunnel) {
+            throw new EndpointOperationError(
+              502,
+              "tunnel_offline",
+              SAVED_TUNNEL_OFFLINE_MESSAGE,
+            );
+          }
+          throw new EndpointOperationError(
+            502,
+            "tunnel_address_mismatch",
+            err.message,
+          );
+        }
         throw new EndpointOperationError(502, err.code, err.message);
       }
       throw err;
@@ -1331,7 +1452,13 @@ export class EndpointManager {
       return { ...resolved, authGeneration };
     } catch (err) {
       if (err instanceof TunnelAccessError) {
-        throw new EndpointOperationError(502, err.code, err.message);
+        throw new EndpointOperationError(
+          502,
+          err.code === "tunnel_port_not_found"
+            ? "tunnel_address_mismatch"
+            : err.code,
+          err.message,
+        );
       }
       throw err;
     }
@@ -1354,6 +1481,7 @@ export class EndpointManager {
       allowSilentTunnelObo?: boolean;
       forceSilentObo?: boolean;
       requireHealthNodeId?: string;
+      savedPrivateTunnel?: boolean;
     },
   ): Promise<{
     node: PodiumNodeInfo;
@@ -1391,6 +1519,7 @@ export class EndpointManager {
         ...(options?.requireHealthNodeId
           ? { requireHealthNodeId: options.requireHealthNodeId }
           : {}),
+        ...(options?.savedPrivateTunnel ? { savedPrivateTunnel: true } : {}),
       });
     } catch (err) {
       if (
@@ -1440,6 +1569,13 @@ export class EndpointManager {
        * for an unverified machine.
        */
       requireHealthNodeId?: string;
+      /**
+       * When true (runtime verification or saved Test of a saved Private Dev
+       * Tunnel), maps `tunnel_port_not_found` from the management API and
+       * `404`/`5xx` gateway responses with a cached ticket to retryable
+       * `tunnel_offline` instead of terminal `auth_error`.
+       */
+      savedPrivateTunnel?: boolean;
     },
   ): Promise<{
     node: PodiumNodeInfo;
@@ -1474,7 +1610,11 @@ export class EndpointManager {
     const ticket = isEphemeral
       ? options.ephemeralTicket
       : this.tunnels.id(origin)
-        ? await this.tunnelTicket(origin, options?.rejected)
+        ? await this.tunnelTicket(
+            origin,
+            options?.rejected,
+            Boolean(options?.savedPrivateTunnel),
+          )
         : undefined;
     const renew = () =>
       this.runHandshake(normalized, apiKey, {
@@ -1532,10 +1672,33 @@ export class EndpointManager {
       ) {
         return renew();
       }
+      if (
+        options?.savedPrivateTunnel &&
+        ticket &&
+        gatewayError.code === "endpoint_unreachable" &&
+        (healthRes!.status === 404 || healthRes!.status >= 500)
+      ) {
+        throw new EndpointOperationError(
+          502,
+          "tunnel_offline",
+          SAVED_TUNNEL_OFFLINE_MESSAGE,
+        );
+      }
       throw gatewayError;
     }
     const status = healthRes!.status;
     if (status !== 200) {
+      if (
+        options?.savedPrivateTunnel &&
+        ticket &&
+        (status === 404 || status >= 500)
+      ) {
+        throw new EndpointOperationError(
+          502,
+          "tunnel_offline",
+          SAVED_TUNNEL_OFFLINE_MESSAGE,
+        );
+      }
       await failCollapsedPreAuth(
         "endpoint_unreachable",
         "Could not reach an Agent Maestro server at this URL",
@@ -1625,6 +1788,18 @@ export class EndpointManager {
     }
     const nodeGate = tunnelProblem(nodeRes);
     if (nodeGate) {
+      if (
+        options?.savedPrivateTunnel &&
+        ticket &&
+        nodeGate.code === "endpoint_unreachable" &&
+        (nodeRes.status === 404 || nodeRes.status >= 500)
+      ) {
+        throw new EndpointOperationError(
+          502,
+          "tunnel_offline",
+          SAVED_TUNNEL_OFFLINE_MESSAGE,
+        );
+      }
       throw nodeGate;
     }
     if (nodeRes.status !== 200) {
@@ -1785,6 +1960,18 @@ export class EndpointManager {
     const status = res.status;
     const gatewayError = tunnelProblem(res);
     if (gatewayError) {
+      const peer = endpointId ? this.endpoints.get(endpointId) : undefined;
+      if (
+        peer?.record.privateTunnelId &&
+        gatewayError.code === "endpoint_unreachable" &&
+        (status === 404 || status >= 500)
+      ) {
+        return new EndpointOperationError(
+          502,
+          "tunnel_offline",
+          SAVED_TUNNEL_OFFLINE_MESSAGE,
+        );
+      }
       return gatewayError;
     }
 
@@ -2021,12 +2208,12 @@ export class EndpointManager {
     }
     this.consumeProbeToken();
 
-    // Snapshot record, URL, generation, and live SSE syncVersion atomically
+    // Snapshot record, URL, generation, and live SSE open epoch atomically
     // BEFORE any async await so a concurrent PATCH or upstream SSE recovery
     // cannot be clobbered by a stale probe failure.
     const snapshotRecord: StoredEndpointRecord = { ...state.record };
     const startGen = state.generation;
-    const startSyncVersion = state.syncVersion;
+    const startSseOpenEpoch = state.sseOpenEpoch;
     const isStillCurrent = () =>
       this.endpoints.get(endpointId) === state &&
       state.generation === startGen &&
@@ -2241,6 +2428,8 @@ export class EndpointManager {
           signal: this.discovery.signal,
           allowSilentTunnelObo: forceReconnect,
           forceSilentObo: forceReconnect,
+          savedPrivateTunnel:
+            Boolean(snapshotRecord.privateTunnelId) && !forceReconnect,
         });
       if (node.nodeId === this.nodeId) {
         if (isStillCurrent() && state.record.enabled) {
@@ -2410,7 +2599,7 @@ export class EndpointManager {
       if (err instanceof EndpointOperationError) {
         const mappedStatus = this.errorCodeToStatus(err.code);
         const recoveredDuringProbe =
-          state.sseConnected && state.syncVersion > startSyncVersion;
+          state.sseConnected && state.sseOpenEpoch > startSseOpenEpoch;
         if (
           isStillCurrent() &&
           state.record.enabled &&
@@ -2420,6 +2609,17 @@ export class EndpointManager {
             lastError: err.message,
             lastErrorCode: err.code,
           });
+          if (
+            mappedStatus === "unreachable" &&
+            !this.isNonRetryableErrorCode(err.code) &&
+            this.federatedListeners.size > 0
+          ) {
+            if (!state.sseAbort && !state.reconnectTimer) {
+              this.scheduleReconnect(state, state.generation);
+            } else if (state.sseConnected && !state.syncingSnapshot) {
+              this.scheduleLiveReadRecovery(state, state.generation);
+            }
+          }
         }
         return { ok: false, code: err.code, message: err.message };
       }
@@ -2549,6 +2749,7 @@ export class EndpointManager {
         record,
         generation: 1,
         syncVersion: 0,
+        sseOpenEpoch: 0,
         status: enabled ? "connected" : "disabled",
         latencyMs,
         verifiedNodeId: enabled ? node.nodeId : undefined,
@@ -2556,6 +2757,7 @@ export class EndpointManager {
         verifiedTicket: enabled ? ephemeral?.ticket : undefined,
         version: node.version,
         sessionsCache: [],
+        liveReadRecoveryAttempt: 0,
         reconnectAttempt: 0,
         sseConnected: false,
         syncingSnapshot: false,
@@ -2857,6 +3059,7 @@ export class EndpointManager {
           record: freshRecord,
           generation: 1,
           syncVersion: 0,
+          sseOpenEpoch: 0,
           status: nextEnabled ? "connected" : "disabled",
           latencyMs,
           verifiedNodeId: nextEnabled ? verifiedNode.nodeId : undefined,
@@ -2864,6 +3067,7 @@ export class EndpointManager {
           verifiedTicket: nextEnabled ? ephemeral?.ticket : undefined,
           version: verifiedNode.version,
           sessionsCache: [],
+          liveReadRecoveryAttempt: 0,
           reconnectAttempt: 0,
           sseConnected: false,
           syncingSnapshot: false,
@@ -3162,7 +3366,8 @@ export class EndpointManager {
       code === "self_endpoint" ||
       code === "remote_auth_recommended" ||
       code === "endpoint_incompatible" ||
-      code === "endpoint_feature_unsupported"
+      code === "endpoint_feature_unsupported" ||
+      code === "endpoint_ip_blocked"
     );
   }
 
@@ -3210,6 +3415,7 @@ export class EndpointManager {
   }> {
     const snapshotRecord: StoredEndpointRecord = { ...state.record };
     const startGen = state.generation;
+    const startSseOpenEpoch = state.sseOpenEpoch;
     const isStillCurrent = () =>
       this.endpoints.get(snapshotRecord.id) === state &&
       state.generation === startGen &&
@@ -3276,6 +3482,7 @@ export class EndpointManager {
           signal: options?.signal,
           rejected: options?.rejected,
           noRenew: options?.noRenew,
+          savedPrivateTunnel: Boolean(snapshotRecord.privateTunnelId),
         },
       );
       if (!isStillCurrent()) {
@@ -3387,13 +3594,30 @@ export class EndpointManager {
         !options?.signal?.aborted &&
         isStillCurrent()
       ) {
-        this.setEndpointStatus(state, this.errorCodeToStatus(err.code), {
-          lastError: err.message,
-          lastErrorCode: err.code,
-        });
-        // A detail probe can lose its grant while global SSE is still open. No disconnect will wake paused tabs.
-        if (err.code === "tunnel_access_unavailable" && state.sseConnected) {
-          this.scheduleReconnect(state, state.generation);
+        const mappedStatus = this.errorCodeToStatus(err.code);
+        const recoveredDuringVerify =
+          state.sseConnected && state.sseOpenEpoch > startSseOpenEpoch;
+        if (!(mappedStatus === "unreachable" && recoveredDuringVerify)) {
+          this.setEndpointStatus(state, mappedStatus, {
+            lastError: err.message,
+            lastErrorCode: err.code,
+          });
+          // A detail probe or recovery check can fail while global SSE is still
+          // open; no disconnect event will wake paused tabs.
+          if (state.sseConnected) {
+            if (
+              err.code === "tunnel_access_unavailable" ||
+              err.code === "tunnel_offline"
+            ) {
+              this.scheduleReconnect(state, state.generation);
+            } else if (
+              mappedStatus === "unreachable" &&
+              !this.isNonRetryableErrorCode(err.code) &&
+              !state.syncingSnapshot
+            ) {
+              this.scheduleLiveReadRecovery(state, state.generation);
+            }
+          }
         }
       }
       throw err;
@@ -3421,6 +3645,7 @@ export class EndpointManager {
     const signal =
       input.signal ?? (input.isMutation ? undefined : this.discovery.signal);
     const gen = state.generation;
+    const startSseOpenEpoch = state.sseOpenEpoch;
     const { normalized, apiKey, authRequired, ticket } =
       await this.ensureVerifiedPeer(state, {
         forceReverify:
@@ -3471,16 +3696,28 @@ export class EndpointManager {
         Boolean(input.isMutation),
         normalized,
       );
+      const mappedStatus = this.errorCodeToStatus(mapped.code);
+      const recoveredDuringRead =
+        state.sseConnected && state.sseOpenEpoch > startSseOpenEpoch;
       if (
         mapped.status === 502 &&
         !signal?.aborted &&
         gen === state.generation &&
-        this.endpoints.get(state.record.id) === state
+        this.endpoints.get(state.record.id) === state &&
+        !(mappedStatus === "unreachable" && recoveredDuringRead)
       ) {
-        this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
+        this.setEndpointStatus(state, mappedStatus, {
           lastError: mapped.message,
           lastErrorCode: mapped.code,
         });
+        if (
+          mappedStatus === "unreachable" &&
+          !this.isNonRetryableErrorCode(mapped.code) &&
+          state.sseConnected &&
+          !state.syncingSnapshot
+        ) {
+          this.scheduleLiveReadRecovery(state, gen);
+        }
       }
       throw mapped;
     }
@@ -3526,11 +3763,25 @@ export class EndpointManager {
             "The tunnel needs authorization. Test the saved endpoint to reconnect.",
           )
         : this.mapUpstreamHttpError(res, state.record.id);
-      if (mapped.status === 502) {
-        this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
+      const mappedStatus = this.errorCodeToStatus(mapped.code);
+      const recoveredDuringRead =
+        state.sseConnected && state.sseOpenEpoch > startSseOpenEpoch;
+      if (
+        mapped.status === 502 &&
+        !(mappedStatus === "unreachable" && recoveredDuringRead)
+      ) {
+        this.setEndpointStatus(state, mappedStatus, {
           lastError: mapped.message,
           lastErrorCode: mapped.code,
         });
+        if (
+          mappedStatus === "unreachable" &&
+          !this.isNonRetryableErrorCode(mapped.code) &&
+          state.sseConnected &&
+          !state.syncingSnapshot
+        ) {
+          this.scheduleLiveReadRecovery(state, gen);
+        }
       }
       throw mapped;
     }
@@ -3579,7 +3830,13 @@ export class EndpointManager {
     // Dedicated signaled refreshes (used by upstream SSE snapshot sync) do not
     // share `inFlightSessionsRefresh` so aborting an SSE reconnect cancels the
     // stalled snapshot socket immediately without cancelling unrelated callers.
-    if (!options?.signal && state.inFlightSessionsRefresh) {
+    // Force-verified outage recovery checks also run a fresh verified request
+    // rather than joining an earlier unverified refresh started while connected.
+    if (
+      !options?.signal &&
+      !options?.forceVerify &&
+      state.inFlightSessionsRefresh
+    ) {
       return state.inFlightSessionsRefresh;
     }
     const gen = state.generation;
@@ -3638,7 +3895,7 @@ export class EndpointManager {
         : state.sessionsCache;
     })();
 
-    if (options?.signal) {
+    if (options?.signal || options?.forceVerify) {
       return await promise;
     }
     state.inFlightSessionsRefresh = promise;
@@ -4666,10 +4923,19 @@ export class EndpointManager {
         code = mapped.code;
         message = mapped.message;
         if (mapped.status === 502) {
-          this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
+          const mappedStatus = this.errorCodeToStatus(mapped.code);
+          this.setEndpointStatus(state, mappedStatus, {
             lastError: mapped.message,
             lastErrorCode: mapped.code,
           });
+          if (
+            mappedStatus === "unreachable" &&
+            !this.isNonRetryableErrorCode(mapped.code) &&
+            state.sseConnected &&
+            !state.syncingSnapshot
+          ) {
+            this.scheduleLiveReadRecovery(state, state.generation);
+          }
         }
       } else if (err instanceof PeerTransportError) {
         // A header timeout or early socket reset may affect only this
@@ -4863,6 +5129,11 @@ export class EndpointManager {
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = undefined;
     }
+    if (state.liveReadRecoveryTimer) {
+      clearTimeout(state.liveReadRecoveryTimer);
+      state.liveReadRecoveryTimer = undefined;
+    }
+    state.liveReadRecoveryAttempt = 0;
     if (state.sseAbort) {
       state.sseAbort.abort();
       state.sseAbort = undefined;
@@ -4875,6 +5146,7 @@ export class EndpointManager {
     state.syncBuffer = [];
     state.syncBufferBytes = 0;
     state.syncDeletedIds.clear();
+    state.lastWakeAttemptAt = undefined;
   }
 
   private restartUpstreamSse(state: EndpointRuntimeState): void {
@@ -4906,6 +5178,11 @@ export class EndpointManager {
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = undefined;
     }
+    if (state.liveReadRecoveryTimer) {
+      clearTimeout(state.liveReadRecoveryTimer);
+      state.liveReadRecoveryTimer = undefined;
+    }
+    state.liveReadRecoveryAttempt = 0;
     if (state.sseAbort) {
       state.sseAbort.abort();
     }
@@ -4999,6 +5276,7 @@ export class EndpointManager {
             return;
           }
           state.sseConnected = true;
+          state.sseOpenEpoch++;
           state.syncingSnapshot = true;
           state.syncVersion++;
           state.syncBuffer = [];
@@ -5213,6 +5491,7 @@ export class EndpointManager {
       state.syncedAt = this.now();
       state.syncVersion++;
       state.reconnectAttempt = 0;
+      state.lastWakeAttemptAt = undefined;
       state.syncBuffer = [];
       state.syncBufferBytes = 0;
       state.syncDeletedIds.clear();
@@ -5342,6 +5621,47 @@ export class EndpointManager {
       event: delta.type,
       data: delta,
     });
+  }
+
+  private scheduleLiveReadRecovery(
+    state: EndpointRuntimeState,
+    gen: number,
+  ): void {
+    if (
+      this.stopped ||
+      state.generation !== gen ||
+      !state.record.enabled ||
+      !state.sseConnected ||
+      state.syncingSnapshot ||
+      this.federatedListeners.size === 0 ||
+      state.liveReadRecoveryTimer
+    ) {
+      return;
+    }
+    const attempt = state.liveReadRecoveryAttempt++;
+    const delay = Math.min(
+      RECONNECT_BACKOFF_MAX_MS,
+      this.reconnectBackoffBaseMs * Math.pow(2, Math.min(attempt, 5)),
+    );
+    state.liveReadRecoveryTimer = setTimeout(() => {
+      state.liveReadRecoveryTimer = undefined;
+      if (
+        this.stopped ||
+        state.generation !== gen ||
+        !state.record.enabled ||
+        state.status !== "unreachable" ||
+        !state.sseConnected ||
+        state.syncingSnapshot ||
+        this.federatedListeners.size === 0 ||
+        this.isNonRetryableErrorCode(state.lastErrorCode)
+      ) {
+        return;
+      }
+      void this.fetchUnfilteredPeerSessions(state, {
+        forceVerify: true,
+      }).catch(() => undefined);
+    }, delay);
+    state.liveReadRecoveryTimer.unref?.();
   }
 
   private scheduleReconnect(state: EndpointRuntimeState, gen: number): void {

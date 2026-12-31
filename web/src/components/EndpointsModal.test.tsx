@@ -11,6 +11,9 @@ import { ApiError } from "../api";
 import type { EndpointPublicView, PodiumNodeInfo } from "../types";
 import { EndpointsModal } from "./EndpointsModal";
 
+const jsqrMock = vi.hoisted(() => vi.fn());
+vi.mock("jsqr", () => ({ default: jsqrMock }));
+
 const LOCAL_NODE: PodiumNodeInfo = {
   nodeId: "11111111-1111-4111-8111-111111111111",
   hostname: "local-devbox",
@@ -702,5 +705,464 @@ describe("EndpointsModal", () => {
       });
     });
     expect(keylessSaved).not.toHaveBeenCalled();
+  });
+
+  it("shows calm Offline badge for tunnel_offline without TunnelHelp or Tunnel access label", () => {
+    const sleepingPeer: EndpointPublicView = {
+      ...REMOTE_ENDPOINT,
+      privateTunnel: true,
+      status: "unreachable",
+      lastErrorCode: "tunnel_offline",
+      lastError:
+        "Machine may be offline or its forwarded port stopped. Will retry automatically; if the URL changed, edit the endpoint.",
+    };
+    render(
+      <EndpointsModal
+        open
+        localNode={{ ...LOCAL_NODE, authRequired: true }}
+        endpoints={[sleepingPeer]}
+        federationAllowed
+        onClose={vi.fn()}
+        onTestCandidate={vi.fn()}
+        onTestSaved={vi.fn()}
+        onCreateEndpoint={vi.fn()}
+        onUpdateEndpoint={vi.fn()}
+        onDeleteEndpoint={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Offline")).toBeTruthy();
+    expect(screen.queryByText("Tunnel access")).toBeNull();
+    expect(screen.queryByText("Private Dev Tunnel access")).toBeNull();
+    expect(
+      screen.getByText(/Machine may be offline or its forwarded port stopped/),
+    ).toBeTruthy();
+  });
+
+  it("hides Scan QR when camera getUserMedia is unavailable, and scans via native BarcodeDetector with full track cleanup", async () => {
+    const origMediaDevices = navigator.mediaDevices;
+    const origBarcodeDetector = (
+      window as Window & { BarcodeDetector?: unknown }
+    ).BarcodeDetector;
+    const origVisibility = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState",
+    );
+
+    const restoreAll = () => {
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: origMediaDevices,
+      });
+      if (origBarcodeDetector === undefined) {
+        delete (window as Window & { BarcodeDetector?: unknown })
+          .BarcodeDetector;
+      } else {
+        (window as Window & { BarcodeDetector?: unknown }).BarcodeDetector =
+          origBarcodeDetector;
+      }
+      if (origVisibility) {
+        Object.defineProperty(document, "visibilityState", origVisibility);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+    };
+
+    try {
+      // 1. Without navigator.mediaDevices.getUserMedia -> Scan QR button is hidden.
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: undefined,
+      });
+      const onTestCandidate = vi.fn();
+      const onCreateEndpoint = vi.fn();
+      const onClose = vi.fn();
+      const { unmount } = render(
+        <EndpointsModal
+          open
+          localNode={{ ...LOCAL_NODE, authRequired: true }}
+          endpoints={[]}
+          federationAllowed
+          onClose={onClose}
+          onTestCandidate={onTestCandidate}
+          onTestSaved={vi.fn()}
+          onCreateEndpoint={onCreateEndpoint}
+          onUpdateEndpoint={vi.fn()}
+          onDeleteEndpoint={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("open-add-endpoint-button"));
+      expect(screen.queryByTestId("scan-qr-button")).toBeNull();
+      unmount();
+
+      // 2. With getUserMedia + native BarcodeDetector supporting qr_code.
+      const stopTrack = vi.fn();
+      const mockStream = Object.assign(
+        typeof MediaStream === "function" ? new MediaStream() : {},
+        { getTracks: () => [{ stop: stopTrack }] },
+      ) as unknown as MediaStream;
+      const getUserMedia = vi.fn().mockResolvedValue(mockStream);
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: { getUserMedia },
+      });
+
+      const detectMock = vi
+        .fn()
+        .mockResolvedValueOnce([{ rawValue: "javascript:alert(1)" }])
+        .mockResolvedValueOnce([
+          { rawValue: "https://qrbox-23333.usw2.devtunnels.ms/podium" },
+        ]);
+      class FakeBarcodeDetector {
+        static getSupportedFormats = vi.fn().mockResolvedValue(["qr_code"]);
+        detect = detectMock;
+      }
+      (window as Window & { BarcodeDetector?: unknown }).BarcodeDetector =
+        FakeBarcodeDetector;
+
+      const origPlay = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+      try {
+        const view = render(
+          <EndpointsModal
+            open
+            localNode={{ ...LOCAL_NODE, authRequired: true }}
+            endpoints={[]}
+            federationAllowed
+            onClose={onClose}
+            onTestCandidate={onTestCandidate}
+            onTestSaved={vi.fn()}
+            onCreateEndpoint={onCreateEndpoint}
+            onUpdateEndpoint={vi.fn()}
+            onDeleteEndpoint={vi.fn()}
+          />,
+        );
+        fireEvent.click(screen.getByTestId("open-add-endpoint-button"));
+        fireEvent.click(screen.getByTestId("scan-qr-button"));
+
+        const video = (await screen.findByTestId(
+          "qr-scanner-video",
+        )) as HTMLVideoElement;
+        expect(video.hasAttribute("playsinline")).toBe(true);
+        expect(video.muted).toBe(true);
+        Object.defineProperty(video, "readyState", {
+          configurable: true,
+          value: 4,
+        });
+        Object.defineProperty(video, "videoWidth", {
+          configurable: true,
+          value: 640,
+        });
+        Object.defineProperty(video, "videoHeight", {
+          configurable: true,
+          value: 480,
+        });
+
+        await waitFor(() => {
+          expect(getUserMedia).toHaveBeenCalledWith({
+            video: { facingMode: { ideal: "environment" } },
+            audio: false,
+          });
+        });
+
+        // First frame returns invalid javascript: payload -> shows error, keeps scanning.
+        await waitFor(() => {
+          expect(
+            screen.getByTestId("qr-scanner-payload-error").textContent,
+          ).toMatch(/Only http:\/\/ and https:\/\//);
+        });
+
+        // Second frame returns valid /podium devtunnel QR -> populates origin, closes overlay, stops tracks, NEVER auto-tests/saves.
+        await waitFor(() => {
+          expect(screen.queryByTestId("qr-scanner-overlay")).toBeNull();
+        });
+        expect(
+          (screen.getByLabelText("Endpoint URL") as HTMLInputElement).value,
+        ).toBe("https://qrbox-23333.usw2.devtunnels.ms");
+        expect(stopTrack).toHaveBeenCalledTimes(1);
+        expect(onTestCandidate).not.toHaveBeenCalled();
+        expect(onCreateEndpoint).not.toHaveBeenCalled();
+
+        // 3. Reopen scanner and press Escape -> closes overlay ONLY (not modal) and stops tracks.
+        fireEvent.click(screen.getByTestId("scan-qr-button"));
+        await screen.findByTestId("qr-scanner-overlay");
+        await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2));
+        fireEvent.keyDown(window, { key: "Escape" });
+        await waitFor(() => {
+          expect(screen.queryByTestId("qr-scanner-overlay")).toBeNull();
+        });
+        expect(onClose).not.toHaveBeenCalled();
+        expect(stopTrack).toHaveBeenCalledTimes(2);
+
+        // 4. Reopen scanner and background page (`visibilityState === "hidden"`) -> stops tracks & closes overlay.
+        fireEvent.click(screen.getByTestId("scan-qr-button"));
+        await screen.findByTestId("qr-scanner-overlay");
+        await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(3));
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          value: "hidden",
+        });
+        document.dispatchEvent(new Event("visibilitychange"));
+        await waitFor(() => {
+          expect(screen.queryByTestId("qr-scanner-overlay")).toBeNull();
+        });
+        expect(stopTrack).toHaveBeenCalledTimes(3);
+
+        view.unmount();
+      } finally {
+        HTMLMediaElement.prototype.play = origPlay;
+      }
+    } finally {
+      restoreAll();
+    }
+  });
+
+  it("falls back to lazy jsQR when BarcodeDetector does not support qr_code", async () => {
+    const origMediaDevices = navigator.mediaDevices;
+    const origBarcodeDetector = (
+      window as Window & { BarcodeDetector?: unknown }
+    ).BarcodeDetector;
+    const origPlay = HTMLMediaElement.prototype.play;
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    jsqrMock.mockReset();
+
+    const stopTrack = vi.fn();
+    const fallbackStream = Object.assign(
+      typeof MediaStream === "function" ? new MediaStream() : {},
+      { getTracks: () => [{ stop: stopTrack }] },
+    ) as unknown as MediaStream;
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockResolvedValue(fallbackStream),
+      },
+    });
+    class BarcodeDetectorWithoutQr {
+      static getSupportedFormats = vi.fn().mockResolvedValue(["ean_13"]);
+      detect = vi.fn();
+    }
+    (window as Window & { BarcodeDetector?: unknown }).BarcodeDetector =
+      BarcodeDetectorWithoutQr;
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLCanvasElement.prototype.getContext = vi.fn().mockReturnValue({
+      drawImage: vi.fn(),
+      getImageData: vi.fn().mockReturnValue({
+        data: new Uint8ClampedArray(16),
+        width: 2,
+        height: 2,
+      }),
+    }) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    jsqrMock.mockReturnValue({ data: "https://192.168.1.77:23333/" });
+
+    const onTestCandidate = vi.fn();
+    try {
+      render(
+        <EndpointsModal
+          open
+          localNode={{ ...LOCAL_NODE, authRequired: true }}
+          endpoints={[]}
+          federationAllowed
+          onClose={vi.fn()}
+          onTestCandidate={onTestCandidate}
+          onTestSaved={vi.fn()}
+          onCreateEndpoint={vi.fn()}
+          onUpdateEndpoint={vi.fn()}
+          onDeleteEndpoint={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("open-add-endpoint-button"));
+      fireEvent.click(screen.getByTestId("scan-qr-button"));
+
+      const video = (await screen.findByTestId(
+        "qr-scanner-video",
+      )) as HTMLVideoElement;
+      Object.defineProperty(video, "readyState", {
+        configurable: true,
+        value: 4,
+      });
+      Object.defineProperty(video, "videoWidth", {
+        configurable: true,
+        value: 320,
+      });
+      Object.defineProperty(video, "videoHeight", {
+        configurable: true,
+        value: 240,
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("qr-scanner-overlay")).toBeNull();
+      });
+      expect(jsqrMock).toHaveBeenCalled();
+      expect(
+        (screen.getByLabelText("Endpoint URL") as HTMLInputElement).value,
+      ).toBe("https://192.168.1.77:23333");
+      expect(stopTrack).toHaveBeenCalledTimes(1);
+      expect(onTestCandidate).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: origMediaDevices,
+      });
+      if (origBarcodeDetector === undefined) {
+        delete (window as Window & { BarcodeDetector?: unknown })
+          .BarcodeDetector;
+      } else {
+        (window as Window & { BarcodeDetector?: unknown }).BarcodeDetector =
+          origBarcodeDetector;
+      }
+      HTMLMediaElement.prototype.play = origPlay;
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+    }
+  });
+
+  it("handles camera track ended interruption, pending getUserMedia unmount cleanup, and Edit mode Scan QR", async () => {
+    const origMediaDevices = navigator.mediaDevices;
+    const origBarcodeDetector = (
+      window as Window & { BarcodeDetector?: unknown }
+    ).BarcodeDetector;
+    const origPlay = HTMLMediaElement.prototype.play;
+
+    let resolvePendingMedia!: (stream: MediaStream) => void;
+    const trackListeners = new Map<string, Set<() => void>>();
+    const endedStop = vi.fn();
+    const endedTrack = {
+      stop: endedStop,
+      addEventListener: (type: string, fn: () => void) => {
+        const set = trackListeners.get(type) ?? new Set<() => void>();
+        set.add(fn);
+        trackListeners.set(type, set);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        trackListeners.get(type)?.delete(fn);
+      },
+    };
+    const streamWithEnded = Object.assign(
+      typeof MediaStream === "function" ? new MediaStream() : {},
+      {
+        getTracks: () => [endedTrack],
+        getVideoTracks: () => [endedTrack],
+      },
+    ) as unknown as MediaStream;
+
+    const pendingStop = vi.fn();
+    const pendingStream = Object.assign(
+      typeof MediaStream === "function" ? new MediaStream() : {},
+      {
+        getTracks: () => [{ stop: pendingStop }],
+        getVideoTracks: () => [{ stop: pendingStop }],
+      },
+    ) as unknown as MediaStream;
+
+    const getUserMedia = vi
+      .fn()
+      .mockResolvedValueOnce(streamWithEnded)
+      .mockImplementationOnce(
+        () =>
+          new Promise<MediaStream>((resolve) => {
+            resolvePendingMedia = resolve;
+          }),
+      );
+
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    delete (window as Window & { BarcodeDetector?: unknown }).BarcodeDetector;
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+
+    try {
+      const view = render(
+        <EndpointsModal
+          open
+          localNode={{ ...LOCAL_NODE, authRequired: true }}
+          endpoints={[REMOTE_ENDPOINT]}
+          federationAllowed
+          onClose={vi.fn()}
+          onTestCandidate={vi.fn()}
+          onTestSaved={vi.fn()}
+          onCreateEndpoint={vi.fn()}
+          onUpdateEndpoint={vi.fn()}
+          onDeleteEndpoint={vi.fn()}
+        />,
+      );
+
+      // Edit mode also exposes Scan QR.
+      fireEvent.click(
+        screen.getByRole("button", { name: `Edit ${REMOTE_ENDPOINT.name}` }),
+      );
+      fireEvent.click(screen.getByTestId("scan-qr-button"));
+      await screen.findByTestId("qr-scanner-video");
+      await waitFor(() => expect(trackListeners.get("ended")?.size).toBe(1));
+
+      // Simulate unexpected camera track ended (OS call/revoke).
+      for (const fn of trackListeners.get("ended") ?? []) {
+        fn();
+      }
+      await waitFor(() => {
+        expect(screen.getByTestId("qr-scanner-error").textContent).toMatch(
+          /ended unexpectedly/i,
+        );
+      });
+      expect(endedStop).toHaveBeenCalledTimes(1);
+
+      // Close and reopen scanner, then unmount while getUserMedia is still pending.
+      fireEvent.click(screen.getByTestId("close-qr-scanner-button"));
+      expect(screen.queryByTestId("qr-scanner-overlay")).toBeNull();
+      fireEvent.click(screen.getByTestId("scan-qr-button"));
+      await screen.findByTestId("qr-scanner-overlay");
+      view.unmount();
+
+      // Late getUserMedia resolution after unmount MUST immediately stop all tracks.
+      resolvePendingMedia(pendingStream);
+      await waitFor(() => expect(pendingStop).toHaveBeenCalledTimes(1));
+
+      // Blocked video.play() MUST immediately release camera tracks and show an error.
+      const blockedStop = vi.fn();
+      const blockedStream = Object.assign(
+        typeof MediaStream === "function" ? new MediaStream() : {},
+        {
+          getTracks: () => [{ stop: blockedStop }],
+          getVideoTracks: () => [{ stop: blockedStop }],
+        },
+      ) as unknown as MediaStream;
+      getUserMedia.mockResolvedValueOnce(blockedStream);
+      HTMLMediaElement.prototype.play = vi.fn().mockRejectedValue(
+        Object.assign(new Error("Playback blocked by autoplay policy"), {
+          name: "NotAllowedError",
+        }),
+      );
+      render(
+        <EndpointsModal
+          open
+          localNode={{ ...LOCAL_NODE, authRequired: true }}
+          endpoints={[]}
+          federationAllowed
+          onClose={vi.fn()}
+          onTestCandidate={vi.fn()}
+          onTestSaved={vi.fn()}
+          onCreateEndpoint={vi.fn()}
+          onUpdateEndpoint={vi.fn()}
+          onDeleteEndpoint={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("open-add-endpoint-button"));
+      fireEvent.click(screen.getByTestId("scan-qr-button"));
+      await waitFor(() => {
+        expect(screen.getByTestId("qr-scanner-error")).toBeTruthy();
+      });
+      expect(blockedStop).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: origMediaDevices,
+      });
+      if (origBarcodeDetector === undefined) {
+        delete (window as Window & { BarcodeDetector?: unknown })
+          .BarcodeDetector;
+      } else {
+        (window as Window & { BarcodeDetector?: unknown }).BarcodeDetector =
+          origBarcodeDetector;
+      }
+      HTMLMediaElement.prototype.play = origPlay;
+    }
   });
 });

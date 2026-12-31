@@ -55,6 +55,10 @@ import {
   isRemoteSession,
   normalizeSessionTitle,
 } from "../types";
+import {
+  isEndpointActionRequired,
+  isEndpointOffline,
+} from "../utils/endpointHealth";
 import type { NotificationBellStatus } from "../utils/notifications";
 import { BrandIcon } from "./BrandIcon";
 import {
@@ -493,16 +497,59 @@ export function SessionSidebar({
     () => endpoints.filter((ep) => ep.enabled),
     [endpoints],
   );
-  const degradedEndpoints = useMemo(
-    () =>
-      enabledEndpoints.filter(
-        (ep) => ep.status !== "connected" && ep.status !== "connecting",
-      ),
+  const actionRequiredEndpoints = useMemo(
+    () => enabledEndpoints.filter(isEndpointActionRequired),
     [enabledEndpoints],
   );
-  const liveUpdatesPaused =
-    degradedEndpoints.length === 1 &&
-    degradedEndpoints[0].lastErrorCode === "stream_dropped";
+  const offlineEndpoints = useMemo(
+    () => enabledEndpoints.filter(isEndpointOffline),
+    [enabledEndpoints],
+  );
+  const connectingEndpoints = useMemo(
+    () => enabledEndpoints.filter((ep) => ep.status === "connecting"),
+    [enabledEndpoints],
+  );
+  const onlineEndpointCount = useMemo(
+    () => enabledEndpoints.filter((ep) => ep.status === "connected").length,
+    [enabledEndpoints],
+  );
+  const selectedEndpointObj = useMemo(
+    () =>
+      selectedEndpointFilter !== "all" && selectedEndpointFilter !== "local"
+        ? enabledEndpoints.find((ep) => ep.id === selectedEndpointFilter)
+        : undefined,
+    [enabledEndpoints, selectedEndpointFilter],
+  );
+  const compactSwitcherStatusLabel = useMemo(() => {
+    if (selectedEndpointFilter === "local") {
+      return "Online";
+    }
+    if (selectedEndpointObj) {
+      if (selectedEndpointObj.status === "connected") return "Online";
+      if (selectedEndpointObj.status === "connecting") return "Connecting";
+      return isEndpointActionRequired(selectedEndpointObj)
+        ? "Needs attention"
+        : "Offline";
+    }
+    if (actionRequiredEndpoints.length > 0) {
+      return `${actionRequiredEndpoints.length} needs attention`;
+    }
+    if (connectingEndpoints.length > 0) {
+      return "Connecting";
+    }
+    if (offlineEndpoints.length > 0) {
+      return `${onlineEndpointCount} of ${enabledEndpoints.length} online`;
+    }
+    return "All online";
+  }, [
+    selectedEndpointFilter,
+    selectedEndpointObj,
+    actionRequiredEndpoints.length,
+    connectingEndpoints.length,
+    offlineEndpoints.length,
+    onlineEndpointCount,
+    enabledEndpoints.length,
+  ]);
   const hasRemoteEndpoints = endpoints.length > 0;
 
   useEffect(() => {
@@ -1552,13 +1599,65 @@ export function SessionSidebar({
                 ? "All agents"
                 : AGENT_DISPLAY[selectedAgent].label}
             </span>
-            {(selectedEndpointFilter !== "all" || showProgrammatic) && (
+            {showProgrammatic && (
               <span
                 className="size-1.5 shrink-0 rounded-full bg-indigo-500"
                 aria-label="Filters active"
               />
             )}
           </button>
+          {enabledEndpoints.length > 0 && (
+            <button
+              type="button"
+              data-testid="compact-machine-switcher"
+              aria-expanded={filtersOpen}
+              aria-controls="session-filters"
+              aria-label={`Switch machine: ${
+                selectedEndpointFilter === "all"
+                  ? "All machines"
+                  : selectedEndpointFilter === "local"
+                    ? "Local"
+                    : (selectedEndpointObj?.name ?? "Machine")
+              } (${compactSwitcherStatusLabel})`}
+              title="Switch machine filter"
+              onClick={() => setFiltersOpen((open) => !open)}
+              className={`inline-flex min-h-9 max-w-[130px] min-w-0 items-center gap-1.5 rounded-lg border px-2 py-0.5 text-xs font-medium transition ${
+                selectedEndpointFilter !== "all"
+                  ? "border-indigo-200 bg-indigo-50/90 text-indigo-800 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/20 dark:text-indigo-200 dark:hover:bg-indigo-500/30"
+                  : "border-slate-200/90 bg-slate-50/80 text-slate-600 hover:bg-slate-100 dark:border-slate-700/80 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:bg-slate-800"
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  selectedEndpointFilter === "local"
+                    ? "bg-emerald-500"
+                    : selectedEndpointObj
+                      ? selectedEndpointObj.status === "connected"
+                        ? "bg-emerald-500"
+                        : selectedEndpointObj.status === "connecting"
+                          ? "bg-amber-500 motion-safe:animate-pulse"
+                          : isEndpointActionRequired(selectedEndpointObj)
+                            ? "bg-red-500"
+                            : "bg-slate-400 dark:bg-slate-500"
+                      : actionRequiredEndpoints.length > 0
+                        ? "bg-red-500"
+                        : connectingEndpoints.length > 0
+                          ? "bg-amber-500 motion-safe:animate-pulse"
+                          : offlineEndpoints.length > 0
+                            ? "bg-slate-400 dark:bg-slate-500"
+                            : "bg-emerald-500"
+                }`}
+              />
+              <span className="truncate">
+                {selectedEndpointFilter === "all"
+                  ? "All machines"
+                  : selectedEndpointFilter === "local"
+                    ? "Local"
+                    : (selectedEndpointObj?.name ?? "Machine")}
+              </span>
+            </button>
+          )}
           <div className="ml-auto flex shrink-0 items-center">
             {targets.length > 0 && onNextPending && (
               <button
@@ -1625,21 +1724,29 @@ export function SessionSidebar({
               </button>
               {enabledEndpoints.map((ep) => {
                 const active = selectedEndpointFilter === ep.id;
+                const actionRequired = isEndpointActionRequired(ep);
                 const dotClass =
                   ep.status === "connected"
                     ? "bg-emerald-500"
                     : ep.status === "connecting"
                       ? "bg-amber-500 motion-safe:animate-pulse"
-                      : ep.status === "auth_error" ||
-                          ep.status === "secret_locked" ||
-                          ep.status === "node_mismatch"
+                      : actionRequired
                         ? "bg-red-500"
-                        : "bg-amber-500";
+                        : "bg-slate-400 dark:bg-slate-500";
+                const statusHint =
+                  ep.status === "connected"
+                    ? "Online"
+                    : ep.status === "connecting"
+                      ? "Connecting"
+                      : actionRequired
+                        ? "Needs attention"
+                        : "Offline";
                 return (
                   <button
                     key={ep.id}
                     type="button"
                     aria-pressed={active}
+                    title={`${ep.name} (${statusHint})`}
                     onClick={() => setSelectedEndpointFilter(ep.id)}
                     className={`inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium transition ${
                       active
@@ -1738,7 +1845,7 @@ export function SessionSidebar({
       </div>
 
       <SessionList loading={loading} onRefresh={refreshSessions}>
-        {degradedEndpoints.length > 0 && (
+        {actionRequiredEndpoints.length > 0 && (
           <div
             role="status"
             data-testid="endpoint-degraded-banner"
@@ -1748,22 +1855,14 @@ export function SessionSidebar({
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
               <div className="min-w-0">
                 <p className="font-medium leading-snug">
-                  {liveUpdatesPaused
-                    ? `Live updates paused for ${degradedEndpoints[0].name}`
-                    : degradedEndpoints.length === 1
-                      ? `${degradedEndpoints[0].name} unavailable`
-                      : `${degradedEndpoints.length} endpoints need attention`}
+                  {actionRequiredEndpoints.length === 1
+                    ? `${actionRequiredEndpoints[0].name} needs attention`
+                    : `${actionRequiredEndpoints.length} endpoints need attention`}
                 </p>
-                {liveUpdatesPaused ? (
-                  <p className="mt-0.5 text-[10.5px] opacity-90">
-                    Reconnecting automatically…
+                {actionRequiredEndpoints[0]?.lastError && (
+                  <p className="mt-0.5 line-clamp-2 text-[10.5px] opacity-90">
+                    {actionRequiredEndpoints[0].lastError}
                   </p>
-                ) : (
-                  degradedEndpoints[0]?.lastError && (
-                    <p className="mt-0.5 line-clamp-2 text-[10.5px] opacity-90">
-                      {degradedEndpoints[0].lastError}
-                    </p>
-                  )
                 )}
               </div>
             </div>
@@ -2021,22 +2120,31 @@ export function SessionSidebar({
             type="button"
             data-endpoints-trigger=""
             onClick={onOpenEndpointsModal}
-            title="Manage remote Agent Maestro endpoints"
+            title={
+              enabledEndpoints.length > 0
+                ? `Manage remote Agent Maestro endpoints (${onlineEndpointCount}/${enabledEndpoints.length} online)`
+                : "Manage remote Agent Maestro endpoints"
+            }
             aria-label="Manage remote Agent Maestro endpoints"
             className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
           >
             <Server className="size-4 shrink-0" />
             <span>Endpoints</span>
-            {degradedEndpoints.length > 0 ? (
+            {actionRequiredEndpoints.length > 0 && (
               <span
+                data-testid="endpoints-attention-dot"
                 aria-hidden="true"
-                className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                className="h-1.5 w-1.5 rounded-full bg-red-500"
               />
-            ) : enabledEndpoints.length > 0 ? (
-              <span className="rounded bg-slate-100 px-1 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                {enabledEndpoints.length}
+            )}
+            {enabledEndpoints.length > 0 && (
+              <span
+                data-testid="endpoints-online-count"
+                className="rounded bg-slate-100 px-1 text-[10px] font-medium tabular-nums text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+              >
+                {onlineEndpointCount}/{enabledEndpoints.length}
               </span>
-            ) : null}
+            )}
           </button>
         )}
 

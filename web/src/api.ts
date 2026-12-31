@@ -295,6 +295,13 @@ export function discoverDevTunnels(
   );
 }
 
+export function wakeOfflineEndpoints(): Promise<{ wokenIds: string[] }> {
+  return requestJson<{ wokenIds: string[] }>("/api/v1/endpoints/wake", {
+    method: "POST",
+    cache: "no-store",
+  });
+}
+
 export function testSavedEndpoint(
   endpointId: string,
   options?: TestSavedEndpointInput,

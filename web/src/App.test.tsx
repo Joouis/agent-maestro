@@ -2749,7 +2749,7 @@ it("shows the neutral reconnecting notice on peer stream_dropped and probes degr
     vi.useRealTimers();
   }
 
-  // 2. Endpoint becomes degraded -> offline banner appears; failed Retry shows probe message, successful Retry recovers stream.
+  // 2. Endpoint becomes Action Required (auth_error) -> offline banner appears; failed Retry shows probe message, successful Retry recovers stream.
   const localNode = {
     nodeId: "first",
     hostname: "local-mac",
@@ -2802,8 +2802,8 @@ it("shows the neutral reconnecting notice on peer stream_dropped and probes degr
   act(() => {
     global.send("endpoint_status", {
       endpointId: machine.id,
-      status: "unreachable",
-      lastError: "Connection lost",
+      status: "auth_error",
+      lastError: "Admin key rejected",
       node: { nodeId: machine.nodeId },
     });
   });
@@ -2840,8 +2840,8 @@ it("shows the neutral reconnecting notice on peer stream_dropped and probes degr
   act(() => {
     global.send("endpoint_status", {
       endpointId: machine.id,
-      status: "unreachable",
-      lastError: "Brief blip",
+      status: "auth_error",
+      lastError: "Brief auth failure",
       node: { nodeId: machine.nodeId },
     });
   });
@@ -3535,5 +3535,102 @@ it("keeps selected remote session open when an action returns 501 endpoint_featu
     expect(screen.getByLabelText("Message input")).toBeTruthy();
   } finally {
     interruptSpy.mockRestore();
+  }
+});
+
+it("wakes offline endpoints with throttle on visibility return, sidebar refresh, and offline transcript Retry (without calling testSavedEndpoint)", async () => {
+  const wakeSpy = vi
+    .spyOn(api, "wakeOfflineEndpoints")
+    .mockResolvedValue({ wokenIds: ["peer1"] });
+  const testSavedSpy = vi.spyOn(api, "testSavedEndpoint");
+  const origVisibility = Object.getOwnPropertyDescriptor(
+    document,
+    "visibilityState",
+  );
+  try {
+    const view = await renderLiveConversation({ peer: true, mode: "idle" });
+    // Put peer into unreachable/offline status via global SSE.
+    act(() => {
+      view.global.send("endpoint_status", {
+        endpointId: view.machine.id,
+        status: "unreachable",
+        lastErrorCode: "tunnel_offline",
+        lastError:
+          "Machine may be offline or its forwarded port stopped. Will retry automatically; if the URL changed, edit the endpoint.",
+        node: { nodeId: view.machine.nodeId },
+      });
+    });
+    expect(wakeSpy).not.toHaveBeenCalled();
+
+    // First visibility return triggers wakeOfflineEndpoints().
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => expect(wakeSpy).toHaveBeenCalledTimes(1));
+
+    // Immediate second visibility return within 5s throttle is suppressed.
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(wakeSpy).toHaveBeenCalledTimes(1);
+
+    // Offline transcript Retry calls wakeOfflineEndpoints() ONLY (never testSavedEndpoint),
+    // and keeps the calm offline banner instead of an alert error.
+    const offlineBanner = await screen.findByTestId("session-offline-banner");
+    expect(offlineBanner.textContent).toContain("live messages unavailable");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(wakeSpy).toHaveBeenCalledTimes(2));
+    expect(testSavedSpy).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("peer-stream-error-banner")).toBeNull();
+
+    // Explicit sidebar Refresh still wakes offline endpoints immediately.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh sessions" }));
+    await waitFor(() => expect(wakeSpy).toHaveBeenCalledTimes(3));
+
+    // Deferred wake when visibility returns while global SSE is reconnecting:
+    // must NOT fire while globalConn !== "connected", and must fire once when global SSE reopens.
+    // Re-mark the peer offline after the Refresh mock returned a healthy fixture.
+    act(() => {
+      view.currentGlobal().send("endpoint_status", {
+        endpointId: view.machine.id,
+        status: "unreachable",
+        lastErrorCode: "tunnel_offline",
+        lastError:
+          "Machine may be offline or its forwarded port stopped. Will retry automatically; if the URL changed, edit the endpoint.",
+        node: { nodeId: view.machine.nodeId },
+      });
+    });
+    vi.useFakeTimers();
+    try {
+      vi.advanceTimersByTime(10_000);
+      act(() => {
+        view.currentGlobal().onerror?.();
+      });
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "visible",
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(wakeSpy).toHaveBeenCalledTimes(3);
+
+      // Advance past the 2500ms global EventSource reconnect timer so a fresh stream opens.
+      act(() => {
+        vi.advanceTimersByTime(2_600);
+      });
+      act(() => {
+        view.currentGlobal().onopen?.();
+      });
+      expect(wakeSpy).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  } finally {
+    wakeSpy.mockRestore();
+    testSavedSpy.mockRestore();
+    if (origVisibility) {
+      Object.defineProperty(document, "visibilityState", origVisibility);
+    } else {
+      delete (document as unknown as Record<string, unknown>).visibilityState;
+    }
   }
 });

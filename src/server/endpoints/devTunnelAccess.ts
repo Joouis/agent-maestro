@@ -49,6 +49,12 @@ function mismatch() {
     "No active forwarded port matched this address. Check Ports and the GitHub account in VS Code on the Podium host.",
   );
 }
+function portAbsent() {
+  return new TunnelAccessError(
+    "tunnel_port_not_found",
+    "No active forwarded port matched this address. Check Ports and the GitHub account in VS Code on the Podium host.",
+  );
+}
 function signIn() {
   return new TunnelAccessError(
     "tunnel_sign_in_required",
@@ -184,7 +190,7 @@ export class VSCodeTunnelProvider implements TunnelProvider {
           throw signIn();
         }
         if (res.status === 404) {
-          throw mismatch();
+          throw portAbsent();
         }
         if (!res.ok) {
           throw unavailable();
@@ -415,7 +421,7 @@ export class VSCodeTunnelProvider implements TunnelProvider {
         return { get: fresh.get, ...freshHit };
       }
     }
-    throw mismatch();
+    throw portAbsent();
   }
 
   private matches(
@@ -499,7 +505,8 @@ export class VSCodeTunnelProvider implements TunnelProvider {
       if (
         hadCache &&
         err instanceof TunnelAccessError &&
-        err.code === "tunnel_address_mismatch"
+        (err.code === "tunnel_address_mismatch" ||
+          err.code === "tunnel_port_not_found")
       ) {
         const fresh = await this.lookup(origin, false, signal, true);
         const ticket = await this.issueFromMatch(fresh);
