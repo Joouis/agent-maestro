@@ -2329,7 +2329,6 @@ export class EndpointManager {
           this.assertNoSelfOrDuplicateNode(node.nodeId, endpointId);
         }
         const prevRecord = { ...state.record };
-        const priorTunnelId = this.tunnels.id(normalized.baseUrl);
         if (ephemeral) {
           state.record.privateTunnelId = ephemeral.id;
           state.record.privateTunnelProvider = ephemeral.provider;
@@ -2362,11 +2361,12 @@ export class EndpointManager {
           // Replacing the active grant/ticket via bind() invalidates any
           // concurrent in-flight probe or verification holding the previous
           // ticket reference so its stale `endpoint_modified` failure cannot
-          // overwrite this newly reconnected endpoint's status.
+          // overwrite this newly reconnected endpoint's status. Always stop the
+          // prior upstream SSE stream whenever generation advances so frames
+          // are never dropped as stale and the recovery branch starts a fresh
+          // stream under the new generation.
           state.generation++;
-          if (priorTunnelId !== ephemeral.id) {
-            this.stopEndpointUpstream(state);
-          }
+          this.stopEndpointUpstream(state);
           state.verifiedTicket = ticketStillValid
             ? ephemeral.ticket
             : undefined;

@@ -6268,6 +6268,55 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
               "connected",
               "stale ordinary Test must not overwrite a same-ID reconnected endpoint as unreachable",
             );
+
+            // Same-tunnelId Reconnect must also stop and restart an already-open
+            // global SSE stream so live frames under the new generation are not
+            // silently discarded as stale.
+            let sseOpenCount = 0;
+            let sseAbortedFirst = false;
+            const sseMock = mock.method(
+              transport,
+              "safePeerSseRequest",
+              async (input: transport.PeerSseRequestInput) => {
+                if (!input.path.startsWith("/api/v1/events")) {
+                  return;
+                }
+                const isTarget = input.baseUrl === recreatedOrigin;
+                const idx = isTarget ? ++sseOpenCount : 0;
+                input.onOpen?.(
+                  { status: 200, headers: {} },
+                  { pause() {}, resume() {} },
+                );
+                await new Promise<void>((resolve) => {
+                  input.signal?.addEventListener(
+                    "abort",
+                    () => {
+                      if (idx === 1) {
+                        sseAbortedFirst = true;
+                      }
+                      resolve();
+                    },
+                    { once: true },
+                  );
+                });
+              },
+            );
+            const offSse = mgr.subscribeFederatedEvents(() => {});
+            try {
+              await waitForCondition(() => sseOpenCount === 1, 2_000);
+              const sseReconnect = await mgr.testSavedEndpoint(recEp.id, {
+                reconnectPrivateTunnel: true,
+                allowSilentTunnelObo: true,
+              });
+              assert.strictEqual(sseReconnect.ok, true);
+              await waitForCondition(
+                () => sseAbortedFirst && sseOpenCount === 2,
+                2_000,
+              );
+            } finally {
+              offSse();
+              sseMock.mock.restore();
+            }
           } finally {
             raceMock.mock.restore();
           }
