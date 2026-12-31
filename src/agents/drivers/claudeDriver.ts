@@ -7,6 +7,13 @@ import { StringDecoder } from "string_decoder";
 
 import { createCliVersionCache, probeCliVersion } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
+import {
+  DEFAULT_BACKGROUND_IDLE_MAX_MS,
+  ManagedBackgroundTaskTracker,
+  type ManagedBackgroundTaskTrackerOptions,
+  activitySummariesEqual,
+  isTurnOpener,
+} from "../backgroundTasks";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
@@ -24,6 +31,7 @@ import {
   type AuthorizedCwdIdentity,
   type CreateSessionInput,
   type CreateSessionResult,
+  type DeleteSessionOptions,
   type DriverForkSessionInput,
   type InteractionKind,
   type InteractionOption,
@@ -34,6 +42,7 @@ import {
   type PendingInteraction,
   type SendMessageInput,
   type SendMessageResult,
+  type SessionActivitySummary,
   type SessionConfig,
   type SessionConfigOption,
   type SessionConfigOptions,
@@ -42,6 +51,7 @@ import {
   type SessionLockState,
   type SessionStatus,
   type SessionStreamEvent,
+  type SessionTaskState,
   type ToolKind,
   type TurnFinishOutcome,
   type TurnFinishedEvent,
@@ -158,6 +168,9 @@ const ATTACHED_CLAUDE_CAPABILITIES: AgentCapabilities = {
 };
 
 const CLAUDE_DELETE_CLOSE_TIMEOUT_MS = 5_000;
+const CLAUDE_ACTIVITY_COALESCE_MS = 500;
+const CLAUDE_IDLE_TAIL_MAX_ERRORS = 3;
+const CLAUDE_TASK_NOTIFICATION_TAG_PATTERN = /^<task-notification\b/i;
 
 const CLAUDE_CONFIG_CATALOG_TTL_MS = 60_000;
 
@@ -396,6 +409,10 @@ export interface ClaudeDriverOptions {
   isTrustedWorkspacePath?: (canonicalCwd: string) => Promise<boolean>;
   /** Override `os.homedir()` for deterministic profile/trust tests. */
   getHomedir?: () => string;
+  /** Override background-task inactivity ceiling (default 30 min; for unit tests). */
+  backgroundIdleMaxMs?: number;
+  /** Override task log file stat probe (for unit tests). */
+  probeTaskLogActivity?: ManagedBackgroundTaskTrackerOptions["probeLogActivity"];
 }
 
 interface IndexedFile {
@@ -445,10 +462,73 @@ interface ClaudeRuntimeState {
   interruptRequested: boolean;
   /** True while `sendMessage` is flushing deferred config overrides before writing the prompt. */
   dispatching?: boolean;
+  /** True only while `sendMessage` is actively writing a human prompt frame (never set during config flushing so autonomous wake-ups during config RPCs are still tracked). */
+  sendingHumanTurn?: boolean;
   /** UUID of the active human turn dispatched by Agent Maestro (used to ignore unrelated background results). */
   activeUserMessageUuid?: string;
+  /** True after a human turn or background task notification has completed on this runtime, distinguishing autonomous wake-up `system/init` from initial human-turn `system/init`. */
+  hadPriorTurnOrTaskEvent?: boolean;
   idleTimer?: NodeJS.Timeout;
+  /** Monotonic generation incremented whenever `idleTimer` is cleared or rescheduled so superseded async release callbacks abort cleanly. */
+  idleScheduleSeq: number;
+  idleReleaseInFlight?: boolean;
   idleMessageId?: string;
+  backgroundTasks: ManagedBackgroundTaskTracker;
+  /**
+   * High-water byte offset in the session JSONL transcript already consumed by
+   * this runtime (0 for newly created sessions, initial file size for resumed
+   * sessions). Survives `stopWatching()` tail reconstruction so pre-runtime
+   * lines are ignored while Turn 1 and post-disconnect appends are reconciled.
+   */
+  diskReadFloorOffset: number;
+  /** Monotonic turn epoch on this runtime (incremented when a new human or autonomous turn starts) so authoritative `background_tasks_changed` snapshots only supersede disk `turn_duration` within the same turn epoch. */
+  turnEpoch: number;
+  /** Turn epoch of the most recent authoritative `system/background_tasks_changed` snapshot. */
+  authoritativeBgSnapshotTurnEpoch?: number;
+  /**
+   * Producer timestamp (ms) of the most recent authoritative live
+   * `system/background_tasks_changed` frame (`written_at` / `timestamp`), when
+   * supplied by the CLI.
+   */
+  authoritativeBgSnapshotTimestampMs?: number;
+  /**
+   * Producer timestamp (ms) of the latest observed turn boundary (producer
+   * `written_at`/`timestamp` on autonomous `system/init` / `assistant` frames,
+   * or `sendMessage` dispatch time). Autonomous stdout frames never stamp
+   * receipt-time `this.now()` here so buffered stdout arriving after a
+   * current-turn disk write cannot discard valid counts.
+   */
+  liveBgEvidenceWatermarkMs?: number;
+  /**
+   * Highest disk `turn_duration` timestamp (ms) already observed past
+   * `diskReadFloorOffset`, used as a floor when an unstamped
+   * `system/background_tasks_changed` snapshot arrives so a delayed prior-turn
+   * `turn_duration` (with an older or equal timestamp) cannot restore cleared
+   * counts while a newer turn's `turn_duration` is still honored.
+   */
+  lastObservedDiskTurnDurationMs?: number;
+  /**
+   * Highest `diskTurnOpenersObserved` count reached at the time of the most
+   * recent authoritative `system/background_tasks_changed` snapshot that did
+   * NOT carry a producer timestamp (`written_at`/`timestamp`), or `undefined`
+   * when none is active (cleared whenever a producer-timestamped snapshot
+   * supersedes it).
+   */
+  diskTurnOpenersAtLastUnstampedBgSnapshot?: number;
+  /** Total disk turn openers observed past `diskReadFloorOffset` during this runtime lifetime. */
+  diskTurnOpenersObserved: number;
+  /** Turn epoch of the most recent unstamped `system/background_tasks_changed` snapshot. */
+  unstampedBgSnapshotTurnEpoch?: number;
+  /**
+   * Disk `turn_duration` timestamp (ms) floor captured when an unstamped
+   * `system/background_tasks_changed` arrived (if at least one `turn_duration`
+   * had already been read from disk).
+   */
+  unstampedBgSnapshotDiskTimestampFloorMs?: number;
+  /** Consecutive idle-release transcript refresh failures (bounded retry before releasing an unverified runtime). */
+  idleTailErrorCount?: number;
+  activityEmitTimer?: NodeJS.Timeout;
+  lastEmittedActivity?: SessionActivitySummary;
 }
 
 interface PendingManagedInteractionEntry {
@@ -617,6 +697,15 @@ function extractToolResultOutput(content: unknown): string {
   return "";
 }
 
+const CLAUDE_TASK_COMPANION_SUMMARIES: Readonly<Record<string, string>> = {
+  taskstop: "Stop task",
+  taskoutput: "Read task output",
+  taskcreate: "Create checklist item",
+  taskupdate: "Update checklist",
+  tasklist: "List tasks",
+  taskget: "Inspect task",
+};
+
 function classifyClaudeTool(
   name: string,
   input: unknown,
@@ -675,17 +764,25 @@ function classifyClaudeTool(
     };
   }
 
-  if (
-    lower === "agent" ||
-    lower === "task" ||
-    lower.startsWith("task") ||
-    lower === "skill"
-  ) {
+  if (lower === "agent" || lower === "task" || lower === "skill") {
     const label =
       asString(rec?.description) ?? asString(rec?.skill) ?? asString(rec?.name);
     return {
       kind: "subagent",
       summary: label ? trimSummary(label, 60) : undefined,
+    };
+  }
+
+  if (CLAUDE_TASK_COMPANION_SUMMARIES[lower]) {
+    const detail =
+      asString(rec?.description) ??
+      asString(rec?.subject) ??
+      asString(rec?.task_id) ??
+      asString(rec?.taskId);
+    const baseVerb = CLAUDE_TASK_COMPANION_SUMMARIES[lower];
+    return {
+      kind: "other",
+      summary: detail ? trimSummary(`${baseVerb}: ${detail}`, 60) : baseVerb,
     };
   }
 
@@ -697,6 +794,297 @@ function classifyClaudeTool(
   }
 
   return { kind: "other" };
+}
+
+function isClaudeTaskNotificationRecord(
+  rec: Record<string, unknown>,
+  text?: string,
+): boolean {
+  const originKind = asString(asRecord(rec.origin)?.kind)?.toLowerCase();
+  if (
+    originKind === "task-notification" ||
+    originKind === "task_notification"
+  ) {
+    return true;
+  }
+  const turnOrigin = asString(rec.turnOrigin)?.toLowerCase();
+  if (
+    turnOrigin === "task_notification" ||
+    turnOrigin === "task-notification"
+  ) {
+    return true;
+  }
+  if (text && CLAUDE_TASK_NOTIFICATION_TAG_PATTERN.test(text.trim())) {
+    return true;
+  }
+  return false;
+}
+
+function extractXmlTagText(xml: string, tag: string): string | undefined {
+  const match = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, "i").exec(xml);
+  const value = match?.[1]?.trim();
+  return value || undefined;
+}
+
+function normalizeClaudeTaskNoticeStatus(
+  raw: string | undefined,
+): SessionTaskState | undefined {
+  switch (raw?.trim().toLowerCase()) {
+    case "completed":
+    case "done":
+    case "success":
+      return "completed";
+    case "stopped":
+    case "killed":
+    case "cancelled":
+    case "canceled":
+      return "cancelled";
+    case "failed":
+    case "error":
+      return "failed";
+    case "running":
+    case "in_progress":
+      return "running";
+    default:
+      return undefined;
+  }
+}
+
+function parseClaudeTaskNotification(text: string): {
+  taskId?: string;
+  toolUseId?: string;
+  status?: SessionTaskState;
+  summary: string;
+  origin: "background_task" | "subagent";
+} {
+  const taskId = extractXmlTagText(text, "task-id");
+  const toolUseId = extractXmlTagText(text, "tool-use-id");
+  const status = normalizeClaudeTaskNoticeStatus(
+    extractXmlTagText(text, "status"),
+  );
+  const rawSummary = extractXmlTagText(text, "summary");
+  const fallback = text
+    .replace(/<\/?task-notification[^>]*>/gi, "")
+    .replace(/<[^>]+>[^<]*<\/[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const summary = rawSummary || fallback || "Background task update";
+  let isSubagent: boolean;
+  if (taskId !== undefined && /^a[0-9a-z]+$/i.test(taskId)) {
+    isSubagent = true;
+  } else if (taskId !== undefined && /^b[0-9a-z]+$/i.test(taskId)) {
+    isSubagent = false;
+  } else {
+    isSubagent = /\bsubagent\b|\bagent\b/i.test(summary);
+  }
+  return {
+    ...(taskId ? { taskId } : {}),
+    ...(toolUseId ? { toolUseId } : {}),
+    ...(status ? { status } : {}),
+    summary,
+    origin: isSubagent ? "subagent" : "background_task",
+  };
+}
+
+function getClaudeToolUseResultRecord(
+  rec: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  return asRecord(rec.toolUseResult) ?? asRecord(rec.tool_use_result);
+}
+
+function isClaudeToolUseResultBackgrounded(
+  toolUseResult: Record<string, unknown> | undefined,
+): boolean {
+  if (!toolUseResult) {
+    return false;
+  }
+  if (
+    toolUseResult.isAsync === true ||
+    toolUseResult.is_async === true ||
+    toolUseResult.backgrounded === true ||
+    Boolean(
+      (
+        asString(toolUseResult.backgroundTaskId) ??
+        asString(toolUseResult.background_task_id)
+      )?.trim(),
+    )
+  ) {
+    return true;
+  }
+  const status = asString(toolUseResult.status)?.toLowerCase();
+  return status === "async_launched" || status === "forked";
+}
+
+function extractClaudeToolUseResultTaskEvidence(
+  toolUseResult: Record<string, unknown> | undefined,
+): {
+  shellTaskId?: string;
+  shellLogPath?: string;
+  agentId?: string;
+  agentLabel?: string;
+} {
+  if (!toolUseResult) {
+    return {};
+  }
+  const shellTaskId = (
+    asString(toolUseResult.backgroundTaskId) ??
+    asString(toolUseResult.background_task_id)
+  )?.trim();
+  const shellLogPath = (
+    asString(toolUseResult.backgroundOutputPath) ??
+    asString(toolUseResult.background_output_path) ??
+    asString(toolUseResult.outputFile) ??
+    asString(toolUseResult.output_file)
+  )?.trim();
+  const agentId = (
+    asString(toolUseResult.agentId) ?? asString(toolUseResult.agent_id)
+  )?.trim();
+  const agentLabel = asString(toolUseResult.description)?.trim();
+  return {
+    ...(shellTaskId ? { shellTaskId } : {}),
+    ...(shellLogPath ? { shellLogPath } : {}),
+    ...(agentId ? { agentId } : {}),
+    ...(agentLabel ? { agentLabel } : {}),
+  };
+}
+
+interface ClaudeRuntimeDiskEvidence {
+  shellLogPaths: Array<{ taskId: string; logPath: string }>;
+  pendingBackgroundAgentCount?: number;
+  pendingBackgroundAgentTimestampMs?: number;
+  /** Snapshot of `runtime.diskTurnOpenersObserved` at the point the latest `turn_duration` line was observed. */
+  pendingBackgroundAgentDiskOpenerCount?: number;
+}
+
+function parseClaudeProducerTimestampMs(
+  rec: Record<string, unknown>,
+): number | undefined {
+  const raw = asString(rec.written_at) ?? asString(rec.timestamp);
+  if (!raw) {
+    return undefined;
+  }
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function parseClaudeEpochMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return Math.floor(value);
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function parseClaudeNonNegativeDurationMs(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : undefined;
+}
+
+function extractClaudeDiskLineEvidence(
+  line: string,
+  out: ClaudeRuntimeDiskEvidence,
+): void {
+  const trimmed = line.trim();
+  if (
+    !trimmed ||
+    (!trimmed.includes("backgroundOutputPath") &&
+      !trimmed.includes("background_output_path") &&
+      !trimmed.includes("outputFile") &&
+      !trimmed.includes("output_file") &&
+      !trimmed.includes("pendingBackgroundAgentCount"))
+  ) {
+    return;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+  const rec = asRecord(parsed);
+  if (!rec || rec.isSidechain === true) {
+    return;
+  }
+  const type = asString(rec.type);
+  if (type === "system" && asString(rec.subtype) === "turn_duration") {
+    const pending = rec.pendingBackgroundAgentCount;
+    if (typeof pending === "number" && Number.isFinite(pending)) {
+      out.pendingBackgroundAgentCount = Math.max(0, Math.floor(pending));
+      const tsStr = asString(rec.timestamp);
+      const tsMs = tsStr ? Date.parse(tsStr) : Number.NaN;
+      if (Number.isFinite(tsMs)) {
+        out.pendingBackgroundAgentTimestampMs = tsMs;
+      }
+    }
+    return;
+  }
+  if (type === "user") {
+    const evidence = extractClaudeToolUseResultTaskEvidence(
+      getClaudeToolUseResultRecord(rec),
+    );
+    if (evidence.shellTaskId && evidence.shellLogPath) {
+      out.shellLogPaths.push({
+        taskId: evidence.shellTaskId,
+        logPath: evidence.shellLogPath,
+      });
+    }
+  }
+}
+
+function isClaudeTerminalTaskStatus(status: string | undefined): boolean {
+  switch (status?.trim().toLowerCase()) {
+    case "completed":
+    case "killed":
+    case "stopped":
+    case "failed":
+    case "cancelled":
+    case "canceled":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function inferClaudeTaskKindFromFrame(
+  taskId: string,
+  message: Record<string, unknown>,
+): "shell" | "subagent" | undefined {
+  const taskType = (
+    asString(message.task_type) ?? asString(asRecord(message.patch)?.task_type)
+  )
+    ?.trim()
+    .toLowerCase();
+  if (taskType === "local_agent" || taskType === "subagent") {
+    return "subagent";
+  }
+  if (taskType === "local_bash" || taskType === "shell") {
+    return "shell";
+  }
+  if (/^a[0-9a-z]+$/i.test(taskId)) {
+    return "subagent";
+  }
+  if (/^b[0-9a-z]+$/i.test(taskId)) {
+    return "shell";
+  }
+  return undefined;
+}
+
+async function defaultProbeClaudeTaskLog(
+  logPath: string,
+): Promise<{ size: number; mtimeMs: number } | undefined> {
+  try {
+    const st = await fsPromises.lstat(logPath);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      return undefined;
+    }
+    return { size: st.size, mtimeMs: st.mtimeMs };
+  } catch {
+    return undefined;
+  }
 }
 
 function isInterruptedUserText(text: string): boolean {
@@ -1053,6 +1441,10 @@ function isQualifyingClaudeTurnRecord(rec: Record<string, unknown>): boolean {
     rec.isMeta !== true &&
     rec.isCompactSummary !== true
   ) {
+    const text = extractUserText(asRecord(rec.message)?.content).trim();
+    if (isClaudeTaskNotificationRecord(rec, text)) {
+      return false;
+    }
     return true;
   }
   return false;
@@ -1199,6 +1591,10 @@ export class ClaudeTranscriptNormalizer {
       return [];
     }
 
+    if (type === "attachment") {
+      return this.handleAttachmentRecord(rec, ts);
+    }
+
     if (isQualifyingClaudeTurnRecord(rec)) {
       this.lastMessageId = asString(rec.uuid);
       if (this.forkSafeMode) {
@@ -1281,6 +1677,54 @@ export class ClaudeTranscriptNormalizer {
     };
   }
 
+  private handleAttachmentRecord(
+    rec: Record<string, unknown>,
+    ts: string,
+  ): UnifiedEvent[] {
+    const attachment = asRecord(rec.attachment);
+    if (!attachment) {
+      return [];
+    }
+    const commandMode = (
+      asString(attachment.commandMode) ??
+      asString(attachment.type) ??
+      asString(rec.commandMode)
+    )?.toLowerCase();
+    const rawText = (
+      asString(attachment.content) ||
+      asString(attachment.prompt) ||
+      asString(attachment.text) ||
+      asString(attachment.message) ||
+      extractUserText(attachment.content) ||
+      extractUserText(attachment.prompt)
+    ).trim();
+    const isTaskAttachment =
+      commandMode === "task-notification" ||
+      commandMode === "task_notification" ||
+      (rawText.length > 0 &&
+        CLAUDE_TASK_NOTIFICATION_TAG_PATTERN.test(rawText));
+    if (!isTaskAttachment || !rawText) {
+      return [];
+    }
+    const parsed = parseClaudeTaskNotification(rawText);
+    const noticeId = asString(rec.uuid) ?? `notice_${this.nextSeq}`;
+    // Mid-turn attachment notices are always passive: preserve `currentTurnId`,
+    // `lastTurnSignal`, and outstanding `questionIds`.
+    return [
+      {
+        seq: this.nextSeq++,
+        ts,
+        ...(this.currentTurnId ? { turnId: this.currentTurnId } : {}),
+        type: "agent_notice",
+        id: noticeId,
+        origin: parsed.origin,
+        ...(parsed.taskId ? { taskId: parsed.taskId } : {}),
+        ...(parsed.status ? { status: parsed.status } : {}),
+        text: parsed.summary,
+      },
+    ];
+  }
+
   private handleUserRecord(
     rec: Record<string, unknown>,
     ts: string,
@@ -1311,10 +1755,11 @@ export class ClaudeTranscriptNormalizer {
         const output = extractToolResultOutput(b.content);
         const isQuestion = this.questionIds.delete(callId);
         // The human-readable result varies across Claude versions. The answer map is stable.
-        const result =
-          isQuestion && content.length === 1
-            ? asRecord(rec.toolUseResult)
-            : undefined;
+        const toolUseResultRec =
+          content.length === 1 ? getClaudeToolUseResultRecord(rec) : undefined;
+        const result = isQuestion ? toolUseResultRec : undefined;
+        const backgrounded =
+          isClaudeToolUseResultBackgrounded(toolUseResultRec);
         const answers = asRecord(result?.answers);
         const permission =
           !isQuestion && content.length === 1
@@ -1346,6 +1791,7 @@ export class ClaudeTranscriptNormalizer {
             ? { questionAnswers: answers as Record<string, string> }
             : {}),
           ...(decision && byUser ? { approval: { decision } } : {}),
+          ...(backgrounded ? { backgrounded: true } : {}),
           ...(isError ? { isError: true } : {}),
         });
       }
@@ -1358,6 +1804,31 @@ export class ClaudeTranscriptNormalizer {
     const text = extractUserText(content).trim();
     if (!text || isLocalCommandBoilerplate(text)) {
       return [];
+    }
+    if (isClaudeTaskNotificationRecord(rec, text)) {
+      const parsed = parseClaudeTaskNotification(text);
+      const noticeId = asString(rec.uuid) ?? `notice_${this.nextSeq}`;
+      const opensTurn = this.lastTurnSignal !== "running";
+      if (opensTurn) {
+        this.questionIds.clear();
+        this.currentTurnId = noticeId;
+        this.lastTurnSignal = "running";
+      }
+      const noticeTurnId = opensTurn ? noticeId : this.currentTurnId;
+      return [
+        {
+          seq: this.nextSeq++,
+          ts,
+          ...(noticeTurnId ? { turnId: noticeTurnId } : {}),
+          type: "agent_notice",
+          id: noticeId,
+          origin: parsed.origin,
+          ...(parsed.taskId ? { taskId: parsed.taskId } : {}),
+          ...(parsed.status ? { status: parsed.status } : {}),
+          text: parsed.summary,
+          ...(opensTurn ? { opensTurn: true } : {}),
+        },
+      ];
     }
     this.questionIds.clear();
     if (isInterruptedUserText(text)) {
@@ -1645,7 +2116,8 @@ async function scanClaudeSessionMetadata(
             if (
               text &&
               !isLocalCommandBoilerplate(text) &&
-              !isInterruptedUserText(text)
+              !isInterruptedUserText(text) &&
+              !isClaudeTaskNotificationRecord(rec, text)
             ) {
               meta.title = truncateTitle(text);
             }
@@ -1767,7 +2239,8 @@ async function scanClaudeSessionMetadata(
                 }
               }
             }
-            if (extractUserText(content).trim()) {
+            const userText = extractUserText(content).trim();
+            if (userText && !isClaudeTaskNotificationRecord(rec, userText)) {
               lookForQuestion = false;
             }
           } else if (rec.type === "assistant") {
@@ -2014,6 +2487,8 @@ export class ClaudeDriver implements AgentDriver {
     canonicalCwd: string,
   ) => Promise<boolean>;
   private readonly getHomedirFn: () => string;
+  private readonly backgroundIdleMaxMs: number;
+  private readonly probeTaskLogActivityFn?: ManagedBackgroundTaskTrackerOptions["probeLogActivity"];
 
   private readonly projectDirCache = new Map<string, CachedProjectDir>();
   private readonly metaCache = new Map<string, IndexedFile>();
@@ -2053,6 +2528,7 @@ export class ClaudeDriver implements AgentDriver {
       controlMode: SessionControlMode;
       pendingCount: number;
       configKey: string;
+      activityKey: string;
     }
   >();
   private readonly crashedSessions = new Map<string, string>();
@@ -2146,6 +2622,394 @@ export class ClaudeDriver implements AgentDriver {
       options.createStreamClient ?? ((opts) => new ClaudeStreamClient(opts));
     this.isTrustedWorkspacePathFn = options.isTrustedWorkspacePath;
     this.getHomedirFn = options.getHomedir ?? os.homedir;
+    this.backgroundIdleMaxMs =
+      options.backgroundIdleMaxMs ?? DEFAULT_BACKGROUND_IDLE_MAX_MS;
+    this.probeTaskLogActivityFn =
+      options.probeTaskLogActivity ??
+      (this.platform === "linux" ? defaultProbeClaudeTaskLog : undefined);
+  }
+
+  private createManagedBackgroundTracker(): ManagedBackgroundTaskTracker {
+    return new ManagedBackgroundTaskTracker({
+      maxInactivityMs: this.backgroundIdleMaxMs,
+      now: this.now,
+      probeLogActivity: this.probeTaskLogActivityFn,
+    });
+  }
+
+  private clearActivityEmitTimer(runtime: ClaudeRuntimeState): void {
+    if (runtime.activityEmitTimer) {
+      clearTimeout(runtime.activityEmitTimer);
+      runtime.activityEmitTimer = undefined;
+    }
+  }
+
+  private scheduleActivitySessionEmit(
+    runtime: ClaudeRuntimeState,
+    options?: { immediate?: boolean },
+  ): void {
+    if (this.disposed || this.runtimes.get(runtime.nativeId) !== runtime) {
+      return;
+    }
+    const next = runtime.backgroundTasks.toActivitySummary();
+    if (activitySummariesEqual(runtime.lastEmittedActivity, next)) {
+      return;
+    }
+    const emitNow = () => {
+      runtime.activityEmitTimer = undefined;
+      if (this.disposed || this.runtimes.get(runtime.nativeId) !== runtime) {
+        return;
+      }
+      const current = runtime.backgroundTasks.toActivitySummary();
+      if (activitySummariesEqual(runtime.lastEmittedActivity, current)) {
+        return;
+      }
+      runtime.lastEmittedActivity = current;
+      void this.emitSessionUpdateForThread(runtime.nativeId);
+    };
+    if (options?.immediate) {
+      this.clearActivityEmitTimer(runtime);
+      emitNow();
+      return;
+    }
+    if (runtime.activityEmitTimer) {
+      return;
+    }
+    runtime.activityEmitTimer = setTimeout(
+      emitNow,
+      CLAUDE_ACTIVITY_COALESCE_MS,
+    );
+    runtime.activityEmitTimer.unref();
+  }
+
+  private formatActivityKey(activity?: SessionActivitySummary): string {
+    if (!activity) {
+      return "";
+    }
+    return `${activity.backgroundRunning}\0${activity.subagentsRunning}\0${activity.unknown}\0${activity.evidence}`;
+  }
+
+  private recordEmittedState(nativeId: string, session: UnifiedSession): void {
+    this.lastEmittedState.set(nativeId, {
+      title: session.title,
+      status: session.status,
+      lockState: session.lockState,
+      controlMode: session.controlMode,
+      pendingCount: session.pendingInteractions?.length ?? 0,
+      configKey: this.formatConfigKey(session.config),
+      activityKey: this.formatActivityKey(session.activity),
+    });
+    const runtime = this.runtimes.get(nativeId);
+    if (runtime) {
+      runtime.lastEmittedActivity = session.activity;
+      if (
+        activitySummariesEqual(
+          session.activity,
+          runtime.backgroundTasks.toActivitySummary(),
+        )
+      ) {
+        this.clearActivityEmitTimer(runtime);
+      }
+    }
+  }
+
+  private hasEmittedStateChanged(
+    nativeId: string,
+    session: UnifiedSession,
+  ): boolean {
+    const prev = this.lastEmittedState.get(nativeId);
+    if (!prev) {
+      return true;
+    }
+    return (
+      prev.title !== session.title ||
+      prev.status !== session.status ||
+      prev.lockState !== session.lockState ||
+      prev.controlMode !== session.controlMode ||
+      prev.pendingCount !== (session.pendingInteractions?.length ?? 0) ||
+      prev.configKey !== this.formatConfigKey(session.config) ||
+      prev.activityKey !== this.formatActivityKey(session.activity)
+    );
+  }
+
+  private handleStreamActivity(
+    client: ClaudeStreamClient,
+    nativeId: string,
+    type: string,
+    message: Record<string, unknown>,
+  ): void {
+    const runtime = this.runtimes.get(nativeId);
+    if (runtime && runtime.client === client) {
+      runtime.backgroundTasks.touchActivity();
+
+      if (type === "system") {
+        const subtype = asString(message.subtype);
+        if (subtype === "background_tasks_changed") {
+          const rawTasks = Array.isArray(message.tasks) ? message.tasks : [];
+          const bgProducerTs = parseClaudeProducerTimestampMs(message);
+          const entries: Array<{
+            id: string;
+            kind: "shell" | "subagent";
+            label?: string;
+            startedAtMs?: number;
+          }> = [];
+          for (const raw of rawTasks) {
+            const rec = asRecord(raw);
+            const id = asString(rec?.task_id)?.trim();
+            if (!id) {
+              continue;
+            }
+            const taskType = asString(rec?.task_type)?.toLowerCase();
+            const label = asString(rec?.description)?.trim();
+            const startedAtMs =
+              parseClaudeEpochMs(rec?.start_time) ?? bgProducerTs;
+            entries.push({
+              id,
+              kind: taskType === "local_agent" ? "subagent" : "shell",
+              ...(label ? { label: trimSummary(label, 80) } : {}),
+              ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+            });
+          }
+          runtime.authoritativeBgSnapshotTurnEpoch = runtime.turnEpoch;
+          if (bgProducerTs !== undefined) {
+            runtime.authoritativeBgSnapshotTimestampMs = Math.max(
+              runtime.authoritativeBgSnapshotTimestampMs ?? 0,
+              bgProducerTs,
+            );
+            runtime.unstampedBgSnapshotTurnEpoch = undefined;
+            runtime.diskTurnOpenersAtLastUnstampedBgSnapshot = undefined;
+            runtime.unstampedBgSnapshotDiskTimestampFloorMs = undefined;
+          } else {
+            runtime.unstampedBgSnapshotTurnEpoch = runtime.turnEpoch;
+            runtime.diskTurnOpenersAtLastUnstampedBgSnapshot =
+              runtime.diskTurnOpenersObserved;
+            runtime.unstampedBgSnapshotDiskTimestampFloorMs =
+              runtime.lastObservedDiskTurnDurationMs;
+          }
+          const reconciled = runtime.backgroundTasks.reconcileTasks(entries);
+          const countUpdate =
+            runtime.backgroundTasks.setPendingBackgroundAgentCount(0);
+          const changed = reconciled.changed || countUpdate.changed;
+          const becameEmpty = reconciled.becameEmpty || countUpdate.becameEmpty;
+          if (entries.length > 0 || becameEmpty) {
+            runtime.hadPriorTurnOrTaskEvent = true;
+          }
+          if (
+            becameEmpty &&
+            runtime.status !== "running" &&
+            !runtime.dispatching &&
+            this.getPendingInteractions(nativeId).length === 0
+          ) {
+            this.scheduleIdleRelease(runtime, false);
+          }
+          if (changed) {
+            this.scheduleActivitySessionEmit(runtime);
+          }
+        } else if (subtype === "task_started") {
+          const id = asString(message.task_id)?.trim();
+          if (id) {
+            if (message.is_backgrounded === false) {
+              runtime.backgroundTasks.markForegroundTask(id);
+            } else {
+              const taskType = asString(message.task_type)?.toLowerCase();
+              const kind = taskType === "local_agent" ? "subagent" : "shell";
+              const label = asString(message.description)?.trim();
+              const outputFile =
+                kind === "shell"
+                  ? asString(message.output_file)?.trim()
+                  : undefined;
+              const startedAtMs =
+                parseClaudeEpochMs(message.start_time) ??
+                parseClaudeProducerTimestampMs(message);
+              runtime.hadPriorTurnOrTaskEvent = true;
+              const changed = runtime.backgroundTasks.upsertTask({
+                id,
+                kind,
+                ...(label ? { label: trimSummary(label, 80) } : {}),
+                ...(outputFile ? { logPath: outputFile } : {}),
+                ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+              });
+              if (changed) {
+                this.scheduleActivitySessionEmit(runtime);
+              }
+            }
+          }
+        } else if (subtype === "task_progress") {
+          const id = asString(message.task_id)?.trim();
+          if (id && message.is_backgrounded !== false) {
+            const label = asString(message.description)?.trim();
+            // Only update already-tracked background tasks so foreground-only
+            // subagents (`is_backgrounded: false` on `task_started`, omitted on
+            // `task_progress`) and already-completed tasks are never created or revived.
+            const { updated, changed } =
+              runtime.backgroundTasks.updateTrackedTask(id, {
+                ...(label ? { label: trimSummary(label, 80) } : {}),
+              });
+            if (updated) {
+              runtime.hadPriorTurnOrTaskEvent = true;
+            }
+            if (changed) {
+              this.scheduleActivitySessionEmit(runtime);
+            }
+          }
+        } else if (subtype === "task_updated") {
+          const id = asString(message.task_id)?.trim();
+          const patch = asRecord(message.patch);
+          const patchStatus = asString(patch?.status);
+          if (id && isClaudeTerminalTaskStatus(patchStatus)) {
+            runtime.hadPriorTurnOrTaskEvent = true;
+            const kind = inferClaudeTaskKindFromFrame(id, message);
+            const completedAtMs =
+              parseClaudeEpochMs(patch?.end_time) ??
+              parseClaudeProducerTimestampMs(message);
+            const startedAtMs = parseClaudeEpochMs(patch?.start_time);
+            const { removed, becameEmpty } =
+              runtime.backgroundTasks.completeTask(
+                id,
+                kind || completedAtMs !== undefined || startedAtMs !== undefined
+                  ? {
+                      ...(kind ? { kind } : {}),
+                      ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+                      ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+                    }
+                  : undefined,
+              );
+            if (
+              becameEmpty &&
+              runtime.status !== "running" &&
+              !runtime.dispatching &&
+              this.getPendingInteractions(nativeId).length === 0
+            ) {
+              this.scheduleIdleRelease(runtime, false);
+            }
+            if (removed) {
+              this.scheduleActivitySessionEmit(runtime);
+            }
+          }
+        } else if (subtype === "task_notification") {
+          const id = asString(message.task_id)?.trim();
+          runtime.hadPriorTurnOrTaskEvent = true;
+          if (id) {
+            const kind = inferClaudeTaskKindFromFrame(id, message);
+            const completedAtMs =
+              parseClaudeEpochMs(message.end_time) ??
+              parseClaudeProducerTimestampMs(message);
+            const usage = asRecord(message.usage);
+            const durationMs =
+              parseClaudeNonNegativeDurationMs(message.duration_ms) ??
+              parseClaudeNonNegativeDurationMs(usage?.duration_ms);
+            const startedAtMs =
+              parseClaudeEpochMs(message.start_time) ??
+              (completedAtMs !== undefined && durationMs !== undefined
+                ? completedAtMs - durationMs
+                : undefined);
+            const { removed, becameEmpty } =
+              runtime.backgroundTasks.completeTask(
+                id,
+                kind || completedAtMs !== undefined || startedAtMs !== undefined
+                  ? {
+                      ...(kind ? { kind } : {}),
+                      ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+                      ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+                    }
+                  : undefined,
+              );
+            if (
+              becameEmpty &&
+              runtime.status !== "running" &&
+              !runtime.dispatching &&
+              this.getPendingInteractions(nativeId).length === 0
+            ) {
+              this.scheduleIdleRelease(runtime, false);
+            }
+            if (removed) {
+              this.scheduleActivitySessionEmit(runtime);
+            }
+          }
+        } else if (
+          subtype === "init" &&
+          runtime.hadPriorTurnOrTaskEvent &&
+          runtime.status !== "running" &&
+          !runtime.activeUserMessageUuid &&
+          !runtime.sendingHumanTurn
+        ) {
+          // Autonomous follow-up turn woken by a background task completion on an idle managed child.
+          runtime.turnEpoch += 1;
+          const initProducerTs = parseClaudeProducerTimestampMs(message);
+          if (initProducerTs !== undefined) {
+            runtime.liveBgEvidenceWatermarkMs = Math.max(
+              runtime.liveBgEvidenceWatermarkMs ?? 0,
+              initProducerTs,
+            );
+          }
+          runtime.backgroundTasks.setAutonomousTurnActive(true);
+          runtime.status = "running";
+          runtime.interruptRequested = false;
+          this.clearIdleTimer(runtime);
+          void this.emitSessionUpdateForThread(nativeId);
+        }
+      } else if (type === "user") {
+        const toolUseResult = getClaudeToolUseResultRecord(message);
+        if (toolUseResult) {
+          const evidence =
+            extractClaudeToolUseResultTaskEvidence(toolUseResult);
+          if (evidence.shellTaskId) {
+            runtime.hadPriorTurnOrTaskEvent = true;
+            const changed = runtime.backgroundTasks.upsertTask({
+              id: evidence.shellTaskId,
+              kind: "shell",
+              ...(evidence.shellLogPath
+                ? { logPath: evidence.shellLogPath }
+                : {}),
+            });
+            if (changed) {
+              this.scheduleActivitySessionEmit(runtime);
+            }
+          } else if (
+            isClaudeToolUseResultBackgrounded(toolUseResult) &&
+            evidence.agentId
+          ) {
+            runtime.hadPriorTurnOrTaskEvent = true;
+            const startedAtMs = parseClaudeProducerTimestampMs(message);
+            const changed = runtime.backgroundTasks.upsertTask({
+              id: evidence.agentId,
+              kind: "subagent",
+              ...(evidence.agentLabel
+                ? { label: trimSummary(evidence.agentLabel, 80) }
+                : {}),
+              ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+            });
+            if (changed) {
+              this.scheduleActivitySessionEmit(runtime);
+            }
+          }
+        }
+      } else if (type === "assistant" && !message.parent_tool_use_id) {
+        if (
+          runtime.status !== "running" &&
+          !runtime.activeUserMessageUuid &&
+          !runtime.sendingHumanTurn
+        ) {
+          runtime.turnEpoch += 1;
+          const assistantProducerTs = parseClaudeProducerTimestampMs(message);
+          if (assistantProducerTs !== undefined) {
+            runtime.liveBgEvidenceWatermarkMs = Math.max(
+              runtime.liveBgEvidenceWatermarkMs ?? 0,
+              assistantProducerTs,
+            );
+          }
+          runtime.backgroundTasks.setAutonomousTurnActive(true);
+          runtime.status = "running";
+          runtime.interruptRequested = false;
+          this.clearIdleTimer(runtime);
+          void this.emitSessionUpdateForThread(nativeId);
+        }
+        if (!runtime.backgroundTasks.isAutonomousTurnActive) {
+          runtime.journal?.message(asString(message.uuid));
+        }
+      }
+    }
+    void this.triggerImmediateTailPoll(nativeId);
   }
 
   /** Wires a late-bound SessionHub notification callback after hub construction. */
@@ -2694,6 +3558,7 @@ export class ClaudeDriver implements AgentDriver {
       lastError: _prevLastError,
       pendingInteractions: _prevPending,
       observedRequestId: _prevObserved,
+      activity: _prevActivity,
       ...cleanBase
     } = base;
 
@@ -2715,6 +3580,7 @@ export class ClaudeDriver implements AgentDriver {
       restored,
       queued,
     );
+    const activity = runtime?.backgroundTasks.toActivitySummary();
 
     return {
       ...cleanBase,
@@ -2733,6 +3599,7 @@ export class ClaudeDriver implements AgentDriver {
         : {}),
       ...(crashError && status === "error" ? { lastError: crashError } : {}),
       ...(pending.length > 0 ? { pendingInteractions: pending } : {}),
+      ...(activity ? { activity } : {}),
     };
   }
 
@@ -2778,14 +3645,7 @@ export class ClaudeDriver implements AgentDriver {
       if (!fresh || (this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
         return;
       }
-      this.lastEmittedState.set(nativeId, {
-        title: fresh.title,
-        status: fresh.status,
-        lockState: fresh.lockState,
-        controlMode: fresh.controlMode,
-        pendingCount: fresh.pendingInteractions?.length ?? 0,
-        configKey: this.formatConfigKey(fresh.config),
-      });
+      this.recordEmittedState(nativeId, fresh);
       this.onSessionCb?.({
         type: "session_upsert",
         sessionId: fresh.id,
@@ -2815,14 +3675,7 @@ export class ClaudeDriver implements AgentDriver {
       mtimeMs,
       owners.get(nativeId),
     );
-    this.lastEmittedState.set(nativeId, {
-      title: decorated.title,
-      status: decorated.status,
-      lockState: decorated.lockState,
-      controlMode: decorated.controlMode,
-      pendingCount: decorated.pendingInteractions?.length ?? 0,
-      configKey: this.formatConfigKey(decorated.config),
-    });
+    this.recordEmittedState(nativeId, decorated);
     this.onSessionCb?.({
       type: "session_upsert",
       sessionId: decorated.id,
@@ -3619,10 +4472,14 @@ export class ClaudeDriver implements AgentDriver {
             type === "user" &&
             hasUserText &&
             rec.isMeta !== true &&
-            rec.isCompactSummary !== true
+            rec.isCompactSummary !== true &&
+            !isClaudeTaskNotificationRecord(
+              rec,
+              extractUserText(content).trim(),
+            )
           ) {
             // A subsequent qualifying user turn supersedes any earlier interrupted
-            // tool_use; never clear on same-turn assistant text lines.
+            // tool_use; never clear on same-turn assistant text lines or passive task notices.
             trailingPendingToolUses = undefined;
             trailingCutoffOffset = undefined;
           }
@@ -3821,14 +4678,7 @@ export class ClaudeDriver implements AgentDriver {
       indexedFork.mtimeMs,
       undefined,
     );
-    this.lastEmittedState.set(forkedNativeId, {
-      title: decorated.title,
-      status: decorated.status,
-      lockState: decorated.lockState,
-      controlMode: decorated.controlMode,
-      pendingCount: decorated.pendingInteractions?.length ?? 0,
-      configKey: this.formatConfigKey(decorated.config),
-    });
+    this.recordEmittedState(forkedNativeId, decorated);
     this.onSessionCb?.({
       type: "session_upsert",
       sessionId: decorated.id,
@@ -3965,17 +4815,8 @@ export class ClaudeDriver implements AgentDriver {
         onControlCancel: (controlReqId) =>
           this.handleControlCancel(c, connSeq, nativeId, controlReqId),
         onResult: (res) => this.handleResult(c, nativeId, res),
-        onStreamActivity: (type, message) => {
-          const runtime = this.runtimes.get(nativeId);
-          if (
-            type === "assistant" &&
-            !message.parent_tool_use_id &&
-            runtime?.client === c
-          ) {
-            runtime.journal?.message(asString(message.uuid));
-          }
-          void this.triggerImmediateTailPoll(nativeId);
-        },
+        onStreamActivity: (type, message) =>
+          this.handleStreamActivity(c, nativeId, type, message),
         onSessionIdMismatch: (reportedId) => {
           const msg = `Claude Code reported mismatched session ID "${reportedId}" (expected "${nativeId}")`;
           this.crashedSessions.set(nativeId, msg);
@@ -4123,6 +4964,11 @@ export class ClaudeDriver implements AgentDriver {
         spawnedAtMs,
         status: "running",
         interruptRequested: false,
+        idleScheduleSeq: 0,
+        backgroundTasks: this.createManagedBackgroundTracker(),
+        diskReadFloorOffset: 0,
+        turnEpoch: 1,
+        diskTurnOpenersObserved: 0,
       };
 
       this.crashedSessions.delete(nativeId);
@@ -4155,6 +5001,7 @@ export class ClaudeDriver implements AgentDriver {
         undefined,
         spawnedAtMs,
       );
+      this.recordEmittedState(nativeId, session);
       this.onSessionCb?.({
         type: "session_upsert",
         sessionId: session.id,
@@ -4325,6 +5172,9 @@ export class ClaudeDriver implements AgentDriver {
       }
       if (owners.has(nativeId)) {
         this.clearIdleTimer(currentRuntime);
+        this.clearActivityEmitTimer(currentRuntime);
+        currentRuntime.backgroundTasks.clear();
+        currentRuntime.lastEmittedActivity = undefined;
         this.runtimes.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
         this.unconfirmedFlushConfig.delete(nativeId);
@@ -4395,6 +5245,9 @@ export class ClaudeDriver implements AgentDriver {
           if (postFlushOwners.has(nativeId)) {
             restoreUnconfirmedFlush();
             this.clearIdleTimer(postFlushRuntime);
+            this.clearActivityEmitTimer(postFlushRuntime);
+            postFlushRuntime.backgroundTasks.clear();
+            postFlushRuntime.lastEmittedActivity = undefined;
             this.runtimes.delete(nativeId);
             this.runtimeConfigSnapshots.delete(nativeId);
             this.retainClosingClient(nativeId, postFlushRuntime.client);
@@ -4404,13 +5257,14 @@ export class ClaudeDriver implements AgentDriver {
           }
         } catch (error) {
           runtime.dispatching = false;
-          if (
-            this.runtimes.get(nativeId) !== runtime ||
-            !runtime.client.isOpen
-          ) {
+          const postErrorRuntime = this.runtimes.get(nativeId);
+          if (postErrorRuntime !== runtime || !postErrorRuntime.client.isOpen) {
             restoreUnconfirmedFlush();
-          } else if (this.getPendingInteractions(nativeId).length === 0) {
-            this.scheduleIdleRelease(runtime, false);
+          } else if (
+            postErrorRuntime.status !== "running" &&
+            this.getPendingInteractions(nativeId).length === 0
+          ) {
+            this.scheduleIdleRelease(postErrorRuntime, false);
           }
           throw error;
         }
@@ -4440,7 +5294,13 @@ export class ClaudeDriver implements AgentDriver {
       }
       const turnUuid = randomUUID();
       runtime.journal = this.beginTurn(nativeId, text, refreshed);
+      runtime.turnEpoch += 1;
+      runtime.liveBgEvidenceWatermarkMs = Math.max(
+        runtime.liveBgEvidenceWatermarkMs ?? 0,
+        this.now(),
+      );
       runtime.interruptRequested = false;
+      runtime.sendingHumanTurn = true;
       runtime.status = "running";
       runtime.activeUserMessageUuid = turnUuid;
       try {
@@ -4461,6 +5321,9 @@ export class ClaudeDriver implements AgentDriver {
           restoreUnconfirmedFlush();
           if (this.runtimes.get(nativeId) === runtime) {
             this.clearIdleTimer(runtime);
+            this.clearActivityEmitTimer(runtime);
+            runtime.backgroundTasks.clear();
+            runtime.lastEmittedActivity = undefined;
             this.runtimes.delete(nativeId);
             this.runtimeConfigSnapshots.delete(nativeId);
             this.retainClosingClient(nativeId, runtime.client);
@@ -4478,6 +5341,8 @@ export class ClaudeDriver implements AgentDriver {
           error instanceof Error ? error.message : String(error),
           uncertain ? { uncertainDispatch: true } : undefined,
         );
+      } finally {
+        runtime.sendingHumanTurn = false;
       }
 
       void this.emitSessionUpdateForThread(nativeId);
@@ -4975,26 +5840,8 @@ export class ClaudeDriver implements AgentDriver {
     if (!updated) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
-    const prevEmitted = this.lastEmittedState.get(nativeId);
-    const pendingCount = updated.pendingInteractions?.length ?? 0;
-    const configKey = this.formatConfigKey(updated.config);
-    if (
-      !prevEmitted ||
-      prevEmitted.title !== updated.title ||
-      prevEmitted.status !== updated.status ||
-      prevEmitted.lockState !== updated.lockState ||
-      prevEmitted.controlMode !== updated.controlMode ||
-      prevEmitted.pendingCount !== pendingCount ||
-      prevEmitted.configKey !== configKey
-    ) {
-      this.lastEmittedState.set(nativeId, {
-        title: updated.title,
-        status: updated.status,
-        lockState: updated.lockState,
-        controlMode: updated.controlMode,
-        pendingCount,
-        configKey,
-      });
+    if (this.hasEmittedStateChanged(nativeId, updated)) {
+      this.recordEmittedState(nativeId, updated);
       this.onSessionCb?.({
         type: "session_upsert",
         sessionId: updated.id,
@@ -5954,7 +6801,10 @@ export class ClaudeDriver implements AgentDriver {
     }
   }
 
-  async deleteSession(nativeId: string): Promise<void> {
+  async deleteSession(
+    nativeId: string,
+    options?: DeleteSessionOptions,
+  ): Promise<void> {
     if (this.disposed) {
       throw new AgentControlError(
         "runtime_unavailable",
@@ -6263,8 +7113,62 @@ export class ClaudeDriver implements AgentDriver {
           "Cannot delete a session while a turn or pending request is active",
         );
       }
+      // Refresh the managed transcript BEFORE checking background work so
+      // post-`stopWatching()` `turn_duration.pendingBackgroundAgentCount`
+      // appends are discovered before an unconfirmed Delete can tear down
+      // the runtime, then re-verify runtime identity and foreground state.
+      let tailRefreshed = await this.triggerImmediateTailPoll(nativeId).catch(
+        () => false,
+      );
+      if (!tailRefreshed && this.runtimes.get(nativeId) === runtime) {
+        // Retry once in case `stopWatching()` invalidated an in-flight tail.
+        tailRefreshed = await this.triggerImmediateTailPoll(nativeId).catch(
+          () => false,
+        );
+      }
+      const refreshedRuntime = this.runtimes.get(nativeId);
+      if (refreshedRuntime !== runtime) {
+        throw new AgentControlError(
+          "session_busy",
+          "Claude session state changed during deletion; retry shortly",
+        );
+      }
+      if (
+        refreshedRuntime.status === "running" ||
+        refreshedRuntime.dispatching ||
+        (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+        this.getPendingInteractions(nativeId).length > 0
+      ) {
+        throw new AgentControlError(
+          "turn_in_progress",
+          "Cannot delete a session while a turn or pending request is active",
+        );
+      }
+      if (
+        !tailRefreshed &&
+        !options?.confirmBackgroundStop &&
+        (await this.resolveFilePath(nativeId)) !== undefined
+      ) {
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to verify whether Claude background tasks are running before deletion; retry shortly",
+        );
+      }
+      if (
+        runtime.backgroundTasks.hasActiveWork() &&
+        !options?.confirmBackgroundStop
+      ) {
+        this.scheduleActivitySessionEmit(runtime, { immediate: true });
+        throw new AgentControlError(
+          "background_tasks_running",
+          "This Claude Code session has active background commands or subagents. Confirm deletion to stop them and delete the session.",
+        );
+      }
       runtimeReleased = true;
       this.clearIdleTimer(runtime);
+      this.clearActivityEmitTimer(runtime);
+      runtime.backgroundTasks.clear();
+      runtime.lastEmittedActivity = undefined;
       this.runtimes.delete(nativeId);
       this.runtimeConfigSnapshots.delete(nativeId);
       this.silentClosingClients.add(runtime.client);
@@ -6558,6 +7462,9 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     // Preserve tails pinned by active/in-flight hooks during disconnect grace.
+    // Managed runtime tails are rebuilt lazily on demand, and `pollActiveTail`
+    // ignores initial byte-0 history replays when updating the background-task
+    // inactivity clock so browser disconnects never reset the 30-min ceiling.
     for (const nativeId of Array.from(this.activeTails.keys())) {
       if (!this.hasActiveOrInflightHook(nativeId)) {
         this.activeTails.delete(nativeId);
@@ -6612,6 +7519,8 @@ export class ClaudeDriver implements AgentDriver {
     }
     for (const runtime of Array.from(this.runtimes.values())) {
       this.clearIdleTimer(runtime);
+      this.clearActivityEmitTimer(runtime);
+      runtime.backgroundTasks.clear();
       runtime.client.close();
     }
     this.runtimes.clear();
@@ -6921,6 +7830,7 @@ export class ClaudeDriver implements AgentDriver {
       this.runtimeConfigSnapshots.get(nativeId)?.permissionMode;
     let failedField: keyof SessionConfig | undefined;
     let ambiguousPermissionTimeout = false;
+    let preservedPermissionPending = false;
     this.clearIdleTimer(runtime);
     const recordApplied = () => {
       if (applied.model || applied.effort || applied.permissionMode) {
@@ -6995,17 +7905,46 @@ export class ClaudeDriver implements AgentDriver {
         } catch (permErr) {
           // If `set_permission_mode` timed out (ambiguous outcome: the child
           // may already have switched modes while its response was lost), do
-          // not leave a potentially more permissive idle child alive for reuse.
+          // not leave a potentially more permissive idle child alive for reuse
+          // UNLESS active background work would be killed by eviction.
           if (
             permErr instanceof ClaudeStreamError &&
             permErr.code === "timeout" &&
             this.runtimes.get(nativeId) === runtime
           ) {
+            let tailOk = await this.triggerImmediateTailPoll(nativeId).catch(
+              () => false,
+            );
+            if (!tailOk && this.runtimes.get(nativeId) === runtime) {
+              tailOk = await this.triggerImmediateTailPoll(nativeId).catch(
+                () => false,
+              );
+            }
+            const preserveForBgWork =
+              this.runtimes.get(nativeId) === runtime &&
+              (runtime.status === "running" ||
+                runtime.backgroundTasks.hasActiveWork() ||
+                (!tailOk &&
+                  (await this.resolveFilePath(nativeId)) !== undefined));
+            if (preserveForBgWork) {
+              // Keep the runtime and its active background tasks alive, store
+              // the requested `permissionMode` as pending so the next send
+              // confirms it before dispatch, and surface the failure.
+              failedField = undefined;
+              preservedPermissionPending = true;
+              throw new AgentControlError(
+                "session_busy",
+                "Claude permission mode change timed out while background tasks or subagents are active; kept the session alive and left the mode change pending.",
+              );
+            }
             ambiguousPermissionTimeout = true;
             delete applied.model;
             delete applied.effort;
             delete applied.permissionMode;
             this.clearIdleTimer(runtime);
+            this.clearActivityEmitTimer(runtime);
+            runtime.backgroundTasks.clear();
+            runtime.lastEmittedActivity = undefined;
             this.runtimes.delete(nativeId);
             this.runtimeConfigSnapshots.delete(nativeId);
             this.unconfirmedFlushConfig.delete(nativeId);
@@ -7025,7 +7964,8 @@ export class ClaudeDriver implements AgentDriver {
         failedField = undefined;
         // Persist pre-turn fork mode BEFORE marking `permissionMode` applied so
         // a disk failure keeps `permissionMode` pending AND closes the diverged
-        // idle child so retry cannot run without the durable fork marker.
+        // idle child so retry cannot run without the durable fork marker
+        // (unless active background work would be killed by eviction).
         let runtimeEvicted = false;
         try {
           await this.persistPreTurnForkModeIfNeeded(
@@ -7034,6 +7974,27 @@ export class ClaudeDriver implements AgentDriver {
             confirmedMode,
           );
         } catch (persistErr) {
+          let tailOk = await this.triggerImmediateTailPoll(nativeId).catch(
+            () => false,
+          );
+          if (!tailOk && this.runtimes.get(nativeId) === runtime) {
+            tailOk = await this.triggerImmediateTailPoll(nativeId).catch(
+              () => false,
+            );
+          }
+          const preserveForBgWork =
+            this.runtimes.get(nativeId) === runtime &&
+            (runtime.status === "running" ||
+              runtime.backgroundTasks.hasActiveWork() ||
+              (!tailOk &&
+                (await this.resolveFilePath(nativeId)) !== undefined));
+          if (preserveForBgWork) {
+            preservedPermissionPending = true;
+            throw new AgentControlError(
+              "session_busy",
+              "Failed to persist Claude fork permission mode while background tasks or subagents are active; kept the session alive and left the mode change pending.",
+            );
+          }
           // The idle child is being discarded, so clear `applied` so any
           // already-applied model stays pending for the replacement runtime.
           delete applied.model;
@@ -7041,6 +8002,9 @@ export class ClaudeDriver implements AgentDriver {
           delete applied.permissionMode;
           if (this.runtimes.get(nativeId) === runtime) {
             this.clearIdleTimer(runtime);
+            this.clearActivityEmitTimer(runtime);
+            runtime.backgroundTasks.clear();
+            runtime.lastEmittedActivity = undefined;
             this.runtimes.delete(nativeId);
             this.runtimeConfigSnapshots.delete(nativeId);
             this.unconfirmedFlushConfig.delete(nativeId);
@@ -7083,6 +8047,15 @@ export class ClaudeDriver implements AgentDriver {
       // Persist any fields that succeeded before a later field failed so
       // Podium stays synchronized with the live Claude process.
       recordApplied();
+      if (preservedPermissionPending && patch.permissionMode !== undefined) {
+        const preserved = applySessionSelection(
+          this.pendingConfigOverrides.get(nativeId),
+          { permissionMode: patch.permissionMode },
+        );
+        if (preserved) {
+          this.pendingConfigOverrides.set(nativeId, preserved);
+        }
+      }
       if (
         ambiguousPermissionTimeout &&
         preRequestPermissionMode === "plan" &&
@@ -7105,6 +8078,7 @@ export class ClaudeDriver implements AgentDriver {
         applied.model ||
         applied.effort ||
         applied.permissionMode ||
+        preservedPermissionPending ||
         (options.clearFailedFields && failedField) ||
         Boolean(
           typeof error === "object" &&
@@ -7252,14 +8226,7 @@ export class ClaudeDriver implements AgentDriver {
     if (!updated) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
-    this.lastEmittedState.set(nativeId, {
-      title: updated.title,
-      status: updated.status,
-      lockState: updated.lockState,
-      controlMode: updated.controlMode,
-      pendingCount: updated.pendingInteractions?.length ?? 0,
-      configKey: this.formatConfigKey(updated.config),
-    });
+    this.recordEmittedState(nativeId, updated);
     this.onSessionCb?.({
       type: "session_upsert",
       sessionId: updated.id,
@@ -7420,17 +8387,8 @@ export class ClaudeDriver implements AgentDriver {
         onControlCancel: (controlReqId) =>
           this.handleControlCancel(c, connSeq, nativeId, controlReqId),
         onResult: (res) => this.handleResult(c, nativeId, res),
-        onStreamActivity: (type, message) => {
-          const runtime = this.runtimes.get(nativeId);
-          if (
-            type === "assistant" &&
-            !message.parent_tool_use_id &&
-            runtime?.client === c
-          ) {
-            runtime.journal?.message(asString(message.uuid));
-          }
-          void this.triggerImmediateTailPoll(nativeId);
-        },
+        onStreamActivity: (type, message) =>
+          this.handleStreamActivity(c, nativeId, type, message),
         onClose: (reason) => this.handleClientClosed(c, reason),
       });
       this.connectingClients.add(c);
@@ -7643,6 +8601,10 @@ export class ClaudeDriver implements AgentDriver {
       this.pendingConfigOverrides.delete(nativeId);
     }
 
+    const initialTailOffset = Math.max(
+      this.activeTails.get(nativeId)?.tailer.offset ?? 0,
+      indexed.size ?? 0,
+    );
     const runtime: ClaudeRuntimeState = {
       nativeId,
       client,
@@ -7651,6 +8613,11 @@ export class ClaudeDriver implements AgentDriver {
       cwd,
       status: "idle",
       interruptRequested: false,
+      idleScheduleSeq: 0,
+      backgroundTasks: this.createManagedBackgroundTracker(),
+      diskReadFloorOffset: initialTailOffset,
+      turnEpoch: 0,
+      diskTurnOpenersObserved: 0,
     };
     this.runtimes.set(nativeId, runtime);
     void this.emitSessionUpdateForThread(nativeId);
@@ -7807,31 +8774,55 @@ export class ClaudeDriver implements AgentDriver {
       return;
     }
 
+    const activeUuid = runtime.activeUserMessageUuid;
+    const isAutonomousTurn =
+      !activeUuid && runtime.backgroundTasks.isAutonomousTurnActive;
+
     // Never process stray/late `result` frames on an already-idle runtime
     // (e.g. a late `origin.kind === "human"` result after `finishCancelledInQueue`
     // already cleared the active turn).
-    if (runtime.status !== "running" && !runtime.activeUserMessageUuid) {
+    if (runtime.status !== "running" && !activeUuid && !isAutonomousTurn) {
       return;
     }
 
-    // Ignore unrelated background-task / non-human `result` frames BEFORE
-    // mutating any active-turn state (`interruptRequested`, `activeUserMessageUuid`,
-    // `status`, or `journal`).
-    const activeUuid = runtime.activeUserMessageUuid;
-    if (result.userMessageUuids !== undefined && activeUuid) {
-      if (!result.userMessageUuids.includes(activeUuid)) {
+    if (isAutonomousTurn) {
+      // Standalone tracked autonomous wake-up turn (no active human turn):
+      // accept task-notification (or untagged non-UUID) results and ignore
+      // stray human results.
+      if (
+        result.originKind !== undefined &&
+        result.originKind !== "task-notification" &&
+        result.originKind !== "task_notification"
+      ) {
         return;
       }
-    } else if (result.userMessageUuid !== undefined && activeUuid) {
-      if (result.userMessageUuid !== activeUuid) {
+      if (
+        result.originKind === undefined &&
+        (result.userMessageUuids !== undefined ||
+          result.userMessageUuid !== undefined)
+      ) {
         return;
       }
-    } else if (result.originKind !== undefined) {
-      if (result.originKind !== "human") {
+    } else {
+      // Ignore unrelated background-task / non-human `result` frames BEFORE
+      // mutating any active human-turn state (`interruptRequested`,
+      // `activeUserMessageUuid`, `status`, or `journal`). Reject explicit
+      // non-human origins first so a task-notification result carrying the
+      // active human UUID can never prematurely settle the human turn.
+      if (result.originKind !== undefined && result.originKind !== "human") {
         return;
       }
-    } else if (runtime.status !== "running") {
-      return;
+      if (result.userMessageUuids !== undefined && activeUuid) {
+        if (!result.userMessageUuids.includes(activeUuid)) {
+          return;
+        }
+      } else if (result.userMessageUuid !== undefined && activeUuid) {
+        if (result.userMessageUuid !== activeUuid) {
+          return;
+        }
+      } else if (runtime.status !== "running") {
+        return;
+      }
     }
 
     const wasInterruptRequested = runtime.interruptRequested;
@@ -7858,19 +8849,21 @@ export class ClaudeDriver implements AgentDriver {
     // marker. Preserve an explicit failure even when Stop raced the result.
     const failed =
       result.isError && !stopped && !(pendingStop && !result.result?.trim());
-    if (stopped) {
-      runtime.journal?.finish("interrupted");
-    } else if (failed) {
-      runtime.journal?.finish(
-        "failed",
-        result.result?.trim() || "Claude Code turn failed",
-      );
-    } else if (
-      !wasInterruptRequested &&
-      result.terminalReason === "completed" &&
-      result.stopReason === "end_turn"
-    ) {
-      runtime.journal?.finish("completed");
+    if (!isAutonomousTurn) {
+      if (stopped) {
+        runtime.journal?.finish("interrupted");
+      } else if (failed) {
+        runtime.journal?.finish(
+          "failed",
+          result.result?.trim() || "Claude Code turn failed",
+        );
+      } else if (
+        !wasInterruptRequested &&
+        result.terminalReason === "completed" &&
+        result.stopReason === "end_turn"
+      ) {
+        runtime.journal?.finish("completed");
+      }
     }
 
     // Separate conservative queue outcome (without altering TurnJournal rules):
@@ -7905,6 +8898,8 @@ export class ClaudeDriver implements AgentDriver {
 
     runtime.interruptRequested = false;
     runtime.activeUserMessageUuid = undefined;
+    runtime.hadPriorTurnOrTaskEvent = true;
+    runtime.backgroundTasks.setAutonomousTurnActive(false);
     runtime.status = failed ? "error" : "idle";
     if (failed) {
       const failureReason = result.result?.trim() || "Claude Code turn failed";
@@ -7981,6 +8976,9 @@ export class ClaudeDriver implements AgentDriver {
       !this.hasActiveOrInflightHook(nativeId)
     ) {
       this.clearIdleTimer(runtime);
+      this.clearActivityEmitTimer(runtime);
+      runtime.backgroundTasks.clear();
+      runtime.lastEmittedActivity = undefined;
       this.runtimes.delete(nativeId);
       this.runtimeConfigSnapshots.delete(nativeId);
       this.retainClosingClient(nativeId, runtime.client);
@@ -8004,6 +9002,9 @@ export class ClaudeDriver implements AgentDriver {
     for (const [nativeId, runtime] of this.runtimes) {
       if (runtime.client === client) {
         this.clearIdleTimer(runtime);
+        this.clearActivityEmitTimer(runtime);
+        runtime.backgroundTasks.clear();
+        runtime.lastEmittedActivity = undefined;
         this.runtimes.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
         const unconfirmed = this.unconfirmedFlushConfig.get(nativeId);
@@ -8083,6 +9084,7 @@ export class ClaudeDriver implements AgentDriver {
         const wasCreated = this.createdSessions.delete(nativeId);
         this.crashedSessions.delete(nativeId);
         this.activeTails.delete(nativeId);
+        this.pendingActiveTails.delete(nativeId);
         this.lastEmittedState.delete(nativeId);
         if (wasCreated) {
           this.onSessionCb?.({
@@ -8095,6 +9097,15 @@ export class ClaudeDriver implements AgentDriver {
       }
     }
     await this.emitSessionUpdateForThread(nativeId);
+    if (
+      !this.watching &&
+      !this.runtimes.has(nativeId) &&
+      !this.hasActiveOrInflightHook(nativeId) &&
+      !this.viewedNativeIds.has(nativeId)
+    ) {
+      this.activeTails.delete(nativeId);
+      this.pendingActiveTails.delete(nativeId);
+    }
   }
 
   private emitInteractionResolved(
@@ -8113,6 +9124,7 @@ export class ClaudeDriver implements AgentDriver {
   }
 
   private clearIdleTimer(runtime: ClaudeRuntimeState): void {
+    runtime.idleScheduleSeq += 1;
     if (runtime.idleTimer) {
       clearTimeout(runtime.idleTimer);
       runtime.idleTimer = undefined;
@@ -8124,24 +9136,149 @@ export class ClaudeDriver implements AgentDriver {
     refreshRevision = true,
   ): void {
     this.clearIdleTimer(runtime);
+    const scheduleSeq = runtime.idleScheduleSeq;
     if (refreshRevision) {
       runtime.idleMessageId = this.lastMessageId(runtime.nativeId);
     }
-    const release = () => {
+    const expectedConnSeq = runtime.connSeq;
+    const isSupersededOrBlocked = (): boolean =>
+      this.disposed ||
+      this.runtimes.get(runtime.nativeId) !== runtime ||
+      runtime.connSeq !== expectedConnSeq ||
+      runtime.idleScheduleSeq !== scheduleSeq ||
+      runtime.idleTimer !== undefined ||
+      !runtime.client.isOpen ||
+      runtime.status === "running" ||
+      Boolean(runtime.dispatching) ||
+      (this.sendAdmissions.get(runtime.nativeId) ?? 0) > 0 ||
+      this.getPendingInteractions(runtime.nativeId).length > 0;
+
+    const release = async () => {
       runtime.idleTimer = undefined;
-      if (this.runtimes.get(runtime.nativeId) !== runtime) {
+      if (isSupersededOrBlocked()) {
         return;
       }
-      if (
-        runtime.status === "running" ||
-        runtime.dispatching ||
-        this.getPendingInteractions(runtime.nativeId).length > 0
-      ) {
+      if (runtime.idleReleaseInFlight) {
+        // An older probe is still awaiting; rearm this current generation so
+        // the superseded probe's abort cannot orphan the idle runtime.
+        if (this.managedIdleTimeoutMs > 0) {
+          this.scheduleIdleRelease(runtime, false);
+        }
         return;
       }
+
+      runtime.idleReleaseInFlight = true;
+      let owners: Map<string, ExternalOwnerInfo> = new Map();
+      let ceilingExceeded = false;
+      let tailUnverified = false;
+      try {
+        // Watcher-independent active refresh BEFORE checking `hasActiveWork()`
+        // so browser disconnects never hide newly written `turn_duration`
+        // `pendingBackgroundAgentCount`, external owners, or transcript growth.
+        let tailOk = await this.triggerImmediateTailPoll(
+          runtime.nativeId,
+        ).catch(() => false);
+        if (!tailOk && this.runtimes.get(runtime.nativeId) === runtime) {
+          // Retry once immediately in case `stopWatching()` invalidated an in-flight tail.
+          tailOk = await this.triggerImmediateTailPoll(runtime.nativeId).catch(
+            () => false,
+          );
+        }
+        if (tailOk) {
+          runtime.idleTailErrorCount = 0;
+        } else if (
+          this.runtimes.get(runtime.nativeId) === runtime &&
+          (await this.resolveFilePath(runtime.nativeId)) !== undefined
+        ) {
+          tailUnverified = true;
+        } else {
+          // Genuinely fileless session — nothing on disk to verify.
+          runtime.idleTailErrorCount = 0;
+        }
+        if (runtime.backgroundTasks.hasActiveWork() || tailUnverified) {
+          owners = await this.scanExternalSessionOwners();
+        }
+        if (runtime.backgroundTasks.hasActiveWork()) {
+          ceilingExceeded =
+            await runtime.backgroundTasks.isInactivityCeilingExceeded();
+        }
+      } finally {
+        runtime.idleReleaseInFlight = false;
+      }
+
+      if (isSupersededOrBlocked()) {
+        return;
+      }
+
+      if (tailUnverified && !runtime.backgroundTasks.hasActiveWork()) {
+        // External ownership always wins even when transcript refresh fails.
+        if (!owners.has(runtime.nativeId)) {
+          const nextErrors = (runtime.idleTailErrorCount ?? 0) + 1;
+          runtime.idleTailErrorCount = nextErrors;
+          if (
+            nextErrors < CLAUDE_IDLE_TAIL_MAX_ERRORS &&
+            this.managedIdleTimeoutMs > 0
+          ) {
+            this.scheduleIdleRelease(runtime, false);
+            return;
+          }
+          runtime.idleTailErrorCount = 0;
+          logger.warn(
+            `Claude transcript refresh failed ${nextErrors} consecutive idle ticks for ${runtime.nativeId}; releasing idle managed runtime`,
+          );
+        } else {
+          runtime.idleTailErrorCount = 0;
+        }
+      }
+
+      if (runtime.backgroundTasks.hasActiveWork()) {
+        // External ownership always wins: never keep a second writer alive on
+        // the same JSONL transcript when `claude --resume <id>` takes over.
+        if (owners.has(runtime.nativeId)) {
+          logger.info(
+            `External Claude Code owner detected for ${runtime.nativeId}; releasing idle managed runtime`,
+          );
+          this.clearIdleTimer(runtime);
+          this.clearActivityEmitTimer(runtime);
+          runtime.backgroundTasks.clear();
+          runtime.lastEmittedActivity = undefined;
+          this.idleConfigs.remember(
+            runtime.nativeId,
+            runtime.idleMessageId,
+            this.runtimeConfigSnapshots.get(runtime.nativeId),
+          );
+          this.unconfirmedFlushConfig.delete(runtime.nativeId);
+          this.runtimes.delete(runtime.nativeId);
+          this.runtimeConfigSnapshots.delete(runtime.nativeId);
+          this.retainClosingClient(runtime.nativeId, runtime.client);
+          runtime.client.close();
+          void this.handlePostRuntimeClose(runtime.nativeId);
+          return;
+        }
+
+        if (!ceilingExceeded) {
+          if (this.managedIdleTimeoutMs > 0) {
+            this.scheduleIdleRelease(runtime, false);
+          }
+          return;
+        }
+
+        logger.warn(
+          `Releasing idle managed Claude Code process for ${runtime.nativeId} after reaching background inactivity ceiling`,
+        );
+      }
+
+      if (isSupersededOrBlocked()) {
+        return;
+      }
+
       logger.debug(
         `Releasing idle managed Claude Code process for session ${runtime.nativeId}`,
       );
+      this.clearIdleTimer(runtime);
+      this.clearActivityEmitTimer(runtime);
+      runtime.backgroundTasks.clear();
+      runtime.lastEmittedActivity = undefined;
       this.idleConfigs.remember(
         runtime.nativeId,
         runtime.idleMessageId,
@@ -8156,11 +9293,13 @@ export class ClaudeDriver implements AgentDriver {
     };
 
     if (this.managedIdleTimeoutMs <= 0) {
-      release();
+      void release();
       return;
     }
 
-    runtime.idleTimer = setTimeout(release, this.managedIdleTimeoutMs);
+    runtime.idleTimer = setTimeout(() => {
+      void release();
+    }, this.managedIdleTimeoutMs);
     runtime.idleTimer.unref();
   }
 
@@ -8772,6 +9911,7 @@ export class ClaudeDriver implements AgentDriver {
           return false;
         }
 
+        const prevOffset = state.tailer.offset;
         let result;
         try {
           result = await state.tailer.readNewLines();
@@ -8810,11 +9950,156 @@ export class ClaudeDriver implements AgentDriver {
         }
 
         const newEvents: UnifiedEvent[] = [];
+        const liveRuntime = this.runtimes.get(state.nativeId);
+        const floor = liveRuntime?.diskReadFloorOffset ?? 0;
+        const grewPastFloor =
+          Boolean(liveRuntime) &&
+          !result.truncated &&
+          state.tailer.offset > floor;
+        // Track approximate byte position across `result.lines` when a tail was
+        // rebuilt from byte 0 (e.g. after `stopWatching()`) so only lines past
+        // `liveRuntime.diskReadFloorOffset` contribute live `pendingBackgroundAgentCount`.
+        let approxBytePos = result.truncated ? 0 : prevOffset;
+        const diskEvidence: ClaudeRuntimeDiskEvidence = { shellLogPaths: [] };
         for (const line of result.lines) {
           const produced = state.normalizer.feedLine(line);
+          const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+          const lineEndPos = approxBytePos + lineBytes;
           for (const ev of produced) {
             state.events.push(ev);
             newEvents.push(ev);
+            if (
+              liveRuntime &&
+              grewPastFloor &&
+              lineEndPos > floor &&
+              isTurnOpener(ev)
+            ) {
+              liveRuntime.diskTurnOpenersObserved += 1;
+            }
+          }
+          if (liveRuntime) {
+            const lineEvidence: ClaudeRuntimeDiskEvidence = {
+              shellLogPaths: [],
+            };
+            extractClaudeDiskLineEvidence(line, lineEvidence);
+            for (const entry of lineEvidence.shellLogPaths) {
+              diskEvidence.shellLogPaths.push(entry);
+            }
+            if (
+              grewPastFloor &&
+              lineEndPos > floor &&
+              lineEvidence.pendingBackgroundAgentCount !== undefined
+            ) {
+              diskEvidence.pendingBackgroundAgentCount =
+                lineEvidence.pendingBackgroundAgentCount;
+              diskEvidence.pendingBackgroundAgentTimestampMs =
+                lineEvidence.pendingBackgroundAgentTimestampMs;
+              diskEvidence.pendingBackgroundAgentDiskOpenerCount =
+                liveRuntime.diskTurnOpenersObserved;
+            }
+          }
+          approxBytePos = lineEndPos;
+        }
+        if (liveRuntime) {
+          if (result.truncated) {
+            liveRuntime.diskReadFloorOffset = state.tailer.offset;
+            liveRuntime.diskTurnOpenersObserved = 0;
+            liveRuntime.diskTurnOpenersAtLastUnstampedBgSnapshot = undefined;
+            liveRuntime.unstampedBgSnapshotTurnEpoch = undefined;
+            liveRuntime.unstampedBgSnapshotDiskTimestampFloorMs = undefined;
+            liveRuntime.lastObservedDiskTurnDurationMs = undefined;
+          } else if (state.tailer.offset > liveRuntime.diskReadFloorOffset) {
+            liveRuntime.diskReadFloorOffset = state.tailer.offset;
+          }
+          if (grewPastFloor && result.lines.length > 0) {
+            liveRuntime.backgroundTasks.touchActivity();
+          }
+          // Always safe to enrich already-tracked live shell tasks with their
+          // disk `backgroundOutputPath` without ever importing historical tasks.
+          for (const { taskId, logPath } of diskEvidence.shellLogPaths) {
+            liveRuntime.backgroundTasks.attachTaskLogPath(taskId, logPath);
+          }
+          const prevObservedDiskTurnDurationMs =
+            liveRuntime.lastObservedDiskTurnDurationMs;
+          if (diskEvidence.pendingBackgroundAgentTimestampMs !== undefined) {
+            liveRuntime.lastObservedDiskTurnDurationMs = Math.max(
+              prevObservedDiskTurnDurationMs ?? 0,
+              diskEvidence.pendingBackgroundAgentTimestampMs,
+            );
+          }
+          // Only apply disk `turn_duration.pendingBackgroundAgentCount` when:
+          // 1. no authoritative live `system/background_tasks_changed` snapshot
+          //    has already reconciled the current turn epoch, AND
+          // 2. the `turn_duration` record is not older than the latest
+          //    producer-timestamped live boundary (`written_at`/`timestamp` on
+          //    `background_tasks_changed`/autonomous `init`/`assistant`, or
+          //    `sendMessage` dispatch time). Because autonomous stdout frames
+          //    never stamp receipt-time `this.now()`, buffered stdout arriving
+          //    after a current-turn JSONL write cannot discard valid counts.
+          // 3. When an authoritative `background_tasks_changed` occurred in an
+          //    earlier epoch without a producer timestamp (minimal frame),
+          //    require EITHER a subsequent disk turn opener (`user_message` or
+          //    autonomous `agent_notice`) OR a strictly newer disk
+          //    `turn_duration.timestamp` than any already-observed turn_duration
+          //    at the snapshot boundary (when a prior turn_duration was seen).
+          //    If no prior turn_duration was seen before the unstamped snapshot,
+          //    require a subsequent disk turn opener so a delayed prior-turn
+          //    `turn_duration` cannot restore cleared counts.
+          const producerWatermarkMs = Math.max(
+            liveRuntime.authoritativeBgSnapshotTimestampMs ?? 0,
+            liveRuntime.liveBgEvidenceWatermarkMs ?? 0,
+          );
+          const isStaleByProducerWatermark =
+            producerWatermarkMs > 0 &&
+            diskEvidence.pendingBackgroundAgentTimestampMs !== undefined &&
+            diskEvidence.pendingBackgroundAgentTimestampMs <
+              producerWatermarkMs;
+          const sawNewerDiskOpenerSinceUnstamped =
+            diskEvidence.pendingBackgroundAgentDiskOpenerCount !== undefined &&
+            liveRuntime.diskTurnOpenersAtLastUnstampedBgSnapshot !==
+              undefined &&
+            diskEvidence.pendingBackgroundAgentDiskOpenerCount >
+              liveRuntime.diskTurnOpenersAtLastUnstampedBgSnapshot;
+          const sawStrictlyNewerTurnDurationSinceUnstamped =
+            liveRuntime.unstampedBgSnapshotDiskTimestampFloorMs !== undefined &&
+            diskEvidence.pendingBackgroundAgentTimestampMs !== undefined &&
+            diskEvidence.pendingBackgroundAgentTimestampMs >
+              liveRuntime.unstampedBgSnapshotDiskTimestampFloorMs;
+          const isStaleByUnstampedSnapshotBoundary =
+            liveRuntime.unstampedBgSnapshotTurnEpoch !== undefined &&
+            liveRuntime.unstampedBgSnapshotTurnEpoch < liveRuntime.turnEpoch &&
+            !sawNewerDiskOpenerSinceUnstamped &&
+            !sawStrictlyNewerTurnDurationSinceUnstamped;
+          const isStalePriorTurnRecord =
+            isStaleByProducerWatermark || isStaleByUnstampedSnapshotBoundary;
+          if (
+            grewPastFloor &&
+            !isStalePriorTurnRecord &&
+            liveRuntime.authoritativeBgSnapshotTurnEpoch !==
+              liveRuntime.turnEpoch &&
+            diskEvidence.pendingBackgroundAgentCount !== undefined
+          ) {
+            const countRes =
+              liveRuntime.backgroundTasks.setPendingBackgroundAgentCount(
+                diskEvidence.pendingBackgroundAgentCount,
+                diskEvidence.pendingBackgroundAgentTimestampMs !== undefined
+                  ? {
+                      snapshotTimestampMs:
+                        diskEvidence.pendingBackgroundAgentTimestampMs,
+                    }
+                  : undefined,
+              );
+            if (
+              countRes.becameEmpty &&
+              liveRuntime.status !== "running" &&
+              !liveRuntime.dispatching &&
+              this.getPendingInteractions(state.nativeId).length === 0
+            ) {
+              this.scheduleIdleRelease(liveRuntime, false);
+            }
+            if (countRes.changed) {
+              this.scheduleActivitySessionEmit(liveRuntime);
+            }
           }
         }
 
@@ -8886,30 +10171,15 @@ export class ClaudeDriver implements AgentDriver {
             state.lastMtimeMs,
             owners.get(state.nativeId),
           );
-          const prevEmitted = this.lastEmittedState.get(state.nativeId);
-          const pendingCount = decorated.pendingInteractions?.length ?? 0;
-          const configKey = this.formatConfigKey(decorated.config);
           if (
-            emitBatch ||
-            prevSession.observedRequestId !== nextSession.observedRequestId ||
-            !prevEmitted ||
-            prevEmitted.title !== decorated.title ||
-            prevEmitted.status !== decorated.status ||
-            prevEmitted.lockState !== decorated.lockState ||
-            prevEmitted.controlMode !== decorated.controlMode ||
-            prevEmitted.pendingCount !== pendingCount ||
-            prevEmitted.configKey !== configKey ||
-            prevSession.title !== nextSession.title
+            this.onSessionCb &&
+            (emitBatch ||
+              prevSession.observedRequestId !== nextSession.observedRequestId ||
+              this.hasEmittedStateChanged(state.nativeId, decorated) ||
+              prevSession.title !== nextSession.title)
           ) {
-            this.lastEmittedState.set(state.nativeId, {
-              title: decorated.title,
-              status: decorated.status,
-              lockState: decorated.lockState,
-              controlMode: decorated.controlMode,
-              pendingCount,
-              configKey,
-            });
-            this.onSessionCb?.({
+            this.recordEmittedState(state.nativeId, decorated);
+            this.onSessionCb({
               type: "session_upsert",
               sessionId: decorated.id,
               session: decorated,
@@ -9085,14 +10355,7 @@ export class ClaudeDriver implements AgentDriver {
       indexed.mtimeMs,
       owners.get(indexed.nativeId),
     );
-    this.lastEmittedState.set(indexed.nativeId, {
-      title: decorated.title,
-      status: decorated.status,
-      lockState: decorated.lockState,
-      controlMode: decorated.controlMode,
-      pendingCount: decorated.pendingInteractions?.length ?? 0,
-      configKey: this.formatConfigKey(decorated.config),
-    });
+    this.recordEmittedState(indexed.nativeId, decorated);
     this.onSessionCb?.({
       type: "session_upsert",
       sessionId: decorated.id,
@@ -9187,29 +10450,13 @@ export class ClaudeDriver implements AgentDriver {
           indexed.mtimeMs,
           owners.get(indexed.nativeId),
         );
-        const prevEmitted = this.lastEmittedState.get(indexed.nativeId);
-        const pendingCount = decorated.pendingInteractions?.length ?? 0;
-        const configKey = this.formatConfigKey(decorated.config);
         if (
           !prev ||
           prev.mtimeMs !== indexed.mtimeMs ||
           prev.size !== indexed.size ||
-          !prevEmitted ||
-          prevEmitted.title !== decorated.title ||
-          prevEmitted.status !== decorated.status ||
-          prevEmitted.lockState !== decorated.lockState ||
-          prevEmitted.controlMode !== decorated.controlMode ||
-          prevEmitted.pendingCount !== pendingCount ||
-          prevEmitted.configKey !== configKey
+          this.hasEmittedStateChanged(indexed.nativeId, decorated)
         ) {
-          this.lastEmittedState.set(indexed.nativeId, {
-            title: decorated.title,
-            status: decorated.status,
-            lockState: decorated.lockState,
-            controlMode: decorated.controlMode,
-            pendingCount,
-            configKey,
-          });
+          this.recordEmittedState(indexed.nativeId, decorated);
           this.onSessionCb?.({
             type: "session_upsert",
             sessionId: decorated.id,

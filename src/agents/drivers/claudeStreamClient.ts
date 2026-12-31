@@ -942,7 +942,7 @@ export class ClaudeStreamClient {
       return;
     }
 
-    if (type === "assistant" || type === "user") {
+    if (type === "assistant" || type === "user" || type === "system") {
       this.options.onStreamActivity?.(type, msg);
     }
   }
