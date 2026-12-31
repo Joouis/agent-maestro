@@ -115,7 +115,6 @@ export function QrScannerOverlay({ onScan, onClose }: QrScannerOverlayProps) {
     let trackCleanup: (() => void) | null = null;
     let playbackWatchdog: number | undefined;
     let playbackSettled = false;
-    let playbackBlocked = false;
 
     const clearPlaybackWatchdog = () => {
       if (playbackWatchdog !== undefined) {
@@ -263,10 +262,14 @@ export function QrScannerOverlay({ onScan, onClose }: QrScannerOverlayProps) {
         try {
           await video.play();
           playbackSettled = true;
-          playbackBlocked = false;
-        } catch {
+        } catch (err) {
           playbackSettled = true;
-          playbackBlocked = true;
+          if (active) {
+            failCamera(describeCameraError(err));
+          } else {
+            releaseCamera();
+          }
+          return;
         }
       }
 
@@ -344,17 +347,10 @@ export function QrScannerOverlay({ onScan, onClose }: QrScannerOverlayProps) {
           vid.videoWidth <= 0 ||
           vid.videoHeight <= 0
         ) {
-          if (playbackBlocked && playbackWatchdog === undefined) {
-            failCamera(
-              "Camera preview could not start. Check browser camera permissions or paste the Endpoint URL manually.",
-            );
-            return;
-          }
           scheduleNext();
           return;
         }
         clearPlaybackWatchdog();
-        playbackBlocked = false;
         inFlight = true;
         try {
           if (nativeDetector) {

@@ -1114,6 +1114,42 @@ describe("EndpointsModal", () => {
       // Late getUserMedia resolution after unmount MUST immediately stop all tracks.
       resolvePendingMedia(pendingStream);
       await waitFor(() => expect(pendingStop).toHaveBeenCalledTimes(1));
+
+      // Blocked video.play() MUST immediately release camera tracks and show an error.
+      const blockedStop = vi.fn();
+      const blockedStream = Object.assign(
+        typeof MediaStream === "function" ? new MediaStream() : {},
+        {
+          getTracks: () => [{ stop: blockedStop }],
+          getVideoTracks: () => [{ stop: blockedStop }],
+        },
+      ) as unknown as MediaStream;
+      getUserMedia.mockResolvedValueOnce(blockedStream);
+      HTMLMediaElement.prototype.play = vi.fn().mockRejectedValue(
+        Object.assign(new Error("Playback blocked by autoplay policy"), {
+          name: "NotAllowedError",
+        }),
+      );
+      render(
+        <EndpointsModal
+          open
+          localNode={{ ...LOCAL_NODE, authRequired: true }}
+          endpoints={[]}
+          federationAllowed
+          onClose={vi.fn()}
+          onTestCandidate={vi.fn()}
+          onTestSaved={vi.fn()}
+          onCreateEndpoint={vi.fn()}
+          onUpdateEndpoint={vi.fn()}
+          onDeleteEndpoint={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("open-add-endpoint-button"));
+      fireEvent.click(screen.getByTestId("scan-qr-button"));
+      await waitFor(() => {
+        expect(screen.getByTestId("qr-scanner-error")).toBeTruthy();
+      });
+      expect(blockedStop).toHaveBeenCalledTimes(1);
     } finally {
       Object.defineProperty(navigator, "mediaDevices", {
         configurable: true,

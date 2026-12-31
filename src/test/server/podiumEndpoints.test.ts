@@ -7044,6 +7044,26 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
             ?.status,
           "unreachable",
         );
+        // Clear outage and confirm backed-off live-read recovery restores `connected`
+        // automatically without any manual Refresh/Retry or SSE restart.
+        html404Read = false;
+        await waitForCondition(
+          () =>
+            manager.listPublicEndpoints().find((e) => e.id === created.id)
+              ?.status === "connected",
+          2_000,
+        );
+        assert.strictEqual(
+          sseOpenCount,
+          opensBeforeReadDrop,
+          "live-read recovery must restore connected without restarting SSE",
+        );
+
+        // Also verify wakeOfflineEndpoints() accelerates a live-SSE read outage immediately.
+        html404Read = true;
+        await assert.rejects(() =>
+          manager.listRemoteEndpointSessions(created.id),
+        );
         html404Read = false;
         assert.deepStrictEqual(manager.wakeOfflineEndpoints(), [created.id]);
         await waitForCondition(
@@ -7209,9 +7229,37 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         assert.strictEqual(wakeThrottled.status, 200);
         assert.deepStrictEqual(await wakeThrottled.json(), { wokenIds: [] });
 
-        // Advance past 5s cooldown and wake the laptop -> succeeds and syncs full snapshot.
+        // Advance past 5s cooldown and verify that SSE open + failing snapshot
+        // preserves the 5s wake cooldown instead of clearing it prematurely.
         nowMs += 1;
         portActive = true;
+        html404Read = true;
+        const wakeSnapshotFail = await app.request("/api/v1/endpoints/wake", {
+          method: "POST",
+        });
+        assert.strictEqual(wakeSnapshotFail.status, 200);
+        assert.deepStrictEqual(await wakeSnapshotFail.json(), {
+          wokenIds: [wakeEp.id],
+        });
+        await waitForCondition(
+          () =>
+            wakeManager.listPublicEndpoints().find((e) => e.id === wakeEp.id)
+              ?.status === "unreachable" &&
+            wakeManager.activeUpstreamSseCount === 0,
+          2_000,
+        );
+        nowMs += 2_000;
+        const wakeStillThrottled = await app.request("/api/v1/endpoints/wake", {
+          method: "POST",
+        });
+        assert.strictEqual(wakeStillThrottled.status, 200);
+        assert.deepStrictEqual(await wakeStillThrottled.json(), {
+          wokenIds: [],
+        });
+
+        // Advance past 5s cooldown and allow snapshot to succeed -> syncs full snapshot.
+        nowMs += 3_000;
+        html404Read = false;
         const wakeAfterCooldown = await app.request("/api/v1/endpoints/wake", {
           method: "POST",
         });

@@ -250,6 +250,9 @@ interface EndpointRuntimeState {
   inFlightSessionsRefresh?: Promise<UnifiedSession[]>;
   sseAbort?: AbortController;
   reconnectTimer?: NodeJS.Timeout;
+  /** Backed-off HTTP recovery timer when a foreground read failed while global SSE stayed open. */
+  liveReadRecoveryTimer?: NodeJS.Timeout;
+  liveReadRecoveryAttempt: number;
   reconnectAttempt: number;
   lastWakeAttemptAt?: number;
   sseConnected: boolean;
@@ -640,6 +643,7 @@ export class EndpointManager {
           status: record.enabled ? "connecting" : "disabled",
           version: record.version,
           sessionsCache: [],
+          liveReadRecoveryAttempt: 0,
           reconnectAttempt: 0,
           sseConnected: false,
           syncingSnapshot: false,
@@ -749,6 +753,11 @@ export class EndpointManager {
         // verify reachability via a coalesced list refresh without restarting SSE.
         if (state.sseConnected && !state.syncingSnapshot) {
           state.lastWakeAttemptAt = now;
+          if (state.liveReadRecoveryTimer) {
+            clearTimeout(state.liveReadRecoveryTimer);
+            state.liveReadRecoveryTimer = undefined;
+          }
+          state.liveReadRecoveryAttempt = 0;
           void this.fetchUnfilteredPeerSessions(state, {
             forceVerify: true,
           }).catch(() => undefined);
@@ -1130,8 +1139,15 @@ export class EndpointManager {
     if (details?.latencyMs !== undefined) {
       state.latencyMs = details.latencyMs;
     }
-    if (status === "connected" || status === "disabled") {
+    if (status === "disabled") {
       state.lastWakeAttemptAt = undefined;
+    }
+    if (status === "connected" || status === "disabled") {
+      if (state.liveReadRecoveryTimer) {
+        clearTimeout(state.liveReadRecoveryTimer);
+        state.liveReadRecoveryTimer = undefined;
+      }
+      state.liveReadRecoveryAttempt = 0;
     }
     if (status !== "connected") {
       // Require a fresh §3.4 handshake before transmitting credentials again
@@ -2739,6 +2755,7 @@ export class EndpointManager {
         verifiedTicket: enabled ? ephemeral?.ticket : undefined,
         version: node.version,
         sessionsCache: [],
+        liveReadRecoveryAttempt: 0,
         reconnectAttempt: 0,
         sseConnected: false,
         syncingSnapshot: false,
@@ -3048,6 +3065,7 @@ export class EndpointManager {
           verifiedTicket: nextEnabled ? ephemeral?.ticket : undefined,
           version: verifiedNode.version,
           sessionsCache: [],
+          liveReadRecoveryAttempt: 0,
           reconnectAttempt: 0,
           sseConnected: false,
           syncingSnapshot: false,
@@ -3682,6 +3700,14 @@ export class EndpointManager {
           lastError: mapped.message,
           lastErrorCode: mapped.code,
         });
+        if (
+          mappedStatus === "unreachable" &&
+          !this.isNonRetryableErrorCode(mapped.code) &&
+          state.sseConnected &&
+          !state.syncingSnapshot
+        ) {
+          this.scheduleLiveReadRecovery(state, gen);
+        }
       }
       throw mapped;
     }
@@ -3738,6 +3764,14 @@ export class EndpointManager {
           lastError: mapped.message,
           lastErrorCode: mapped.code,
         });
+        if (
+          mappedStatus === "unreachable" &&
+          !this.isNonRetryableErrorCode(mapped.code) &&
+          state.sseConnected &&
+          !state.syncingSnapshot
+        ) {
+          this.scheduleLiveReadRecovery(state, gen);
+        }
       }
       throw mapped;
     }
@@ -5076,6 +5110,11 @@ export class EndpointManager {
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = undefined;
     }
+    if (state.liveReadRecoveryTimer) {
+      clearTimeout(state.liveReadRecoveryTimer);
+      state.liveReadRecoveryTimer = undefined;
+    }
+    state.liveReadRecoveryAttempt = 0;
     if (state.sseAbort) {
       state.sseAbort.abort();
       state.sseAbort = undefined;
@@ -5120,6 +5159,11 @@ export class EndpointManager {
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = undefined;
     }
+    if (state.liveReadRecoveryTimer) {
+      clearTimeout(state.liveReadRecoveryTimer);
+      state.liveReadRecoveryTimer = undefined;
+    }
+    state.liveReadRecoveryAttempt = 0;
     if (state.sseAbort) {
       state.sseAbort.abort();
     }
@@ -5428,6 +5472,7 @@ export class EndpointManager {
       state.syncedAt = this.now();
       state.syncVersion++;
       state.reconnectAttempt = 0;
+      state.lastWakeAttemptAt = undefined;
       state.syncBuffer = [];
       state.syncBufferBytes = 0;
       state.syncDeletedIds.clear();
@@ -5557,6 +5602,47 @@ export class EndpointManager {
       event: delta.type,
       data: delta,
     });
+  }
+
+  private scheduleLiveReadRecovery(
+    state: EndpointRuntimeState,
+    gen: number,
+  ): void {
+    if (
+      this.stopped ||
+      state.generation !== gen ||
+      !state.record.enabled ||
+      !state.sseConnected ||
+      state.syncingSnapshot ||
+      this.federatedListeners.size === 0 ||
+      state.liveReadRecoveryTimer
+    ) {
+      return;
+    }
+    const attempt = state.liveReadRecoveryAttempt++;
+    const delay = Math.min(
+      RECONNECT_BACKOFF_MAX_MS,
+      this.reconnectBackoffBaseMs * Math.pow(2, Math.min(attempt, 5)),
+    );
+    state.liveReadRecoveryTimer = setTimeout(() => {
+      state.liveReadRecoveryTimer = undefined;
+      if (
+        this.stopped ||
+        state.generation !== gen ||
+        !state.record.enabled ||
+        state.status !== "unreachable" ||
+        !state.sseConnected ||
+        state.syncingSnapshot ||
+        this.federatedListeners.size === 0 ||
+        this.isNonRetryableErrorCode(state.lastErrorCode)
+      ) {
+        return;
+      }
+      void this.fetchUnfilteredPeerSessions(state, {
+        forceVerify: true,
+      }).catch(() => undefined);
+    }, delay);
+    state.liveReadRecoveryTimer.unref?.();
   }
 
   private scheduleReconnect(state: EndpointRuntimeState, gen: number): void {
