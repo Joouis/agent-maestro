@@ -12,7 +12,6 @@ import * as vscode from "vscode";
 import {
   getChatModelClient,
   getCopilotModelConfiguration,
-  withCopilotConfiguration,
   withCopilotConversationId,
 } from "../../../utils/chatModels";
 import { logger } from "../../../utils/logger";
@@ -388,18 +387,13 @@ export function registerOpenaiResponsesRoutes(
       const copilotConfiguration = getCopilotModelConfiguration({
         reasoningEffort: responseReasoning?.effort,
       });
-      const configuredRequestOptions = withCopilotConfiguration(
-        client,
-        lmRequestOptions,
-        copilotConfiguration,
-      );
-
       if (preparedTools.usesWebSearchLoop) {
         usesWebSearchLoop = true;
         dispatchedToModel = true;
         return await handleOpenAIResponsesWebSearch({
           c,
           client,
+          copilotConfiguration,
           heartbeatIntervalMs: options.heartbeatIntervalMs,
           lifecycle: requestLifecycle,
           maxOutputTokens:
@@ -414,7 +408,8 @@ export function registerOpenaiResponsesRoutes(
           provider: options.webSearchProvider!,
           providerTimeoutMs,
           publicTools: tools ?? [],
-          requestOptions: configuredRequestOptions,
+          requestOptions: lmRequestOptions,
+          resolve: resolveChatModelClient,
           stream,
           toolChoice: tool_choice,
         });

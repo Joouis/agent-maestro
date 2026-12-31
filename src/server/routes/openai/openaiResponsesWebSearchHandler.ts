@@ -6,7 +6,9 @@ import {
 } from "openai/resources/responses/responses";
 import * as vscode from "vscode";
 
+import { CopilotModelConfiguration } from "../../../utils/chatModels";
 import { logger } from "../../../utils/logger";
+import { SendLanguageModelRequestParams } from "../../utils/languageModelRequest";
 import {
   LanguageModelClientDisconnectedError,
   LanguageModelRequestLifecycle,
@@ -41,6 +43,7 @@ import { WebSearchProvider } from "../../webSearch/webSearchProvider";
 interface OpenAIResponsesWebSearchHandlerOptions {
   c: Context;
   client: vscode.LanguageModelChat;
+  copilotConfiguration?: CopilotModelConfiguration;
   heartbeatIntervalMs?: number;
   lifecycle: LanguageModelRequestLifecycle;
   maxOutputTokens?: number;
@@ -53,6 +56,7 @@ interface OpenAIResponsesWebSearchHandlerOptions {
   providerTimeoutMs: number;
   publicTools: unknown[];
   requestOptions: vscode.LanguageModelChatRequestOptions;
+  resolve?: SendLanguageModelRequestParams["resolve"];
   stream?: boolean | null;
   toolChoice?: unknown;
 }
@@ -65,6 +69,7 @@ const outputTextPart = (item: OutputItem) =>
 export async function handleOpenAIResponsesWebSearch({
   c,
   client,
+  copilotConfiguration,
   heartbeatIntervalMs,
   lifecycle,
   maxOutputTokens,
@@ -77,6 +82,7 @@ export async function handleOpenAIResponsesWebSearch({
   providerTimeoutMs,
   publicTools,
   requestOptions,
+  resolve,
   stream: shouldStream,
   toolChoice,
 }: OpenAIResponsesWebSearchHandlerOptions): Promise<Response> {
@@ -106,6 +112,7 @@ export async function handleOpenAIResponsesWebSearch({
   const runSearchLoop = (callbacks?: OpenAIResponsesSearchLoopCallbacks) =>
     runOpenAIResponsesWebSearchLoop({
       client,
+      copilotConfiguration,
       messages,
       baseRequestOptions: requestOptions,
       preparedTools,
@@ -113,6 +120,7 @@ export async function handleOpenAIResponsesWebSearch({
       lifecycle,
       maxOutputTokens,
       providerTimeoutMs,
+      resolve,
       callbacks,
     });
 

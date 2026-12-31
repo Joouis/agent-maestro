@@ -21,10 +21,9 @@ export interface SendLanguageModelRequestParams {
   options: vscode.LanguageModelChatRequestOptions;
   /**
    * Applied per attempt with {@link withCopilotConfiguration}, which also sets
-   * the model's context size. Pass `false` when `options` are already
-   * configured for this model, as in the web-search loops.
+   * the model's context size and normalizes Copilot Gemini tool schemas.
    */
-  copilotConfiguration?: CopilotModelConfiguration | false;
+  copilotConfiguration?: CopilotModelConfiguration;
   /**
    * Interrupts on client disconnect or timeout and supplies the cancellation
    * token. Routes without a lifecycle pass `cancellationToken` instead.
@@ -109,9 +108,7 @@ async function sendWithStaleModelRetry({
     return {
       response: await lmClient.sendRequest(
         preparedMessages,
-        copilotConfiguration === false
-          ? options
-          : withCopilotConfiguration(lmClient, options, copilotConfiguration),
+        withCopilotConfiguration(lmClient, options, copilotConfiguration),
         cancellationToken,
       ),
       client: lmClient,

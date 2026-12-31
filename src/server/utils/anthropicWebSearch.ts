@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import * as vscode from "vscode";
 
+import { CopilotModelConfiguration } from "../../utils/chatModels";
 import {
   MAX_WEB_SEARCH_RESULTS,
   WEB_SEARCH_PROVIDER_TIMEOUT_MS,
@@ -16,7 +17,10 @@ import {
 } from "../webSearch/webSearchProvider";
 import { AnthropicTokenUsage, extractAnthropicUsage } from "./anthropic";
 import { isResponseTooLongError } from "./languageModelErrors";
-import { sendLanguageModelRequest } from "./languageModelRequest";
+import {
+  SendLanguageModelRequestParams,
+  sendLanguageModelRequest,
+} from "./languageModelRequest";
 import {
   LanguageModelRequestLifecycle,
   interruptibleLanguageModelStream,
@@ -501,24 +505,26 @@ const addUsage = (
 
 const collectModelRound = async ({
   client,
+  copilotConfiguration,
   messages,
   requestOptions,
   lifecycle,
+  resolve,
 }: {
   client: vscode.LanguageModelChat;
+  copilotConfiguration?: CopilotModelConfiguration;
   messages: vscode.LanguageModelChatMessage[];
   requestOptions: vscode.LanguageModelChatRequestOptions;
   lifecycle: LanguageModelRequestLifecycle;
+  resolve?: SendLanguageModelRequestParams["resolve"];
 }): Promise<CollectedModelRound> => {
-  // Request options were configured for this model; a re-resolved handle of
-  // the same model shares its context size, so they are reused as is.
   const sent = await sendLanguageModelRequest({
     client,
     messages: messages,
     options: requestOptions,
-    // Already configured for this model by the caller.,
-    copilotConfiguration: false,
+    copilotConfiguration,
     lifecycle,
+    resolve,
   });
   const response = sent.response;
   client = sent.client;
@@ -670,6 +676,7 @@ const appendSourcesWithinBudget = async ({
 
 export async function runAnthropicWebSearchLoop({
   client,
+  copilotConfiguration,
   messages,
   baseRequestOptions,
   preparedTools,
@@ -677,8 +684,10 @@ export async function runAnthropicWebSearchLoop({
   lifecycle,
   maxTokens,
   providerTimeoutMs = WEB_SEARCH_PROVIDER_TIMEOUT_MS,
+  resolve,
 }: {
   client: vscode.LanguageModelChat;
+  copilotConfiguration?: CopilotModelConfiguration;
   messages: vscode.LanguageModelChatMessage[];
   baseRequestOptions: vscode.LanguageModelChatRequestOptions;
   preparedTools: PreparedAnthropicTools;
@@ -686,6 +695,7 @@ export async function runAnthropicWebSearchLoop({
   lifecycle: LanguageModelRequestLifecycle;
   maxTokens: number;
   providerTimeoutMs?: number;
+  resolve?: SendLanguageModelRequestParams["resolve"];
 }): Promise<AnthropicSearchLoopResult> {
   if (
     !preparedTools.usesWebSearchLoop ||
@@ -697,15 +707,17 @@ export async function runAnthropicWebSearchLoop({
 
   const firstRound = await collectModelRound({
     client,
+    copilotConfiguration,
     messages,
     lifecycle,
+    resolve,
     requestOptions: {
       ...baseRequestOptions,
       modelOptions: {
         ...baseRequestOptions.modelOptions,
         max_tokens: maxTokens,
       },
-      tools: preparedTools.tools,
+      tools: baseRequestOptions.tools ?? preparedTools.tools,
       toolMode: preparedTools.toolMode,
     },
   });
@@ -834,8 +846,10 @@ export async function runAnthropicWebSearchLoop({
   ];
   const synthesisRound = await collectModelRound({
     client,
+    copilotConfiguration,
     messages: hiddenMessages,
     lifecycle,
+    resolve,
     requestOptions: {
       ...baseRequestOptions,
       modelOptions: {

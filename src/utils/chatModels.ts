@@ -1,7 +1,13 @@
 import * as vscode from "vscode";
 
 import { readConfiguration } from "./config";
+import {
+  normalizeCopilotToolSchema,
+  normalizeToolsForCopilotModel,
+} from "./copilotToolSchema";
 import { logger } from "./logger";
+
+export { normalizeCopilotToolSchema };
 
 const SUPPORTED_VENDOR = "copilot";
 const warnedUnavailableFallbackModelIds = new Set<string>();
@@ -349,8 +355,20 @@ export function withCopilotConfiguration(
   options: vscode.LanguageModelChatRequestOptions,
   configuration: CopilotModelConfiguration = {},
 ): vscode.LanguageModelChatRequestOptions {
-  if (client.vendor !== SUPPORTED_VENDOR || client.maxInputTokens <= 0) {
+  if (client.vendor !== SUPPORTED_VENDOR) {
     return options;
+  }
+
+  const normalizedTools = normalizeToolsForCopilotModel(
+    client,
+    options.tools,
+    SUPPORTED_VENDOR,
+  );
+
+  if (client.maxInputTokens <= 0) {
+    return normalizedTools !== options.tools
+      ? { ...options, tools: normalizedTools }
+      : options;
   }
 
   // Copilot treats contextSize as the prompt/input budget; response tokens stay
@@ -374,6 +392,7 @@ export function withCopilotConfiguration(
 
   return {
     ...options,
+    ...(normalizedTools !== options.tools ? { tools: normalizedTools } : {}),
     configuration: copilotConfiguration,
   } as ChatRequestOptionsWithConfig;
 }
