@@ -2612,11 +2612,13 @@ export class EndpointManager {
           if (
             mappedStatus === "unreachable" &&
             !this.isNonRetryableErrorCode(err.code) &&
-            !state.sseAbort &&
-            !state.reconnectTimer &&
             this.federatedListeners.size > 0
           ) {
-            this.scheduleReconnect(state, state.generation);
+            if (!state.sseAbort && !state.reconnectTimer) {
+              this.scheduleReconnect(state, state.generation);
+            } else if (state.sseConnected && !state.syncingSnapshot) {
+              this.scheduleLiveReadRecovery(state, state.generation);
+            }
           }
         }
         return { ok: false, code: err.code, message: err.message };
@@ -3600,13 +3602,21 @@ export class EndpointManager {
             lastError: err.message,
             lastErrorCode: err.code,
           });
-          // A detail probe can lose its grant while global SSE is still open. No disconnect will wake paused tabs.
-          if (
-            (err.code === "tunnel_access_unavailable" ||
-              err.code === "tunnel_offline") &&
-            state.sseConnected
-          ) {
-            this.scheduleReconnect(state, state.generation);
+          // A detail probe or recovery check can fail while global SSE is still
+          // open; no disconnect event will wake paused tabs.
+          if (state.sseConnected) {
+            if (
+              err.code === "tunnel_access_unavailable" ||
+              err.code === "tunnel_offline"
+            ) {
+              this.scheduleReconnect(state, state.generation);
+            } else if (
+              mappedStatus === "unreachable" &&
+              !this.isNonRetryableErrorCode(err.code) &&
+              !state.syncingSnapshot
+            ) {
+              this.scheduleLiveReadRecovery(state, state.generation);
+            }
           }
         }
       }
@@ -4913,10 +4923,19 @@ export class EndpointManager {
         code = mapped.code;
         message = mapped.message;
         if (mapped.status === 502) {
-          this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
+          const mappedStatus = this.errorCodeToStatus(mapped.code);
+          this.setEndpointStatus(state, mappedStatus, {
             lastError: mapped.message,
             lastErrorCode: mapped.code,
           });
+          if (
+            mappedStatus === "unreachable" &&
+            !this.isNonRetryableErrorCode(mapped.code) &&
+            state.sseConnected &&
+            !state.syncingSnapshot
+          ) {
+            this.scheduleLiveReadRecovery(state, state.generation);
+          }
         }
       } else if (err instanceof PeerTransportError) {
         // A header timeout or early socket reset may affect only this

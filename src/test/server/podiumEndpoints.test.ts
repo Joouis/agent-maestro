@@ -6659,6 +6659,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
     let html404Read = false;
     let html404Sse = false;
     let failHealthWithProxyEnv = false;
+    let healthCallCount = 0;
     let requireSignIn = false;
     let issueCalls = 0;
     let nowMs = 1_000_000;
@@ -6761,6 +6762,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           };
         }
         if (input.path === "/health") {
+          healthCallCount += 1;
           if (failHealthWithProxyEnv) {
             throw new PeerTransportError(
               "network_error",
@@ -7045,8 +7047,25 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           "unreachable",
         );
         // Clear outage and confirm backed-off live-read recovery restores `connected`
-        // automatically without any manual Refresh/Retry or SSE restart.
+        // automatically without any manual Refresh/Retry or SSE restart — even if
+        // the first force-verified recovery handshake fails with a retryable
+        // verification error (`proxy_unsupported` / `endpoint_unreachable`).
         html404Read = false;
+        failHealthWithProxyEnv = true;
+        const healthCallsBeforeRetry = healthCallCount;
+        await waitForCondition(() => {
+          const view = manager
+            .listPublicEndpoints()
+            .find((e) => e.id === created.id);
+          return (
+            healthCallCount > healthCallsBeforeRetry &&
+            view?.status === "unreachable" &&
+            view.lastErrorCode === "proxy_unsupported"
+          );
+        }, 2_000);
+        // Once HTTP recovers, a subsequent scheduled live-read recovery attempt
+        // MUST still fire and restore `connected` without restarting SSE.
+        failHealthWithProxyEnv = false;
         await waitForCondition(
           () =>
             manager.listPublicEndpoints().find((e) => e.id === created.id)
