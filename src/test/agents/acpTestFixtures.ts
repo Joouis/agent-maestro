@@ -705,10 +705,11 @@ export function configRpcSummary(
 }
 
 export function isControlError(
-  code: AgentControlErrorCode,
+  code?: AgentControlErrorCode,
 ): (err: unknown) => boolean {
   return (err: unknown) =>
-    err instanceof AgentControlError && err.code === code;
+    err instanceof AgentControlError &&
+    (code === undefined || err.code === code);
 }
 
 export function sleep(ms: number): Promise<void> {

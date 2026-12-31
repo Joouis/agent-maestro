@@ -3,234 +3,25 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
-import { ClaudeDriver } from "../../agents/drivers/claudeDriver";
 import {
-  ClaudeStreamClient,
-  type ClaudeStreamClientOptions,
-  type ClaudeStreamTransport,
+  ClaudePreWriteClosedError,
+  ClaudePromptWriteError,
 } from "../../agents/drivers/claudeStreamClient";
-import { captureDirectoryIdentity } from "../../agents/drivers/cwdValidation";
-import { serializeCwdIdentity } from "../../agents/drivers/pathSafety";
-import { AgentControlError, type SessionStreamEvent } from "../../agents/types";
-
-class ScriptedClaudeTransport implements ClaudeStreamTransport {
-  readonly pid?: number;
-  readonly sent: Array<Record<string, unknown>> = [];
-  closed = false;
-
-  private lineHandler?: (line: string) => void;
-  private closeHandler?: (reason?: string) => void;
-  private readonly initializePid?: number;
-  private readonly deferInitialize: boolean;
-  private pendingInitReqId?: string;
-  private readonly onControlSend?: (
-    req: Record<string, unknown>,
-    reqId: string,
-    transport: ScriptedClaudeTransport,
-  ) => boolean;
-
-  constructor(
-    options: {
-      pid?: number;
-      initializePid?: number;
-      deferInitialize?: boolean;
-      onControlSend?: (
-        req: Record<string, unknown>,
-        reqId: string,
-        transport: ScriptedClaudeTransport,
-      ) => boolean;
-    } = {},
-  ) {
-    this.pid = options.pid;
-    this.initializePid = options.initializePid;
-    this.deferInitialize = options.deferInitialize ?? false;
-    this.onControlSend = options.onControlSend;
-  }
-
-  send(line: string): void {
-    if (this.closed) {
-      throw new Error("transport closed");
-    }
-    const msg = JSON.parse(line) as Record<string, unknown>;
-    this.sent.push(msg);
-
-    if (msg.type === "control_request") {
-      const reqId = String(msg.request_id);
-      const req = msg.request as Record<string, unknown>;
-      if (this.onControlSend?.(req, reqId, this)) {
-        return;
-      }
-      if (req.subtype === "initialize") {
-        if (this.deferInitialize) {
-          this.pendingInitReqId = reqId;
-          return;
-        }
-        queueMicrotask(() => {
-          if (!this.closed) {
-            this.emit({
-              type: "control_response",
-              response: {
-                subtype: "success",
-                request_id: reqId,
-                response:
-                  this.initializePid !== undefined
-                    ? { pid: this.initializePid }
-                    : {},
-              },
-            });
-          }
-        });
-      } else if (req.subtype === "interrupt") {
-        queueMicrotask(() => {
-          if (!this.closed) {
-            this.emit({
-              type: "control_response",
-              response: {
-                subtype: "success",
-                request_id: reqId,
-                response: {},
-              },
-            });
-          }
-        });
-      }
-    }
-  }
-
-  resolveDeferredInitialize(): void {
-    if (!this.pendingInitReqId) {
-      return;
-    }
-    const reqId = this.pendingInitReqId;
-    this.pendingInitReqId = undefined;
-    this.emit({
-      type: "control_response",
-      response: {
-        subtype: "success",
-        request_id: reqId,
-        response:
-          this.initializePid !== undefined ? { pid: this.initializePid } : {},
-      },
-    });
-  }
-
-  close(): void {
-    this.closed = true;
-  }
-
-  onLine(handler: (line: string) => void): void {
-    this.lineHandler = handler;
-  }
-
-  onClose(handler: (reason?: string) => void): void {
-    this.closeHandler = handler;
-  }
-
-  emit(obj: Record<string, unknown>): void {
-    this.lineHandler?.(JSON.stringify(obj));
-  }
-
-  emitCanUseTool(
-    requestId: string,
-    payload: {
-      tool_name: string;
-      input: Record<string, unknown>;
-      permission_suggestions?: Array<Record<string, unknown>>;
-      decision_reason?: string;
-    },
-  ): void {
-    this.emit({
-      type: "control_request",
-      request_id: requestId,
-      request: {
-        subtype: "can_use_tool",
-        ...payload,
-      },
-    });
-  }
-
-  emitResult(
-    options: {
-      subtype?: string;
-      is_error?: boolean;
-      result?: string;
-      session_id?: string;
-    } = {},
-  ): void {
-    this.emit({
-      type: "result",
-      subtype: options.subtype ?? "success",
-      is_error: options.is_error ?? false,
-      ...(options.result !== undefined ? { result: options.result } : {}),
-      ...(options.session_id ? { session_id: options.session_id } : {}),
-    });
-  }
-
-  simulateCrash(reason = "child exited"): void {
-    this.closed = true;
-    this.closeHandler?.(reason);
-  }
-}
-
-async function writeClaudeSession(
-  claudeHome: string,
-  sessionId: string,
-  options: { cwd?: string; title?: string } = {},
-): Promise<string> {
-  const dir = path.join(claudeHome, "projects", "-workspace-demo");
-  await fs.mkdir(dir, { recursive: true });
-  const filePath = path.join(dir, `${sessionId}.jsonl`);
-  const records = [
-    {
-      type: "user",
-      uuid: "u1",
-      sessionId,
-      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-      entrypoint: "cli",
-      timestamp: "2026-12-10T03:00:00.000Z",
-      message: {
-        role: "user",
-        content: options.title ?? "Initial prompt",
-      },
-    },
-    {
-      type: "assistant",
-      uuid: "a1",
-      sessionId,
-      timestamp: "2026-12-10T03:00:02.000Z",
-      message: {
-        id: "msg_1",
-        role: "assistant",
-        stop_reason: "end_turn",
-        content: [{ type: "text", text: "Ready to help." }],
-      },
-    },
-    {
-      type: "system",
-      subtype: "turn_duration",
-      sessionId,
-      timestamp: "2026-12-10T03:00:03.000Z",
-    },
-  ];
-  await fs.writeFile(
-    filePath,
-    `${records.map((r) => JSON.stringify(r)).join("\n")}\n`,
-    "utf8",
-  );
-  return filePath;
-}
-
-async function writePidFile(
-  claudeHome: string,
-  pid: number,
-  record: Record<string, unknown>,
-): Promise<string> {
-  const dir = path.join(claudeHome, "sessions");
-  await fs.mkdir(dir, { recursive: true });
-  const filePath = path.join(dir, `${pid}.json`);
-  await fs.writeFile(filePath, JSON.stringify(record), "utf8");
-  return filePath;
-}
+import {
+  AgentControlError,
+  type SessionDelta,
+  type SessionStreamEvent,
+  type TurnFinishedEvent,
+} from "../../agents/types";
+import { isControlError, sleep } from "./acpTestFixtures";
+import {
+  ScriptedClaudeTransport,
+  appendClaudeForkMarker,
+  getClaudeControlRequests,
+  makeClaudeDriver,
+  writeClaudePidFile,
+  writeClaudeSession,
+} from "./claudeTestFixtures";
 
 suite("ClaudeDriver Interactive Control Test Suite", () => {
   let tmpDir: string;
@@ -264,52 +55,29 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       }) + "\n",
     );
     let externalOwner = false;
-    const spawned: Array<{
-      opts: ClaudeStreamClientOptions;
-      transport: ScriptedClaudeTransport;
-    }> = [];
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver, spawned } = makeClaudeDriver(tmpDir, {
       isPidAlive: (pid) => pid === 8989 && externalOwner,
       managedIdleTimeoutMs: 40,
-      createStreamClient: (opts) => {
-        if (spawned.length === 1) {
+      createTransport: (idx) => {
+        if (idx === 1) {
           externalOwner = true;
         }
-        const transport = new ScriptedClaudeTransport({
+        return new ScriptedClaudeTransport({
           onControlSend(req, request_id, t) {
             if (req.subtype === "initialize") {
               return false;
             }
             if (req.model === "unavailable-model") {
-              queueMicrotask(() =>
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "error",
-                    request_id,
-                    error: "Model unavailable",
-                  },
-                }),
-              );
+              t.replyControlError(request_id, "Model unavailable");
               return true;
             }
-            queueMicrotask(() =>
-              t.emit({
-                type: "control_response",
-                response: {
-                  subtype: "success",
-                  request_id,
-                  response: { model: req.model, mode: req.mode },
-                },
-              }),
-            );
+            t.replyControlSuccess(request_id, {
+              model: req.model,
+              mode: req.mode,
+            });
             return true;
           },
         });
-        spawned.push({ opts, transport });
-        return new ClaudeStreamClient({ ...opts, transport });
       },
     });
     try {
@@ -323,7 +91,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       await driver.updateSessionConfig(id, config);
       const waitForRelease = async (transport: ScriptedClaudeTransport) => {
         for (let i = 0; i < 100 && !transport.closed; i++) {
-          await new Promise((r) => setTimeout(r, 10));
+          await sleep(10);
         }
         assert.ok(transport.closed);
       };
@@ -337,7 +105,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       assert.deepStrictEqual((await driver.getSession(id))?.config, config);
       // A new selection made after idle must also survive a failed ownership check.
       await driver.updateSessionConfig(id, { effort: "low" });
-      await writePidFile(tmpDir, 8989, {
+      await writeClaudePidFile(tmpDir, 8989, {
         pid: 8989,
         sessionId: id,
         cwd: workspaceDir,
@@ -345,8 +113,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       });
       await assert.rejects(
         driver.sendMessage(id, { text: "owner changed" }),
-        (e: unknown) =>
-          e instanceof AgentControlError && e.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.ok(!spawned[1].transport.sent.some((m) => m.type === "user"));
       assert.strictEqual(spawned[1].opts.initialEffort, "low");
@@ -400,23 +167,9 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       title: "Deleted workspace",
     });
 
-    const spawned: Array<{
-      opts: ClaudeStreamClientOptions;
-      transport: ScriptedClaudeTransport;
-    }> = [];
-
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) => {
-        const transport = new ScriptedClaudeTransport({
-          pid: 5000,
-          initializePid: 5001,
-        });
-        spawned.push({ opts, transport });
-        return new ClaudeStreamClient({ ...opts, transport });
-      },
+    const { driver, spawned } = makeClaudeDriver(tmpDir, {
+      createTransport: () =>
+        new ScriptedClaudeTransport({ pid: 5000, initializePid: 5001 }),
     });
 
     try {
@@ -434,9 +187,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       // Missing cwd rejects with 503 runtime_unavailable without spawning
       await assert.rejects(
         driver.sendMessage(sessMissingCwd, { text: "Hi" }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
       assert.strictEqual(spawned.length, 0);
 
@@ -462,7 +213,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
 
     const alivePids = new Set<number>([9100]);
-    const extPidFile = await writePidFile(tmpDir, 9100, {
+    const extPidFile = await writeClaudePidFile(tmpDir, 9100, {
       pid: 9100,
       sessionId: sessId,
       cwd: workspaceDir,
@@ -470,7 +221,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       startedAt: Date.now() - 10_000,
     });
     // Also create a stale dead PID file that must be ignored
-    await writePidFile(tmpDir, 9999, {
+    await writeClaudePidFile(tmpDir, 9999, {
       pid: 9999,
       sessionId: sessId,
       cwd: workspaceDir,
@@ -478,19 +229,11 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       startedAt: Date.now() - 10_000,
     });
 
-    let transportRef: ScriptedClaudeTransport | undefined;
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    // Wrapper child.pid is 8000 (like cmd.exe), real initialize pid is 8001
+    const { driver, transports } = makeClaudeDriver(tmpDir, {
       isPidAlive: (pid) => alivePids.has(pid),
-      createStreamClient: (opts) => {
-        // Wrapper child.pid is 8000 (like cmd.exe), real initialize pid is 8001
-        transportRef = new ScriptedClaudeTransport({
-          pid: 8000,
-          initializePid: 8001,
-        });
-        return new ClaudeStreamClient({ ...opts, transport: transportRef });
-      },
+      createTransport: () =>
+        new ScriptedClaudeTransport({ pid: 8000, initializePid: 8001 }),
     });
 
     try {
@@ -500,8 +243,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
 
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Try while open elsewhere" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
 
       // External window closes
@@ -513,7 +255,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
 
       // Simulate Claude writing sessions/8001.json using its real initialize PID (NOT wrapper 8000)
       alivePids.add(8001);
-      await writePidFile(tmpDir, 8001, {
+      await writeClaudePidFile(tmpDir, 8001, {
         pid: 8001,
         sessionId: sessId,
         cwd: workspaceDir,
@@ -529,7 +271,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         "AM-owned real PID from initialize must not self-conflict",
       );
 
-      transportRef?.emitResult({ subtype: "success" });
+      transports.at(-1)?.emitResult({ subtype: "success" });
       const res2 = await driver.sendMessage(sessId, { text: "Second turn" });
       assert.deepStrictEqual(res2, { action: "started" });
     } finally {
@@ -541,44 +283,34 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     const sessId = "cccccccc-cccc-4ccc-8ccc-ccccccccccc1";
     await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
 
-    let spawnCount = 0;
-    let transportRef: ScriptedClaudeTransport | undefined;
-
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) => {
-        spawnCount++;
-        transportRef = new ScriptedClaudeTransport({
+    const { driver, transports } = makeClaudeDriver(tmpDir, {
+      createTransport: () =>
+        new ScriptedClaudeTransport({
           pid: 6000,
           initializePid: 6001,
           deferInitialize: true,
-        });
-        return new ClaudeStreamClient({ ...opts, transport: transportRef });
-      },
+        }),
     });
 
     try {
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Steer me", mode: "steer" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
-      assert.strictEqual(spawnCount, 0);
+      assert.strictEqual(transports.length, 0);
 
       // Fire two concurrent sendMessages while initialize is still pending
       const first = driver.sendMessage(sessId, { text: "First turn" });
       const second = driver.sendMessage(sessId, { text: "Second concurrent" });
 
-      for (let i = 0; i < 20 && !transportRef; i++) {
-        await new Promise((r) => setTimeout(r, 5));
+      for (let i = 0; i < 20 && !transports[0]; i++) {
+        await sleep(5);
       }
-      assert.ok(transportRef);
-      transportRef.resolveDeferredInitialize();
+      assert.ok(transports[0]);
+      transports[0].resolveDeferredInitialize();
 
       const results = await Promise.allSettled([first, second]);
-      assert.strictEqual(spawnCount, 1, "must spawn only one child");
+      assert.strictEqual(transports.length, 1, "must spawn only one child");
 
       const fulfilled = results.filter((r) => r.status === "fulfilled");
       const rejected = results.filter((r) => r.status === "rejected");
@@ -603,19 +335,13 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     const sessId = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
     await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
 
-    let transportRef: ScriptedClaudeTransport | undefined;
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) => {
-        transportRef = new ScriptedClaudeTransport({ pid: 6100 });
-        return new ClaudeStreamClient({ ...opts, transport: transportRef });
-      },
+    const { driver, transports } = makeClaudeDriver(tmpDir, {
+      createTransport: () => new ScriptedClaudeTransport({ pid: 6100 }),
     });
 
     try {
       await driver.sendMessage(sessId, { text: "Run command and edit file" });
+      const transportRef = transports[0];
       assert.ok(transportRef);
 
       // 1. Bash request with mixed destination suggestions (session + userSettings + projectSettings)
@@ -690,8 +416,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
           kind: "approval",
           decision: "accept_session",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
 
       // Decline sends deny with interrupt: false
@@ -713,19 +438,13 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     const sessId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1";
     await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
 
-    let transportRef: ScriptedClaudeTransport | undefined;
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) => {
-        transportRef = new ScriptedClaudeTransport({ pid: 6200 });
-        return new ClaudeStreamClient({ ...opts, transport: transportRef });
-      },
+    const { driver, transports } = makeClaudeDriver(tmpDir, {
+      createTransport: () => new ScriptedClaudeTransport({ pid: 6200 }),
     });
 
     try {
       await driver.sendMessage(sessId, { text: "Ask me questions" });
+      const transportRef = transports[0];
       assert.ok(transportRef);
 
       transportRef.emitCanUseTool("req-ask-1", {
@@ -816,12 +535,8 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     const id = "ffffffff-ffff-4fff-8fff-fffffffffff1";
     const file = await writeClaudeSession(tmpDir, id, { cwd: workspaceDir });
     const transport = new ScriptedClaudeTransport({ pid: 6300 });
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) =>
-        new ClaudeStreamClient({ ...opts, transport }),
+    const { driver } = makeClaudeDriver(tmpDir, {
+      createTransport: () => transport,
     });
     return { id, file, driver, transport };
   }
@@ -912,6 +627,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       driver.dispose();
     }
   });
+
   test("an untracked retry cannot inherit a missing Claude prompt's outcome", async () => {
     const { id, file, driver, transport } = await managedSession();
     try {
@@ -983,16 +699,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
   });
 
   test("distinguishes Claude streaming cancellation from a concurrent model failure after Stop", async () => {
-    const id = "ffffffff-ffff-4fff-8fff-fffffffffff1";
-    const file = await writeClaudeSession(tmpDir, id, { cwd: workspaceDir });
-    const transport = new ScriptedClaudeTransport({ pid: 6300 });
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) =>
-        new ClaudeStreamClient({ ...opts, transport }),
-    });
+    const { id, file, driver, transport } = await managedSession();
     driver.startWatching(
       () => {},
       () => {},
@@ -1041,17 +748,9 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     const sessId = "ffffffff-ffff-4fff-8fff-fffffffffff1";
     await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
 
-    let transportRef: ScriptedClaudeTransport | undefined;
     const streamEvents: SessionStreamEvent[] = [];
-
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) => {
-        transportRef = new ScriptedClaudeTransport({ pid: 6300 });
-        return new ClaudeStreamClient({ ...opts, transport: transportRef });
-      },
+    const { driver, transports } = makeClaudeDriver(tmpDir, {
+      createTransport: () => new ScriptedClaudeTransport({ pid: 6300 }),
     });
 
     driver.startWatching(
@@ -1067,21 +766,17 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       // Idle discovered session throws turn_not_running
       await assert.rejects(
         driver.interruptTurn(sessId),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_not_running",
+        isControlError("turn_not_running"),
       );
 
       // 1. Running turn -> interrupt sends control_request { subtype: "interrupt" }
       await driver.sendMessage(sessId, { text: "Sleep 20" });
+      const transportRef = transports[0];
       assert.ok(transportRef);
       await driver.interruptTurn(sessId);
 
       assert.ok(
-        transportRef.sent.some(
-          (m) =>
-            m.type === "control_request" &&
-            (m.request as Record<string, unknown>)?.subtype === "interrupt",
-        ),
+        getClaudeControlRequests(transportRef, "interrupt").length > 0,
         "expected interrupt control_request while running",
       );
 
@@ -1096,17 +791,15 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       // Idle managed session throws turn_not_running
       await assert.rejects(
         driver.interruptTurn(sessId),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_not_running",
+        isControlError("turn_not_running"),
       );
 
       // 2. Waiting on question -> interrupt denies pending can_use_tool with interrupt: true
       //    and sends a best-effort `interrupt` (`cancel_queued: true`) so any message queued behind a background task is also cancelled.
       await driver.sendMessage(sessId, { text: "Ask and interrupt" });
-      const interruptCallsBefore = transportRef.sent.filter(
-        (m) =>
-          m.type === "control_request" &&
-          (m.request as Record<string, unknown>)?.subtype === "interrupt",
+      const interruptCallsBefore = getClaudeControlRequests(
+        transportRef,
+        "interrupt",
       ).length;
 
       transportRef.emitCanUseTool("req-q-int", {
@@ -1128,10 +821,9 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
             e.resolution.outcome === "cancelled",
         ),
       );
-      const interruptRequestsAfter = transportRef.sent.filter(
-        (m) =>
-          m.type === "control_request" &&
-          (m.request as Record<string, unknown>)?.subtype === "interrupt",
+      const interruptRequestsAfter = getClaudeControlRequests(
+        transportRef,
+        "interrupt",
       );
       assert.strictEqual(
         interruptRequestsAfter.length,
@@ -1139,10 +831,8 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         "unified Stop during waiting_* should also issue follow-up cancel_queued interrupt",
       );
       assert.strictEqual(
-        (
-          interruptRequestsAfter[interruptRequestsAfter.length - 1]
-            .request as Record<string, unknown>
-        )?.cancel_queued,
+        interruptRequestsAfter[interruptRequestsAfter.length - 1]
+          ?.cancel_queued,
         true,
       );
 
@@ -1173,18 +863,10 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       cwd: workspaceDir,
     });
 
-    let transportRef: ScriptedClaudeTransport | undefined;
     const streamEvents: SessionStreamEvent[] = [];
-
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const { driver, transports } = makeClaudeDriver(tmpDir, {
       managedIdleTimeoutMs: 60,
-      createStreamClient: (opts) => {
-        transportRef = new ScriptedClaudeTransport({ pid: 6400 });
-        return new ClaudeStreamClient({ ...opts, transport: transportRef });
-      },
+      createTransport: () => new ScriptedClaudeTransport({ pid: 6400 }),
     });
 
     driver.startWatching(
@@ -1199,6 +881,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     try {
       await driver.getEvents(sessId, 0);
       await driver.sendMessage(sessId, { text: "Wait for approval" });
+      const transportRef = transports[0];
       assert.ok(transportRef);
 
       transportRef.emitCanUseTool("req-persist-1", {
@@ -1221,7 +904,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         "utf8",
       );
       transportRef.emit({ type: "assistant", message: { content: [] } });
-      await new Promise((r) => setTimeout(r, 40));
+      await sleep(40);
 
       assert.ok(
         streamEvents.some((e) => e.kind === "reset"),
@@ -1250,12 +933,12 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
 
       // Next turn completes and releases child after managedIdleTimeoutMs
       await driver.sendMessage(sessId, { text: "Quick turn" });
-      const secondTransport = transportRef!;
+      const secondTransport = transports.at(-1)!;
       secondTransport.emitResult({ subtype: "success" });
 
       const deadline = Date.now() + 1000;
       while (!secondTransport.closed && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 20));
+        await sleep(20);
       }
       assert.strictEqual(
         secondTransport.closed,
@@ -1276,12 +959,13 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
 
     // 1. Cross-OS mount test (simulate Linux reading /mnt/c/... via driver platform + getClaudeHome)
-    const crossOsDriver = new ClaudeDriver({
-      getClaudeHome: () => "/mnt/c/Users/dev/.claude",
-      platform: "linux",
-      checkCliAvailable: async () => true,
-      getCliVersion: async () => "2.1.333",
-    });
+    const { driver: crossOsDriver } = makeClaudeDriver(
+      "/mnt/c/Users/dev/.claude",
+      {
+        platform: "linux",
+        getCliVersion: async () => "2.1.333",
+      },
+    );
     const probeInfo = await crossOsDriver.probe();
     assert.strictEqual(probeInfo.cliAvailable, true);
     assert.strictEqual(probeInfo.cliVersion, "2.1.333");
@@ -1290,11 +974,10 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     crossOsDriver.dispose();
 
     // Uninstalled Claude (no CLI, no dir) must emit no noisy warnings, even on cross-OS path.
-    const uninstalledClaude = new ClaudeDriver({
-      getClaudeHome: () => path.join(tmpDir, "missing-claude-home"),
-      platform: "linux",
-      checkCliAvailable: async () => false,
-    });
+    const { driver: uninstalledClaude } = makeClaudeDriver(
+      path.join(tmpDir, "missing-claude-home"),
+      { platform: "linux", checkCliAvailable: async () => false },
+    );
     const uninstalledInfo = await uninstalledClaude.probe();
     assert.strictEqual(uninstalledInfo.installed, false);
     assert.strictEqual(uninstalledInfo.cliAvailable, false);
@@ -1308,10 +991,8 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     );
     try {
       await fs.writeFile(path.join(fileClaudeHome, "projects"), "not-a-dir");
-      const fileClaude = new ClaudeDriver({
-        getClaudeHome: () => fileClaudeHome,
+      const { driver: fileClaude } = makeClaudeDriver(fileClaudeHome, {
         platform: "linux",
-        checkCliAvailable: async () => true,
       });
       try {
         const fileInfo = await fileClaude.probe();
@@ -1350,10 +1031,8 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
           })}\n`,
         );
       }
-      const capClaude = new ClaudeDriver({
-        getClaudeHome: () => capClaudeHome,
+      const { driver: capClaude } = makeClaudeDriver(capClaudeHome, {
         platform: "linux",
-        checkCliAvailable: async () => true,
       });
       try {
         const fiftyInfo = await capClaude.probe();
@@ -1382,8 +1061,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     }
 
     // Claude installed via readable storage only (CLI missing) emits CLI warning, not "directory not found".
-    const watchOnlyClaude = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
+    const { driver: watchOnlyClaude } = makeClaudeDriver(tmpDir, {
       platform: "linux",
       checkCliAvailable: async () => false,
     });
@@ -1400,7 +1078,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     watchOnlyClaude.dispose();
 
     // 2. Foreign pidDomain in sessions/*.json marks session busy even if isPidAlive returns false
-    await writePidFile(tmpDir, 7777, {
+    await writeClaudePidFile(tmpDir, 7777, {
       pid: 7777,
       sessionId: sessId,
       cwd: workspaceDir,
@@ -1408,11 +1086,8 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       pidDomain: "win32:host:pid:7777",
       startedAt: Date.now(),
     });
-    const foreignDriver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
+    const { driver: foreignDriver } = makeClaudeDriver(tmpDir, {
       platform: "linux",
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
     });
     const foreignSession = await foreignDriver.getSession(sessId);
     assert.strictEqual(foreignSession?.lockState, "busy");
@@ -1423,37 +1098,25 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     await fs.rm(path.join(tmpDir, "sessions", "7777.json"), { force: true });
 
     // 3. dispose() while initialize is in flight closes child IMMEDIATELY (before initialize resolves)
-    let inflightTransport: ScriptedClaudeTransport | undefined;
-    const raceDriver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) => {
-        inflightTransport = new ScriptedClaudeTransport({
-          pid: 6500,
-          deferInitialize: true,
-        });
-        return new ClaudeStreamClient({
-          ...opts,
-          transport: inflightTransport,
-        });
+    const { driver: raceDriver, transports: raceTransports } = makeClaudeDriver(
+      tmpDir,
+      {
+        createTransport: () =>
+          new ScriptedClaudeTransport({ pid: 6500, deferInitialize: true }),
       },
-    });
+    );
 
     const sendPromise = raceDriver.sendMessage(sessId, { text: "Race" });
-    for (let i = 0; i < 20 && !inflightTransport; i++) {
-      await new Promise((r) => setTimeout(r, 5));
+    for (let i = 0; i < 20 && !raceTransports[0]; i++) {
+      await sleep(5);
     }
+    const inflightTransport = raceTransports[0];
     assert.ok(inflightTransport);
     raceDriver.dispose();
     // Must already be closed without waiting for initialize to resolve.
     assert.strictEqual(inflightTransport.closed, true);
 
-    await assert.rejects(
-      sendPromise,
-      (err: unknown) =>
-        err instanceof AgentControlError && err.code === "runtime_unavailable",
-    );
+    await assert.rejects(sendPromise, isControlError("runtime_unavailable"));
   });
 
   test("dispose() emits expired for pending interactions, external PID started after AM spawn is detected when initialize reports PID, unknown question ID is rejected, and crash during running sets error status", async () => {
@@ -1461,20 +1124,11 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
 
     const alivePids = new Set<number>();
-    let transportRef: ScriptedClaudeTransport | undefined;
     const streamEvents: SessionStreamEvent[] = [];
-
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver, transports } = makeClaudeDriver(tmpDir, {
       isPidAlive: (pid) => alivePids.has(pid),
-      createStreamClient: (opts) => {
-        transportRef = new ScriptedClaudeTransport({
-          pid: 7000,
-          initializePid: 7001,
-        });
-        return new ClaudeStreamClient({ ...opts, transport: transportRef });
-      },
+      createTransport: () =>
+        new ScriptedClaudeTransport({ pid: 7000, initializePid: 7001 }),
     });
 
     driver.startWatching(
@@ -1491,12 +1145,12 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     assert.strictEqual(probe.capabilities.approveInteraction, false);
 
     await driver.sendMessage(sessId, { text: "Start turn" });
-    assert.ok(transportRef);
+    assert.ok(transports[0]);
 
     // 2. An external process spawned AFTER AM (different PID 7999) is NOT hidden by spawn-window fallback
     //    because initialize reported real PID 7001.
     alivePids.add(7999);
-    await writePidFile(tmpDir, 7999, {
+    await writeClaudePidFile(tmpDir, 7999, {
       pid: 7999,
       sessionId: sessId,
       cwd: workspaceDir,
@@ -1516,7 +1170,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     await fs.rm(path.join(tmpDir, "sessions", "7999.json"), { force: true });
 
     // 3. Unknown question ID in AskUserQuestion reply is rejected with 400 unsupported
-    transportRef.emitCanUseTool("req-unk-q", {
+    transports[0].emitCanUseTool("req-unk-q", {
       tool_name: "AskUserQuestion",
       input: {
         questions: [{ question: "Valid?", options: [{ label: "Yes" }] }],
@@ -1529,20 +1183,20 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         kind: "user_input",
         answers: { bogus_id: ["Yes"] },
       }),
-      (err: unknown) =>
-        err instanceof AgentControlError && err.code === "unsupported",
+      isControlError("unsupported"),
     );
 
     // 4. Crash while running transitions discovered session to error status until next send
-    const crashTransport = transportRef;
+    const crashTransport = transports[0];
     crashTransport.simulateCrash("SIGABRT");
     const afterCrash = await driver.getSession(sessId);
     assert.strictEqual(afterCrash?.status, "error");
 
     // 5. Next send clears error status; dispose() while a new pending interaction exists emits `expired`
     await driver.sendMessage(sessId, { text: "Recover after crash" });
-    assert.ok(transportRef && transportRef !== crashTransport);
-    transportRef.emitCanUseTool("req-disp-1", {
+    const recoveredTransport = transports.at(-1);
+    assert.ok(recoveredTransport && recoveredTransport !== crashTransport);
+    recoveredTransport.emitCanUseTool("req-disp-1", {
       tool_name: "Bash",
       input: { command: "ls" },
     });
@@ -1567,40 +1221,26 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
 
     const alivePids = new Set<number>();
     let rejectNextInterrupt = false;
-    let transportRef: ScriptedClaudeTransport | undefined;
     const deltas: Array<{ status?: string; lockState?: string }> = [];
     const streamEvents: SessionStreamEvent[] = [];
 
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver, transports } = makeClaudeDriver(tmpDir, {
       isPidAlive: (pid) => alivePids.has(pid),
       fallbackPollMs: 40,
       managedIdleTimeoutMs: 60_000,
-      createStreamClient: (opts) => {
-        transportRef = new ScriptedClaudeTransport({
+      createTransport: () =>
+        new ScriptedClaudeTransport({
           pid: 7100,
           initializePid: 7101,
           onControlSend: (req, reqId, t) => {
             if (req.subtype === "interrupt" && rejectNextInterrupt) {
               rejectNextInterrupt = false;
-              queueMicrotask(() => {
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "error",
-                    request_id: reqId,
-                    error: "interrupt failed",
-                  },
-                });
-              });
+              t.replyControlError(reqId, "interrupt failed");
               return true;
             }
             return false;
           },
-        });
-        return new ClaudeStreamClient({ ...opts, transport: transportRef });
-      },
+        }),
     });
 
     driver.startWatching(
@@ -1622,8 +1262,8 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     try {
       // 1. Complete one turn so managed runtime sits idle in the 60s window
       await driver.sendMessage(sessId, { text: "Turn 1" });
-      assert.ok(transportRef);
-      const firstTransport = transportRef;
+      const firstTransport = transports[0];
+      assert.ok(firstTransport);
 
       // Also test control_cancel_request removing a withdrawn permission card
       firstTransport.emitCanUseTool("req-withdraw", {
@@ -1648,16 +1288,14 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       rejectNextInterrupt = true;
       await assert.rejects(
         driver.interruptTurn(sessId),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
       firstTransport.emitResult({ subtype: "success" });
 
       // 2. External Claude window opens during the 60s idle window -> next sendMessage
       //    must tear down AM's idle child and reject with 409 session_busy
       alivePids.add(8888);
-      const extPidFile = await writePidFile(tmpDir, 8888, {
+      const extPidFile = await writeClaudePidFile(tmpDir, 8888, {
         pid: 8888,
         sessionId: sessId,
         cwd: workspaceDir,
@@ -1667,8 +1305,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
 
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Should collide" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(
         firstTransport.closed,
@@ -1682,7 +1319,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         !deltas.some((d) => d.lockState === "busy") &&
         Date.now() < deadline
       ) {
-        await new Promise((r) => setTimeout(r, 25));
+        await sleep(25);
       }
       assert.ok(
         deltas.some((d) => d.lockState === "busy"),
@@ -1700,7 +1337,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         !deltas.some((d) => d.lockState === undefined) &&
         Date.now() < deadline
       ) {
-        await new Promise((r) => setTimeout(r, 25));
+        await sleep(25);
       }
       const unlocked = await driver.getSession(sessId);
       assert.strictEqual(
@@ -1727,18 +1364,10 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     await fs.writeFile(filePath, initialRaw, "utf8");
 
     const alivePids = new Set<number>();
-    let transportRef: ScriptedClaudeTransport | undefined;
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver, transports } = makeClaudeDriver(tmpDir, {
       isPidAlive: (pid) => alivePids.has(pid),
-      createStreamClient: (opts) => {
-        transportRef = new ScriptedClaudeTransport({
-          pid: 7400,
-          initializePid: 7401,
-        });
-        return new ClaudeStreamClient({ ...opts, transport: transportRef });
-      },
+      createTransport: () =>
+        new ScriptedClaudeTransport({ pid: 7400, initializePid: 7401 }),
     });
 
     try {
@@ -1765,10 +1394,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       });
 
       // Fresh driver instance reading from disk prefers the custom title.
-      const readerDriver = new ClaudeDriver({
-        getClaudeHome: () => tmpDir,
-        checkCliAvailable: async () => true,
-      });
+      const { driver: readerDriver } = makeClaudeDriver(tmpDir);
       try {
         const listed = await readerDriver.listSessions();
         assert.strictEqual(listed[0]?.title, "Refactor Auth Pipeline");
@@ -1778,7 +1404,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
 
       // Rejects with 409 session_busy when an external Claude PID owns the session.
       alivePids.add(9191);
-      const extPidFile = await writePidFile(tmpDir, 9191, {
+      const extPidFile = await writeClaudePidFile(tmpDir, 9191, {
         pid: 9191,
         sessionId: sessId,
         cwd: workspaceDir,
@@ -1786,8 +1412,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       });
       await assert.rejects(
         driver.renameSession(sessId, "While Busy"),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       alivePids.delete(9191);
       await fs.rm(extPidFile, { force: true });
@@ -1796,13 +1421,12 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Start turn" });
       await assert.rejects(
         driver.renameSession(sessId, "During Turn"),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
       // Even if an external PID appears while a managed turn is running,
       // Stop (`interruptTurn`) must stay enabled while `renameSession` is false.
       alivePids.add(9193);
-      const extPidRunning = await writePidFile(tmpDir, 9193, {
+      const extPidRunning = await writeClaudePidFile(tmpDir, 9193, {
         pid: 9193,
         sessionId: sessId,
         cwd: workspaceDir,
@@ -1814,7 +1438,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       assert.strictEqual(runningLockedSnap?.capabilities.interruptTurn, true);
       alivePids.delete(9193);
       await fs.rm(extPidRunning, { force: true });
-      transportRef?.emitResult({ subtype: "success" });
+      transports.at(-1)?.emitResult({ subtype: "success" });
 
       // After turn completes, rename succeeds again.
       const renamed2 = await driver.renameSession(sessId, "After Turn");
@@ -1823,7 +1447,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       // While an idle managed runtime exists AND an external PID holds the same
       // session, capabilities.renameSession must be false (matching 409 behavior).
       alivePids.add(9192);
-      const extPidManaged = await writePidFile(tmpDir, 9192, {
+      const extPidManaged = await writeClaudePidFile(tmpDir, 9192, {
         pid: 9192,
         sessionId: sessId,
         cwd: workspaceDir,
@@ -1838,8 +1462,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       // Path-traversal nativeId is rejected with session_not_found.
       await assert.rejects(
         driver.renameSession("../evil", "Traversal"),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_not_found",
+        isControlError("session_not_found"),
       );
 
       // Symlinked transcript file is refused safely (target remains unmodified).
@@ -1851,9 +1474,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         await fs.symlink(outsidePath, symPath);
         await assert.rejects(
           driver.renameSession(symId, "Symlink Attack"),
-          (err: unknown) =>
-            err instanceof AgentControlError &&
-            err.code === "session_not_found",
+          isControlError("session_not_found"),
         );
         assert.strictEqual(
           await fs.readFile(outsidePath, "utf8"),
@@ -1955,10 +1576,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         "utf8",
       );
 
-      const coldReader = new ClaudeDriver({
-        getClaudeHome: () => tmpDir,
-        checkCliAvailable: async () => true,
-      });
+      const { driver: coldReader } = makeClaudeDriver(tmpDir);
       try {
         const coldListed = await coldReader.listSessions();
         assert.strictEqual(
@@ -1977,32 +1595,27 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     }
 
     // Missing CLI -> renameSession rejected with runtime_unavailable (matches capability).
-    const noCliDriver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
+    const { driver: noCliDriver } = makeClaudeDriver(tmpDir, {
       checkCliAvailable: async () => false,
     });
     try {
       await assert.rejects(
         noCliDriver.renameSession(sessId, "No CLI"),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
     } finally {
       noCliDriver.dispose();
     }
 
     // Cross-OS mount rejects with 400 unsupported.
-    const crossOsDriver = new ClaudeDriver({
-      getClaudeHome: () => "/mnt/c/Users/dev/.claude",
-      platform: "linux",
-      checkCliAvailable: async () => true,
-    });
+    const { driver: crossOsDriver } = makeClaudeDriver(
+      "/mnt/c/Users/dev/.claude",
+      { platform: "linux" },
+    );
     try {
       await assert.rejects(
         crossOsDriver.renameSession(sessId, "Blocked"),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
     } finally {
       crossOsDriver.dispose();
@@ -2051,102 +1664,45 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       "utf8",
     );
 
-    const spawned: Array<{
-      opts: ClaudeStreamClientOptions;
-      transport: ScriptedClaudeTransport;
-    }> = [];
     const alivePids = new Set<number>();
-
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver, spawned } = makeClaudeDriver(tmpDir, {
       isPidAlive: (pid) => alivePids.has(pid),
-      createStreamClient: (opts) => {
-        const transport = new ScriptedClaudeTransport({
+      createTransport: () =>
+        new ScriptedClaudeTransport({
           pid: 7500,
           initializePid: 7501,
+          autoConfig: true,
           onControlSend: (req, reqId, t) => {
             if (req.subtype === "initialize") {
-              queueMicrotask(() => {
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: {
-                      pid: 7501,
-                      current_permission_mode: "default",
-                      models: [
-                        {
-                          value: "default",
-                          resolvedModel: "claude-opus-5-5",
-                          displayName: "Default (recommended)",
-                          supportedEffortLevels: [
-                            "low",
-                            "medium",
-                            "high",
-                            "xhigh",
-                            "max",
-                          ],
-                        },
-                        {
-                          value: "sonnet",
-                          resolvedModel: "claude-sonnet-5-5",
-                          displayName: "Sonnet",
-                          supportedEffortLevels: ["low", "medium", "high"],
-                        },
-                      ],
-                    },
+              t.replyControlSuccess(reqId, {
+                pid: 7501,
+                current_permission_mode: "default",
+                models: [
+                  {
+                    value: "default",
+                    resolvedModel: "claude-opus-5-5",
+                    displayName: "Default (recommended)",
+                    supportedEffortLevels: [
+                      "low",
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max",
+                    ],
                   },
-                });
-              });
-              return true;
-            }
-            if (req.subtype === "set_model") {
-              queueMicrotask(() => {
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { model: req.model },
+                  {
+                    value: "sonnet",
+                    resolvedModel: "claude-sonnet-5-5",
+                    displayName: "Sonnet",
+                    supportedEffortLevels: ["low", "medium", "high"],
                   },
-                });
-              });
-              return true;
-            }
-            if (req.subtype === "set_permission_mode") {
-              queueMicrotask(() => {
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { mode: req.mode },
-                  },
-                });
-              });
-              return true;
-            }
-            if (req.subtype === "apply_flag_settings") {
-              queueMicrotask(() => {
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: {},
-                  },
-                });
+                ],
               });
               return true;
             }
             return false;
           },
-        });
-        spawned.push({ opts, transport });
-        return new ClaudeStreamClient({ ...opts, transport });
-      },
+        }),
     });
 
     try {
@@ -2173,13 +1729,11 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       // 2. Invalid effort / permissionMode rejected with 400 unsupported.
       await assert.rejects(
         driver.updateSessionConfig(sessId, { effort: "ultra" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       await assert.rejects(
         driver.updateSessionConfig(sessId, { permissionMode: "bogus" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
 
       // 3. Cold update queues initial flags passed when managed process spawns.
@@ -2230,41 +1784,25 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         effort: "xhigh",
       });
       assert.ok(
-        liveTransport.sent.some(
-          (m) =>
-            m.type === "control_request" &&
-            (m.request as Record<string, unknown>)?.subtype === "set_model" &&
-            (m.request as Record<string, unknown>)?.model === "claude-opus-5-5",
+        getClaudeControlRequests(liveTransport, "set_model").some(
+          (r) => r.model === "claude-opus-5-5",
         ),
       );
       assert.ok(
-        liveTransport.sent.some(
-          (m) =>
-            m.type === "control_request" &&
-            (m.request as Record<string, unknown>)?.subtype ===
-              "set_permission_mode" &&
-            (m.request as Record<string, unknown>)?.mode ===
-              "bypassPermissions",
+        getClaudeControlRequests(liveTransport, "set_permission_mode").some(
+          (r) => r.mode === "bypassPermissions",
         ),
       );
       assert.ok(
-        liveTransport.sent.some(
-          (m) =>
-            m.type === "control_request" &&
-            (m.request as Record<string, unknown>)?.subtype ===
-              "apply_flag_settings" &&
-            (
-              (m.request as Record<string, unknown>)?.settings as Record<
-                string,
-                unknown
-              >
-            )?.effortLevel === "xhigh",
+        getClaudeControlRequests(liveTransport, "apply_flag_settings").some(
+          (r) =>
+            (r.settings as Record<string, unknown>)?.effortLevel === "xhigh",
         ),
       );
 
       // External PID blocks updateSessionConfig with 409 session_busy.
       alivePids.add(9595);
-      const extPid = await writePidFile(tmpDir, 9595, {
+      const extPid = await writeClaudePidFile(tmpDir, 9595, {
         pid: 9595,
         sessionId: sessId,
         cwd: workspaceDir,
@@ -2272,8 +1810,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       });
       await assert.rejects(
         driver.updateSessionConfig(sessId, { effort: "low" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       alivePids.delete(9595);
       await fs.rm(extPid, { force: true });
@@ -2329,21 +1866,14 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       "utf8",
     );
 
-    const spawned: Array<{
-      opts: ClaudeStreamClientOptions;
-      transport: ScriptedClaudeTransport;
-    }> = [];
     let failPermissionOnce = false;
-
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
+    const { driver, spawned } = makeClaudeDriver(tmpDir, {
       managedIdleTimeoutMs: 30,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) => {
-        const transport = new ScriptedClaudeTransport({
-          pid: 7600 + spawned.length,
-          initializePid: 7700 + spawned.length,
+      createTransport: (idx, opts) =>
+        new ScriptedClaudeTransport({
+          pid: 7600 + idx,
+          initializePid: 7700 + idx,
+          autoConfig: true,
           onControlSend: (req, reqId, t) => {
             if (req.subtype === "initialize") {
               // Simulate Claude rejecting `--allow-dangerously-skip-permissions` under root
@@ -2355,98 +1885,40 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
                 });
                 return true;
               }
-              queueMicrotask(() => {
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: {
-                      pid: 7700,
-                      models: [
-                        {
-                          value: "default",
-                          resolvedModel: "claude-opus-5-5",
-                          displayName: "Default",
-                          supportedEffortLevels: ["low", "high"],
-                        },
-                        {
-                          value: "opus",
-                          resolvedModel: "claude-opus-5-5",
-                          displayName: "Opus",
-                          supportedEffortLevels: ["low", "high"],
-                        },
-                        {
-                          value: "haiku",
-                          resolvedModel: "claude-haiku-4-5",
-                          displayName: "Haiku",
-                          supportsEffort: false,
-                          supportedEffortLevels: [],
-                        },
-                      ],
-                    },
+              t.replyControlSuccess(reqId, {
+                pid: 7700,
+                models: [
+                  {
+                    value: "default",
+                    resolvedModel: "claude-opus-5-5",
+                    displayName: "Default",
+                    supportedEffortLevels: ["low", "high"],
                   },
-                });
+                  {
+                    value: "opus",
+                    resolvedModel: "claude-opus-5-5",
+                    displayName: "Opus",
+                    supportedEffortLevels: ["low", "high"],
+                  },
+                  {
+                    value: "haiku",
+                    resolvedModel: "claude-haiku-4-5",
+                    displayName: "Haiku",
+                    supportsEffort: false,
+                    supportedEffortLevels: [],
+                  },
+                ],
               });
               return true;
             }
-            if (req.subtype === "set_model") {
-              queueMicrotask(() => {
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { model: req.model },
-                  },
-                });
-              });
-              return true;
-            }
-            if (req.subtype === "set_permission_mode") {
-              queueMicrotask(() => {
-                if (failPermissionOnce) {
-                  failPermissionOnce = false;
-                  t.emit({
-                    type: "control_response",
-                    response: {
-                      subtype: "error",
-                      request_id: reqId,
-                      error: "mode rejected",
-                    },
-                  });
-                } else {
-                  t.emit({
-                    type: "control_response",
-                    response: {
-                      subtype: "success",
-                      request_id: reqId,
-                      response: { mode: req.mode },
-                    },
-                  });
-                }
-              });
-              return true;
-            }
-            if (req.subtype === "apply_flag_settings") {
-              queueMicrotask(() => {
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: {},
-                  },
-                });
-              });
+            if (req.subtype === "set_permission_mode" && failPermissionOnce) {
+              failPermissionOnce = false;
+              t.replyControlError(reqId, "mode rejected");
               return true;
             }
             return false;
           },
-        });
-        spawned.push({ opts, transport });
-        return new ClaudeStreamClient({ ...opts, transport });
-      },
+        }),
     });
 
     try {
@@ -2494,8 +1966,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         driver.updateSessionConfig(sessId, {
           permissionMode: "bypassPermissions",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
 
       // Finish turn -> live mixed-case effort normalizes to lowercase, and partial live failure preserves model.
@@ -2506,8 +1977,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
           model: "claude-opus-5-5",
           permissionMode: "plan",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       const afterPartial = await driver.getSession(sessId);
       assert.strictEqual(afterPartial?.config?.model, "claude-opus-5-5");
@@ -2523,7 +1993,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       assert.strictEqual(haiku.config?.effort, undefined);
 
       // After idle release, consumed overrides must NOT shadow later external JSONL edits.
-      await new Promise((r) => setTimeout(r, 70));
+      await sleep(70);
       await fs.appendFile(
         filePath,
         `${JSON.stringify({
@@ -2554,19 +2024,11 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     let modeBehavior:
       "root-path-error" | "bypass-rejected" | "mode-mismatch-fail" =
       "root-path-error";
-    const spawned: Array<{
-      opts: ClaudeStreamClientOptions;
-      transport: ScriptedClaudeTransport;
-    }> = [];
-
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) => {
-        const transport = new ScriptedClaudeTransport({
-          pid: 7800 + spawned.length,
-          initializePid: 7900 + spawned.length,
+    const { driver, spawned } = makeClaudeDriver(tmpDir, {
+      createTransport: (idx, opts) =>
+        new ScriptedClaudeTransport({
+          pid: 7800 + idx,
+          initializePid: 7900 + idx,
           onControlSend: (req, reqId, t) => {
             if (req.subtype === "initialize") {
               if (modeBehavior === "root-path-error") {
@@ -2586,50 +2048,27 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
                 });
                 return true;
               }
-              queueMicrotask(() => {
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: {
-                      pid: 7900,
-                      current_permission_mode: "default",
-                      models: [],
-                    },
-                  },
-                });
+              t.replyControlSuccess(reqId, {
+                pid: 7900,
+                current_permission_mode: "default",
+                models: [],
               });
               return true;
             }
             if (req.subtype === "set_permission_mode") {
-              queueMicrotask(() => {
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "error",
-                    request_id: reqId,
-                    error: "cannot switch to plan mode",
-                  },
-                });
-              });
+              t.replyControlError(reqId, "cannot switch to plan mode");
               return true;
             }
             return false;
           },
-        });
-        spawned.push({ opts, transport });
-        return new ClaudeStreamClient({ ...opts, transport });
-      },
+        }),
     });
 
     try {
       // 1. Unrelated error mentioning `/root/` must NOT retry or disable bypassPermissions.
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Unrelated root error" }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
       assert.strictEqual(spawned.length, 1);
       const optsAfterRootErr = await driver.getConfigOptions(sessId);
@@ -2646,8 +2085,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       await driver.updateSessionConfig(sessId, { permissionMode: "plan" });
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Must not run as default" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       const mismatchTransport = spawned[spawned.length - 1].transport;
       assert.strictEqual(
@@ -2668,8 +2106,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       });
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Blocked bypass" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         (await driver.getSession(sessId))?.config?.permissionMode,
@@ -2684,8 +2121,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       spawned[spawned.length - 1].transport.emitResult({ subtype: "success" });
       await assert.rejects(
         driver.updateSessionConfig(sessId, { permissionMode: "plan" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
     } finally {
       driver.dispose();
@@ -2696,43 +2132,24 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     const sessId = "93939393-9393-4939-8939-939393939393";
     await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
 
-    const finishedEvents: Array<
-      import("../../agents/types").TurnFinishedEvent
-    > = [];
+    const finishedEvents: TurnFinishedEvent[] = [];
     const interruptRequests: Array<Record<string, unknown>> = [];
     let nextInterruptReceipt: Record<string, unknown> = {};
-    const spawned: ScriptedClaudeTransport[] = [];
 
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) => {
-        const transport = new ScriptedClaudeTransport({
-          pid: 8100 + spawned.length,
-          initializePid: 8200 + spawned.length,
+    const { driver, transports: spawned } = makeClaudeDriver(tmpDir, {
+      createTransport: (idx) =>
+        new ScriptedClaudeTransport({
+          pid: 8100 + idx,
+          initializePid: 8200 + idx,
           onControlSend: (req, reqId, t) => {
             if (req.subtype === "interrupt") {
               interruptRequests.push(req);
-              const payload = nextInterruptReceipt;
-              queueMicrotask(() => {
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: payload,
-                  },
-                });
-              });
+              t.replyControlSuccess(reqId, nextInterruptReceipt);
               return true;
             }
             return false;
           },
-        });
-        spawned.push(transport);
-        return new ClaudeStreamClient({ ...opts, transport });
-      },
+        }),
     });
     driver.setOnTurnFinished((ev) => finishedEvents.push(ev));
 
@@ -2772,7 +2189,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         terminal_reason: "completed",
         origin_kind: "task_notification",
       });
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
       assert.strictEqual(driver.hasActiveManagedTurn(sessId), true);
       assert.strictEqual(finishedEvents.length, 0);
 
@@ -2785,7 +2202,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         true,
       );
       assert.strictEqual(driver.hasActiveManagedTurn(sessId), false);
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
       assert.strictEqual(finishedEvents.length, 1);
       assert.strictEqual(finishedEvents[0].outcome, "interrupted");
 
@@ -2803,7 +2220,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         terminal_reason: "max_tokens",
         user_message_uuids: [uuid2],
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(finishedEvents.length, 2);
       assert.strictEqual(finishedEvents[1].outcome, "failed");
 
@@ -2819,7 +2236,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         terminal_reason: "completed",
         user_message_uuids: [uuid3],
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(finishedEvents.length, 3);
       assert.strictEqual(finishedEvents[2].outcome, "completed");
 
@@ -2831,14 +2248,14 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         tool_name: "Bash",
         input: { command: "echo hi" },
       });
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
       nextInterruptReceipt = { cancelled: [uuid4] };
       await driver.interruptTurn(sessId);
       assert.strictEqual(
         interruptRequests[interruptRequests.length - 1]?.cancel_queued,
         true,
       );
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
       assert.strictEqual(finishedEvents.length, 4);
       assert.strictEqual(finishedEvents[3].outcome, "interrupted");
 
@@ -2852,7 +2269,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         terminal_reason: "completed",
         origin: { kind: "human" },
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(finishedEvents.length, 4);
     } finally {
       driver.dispose();
@@ -2864,20 +2281,12 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
 
     let nextWriteFailure: "none" | "pre-closed" | "write-error" = "write-error";
-    const { ClaudePreWriteClosedError, ClaudePromptWriteError } =
-      await import("../../agents/drivers/claudeStreamClient");
-
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) => {
-        const base = new ScriptedClaudeTransport({
+    const { driver } = makeClaudeDriver(tmpDir, {
+      createTransport: () =>
+        new ScriptedClaudeTransport({
           pid: 9100,
           initializePid: 9200,
-        });
-        const transport = Object.assign(base, {
-          async sendAsync(line: string): Promise<void> {
+          sendAsync: async (line, transport) => {
             const parsed = JSON.parse(line) as { type?: string };
             if (parsed.type === "user") {
               if (nextWriteFailure === "write-error") {
@@ -2887,11 +2296,9 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
                 throw new ClaudePreWriteClosedError("stdin already closed");
               }
             }
-            base.send(line);
+            transport.send(line);
           },
-        });
-        return new ClaudeStreamClient({ ...opts, transport });
-      },
+        }),
     });
 
     try {
@@ -2926,38 +2333,25 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       writeStartedResolve = r;
     });
     let capturedPromptUuid = "";
-    let transportRef!: ScriptedClaudeTransport;
     const finishedEvents: Array<{ nativeId: string; outcome: string }> = [];
 
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createStreamClient: (opts) => {
-        const base = new ScriptedClaudeTransport({
+    const { driver, transports } = makeClaudeDriver(tmpDir, {
+      createTransport: () =>
+        new ScriptedClaudeTransport({
           pid: 9300,
           initializePid: 9400,
           onControlSend: (req, reqId, t) => {
             if (req.subtype === "interrupt") {
-              queueMicrotask(() => {
-                t.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { cancelled: [capturedPromptUuid] },
-                  },
-                });
-              });
+              t.replyControlSuccess(reqId, { cancelled: [capturedPromptUuid] });
               return true;
             }
             return false;
           },
-        });
-        transportRef = base;
-        const transport = Object.assign(base, {
-          async sendAsync(line: string): Promise<void> {
-            const parsed = JSON.parse(line) as { type?: string; uuid?: string };
+          sendAsync: async (line, transport) => {
+            const parsed = JSON.parse(line) as {
+              type?: string;
+              uuid?: string;
+            };
             if (parsed.type === "user") {
               capturedPromptUuid = String(parsed.uuid ?? "");
               writeStartedResolve();
@@ -2965,11 +2359,9 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
                 releaseWrite = resolve;
               });
             }
-            base.send(line);
+            transport.send(line);
           },
-        });
-        return new ClaudeStreamClient({ ...opts, transport });
-      },
+        }),
     });
     driver.setOnTurnFinished((ev) => finishedEvents.push(ev));
 
@@ -2980,7 +2372,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
 
       // 1. While stdin confirmation is still pending, a stray result with another UUID
       //    must be IGNORED (must NOT finish or advance the turn).
-      transportRef.emit({
+      transports[0].emit({
         type: "result",
         subtype: "success",
         is_error: false,
@@ -2988,7 +2380,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         terminal_reason: "completed",
         user_message_uuids: ["unrelated-prev-uuid"],
       });
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
       assert.strictEqual(
         finishedEvents.length,
         0,
@@ -2998,7 +2390,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       // 2. Calling interruptTurn while stdin confirmation is pending must match
       //    the pre-assigned prompt UUID in `receipt.cancelled` and finish as interrupted!
       await driver.interruptTurn(sessId);
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
       assert.strictEqual(finishedEvents.length, 1);
       assert.strictEqual(finishedEvents[0].outcome, "interrupted");
 
@@ -3030,66 +2422,26 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
 
     const alivePids = new Set<number>();
     let rejectNextPermissionMode = false;
-    const spawned: ScriptedClaudeTransport[] = [];
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver, transports: spawned } = makeClaudeDriver(tmpDir, {
       isPidAlive: (pid) => alivePids.has(pid),
       managedIdleTimeoutMs: 60_000,
-      createStreamClient: (opts) => {
-        const transport = new ScriptedClaudeTransport({
+      createTransport: () =>
+        new ScriptedClaudeTransport({
+          autoConfig: { sync: true },
           onControlSend: (req, reqId, tr) => {
-            if (req.subtype === "set_permission_mode") {
-              if (rejectNextPermissionMode) {
-                rejectNextPermissionMode = false;
-                tr.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "error",
-                    request_id: reqId,
-                    error: "Permission mode rejected",
-                  },
-                });
-                return true;
-              }
-              tr.emit({
-                type: "control_response",
-                response: {
-                  subtype: "success",
-                  request_id: reqId,
-                  response: { mode: req.mode },
-                },
-              });
-              return true;
-            }
-            if (req.subtype === "set_model") {
-              tr.emit({
-                type: "control_response",
-                response: {
-                  subtype: "success",
-                  request_id: reqId,
-                  response: { model: req.model },
-                },
-              });
-              return true;
-            }
-            if (req.subtype === "apply_flag_settings") {
-              tr.emit({
-                type: "control_response",
-                response: {
-                  subtype: "success",
-                  request_id: reqId,
-                  response: {},
-                },
+            if (
+              req.subtype === "set_permission_mode" &&
+              rejectNextPermissionMode
+            ) {
+              rejectNextPermissionMode = false;
+              tr.replyControlError(reqId, "Permission mode rejected", {
+                sync: true,
               });
               return true;
             }
             return false;
           },
-        });
-        spawned.push(transport);
-        return new ClaudeStreamClient({ ...opts, transport });
-      },
+        }),
     });
 
     try {
@@ -3112,22 +2464,16 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       assert.strictEqual(t.sent.length, sentBefore);
 
       // 2. While a pending approval interaction exists, configureSession is false and PATCH rejects 409.
-      t.emit({
-        type: "control_request",
-        request_id: "perm-mt-1",
-        request: {
-          subtype: "can_use_tool",
-          tool_name: "Bash",
-          input: { command: "echo hi" },
-        },
+      t.emitCanUseTool("perm-mt-1", {
+        tool_name: "Bash",
+        input: { command: "echo hi" },
       });
       const waitingSnap = await driver.getSession(sessId);
       assert.strictEqual(waitingSnap?.status, "waiting_approval");
       assert.strictEqual(waitingSnap?.capabilities.configureSession, false);
       await assert.rejects(
         driver.updateSessionConfig(sessId, { effort: "high" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
       await driver.respondInteraction(
         sessId,
@@ -3181,8 +2527,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       const sentBeforeTurn3 = t.sent.length;
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Must abort before prompt" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       const turn3Msgs = t.sent.slice(sentBeforeTurn3);
       assert.strictEqual(
@@ -3209,12 +2554,8 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       assert.strictEqual(switched.config?.effort, undefined);
       const modelOnlyMsgs = t.sent.slice(sentBeforeModelOnly);
       assert.strictEqual(
-        modelOnlyMsgs.some(
-          (m) =>
-            m.type === "control_request" &&
-            (m.request as Record<string, unknown>)?.subtype ===
-              "apply_flag_settings",
-        ),
+        getClaudeControlRequests(modelOnlyMsgs, "apply_flag_settings").length >
+          0,
         false,
         "idle model-only edit must not replay stale mid-turn effort",
       );
@@ -3229,67 +2570,39 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       cwd: workspaceDir,
     });
     // Mark as a pre-turn fork with safe mode "default" (via custom-title marker, matching forkSession).
-    const cwdIdentity = await captureDirectoryIdentity(workspaceDir);
-    await fs.appendFile(
-      sessionPath,
-      `${JSON.stringify({
-        type: "custom-title",
-        customTitle: "Forked Claude Session",
-        sessionId: sessId,
-        podiumForkSafeMode: "default",
-        podiumForkCwdIdentity: serializeCwdIdentity(cwdIdentity),
-      })}\n`,
-      "utf8",
-    );
+    await appendClaudeForkMarker(sessionPath, sessId, workspaceDir, {
+      customTitle: "Forked Claude Session",
+      safePermissionMode: "default",
+    });
 
     let releaseSetModel: (() => void) | undefined;
     let delayNextSetModel = false;
-    const spawned: ScriptedClaudeTransport[] = [];
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const { driver, transports: spawned } = makeClaudeDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createStreamClient: (opts) => {
-        const transport = new ScriptedClaudeTransport({
+      createTransport: () =>
+        new ScriptedClaudeTransport({
           onControlSend: (req, reqId, tr) => {
             if (req.subtype === "set_model") {
-              const reply = () =>
-                tr.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { model: req.model },
-                  },
-                });
               if (delayNextSetModel) {
                 delayNextSetModel = false;
-                releaseSetModel = reply;
+                releaseSetModel = () =>
+                  tr.replyControlSuccess(
+                    reqId,
+                    { model: req.model },
+                    { sync: true },
+                  );
               } else {
-                queueMicrotask(reply);
+                tr.replyControlSuccess(reqId, { model: req.model });
               }
               return true;
             }
             if (req.subtype === "set_permission_mode") {
-              queueMicrotask(() => {
-                tr.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { mode: req.mode },
-                  },
-                });
-              });
+              tr.replyControlSuccess(reqId, { mode: req.mode });
               return true;
             }
             return false;
           },
-        });
-        spawned.push(transport);
-        return new ClaudeStreamClient({ ...opts, transport });
-      },
+        }),
     });
 
     try {
@@ -3315,14 +2628,13 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       const userCountBefore = t.sent.filter((m) => m.type === "user").length;
       const firstSend = driver.sendMessage(sessId, { text: "Concurrent A" });
       for (let i = 0; i < 40 && !releaseSetModel; i++) {
-        await new Promise((r) => setTimeout(r, 5));
+        await sleep(5);
       }
       assert.ok(releaseSetModel, "expected first send to pause on set_model");
 
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Concurrent B" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
       releaseSetModel();
       await firstSend;
@@ -3351,48 +2663,24 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     const sessionPath = await writeClaudeSession(tmpDir, sessId, {
       cwd: workspaceDir,
     });
-    const cwdIdentity = await captureDirectoryIdentity(workspaceDir);
-    await fs.appendFile(
-      sessionPath,
-      `${JSON.stringify({
-        type: "custom-title",
-        customTitle: "Cold Fork Claude Session",
-        sessionId: sessId,
-        podiumForkSafeMode: "default",
-        podiumForkCwdIdentity: serializeCwdIdentity(cwdIdentity),
-      })}\n`,
-      "utf8",
-    );
+    await appendClaudeForkMarker(sessionPath, sessId, workspaceDir, {
+      customTitle: "Cold Fork Claude Session",
+      safePermissionMode: "default",
+    });
 
-    const deltas: Array<import("../../agents/types").SessionDelta> = [];
-    const spawned: ScriptedClaudeTransport[] = [];
-    const driver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const deltas: SessionDelta[] = [];
+    const { driver, transports: spawned } = makeClaudeDriver(tmpDir, {
       managedIdleTimeoutMs: 25,
-      createStreamClient: (opts) => {
-        const transport = new ScriptedClaudeTransport({
+      createTransport: () =>
+        new ScriptedClaudeTransport({
           onControlSend: (req, reqId, tr) => {
             if (req.subtype === "set_permission_mode") {
-              queueMicrotask(() => {
-                tr.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { mode: req.mode },
-                  },
-                });
-              });
+              tr.replyControlSuccess(reqId, { mode: req.mode });
               return true;
             }
             return false;
           },
-        });
-        spawned.push(transport);
-        return new ClaudeStreamClient({ ...opts, transport });
-      },
+        }),
     });
     driver.startWatching(
       (delta) => deltas.push(delta),
@@ -3401,7 +2689,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
 
     try {
       await driver.sendMessage(sessId, { text: "Turn 1" });
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       const upserts = deltas.filter(
         (d) => d.type === "session_upsert" && d.session?.nativeId === sessId,
       );
@@ -3419,7 +2707,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       });
       spawned[0].emitResult({ subtype: "success" });
       for (let i = 0; i < 60 && !spawned[0].closed; i++) {
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
       }
       assert.strictEqual(spawned[0].closed, true);
 
@@ -3440,45 +2728,29 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         disposeSessId,
         { cwd: workspaceDir },
       );
-      await fs.appendFile(
+      await appendClaudeForkMarker(
         disposeSessionPath,
-        `${JSON.stringify({
-          type: "custom-title",
+        disposeSessId,
+        workspaceDir,
+        {
           customTitle: "Dispose Fork Claude Session",
-          sessionId: disposeSessId,
-          podiumForkSafeMode: "default",
-          podiumForkCwdIdentity: serializeCwdIdentity(cwdIdentity),
-        })}\n`,
-        "utf8",
-      );
-      const disposeDriver = new ClaudeDriver({
-        getClaudeHome: () => tmpDir,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-        managedIdleTimeoutMs: 60_000,
-        createStreamClient: (opts) => {
-          const tr = new ScriptedClaudeTransport({
-            onControlSend: (req, reqId, transport) => {
-              if (req.subtype === "set_permission_mode") {
-                queueMicrotask(() => {
-                  transport.emit({
-                    type: "control_response",
-                    response: {
-                      subtype: "success",
-                      request_id: reqId,
-                      response: { mode: req.mode },
-                    },
-                  });
-                });
-                return true;
-              }
-              return false;
-            },
-          });
-          spawned.push(tr);
-          return new ClaudeStreamClient({ ...opts, transport: tr });
+          safePermissionMode: "default",
         },
-      });
+      );
+      const { driver: disposeDriver, transports: disposeTransports } =
+        makeClaudeDriver(tmpDir, {
+          managedIdleTimeoutMs: 60_000,
+          createTransport: () =>
+            new ScriptedClaudeTransport({
+              onControlSend: (req, reqId, transport) => {
+                if (req.subtype === "set_permission_mode") {
+                  transport.replyControlSuccess(reqId, { mode: req.mode });
+                  return true;
+                }
+                return false;
+              },
+            }),
+        });
       await disposeDriver.updateSessionConfig(disposeSessId, {
         permissionMode: "acceptEdits",
       });
@@ -3495,7 +2767,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         text: "Dispose during fork persist",
       });
       for (let i = 0; i < 40 && !releasePersist; i++) {
-        await new Promise((r) => setTimeout(r, 5));
+        await sleep(5);
       }
       assert.ok(
         releasePersist,
@@ -3503,17 +2775,12 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       );
       disposeDriver.dispose();
       assert.strictEqual(
-        spawned.at(-1)?.closed,
+        disposeTransports.at(-1)?.closed,
         true,
         "dispose() must close client tracked in connectingClients during fork persistence",
       );
       releasePersist();
-      await assert.rejects(
-        coldSend,
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
-      );
+      await assert.rejects(coldSend, isControlError("runtime_unavailable"));
       const rtMap = (
         disposeDriver as unknown as { runtimes: Map<string, unknown> }
       ).runtimes;
@@ -3535,56 +2802,49 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     await writeClaudeSession(tmpDir, extSessId, { cwd: workspaceDir });
     const alivePids = new Set<number>();
     let releaseSetModel: (() => void) | undefined;
-    const extTransports: ScriptedClaudeTransport[] = [];
-    const extDriver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => alivePids.has(pid),
-      managedIdleTimeoutMs: 60_000,
-      createStreamClient: (opts) => {
-        const tr = new ScriptedClaudeTransport({
-          pid: 7400,
-          initializePid: 7401,
-          onControlSend: (req, reqId, transport) => {
-            if (req.subtype === "set_model") {
-              releaseSetModel = () => {
-                transport.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { model: req.model },
-                  },
-                });
-              };
-              return true;
-            }
-            return false;
-          },
-        });
-        extTransports.push(tr);
-        return new ClaudeStreamClient({ ...opts, transport: tr });
+    const { driver: extDriver, transports: extTransports } = makeClaudeDriver(
+      tmpDir,
+      {
+        isPidAlive: (pid) => alivePids.has(pid),
+        managedIdleTimeoutMs: 60_000,
+        createTransport: () =>
+          new ScriptedClaudeTransport({
+            pid: 7400,
+            initializePid: 7401,
+            onControlSend: (req, reqId, transport) => {
+              if (req.subtype === "set_model") {
+                releaseSetModel = () =>
+                  transport.replyControlSuccess(
+                    reqId,
+                    { model: req.model },
+                    { sync: true },
+                  );
+                return true;
+              }
+              return false;
+            },
+          }),
       },
-    });
+    );
     try {
       await extDriver.sendMessage(extSessId, { text: "Turn 1" });
       await extDriver.updateSessionConfig(extSessId, {
         model: "claude-opus-4-6",
       });
       extTransports[0].emitResult({ subtype: "success" });
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       const turn2 = extDriver.sendMessage(extSessId, {
         text: "Turn 2 races external terminal",
       });
       for (let i = 0; i < 40 && !releaseSetModel; i++) {
-        await new Promise((r) => setTimeout(r, 5));
+        await sleep(5);
       }
       assert.ok(releaseSetModel, "expected deferred set_model to be in flight");
 
       // External terminal opens the session while `set_model` is in flight.
       alivePids.add(9888);
-      await writePidFile(tmpDir, 9888, {
+      await writeClaudePidFile(tmpDir, 9888, {
         pid: 9888,
         sessionId: extSessId,
         cwd: workspaceDir,
@@ -3593,11 +2853,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       });
       releaseSetModel();
 
-      await assert.rejects(
-        turn2,
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
-      );
+      await assert.rejects(turn2, isControlError("session_busy"));
       assert.strictEqual(
         extTransports[0].closed,
         true,
@@ -3620,17 +2876,15 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     //    silently falling back to broader default permissions.
     const timeoutSessId = "abababab-abab-4bab-8bab-ababababab02";
     await writeClaudeSession(tmpDir, timeoutSessId, { cwd: workspaceDir });
-    const timeoutTransports: ScriptedClaudeTransport[] = [];
-    const timeoutSpawns: Array<{ permissionMode?: string }> = [];
-    const timeoutDriver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const {
+      driver: timeoutDriver,
+      transports: timeoutTransports,
+      spawned: timeoutSpawns,
+    } = makeClaudeDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createStreamClient: (opts) => {
-        const idx = timeoutTransports.length;
-        timeoutSpawns.push({ permissionMode: opts.initialPermissionMode });
-        const tr = new ScriptedClaudeTransport({
+      requestTimeoutMs: 40,
+      createTransport: (idx) =>
+        new ScriptedClaudeTransport({
           pid: 7500 + idx,
           initializePid: 7500 + idx,
           onControlSend: (req, reqId, transport) => {
@@ -3641,28 +2895,12 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
                 // paths.
                 return true;
               }
-              queueMicrotask(() => {
-                transport.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { mode: req.mode },
-                  },
-                });
-              });
+              transport.replyControlSuccess(reqId, { mode: req.mode });
               return true;
             }
             return false;
           },
-        });
-        timeoutTransports.push(tr);
-        return new ClaudeStreamClient({
-          ...opts,
-          requestTimeoutMs: 40,
-          transport: tr,
-        });
-      },
+        }),
     });
     try {
       // Establish confirmed Plan mode on the non-fork live child before Turn 1.
@@ -3670,21 +2908,20 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         permissionMode: "plan",
       });
       await timeoutDriver.sendMessage(timeoutSessId, { text: "Turn 1" });
-      assert.strictEqual(timeoutSpawns[0]?.permissionMode, "plan");
+      assert.strictEqual(timeoutSpawns[0]?.opts.initialPermissionMode, "plan");
 
       // Queue a mid-turn upgrade to `acceptEdits`, then finish Turn 1.
       await timeoutDriver.updateSessionConfig(timeoutSessId, {
         permissionMode: "acceptEdits",
       });
       timeoutTransports[0].emitResult({ subtype: "success" });
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       await assert.rejects(
         timeoutDriver.sendMessage(timeoutSessId, {
           text: "Turn 2 hits ambiguous permission timeout",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         timeoutTransports[0].closed,
@@ -3710,12 +2947,12 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         "retry after timed-out permission upgrade must spawn a fresh child",
       );
       assert.strictEqual(
-        timeoutSpawns[1]?.permissionMode,
+        timeoutSpawns[1]?.opts.initialPermissionMode,
         "plan",
         "replacement child after deferred permission timeout must restore Plan",
       );
       timeoutTransports[1].emitResult({ subtype: "success" });
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       // Direct idle edit path: session is idle in confirmed Plan, and an idle
       // PATCH to `acceptEdits` times out -> child 1 is closed, Plan is
@@ -3724,8 +2961,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         timeoutDriver.updateSessionConfig(timeoutSessId, {
           permissionMode: "acceptEdits",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         timeoutTransports[1].closed,
@@ -3745,7 +2981,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       });
       assert.strictEqual(timeoutTransports.length, 3);
       assert.strictEqual(
-        timeoutSpawns[2]?.permissionMode,
+        timeoutSpawns[2]?.opts.initialPermissionMode,
         "plan",
         "replacement child after idle permission timeout must restore Plan",
       );
@@ -3760,72 +2996,18 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     //    and re-applies model + effort rather than silently dropping restrictions.
     const crashFlushId = "abababab-abab-4bab-8bab-ababababab03";
     await writeClaudeSession(tmpDir, crashFlushId, { cwd: workspaceDir });
-    const crashFlushTransports: ScriptedClaudeTransport[] = [];
-    const spawnCalls: Array<{
-      permissionMode?: string;
-      model?: string;
-      effort?: string;
-    }> = [];
-    const crashFlushDriver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const {
+      driver: crashFlushDriver,
+      transports: crashFlushTransports,
+      spawned: crashFlushSpawns,
+    } = makeClaudeDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createStreamClient: (opts) => {
-        spawnCalls.push({
-          permissionMode: opts.initialPermissionMode,
-          model: opts.initialModel,
-          effort: opts.initialEffort,
-        });
-        const tr = new ScriptedClaudeTransport({
-          pid: 7600 + crashFlushTransports.length,
-          initializePid: 7600 + crashFlushTransports.length,
-          onControlSend: (req, reqId, transport) => {
-            if (req.subtype === "set_model") {
-              queueMicrotask(() => {
-                transport.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { model: req.model },
-                  },
-                });
-              });
-              return true;
-            }
-            if (req.subtype === "set_permission_mode") {
-              queueMicrotask(() => {
-                transport.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { mode: req.mode },
-                  },
-                });
-              });
-              return true;
-            }
-            if (req.subtype === "apply_flag_settings") {
-              queueMicrotask(() => {
-                transport.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: {},
-                  },
-                });
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        crashFlushTransports.push(tr);
-        return new ClaudeStreamClient({ ...opts, transport: tr });
-      },
+      createTransport: (idx) =>
+        new ScriptedClaudeTransport({
+          pid: 7600 + idx,
+          initializePid: 7600 + idx,
+          autoConfig: true,
+        }),
     });
     try {
       await crashFlushDriver.sendMessage(crashFlushId, { text: "Turn 1" });
@@ -3835,7 +3017,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         permissionMode: "plan",
       });
       crashFlushTransports[0].emitResult({ subtype: "success" });
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       const origScan = (
         crashFlushDriver as unknown as {
@@ -3860,9 +3042,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         crashFlushDriver.sendMessage(crashFlushId, {
           text: "Turn 2 crashes during post-flush scan",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
 
       // Snapshot must still reflect the restored Plan + model + effort overrides.
@@ -3876,9 +3056,15 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         text: "Turn 2 retry on fresh child",
       });
       assert.strictEqual(crashFlushTransports.length, 2);
-      assert.strictEqual(spawnCalls[1]?.permissionMode, "plan");
-      assert.strictEqual(spawnCalls[1]?.model, "claude-opus-4-6");
-      assert.strictEqual(spawnCalls[1]?.effort, "low");
+      assert.strictEqual(
+        crashFlushSpawns[1]?.opts.initialPermissionMode,
+        "plan",
+      );
+      assert.strictEqual(
+        crashFlushSpawns[1]?.opts.initialModel,
+        "claude-opus-4-6",
+      );
+      assert.strictEqual(crashFlushSpawns[1]?.opts.initialEffort, "low");
     } finally {
       crashFlushDriver.dispose();
     }
@@ -3890,39 +3076,19 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     //    and effort rather than silently restoring broader permissions.
     const partialCrashId = "abababab-abab-4bab-8bab-ababababab04";
     await writeClaudeSession(tmpDir, partialCrashId, { cwd: workspaceDir });
-    const partialCrashTransports: ScriptedClaudeTransport[] = [];
-    const partialSpawnCalls: Array<{
-      permissionMode?: string;
-      model?: string;
-      effort?: string;
-    }> = [];
-    const partialCrashDriver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const {
+      driver: partialCrashDriver,
+      transports: partialCrashTransports,
+      spawned: partialSpawnCalls,
+    } = makeClaudeDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createStreamClient: (opts) => {
-        const idx = partialCrashTransports.length;
-        partialSpawnCalls.push({
-          permissionMode: opts.initialPermissionMode,
-          model: opts.initialModel,
-          effort: opts.initialEffort,
-        });
-        const tr = new ScriptedClaudeTransport({
+      createTransport: (idx) =>
+        new ScriptedClaudeTransport({
           pid: 7700 + idx,
           initializePid: 7700 + idx,
           onControlSend: (req, reqId, transport) => {
             if (req.subtype === "set_permission_mode") {
-              queueMicrotask(() => {
-                transport.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { mode: req.mode },
-                  },
-                });
-              });
+              transport.replyControlSuccess(reqId, { mode: req.mode });
               return true;
             }
             if (req.subtype === "apply_flag_settings") {
@@ -3933,24 +3099,12 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
                 });
                 return true;
               }
-              queueMicrotask(() => {
-                transport.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: {},
-                  },
-                });
-              });
+              transport.replyControlSuccess(reqId, {});
               return true;
             }
             return false;
           },
-        });
-        partialCrashTransports.push(tr);
-        return new ClaudeStreamClient({ ...opts, transport: tr });
-      },
+        }),
     });
     try {
       await partialCrashDriver.sendMessage(partialCrashId, { text: "Turn 1" });
@@ -3959,15 +3113,13 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         effort: "high",
       });
       partialCrashTransports[0].emitResult({ subtype: "success" });
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       await assert.rejects(
         partialCrashDriver.sendMessage(partialCrashId, {
           text: "Turn 2 crashes mid-flush during effort",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
 
       // Both Plan and effort must still be pending for the replacement child.
@@ -3980,8 +3132,11 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         text: "Turn 2 retry spawns with Plan and high effort",
       });
       assert.strictEqual(partialCrashTransports.length, 2);
-      assert.strictEqual(partialSpawnCalls[1]?.permissionMode, "plan");
-      assert.strictEqual(partialSpawnCalls[1]?.effort, "high");
+      assert.strictEqual(
+        partialSpawnCalls[1]?.opts.initialPermissionMode,
+        "plan",
+      );
+      assert.strictEqual(partialSpawnCalls[1]?.opts.initialEffort, "high");
     } finally {
       partialCrashDriver.dispose();
     }
@@ -3993,60 +3148,28 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     //    the replacement child spawns in Plan instead of broader permissions.
     const partialRejectId = "abababab-abab-4bab-8bab-ababababab05";
     await writeClaudeSession(tmpDir, partialRejectId, { cwd: workspaceDir });
-    const partialRejectTransports: ScriptedClaudeTransport[] = [];
-    const partialRejectSpawns: Array<{
-      permissionMode?: string;
-      model?: string;
-      effort?: string;
-    }> = [];
-    const partialRejectDriver = new ClaudeDriver({
-      getClaudeHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const {
+      driver: partialRejectDriver,
+      transports: partialRejectTransports,
+      spawned: partialRejectSpawns,
+    } = makeClaudeDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createStreamClient: (opts) => {
-        const idx = partialRejectTransports.length;
-        partialRejectSpawns.push({
-          permissionMode: opts.initialPermissionMode,
-          model: opts.initialModel,
-          effort: opts.initialEffort,
-        });
-        const tr = new ScriptedClaudeTransport({
+      createTransport: (idx) =>
+        new ScriptedClaudeTransport({
           pid: 7800 + idx,
           initializePid: 7800 + idx,
           onControlSend: (req, reqId, transport) => {
             if (req.subtype === "set_permission_mode") {
-              queueMicrotask(() => {
-                transport.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: reqId,
-                    response: { mode: req.mode },
-                  },
-                });
-              });
+              transport.replyControlSuccess(reqId, { mode: req.mode });
               return true;
             }
             if (req.subtype === "apply_flag_settings") {
-              queueMicrotask(() => {
-                transport.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "error",
-                    request_id: reqId,
-                    error: "effort level unsupported",
-                  },
-                });
-              });
+              transport.replyControlError(reqId, "effort level unsupported");
               return true;
             }
             return false;
           },
-        });
-        partialRejectTransports.push(tr);
-        return new ClaudeStreamClient({ ...opts, transport: tr });
-      },
+        }),
     });
     try {
       await partialRejectDriver.sendMessage(partialRejectId, {
@@ -4057,15 +3180,14 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         effort: "high",
       });
       partialRejectTransports[0].emitResult({ subtype: "success" });
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       // Effort rejects while child stays open; Plan was confirmed on the child.
       await assert.rejects(
         partialRejectDriver.sendMessage(partialRejectId, {
           text: "Turn 2 partial flush rejects effort",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(partialRejectTransports[0].closed, false);
 
@@ -4073,7 +3195,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       partialRejectTransports[0].simulateCrash(
         "child exited after partial flush error",
       );
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       const snapAfterExit =
         await partialRejectDriver.getSession(partialRejectId);
@@ -4087,7 +3209,10 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         text: "Turn 2 retry spawns with preserved Plan restriction",
       });
       assert.strictEqual(partialRejectTransports.length, 2);
-      assert.strictEqual(partialRejectSpawns[1]?.permissionMode, "plan");
+      assert.strictEqual(
+        partialRejectSpawns[1]?.opts.initialPermissionMode,
+        "plan",
+      );
     } finally {
       partialRejectDriver.dispose();
     }
