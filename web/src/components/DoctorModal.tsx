@@ -180,6 +180,7 @@ export function DoctorModal({
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const mountedRef = useRef(true);
   const tabRefreshEpochRef = useRef(0);
+  const settingsRefreshEpochRef = useRef(0);
   const skipFocusRestoreRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -323,66 +324,62 @@ export function DoctorModal({
     tabRefreshEpochRef.current += 1;
     setRefreshError(null);
     setRefreshing(false);
-    if (!open || !isRemoteTab) {
+    if (!open || !isRemoteTab || hasRemoteAgents) {
       return;
     }
     const epoch = tabRefreshEpochRef.current;
-    const needsAgents = !hasRemoteAgents;
-    const needsSettings = !hasRemoteSettings;
-    if (!needsAgents && !needsSettings) {
+    setRefreshing(true);
+    void onRefresh(effectiveTab)
+      .catch((err) => {
+        if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
+          setRefreshError(
+            err instanceof Error
+              ? err.message
+              : "Failed to check remote environment",
+          );
+        }
+      })
+      .finally(() => {
+        if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
+          setRefreshing(false);
+        }
+      });
+  }, [open, isRemoteTab, effectiveTab, hasRemoteAgents, onRefresh]);
+
+  useEffect(() => {
+    settingsRefreshEpochRef.current += 1;
+    if (
+      !open ||
+      !isRemoteTab ||
+      !localNode?.authRequired ||
+      hasRemoteSettings
+    ) {
       return;
     }
-    if (needsAgents) {
-      setRefreshing(true);
-    }
-    const tasks: Promise<void>[] = [];
-    if (needsAgents) {
-      tasks.push(
-        onRefresh(effectiveTab).catch((err) => {
-          if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
-            setRefreshError(
-              err instanceof Error
-                ? err.message
-                : "Failed to check remote environment",
-            );
-          }
-        }),
-      );
-    }
-    if (needsSettings && localNode?.authRequired) {
-      tasks.push(
-        fetchPodiumSettings({ endpointId: effectiveTab })
-          .then((settings) => {
-            if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
-              setRemoteSettingsById((prev) => ({
-                ...prev,
-                [effectiveTab]: settings,
-              }));
-            }
-          })
-          .catch(() => {
-            if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
-              setRemoteSettingsById((prev) => ({
-                ...prev,
-                [effectiveTab]: null,
-              }));
-            }
-          }),
-      );
-    }
-    void Promise.all(tasks).finally(() => {
-      if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
-        setRefreshing(false);
-      }
-    });
+    const epoch = settingsRefreshEpochRef.current;
+    void fetchPodiumSettings({ endpointId: effectiveTab })
+      .then((settings) => {
+        if (mountedRef.current && settingsRefreshEpochRef.current === epoch) {
+          setRemoteSettingsById((prev) => ({
+            ...prev,
+            [effectiveTab]: settings,
+          }));
+        }
+      })
+      .catch(() => {
+        if (mountedRef.current && settingsRefreshEpochRef.current === epoch) {
+          setRemoteSettingsById((prev) => ({
+            ...prev,
+            [effectiveTab]: null,
+          }));
+        }
+      });
   }, [
     open,
     isRemoteTab,
     effectiveTab,
-    hasRemoteAgents,
     hasRemoteSettings,
     localNode?.authRequired,
-    onRefresh,
   ]);
 
   if (!open) {
@@ -402,6 +399,7 @@ export function DoctorModal({
       return;
     }
     const epoch = ++tabRefreshEpochRef.current;
+    const settingsEpoch = ++settingsRefreshEpochRef.current;
     setRefreshing(true);
     setRefreshError(null);
     try {
@@ -410,7 +408,10 @@ export function DoctorModal({
         const remoteSettings = await fetchPodiumSettings({
           endpointId: effectiveTab,
         }).catch(() => null);
-        if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
+        if (
+          mountedRef.current &&
+          settingsRefreshEpochRef.current === settingsEpoch
+        ) {
           setRemoteSettingsById((prev) => ({
             ...prev,
             [effectiveTab]: remoteSettings,

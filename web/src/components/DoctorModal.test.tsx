@@ -896,9 +896,9 @@ describe("DoctorModal", () => {
         ],
       });
 
-      // Remove Hooks (All Online) requires explicit confirmation before firing.
+      // Remove Hooks (All Online) requires explicit confirmation showing pinned targets before firing.
       fireEvent.click(screen.getByTestId("fleet-remove-hooks-button"));
-      expect(screen.getByTestId("fleet-remove-confirm-panel")).toBeTruthy();
+      await screen.findByTestId("fleet-remove-confirm-panel");
       unmountModal();
 
       // initialFleetResults with hookNeedsInstall renders warning tone, not green success.
@@ -1149,6 +1149,7 @@ describe("DoctorModal", () => {
       });
 
       fireEvent.click(screen.getByTestId("fleet-remove-hooks-button"));
+      await screen.findByTestId("fleet-remove-confirm-panel");
       fireEvent.click(screen.getByTestId("fleet-confirm-remove-hooks-button"));
       const resultsEl = await screen.findByTestId("fleet-away-results");
 
@@ -1299,6 +1300,177 @@ describe("DoctorModal", () => {
       await waitFor(() => {
         expect(settingsGetCount).toBe(3);
       });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("pins Remove Hooks targets at confirmation open, skips peers whose identity changes, renders Away switch when Away Mode is ON without a hook, and does not restart Doctor remote agent scan when settings complete first", async () => {
+    let resolveAgents: (() => void) | undefined;
+    const onRefresh = vi.fn().mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveAgents = resolve;
+        }),
+    );
+    const uninstallCalls: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/api/v1/podium/settings?endpointId=peer1")) {
+          return new Response(
+            JSON.stringify({ ...makeSettings("installed"), awayMode: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/v1/podium/settings?endpointId=peer2")) {
+          return new Response(
+            JSON.stringify({
+              ...makeSettings("not_installed"),
+              awayMode: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (
+          url.includes("/api/v1/podium/hooks/claude") &&
+          init?.method === "DELETE"
+        ) {
+          uninstallCalls.push({ url });
+          return new Response(JSON.stringify(makeSettings("not_installed")), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ message: "Not found" }), {
+          status: 404,
+        });
+      });
+
+    try {
+      const localNode = {
+        nodeId: "local-node-1",
+        hostname: "primary-box",
+        version: "3.3.0",
+        platform: "linux",
+        pathSeparator: "/" as const,
+        protocolVersion: 1,
+        authRequired: true,
+        features: ["peer_responder", "remote_copilot_connector"],
+      };
+      const peer1 = {
+        id: "peer1",
+        name: "Peer One",
+        baseUrl: "https://peer1.devtunnels.ms",
+        enabled: true,
+        hasApiKey: true,
+        status: "connected" as const,
+        nodeId: "peer-node-1",
+        features: ["peer_responder"],
+        createdAt: "2026-12-31T00:00:00.000Z",
+        updatedAt: "2026-12-31T00:00:00.000Z",
+      };
+      const peer2 = {
+        id: "peer2",
+        name: "Peer Two",
+        baseUrl: "https://peer2.devtunnels.ms",
+        enabled: true,
+        hasApiKey: true,
+        status: "connected" as const,
+        nodeId: "peer-node-2",
+        features: ["peer_responder"],
+        createdAt: "2026-12-31T00:00:00.000Z",
+        updatedAt: "2026-12-31T00:00:00.000Z",
+      };
+
+      // 1) DoctorModal: fast settings GET completing before slow remote agents scan
+      //    must NOT re-invoke onRefresh("peer1").
+      const { unmount: unmountDoctor } = render(
+        <DoctorModal
+          open
+          agents={[]}
+          localNode={localNode}
+          endpoints={[peer1]}
+          agentsByEndpoint={{}}
+          podiumSettings={makeSettings("installed")}
+          onClose={vi.fn()}
+          onRefresh={onRefresh}
+          onOpenRemoteApprovalModal={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByRole("tab", { name: "Peer One" }));
+      await waitFor(() => {
+        expect(
+          fetchSpy.mock.calls.some(([u]) =>
+            String(u).includes("/api/v1/podium/settings?endpointId=peer1"),
+          ),
+        ).toBe(true);
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+      resolveAgents?.();
+      unmountDoctor();
+
+      // 2) RemoteApprovalModal:
+      //    a) Peer Two has not_installed + awayMode: true -> Away switch is visible to turn OFF!
+      //    b) Remove Hooks pins snapshot at confirmation open; if peer1 changes identity and
+      //       peer2 comes online AFTER confirmation opened, peer1 is skipped (identity changed)
+      //       and peer2 is NOT touched without confirmation.
+      const baseProps = {
+        open: true,
+        settings: { ...makeSettings("not_installed"), awayMode: false },
+        localNode,
+        onClose: vi.fn(),
+        onInstallHook: vi.fn().mockResolvedValue(undefined),
+        onUninstallHook: vi.fn().mockResolvedValue(undefined),
+        onToggleAwayMode: vi.fn().mockResolvedValue(undefined),
+        onLocalSettingsUpdated: vi.fn(),
+      };
+      const { rerender } = render(
+        <RemoteApprovalModal
+          {...baseProps}
+          endpoints={[peer1, { ...peer2, status: "unreachable" as const }]}
+        />,
+      );
+      await waitFor(() => {
+        expect(
+          (screen.getByTestId("fleet-remove-hooks-button") as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+      });
+      fireEvent.click(screen.getByTestId("fleet-remove-hooks-button"));
+      const confirmPanel = await screen.findByTestId(
+        "fleet-remove-confirm-panel",
+      );
+      expect(confirmPanel.textContent).toMatch(/Peer One/);
+      expect(confirmPanel.textContent).not.toMatch(/Peer Two/);
+
+      // While confirmation panel is open: peer1 changes identity AND peer2 reconnects!
+      rerender(
+        <RemoteApprovalModal
+          {...baseProps}
+          endpoints={[{ ...peer1, nodeId: "peer-node-1-replaced" }, peer2]}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("fleet-confirm-remove-hooks-button"));
+      const resultsEl = await screen.findByTestId("fleet-away-results");
+      expect(uninstallCalls).toHaveLength(0);
+      expect(resultsEl.textContent).toMatch(
+        /Peer One.*identity changed after confirmation/i,
+      );
+
+      // Select Peer Two (not_installed + awayMode: true): Away switch MUST be rendered.
+      await waitFor(() => {
+        expect(
+          fetchSpy.mock.calls.some(([u]) =>
+            String(u).includes("/api/v1/podium/settings?endpointId=peer2"),
+          ),
+        ).toBe(true);
+      });
+      fireEvent.click(screen.getByRole("tab", { name: "Peer Two" }));
+      const peer2Switch = await screen.findByRole("switch");
+      expect(peer2Switch.getAttribute("aria-checked")).toBe("true");
     } finally {
       fetchSpy.mockRestore();
     }

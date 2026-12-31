@@ -4377,13 +4377,27 @@ export function App() {
 
   const handleImportFleetManifest = useCallback(
     async (manifest: FleetManifest) => {
+      const scope = endpointScope.current;
       const report = await importFleetManifest(manifest);
+      if (scope !== endpointScope.current) {
+        return report;
+      }
+      const originalEndpoints = new Map(
+        endpointsRef.current.map((ep) => [ep.id, ep]),
+      );
       const hosts = await fetchEndpoints().catch(() => null);
-      if (hosts) {
+      if (hosts && scope === endpointScope.current) {
         endpointListMutationVersionRef.current += 1;
         setLocalNode(hosts.local);
         setEndpointAccess(hosts);
-        setEndpoints(hosts.endpoints);
+        setEndpoints((live) =>
+          mergeEndpointSnapshot(
+            originalEndpoints,
+            live,
+            hosts.endpoints,
+            deletedEndpointsRef.current,
+          ),
+        );
       }
       return report;
     },

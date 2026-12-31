@@ -1248,6 +1248,8 @@ describe("EndpointsModal", () => {
       const manifestInput = screen.getByTestId(
         "import-manifest-input",
       ) as HTMLInputElement;
+      expect(manifestInput.tabIndex).toBe(-1);
+      expect(manifestInput.getAttribute("aria-hidden")).toBe("true");
       const manifestFile = new File(
         [
           JSON.stringify({

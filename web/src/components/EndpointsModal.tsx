@@ -1052,8 +1052,10 @@ export function EndpointsModal({
                         type="file"
                         accept=".json,application/json"
                         data-testid="import-manifest-input"
+                        tabIndex={-1}
+                        aria-hidden="true"
                         onChange={(e) => void handleImportManifestFile(e)}
-                        className="sr-only"
+                        className="hidden"
                       />
                       <button
                         type="button"
