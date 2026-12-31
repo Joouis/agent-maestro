@@ -1,4 +1,14 @@
-import type { SessionActivitySummary, UnifiedEvent } from "./types";
+import { createHash, randomUUID } from "node:crypto";
+
+import {
+  SAFE_TASK_ID_PATTERN,
+  type SessionActivitySummary,
+  type SessionTask,
+  type SessionTaskCapabilities,
+  type SessionTaskSnapshot,
+  type SessionTaskUsage,
+  type UnifiedEvent,
+} from "./types";
 
 /**
  * Identifies transcript events that open a visible conversation turn.
@@ -156,6 +166,10 @@ export class ManagedBackgroundTaskTracker {
   markForegroundTask(id: string): void {
     this.foregroundTaskIds.add(id);
     this.pendingCountSubagentIds.delete(id);
+  }
+
+  isForegroundTask(id: string): boolean {
+    return this.foregroundTaskIds.has(id);
   }
 
   /**
@@ -534,6 +548,14 @@ export class ManagedBackgroundTaskTracker {
     return this.tasks.size;
   }
 
+  hasTask(id: string): boolean {
+    return this.tasks.has(id);
+  }
+
+  getActiveTasks(): ReadonlyArray<ManagedBackgroundTaskEntry> {
+    return Array.from(this.tasks.values());
+  }
+
   get lastActivityAt(): number {
     return this.lastRuntimeActivityAt;
   }
@@ -670,4 +692,544 @@ export function activitySummariesEqual(
     a.unknown === b.unknown &&
     a.evidence === b.evidence
   );
+}
+
+/** Hard serialized UTF-8 byte ceiling for a `SessionTaskSnapshot` SSE frame. */
+export const MAX_TASK_SNAPSHOT_BYTES = 64 * 1024;
+export const MAX_TASK_LABEL_LENGTH = 160;
+export const MAX_TASK_DETAIL_LENGTH = 240;
+export const MAX_TASK_RESULT_SUMMARY_LENGTH = 2_000;
+export const MAX_UNKNOWN_TASKS_IN_SNAPSHOT = 20;
+export const MAX_FINISHED_TASKS_IN_SNAPSHOT = 20;
+
+export const PHASE1_TASK_CAPABILITIES: SessionTaskCapabilities = Object.freeze({
+  stop: false,
+  readOutput: false,
+  openTranscript: false,
+});
+
+function sliceSafeUtf16(text: string, maxLen: number): string {
+  if (text.length <= maxLen) {
+    return text;
+  }
+  let end = maxLen;
+  if (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
+
+export function truncateTaskSingleLine(
+  raw: string | undefined,
+  maxLen: number,
+): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return undefined;
+  }
+  if (normalized.length <= maxLen) {
+    return normalized;
+  }
+  const cut = Math.max(1, maxLen - 1);
+  return `${sliceSafeUtf16(normalized, cut).trimEnd()}…`;
+}
+
+export function truncateTaskMultiline(
+  raw: string | undefined,
+  maxLen: number,
+): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const normalized = raw.replace(/\r\n/g, "\n").trim();
+  if (!normalized) {
+    return undefined;
+  }
+  if (normalized.length <= maxLen) {
+    return normalized;
+  }
+  const cut = Math.max(1, maxLen - 1);
+  return `${sliceSafeUtf16(normalized, cut).trimEnd()}…`;
+}
+
+/**
+ * Produce an opaque URL-safe task identifier matching `SAFE_TASK_ID_PATTERN`
+ * (never contains `/` or `:`). Preserves clean `<prefix>-<raw>` forms when
+ * already safe; appends a deterministic short hash when sanitizing or clipping
+ * so distinct native identifiers cannot collide.
+ */
+export function sanitizeTaskId(prefix: string, raw: string): string {
+  const cleanPrefix =
+    prefix
+      .replace(/[^A-Za-z0-9._-]+/g, "")
+      .replace(/^[^A-Za-z0-9]+/, "")
+      .slice(0, 16) || "task";
+  const trimmed = raw.trim();
+  if (trimmed) {
+    const direct = `${cleanPrefix}-${trimmed}`;
+    if (SAFE_TASK_ID_PATTERN.test(direct)) {
+      return direct;
+    }
+  }
+  const hash = createHash("sha256")
+    .update(`${cleanPrefix}:${raw}`)
+    .digest("hex")
+    .slice(0, 12);
+  const cleanedRaw = trimmed
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^[_.-]+|[_.-]+$/g, "");
+  const suffix = `-${hash}`;
+  const maxBodyLen = Math.max(0, 96 - cleanPrefix.length - 1 - suffix.length);
+  const body = cleanedRaw.slice(0, maxBodyLen).replace(/[_.-]+$/g, "");
+  const candidate = body
+    ? `${cleanPrefix}-${body}${suffix}`
+    : `${cleanPrefix}${suffix}`;
+  return SAFE_TASK_ID_PATTERN.test(candidate) ? candidate : `task-${hash}`;
+}
+
+function defaultLabelForTaskKind(kind: SessionTask["kind"]): string {
+  switch (kind) {
+    case "shell":
+      return "Background command";
+    case "subagent":
+      return "Subagent";
+    case "timer":
+      return "Scheduled task";
+  }
+}
+
+function normalizeTaskForSnapshot(task: SessionTask): SessionTask {
+  const id = SAFE_TASK_ID_PATTERN.test(task.id)
+    ? task.id
+    : sanitizeTaskId(task.kind, task.id || task.nativeTaskId || "item");
+  const nativeTaskId = truncateTaskSingleLine(task.nativeTaskId, 256) || id;
+  const label =
+    truncateTaskSingleLine(task.label, MAX_TASK_LABEL_LENGTH) ||
+    defaultLabelForTaskKind(task.kind);
+  const detail = truncateTaskSingleLine(task.detail, MAX_TASK_DETAIL_LENGTH);
+  const resultSummary = truncateTaskMultiline(
+    task.resultSummary,
+    MAX_TASK_RESULT_SUMMARY_LENGTH,
+  );
+  // Only verified live runtime evidence may project `state: "running"`.
+  const state =
+    task.state === "running" && task.stateEvidence !== "runtime"
+      ? "unknown"
+      : task.state;
+  const pendingIds = task.pendingInteractionIds
+    ? Array.from(
+        new Set(
+          task.pendingInteractionIds.filter(
+            (v) => typeof v === "string" && v.length > 0,
+          ),
+        ),
+      )
+    : [];
+  let usage: SessionTaskUsage | undefined;
+  if (task.usage) {
+    const toolCalls =
+      typeof task.usage.toolCalls === "number" &&
+      Number.isFinite(task.usage.toolCalls) &&
+      task.usage.toolCalls >= 0
+        ? Math.floor(task.usage.toolCalls)
+        : undefined;
+    const tokens =
+      typeof task.usage.tokens === "number" &&
+      Number.isFinite(task.usage.tokens) &&
+      task.usage.tokens >= 0
+        ? Math.floor(task.usage.tokens)
+        : undefined;
+    if (toolCalls !== undefined || tokens !== undefined) {
+      usage = {
+        ...(toolCalls !== undefined ? { toolCalls } : {}),
+        ...(tokens !== undefined ? { tokens } : {}),
+      };
+    }
+  }
+  const durationMs =
+    typeof task.durationMs === "number" &&
+    Number.isFinite(task.durationMs) &&
+    task.durationMs >= 0
+      ? Math.round(task.durationMs)
+      : undefined;
+  const exitCode =
+    typeof task.exitCode === "number" && Number.isInteger(task.exitCode)
+      ? task.exitCode
+      : undefined;
+
+  return {
+    id,
+    kind: task.kind,
+    nativeTaskId,
+    label,
+    ...(detail !== undefined ? { detail } : {}),
+    ...(resultSummary !== undefined ? { resultSummary } : {}),
+    ...(task.originCallId ? { originCallId: task.originCallId } : {}),
+    ...(task.childSessionId ? { childSessionId: task.childSessionId } : {}),
+    ...(task.activeChildTurnId
+      ? { activeChildTurnId: task.activeChildTurnId }
+      : {}),
+    state,
+    stateEvidence: task.stateEvidence,
+    ...(task.startedAt ? { startedAt: task.startedAt } : {}),
+    ...(task.endedAt ? { endedAt: task.endedAt } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(usage ? { usage } : {}),
+    ...(pendingIds.length > 0 ? { pendingInteractionIds: pendingIds } : {}),
+    capabilities: {
+      stop: Boolean(task.capabilities.stop),
+      readOutput: Boolean(task.capabilities.readOutput),
+      openTranscript: Boolean(task.capabilities.openTranscript),
+    },
+  };
+}
+
+function parseTaskSortTimestamp(task: SessionTask): number {
+  const raw = task.startedAt ?? task.endedAt;
+  if (!raw) {
+    return Number.NEGATIVE_INFINITY;
+  }
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+function compareTasksNewestFirst(a: SessionTask, b: SessionTask): number {
+  const ta = parseTaskSortTimestamp(a);
+  const tb = parseTaskSortTimestamp(b);
+  if (ta !== tb) {
+    return tb - ta;
+  }
+  const ea = a.endedAt ? Date.parse(a.endedAt) : Number.NEGATIVE_INFINITY;
+  const eb = b.endedAt ? Date.parse(b.endedAt) : Number.NEGATIVE_INFINITY;
+  const eNormA = Number.isFinite(ea) ? ea : Number.NEGATIVE_INFINITY;
+  const eNormB = Number.isFinite(eb) ? eb : Number.NEGATIVE_INFINITY;
+  if (eNormA !== eNormB) {
+    return eNormB - eNormA;
+  }
+  return a.id.localeCompare(b.id);
+}
+
+export interface BuildSessionTaskSnapshotInput {
+  sessionId: string;
+  generation: string;
+  revision: number;
+  tasks: ReadonlyArray<SessionTask>;
+  /**
+   * Additional runtime-confirmed running subagents not represented as
+   * individual entries in `tasks` (e.g. Claude count-only
+   * `pendingBackgroundAgentCount` fallback).
+   */
+  extraRunningSubagents?: number;
+  /** Byte ceiling override for deterministic unit tests (default 64 KiB). */
+  maxBytes?: number;
+}
+
+/**
+ * Build a deterministic `<= 64 KiB` `SessionTaskSnapshot` with authoritative
+ * unclipped `counts` and strict 4-tier priority trimming:
+ *  1. Runtime-active tasks with pending interactions (newest-first)
+ *  2. Remaining runtime-active tasks (newest-first)
+ *  3. Up to 20 newest `unknown` tasks
+ *  4. Up to 20 newest finished tasks
+ * Overflow trims strictly in reverse order (4 → 3 → 2 → 1) and records exact
+ * omitted totals in `truncatedFinished`, `truncatedUnknown`, and `truncatedActive`.
+ */
+export function buildBoundedSessionTaskSnapshot(
+  input: BuildSessionTaskSnapshotInput,
+): SessionTaskSnapshot {
+  const maxBytes = Math.max(256, input.maxBytes ?? MAX_TASK_SNAPSHOT_BYTES);
+  // Deduplicate by normalized `id`, preferring later entries in `input.tasks`.
+  const deduped = new Map<string, SessionTask>();
+  for (const rawTask of input.tasks) {
+    const normalized = normalizeTaskForSnapshot(rawTask);
+    deduped.set(normalized.id, normalized);
+  }
+  const allTasks = Array.from(deduped.values());
+
+  let backgroundRunning = 0;
+  let runtimeSubagents = 0;
+  let unknownCount = 0;
+  let anyRuntimeEvidence = false;
+
+  const waitingActive: SessionTask[] = [];
+  const otherActive: SessionTask[] = [];
+  const unknownAll: SessionTask[] = [];
+  const finishedAll: SessionTask[] = [];
+
+  for (const task of allTasks) {
+    if (task.stateEvidence === "runtime") {
+      anyRuntimeEvidence = true;
+    }
+    const isRuntimeRunning =
+      task.state === "running" && task.stateEvidence === "runtime";
+    if (isRuntimeRunning) {
+      if (task.kind === "subagent") {
+        runtimeSubagents += 1;
+      } else {
+        backgroundRunning += 1;
+      }
+      if ((task.pendingInteractionIds?.length ?? 0) > 0) {
+        waitingActive.push(task);
+      } else {
+        otherActive.push(task);
+      }
+    } else if (task.state === "unknown") {
+      unknownCount += 1;
+      unknownAll.push(task);
+    } else {
+      finishedAll.push(task);
+    }
+  }
+
+  const extraSubagents =
+    typeof input.extraRunningSubagents === "number" &&
+    Number.isFinite(input.extraRunningSubagents) &&
+    input.extraRunningSubagents > 0
+      ? Math.floor(input.extraRunningSubagents)
+      : 0;
+  const subagentsRunning = runtimeSubagents + extraSubagents;
+  const counts: SessionActivitySummary = {
+    backgroundRunning,
+    subagentsRunning,
+    unknown: unknownCount,
+    evidence:
+      anyRuntimeEvidence || backgroundRunning > 0 || subagentsRunning > 0
+        ? "runtime"
+        : "transcript",
+  };
+
+  waitingActive.sort(compareTasksNewestFirst);
+  otherActive.sort(compareTasksNewestFirst);
+  unknownAll.sort(compareTasksNewestFirst);
+  finishedAll.sort(compareTasksNewestFirst);
+
+  let truncatedActive = 0;
+  let truncatedUnknown = Math.max(
+    0,
+    unknownAll.length - MAX_UNKNOWN_TASKS_IN_SNAPSHOT,
+  );
+  let truncatedFinished = Math.max(
+    0,
+    finishedAll.length - MAX_FINISHED_TASKS_IN_SNAPSHOT,
+  );
+
+  const unknownKept = unknownAll.slice(0, MAX_UNKNOWN_TASKS_IN_SNAPSHOT);
+  const finishedKept = finishedAll.slice(0, MAX_FINISHED_TASKS_IN_SNAPSHOT);
+
+  const compose = (): SessionTaskSnapshot => ({
+    sessionId: input.sessionId,
+    generation: input.generation,
+    revision: input.revision,
+    counts,
+    tasks: [...waitingActive, ...otherActive, ...unknownKept, ...finishedKept],
+    ...(truncatedActive > 0 ? { truncatedActive } : {}),
+    ...(truncatedUnknown > 0 ? { truncatedUnknown } : {}),
+    ...(truncatedFinished > 0 ? { truncatedFinished } : {}),
+  });
+
+  let snapshot = compose();
+  while (Buffer.byteLength(JSON.stringify(snapshot), "utf8") > maxBytes) {
+    if (finishedKept.length > 0) {
+      finishedKept.pop();
+      truncatedFinished += 1;
+    } else if (unknownKept.length > 0) {
+      unknownKept.pop();
+      truncatedUnknown += 1;
+    } else if (otherActive.length > 0) {
+      otherActive.pop();
+      truncatedActive += 1;
+    } else if (waitingActive.length > 0) {
+      waitingActive.pop();
+      truncatedActive += 1;
+    } else {
+      break;
+    }
+    snapshot = compose();
+  }
+
+  return snapshot;
+}
+
+/**
+ * Re-enforce the serialized UTF-8 byte ceiling on an already-bounded
+ * `SessionTaskSnapshot` after federation ID prefixing (`ep:<endpointId>:`)
+ * while preserving the owner's authoritative `counts` and accumulating any
+ * pre-existing `truncated*` overflow counters.
+ */
+export function reboundTaskSnapshotToByteCeiling(
+  snapshot: SessionTaskSnapshot,
+  maxBytes = MAX_TASK_SNAPSHOT_BYTES,
+): SessionTaskSnapshot {
+  const ceiling = Math.max(256, maxBytes);
+  if (Buffer.byteLength(JSON.stringify(snapshot), "utf8") <= ceiling) {
+    return snapshot;
+  }
+
+  const waitingActive: SessionTask[] = [];
+  const otherActive: SessionTask[] = [];
+  const unknownKept: SessionTask[] = [];
+  const finishedKept: SessionTask[] = [];
+
+  for (const task of snapshot.tasks) {
+    const isRuntimeRunning =
+      task.state === "running" && task.stateEvidence === "runtime";
+    if (isRuntimeRunning) {
+      if ((task.pendingInteractionIds?.length ?? 0) > 0) {
+        waitingActive.push(task);
+      } else {
+        otherActive.push(task);
+      }
+    } else if (task.state === "unknown") {
+      unknownKept.push(task);
+    } else {
+      finishedKept.push(task);
+    }
+  }
+
+  let truncatedActive = snapshot.truncatedActive ?? 0;
+  let truncatedUnknown = snapshot.truncatedUnknown ?? 0;
+  let truncatedFinished = snapshot.truncatedFinished ?? 0;
+
+  const compose = (): SessionTaskSnapshot => ({
+    sessionId: snapshot.sessionId,
+    generation: snapshot.generation,
+    revision: snapshot.revision,
+    counts: snapshot.counts,
+    tasks: [...waitingActive, ...otherActive, ...unknownKept, ...finishedKept],
+    ...(truncatedActive > 0 ? { truncatedActive } : {}),
+    ...(truncatedUnknown > 0 ? { truncatedUnknown } : {}),
+    ...(truncatedFinished > 0 ? { truncatedFinished } : {}),
+  });
+
+  let trimmed = compose();
+  while (Buffer.byteLength(JSON.stringify(trimmed), "utf8") > ceiling) {
+    if (finishedKept.length > 0) {
+      finishedKept.pop();
+      truncatedFinished += 1;
+    } else if (unknownKept.length > 0) {
+      unknownKept.pop();
+      truncatedUnknown += 1;
+    } else if (otherActive.length > 0) {
+      otherActive.pop();
+      truncatedActive += 1;
+    } else if (waitingActive.length > 0) {
+      waitingActive.pop();
+      truncatedActive += 1;
+    } else {
+      break;
+    }
+    trimmed = compose();
+  }
+
+  return trimmed;
+}
+
+export function taskSnapshotsStructurallyEqual(
+  a: SessionTaskSnapshot | undefined,
+  b: SessionTaskSnapshot | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return false;
+  }
+  if (
+    a.sessionId !== b.sessionId ||
+    a.generation !== b.generation ||
+    !activitySummariesEqual(a.counts, b.counts) ||
+    (a.truncatedActive ?? 0) !== (b.truncatedActive ?? 0) ||
+    (a.truncatedUnknown ?? 0) !== (b.truncatedUnknown ?? 0) ||
+    (a.truncatedFinished ?? 0) !== (b.truncatedFinished ?? 0) ||
+    a.tasks.length !== b.tasks.length
+  ) {
+    return false;
+  }
+  return JSON.stringify(a.tasks) === JSON.stringify(b.tasks);
+}
+
+interface StoredProjection {
+  generation: string;
+  revision: number;
+  snapshot: SessionTaskSnapshot;
+}
+
+/**
+ * Per-driver store maintaining independent task-projection `generation`,
+ * monotonic `revision`, structural deduplication, and `task_state` change
+ * notifications across transcript tail resets.
+ */
+export class SessionTaskProjectionStore {
+  private readonly entries = new Map<string, StoredProjection>();
+  private onChanged?: (nativeId: string, snapshot: SessionTaskSnapshot) => void;
+
+  setOnChanged(
+    cb: ((nativeId: string, snapshot: SessionTaskSnapshot) => void) | undefined,
+  ): void {
+    this.onChanged = cb;
+  }
+
+  getCached(nativeId: string): SessionTaskSnapshot | undefined {
+    return this.entries.get(nativeId)?.snapshot;
+  }
+
+  /**
+   * Project tasks into a bounded snapshot, bump `revision` only when the
+   * projection structurally changes (or `rotateGeneration` is set), and
+   * notify the registered listener when changed.
+   */
+  publish(
+    nativeId: string,
+    input: {
+      sessionId: string;
+      tasks: ReadonlyArray<SessionTask>;
+      extraRunningSubagents?: number;
+      rotateGeneration?: boolean;
+      emit?: boolean;
+    },
+  ): { snapshot: SessionTaskSnapshot; changed: boolean } {
+    const prev = this.entries.get(nativeId);
+    const generation =
+      !prev || input.rotateGeneration ? randomUUID() : prev.generation;
+    const nextRevision =
+      !prev || input.rotateGeneration ? 1 : prev.revision + 1;
+    const candidate = buildBoundedSessionTaskSnapshot({
+      sessionId: input.sessionId,
+      generation,
+      revision: nextRevision,
+      tasks: input.tasks,
+      extraRunningSubagents: input.extraRunningSubagents,
+    });
+    if (
+      prev &&
+      !input.rotateGeneration &&
+      taskSnapshotsStructurallyEqual(prev.snapshot, candidate)
+    ) {
+      return { snapshot: prev.snapshot, changed: false };
+    }
+    this.entries.set(nativeId, {
+      generation,
+      revision: nextRevision,
+      snapshot: candidate,
+    });
+    if (input.emit !== false) {
+      this.onChanged?.(nativeId, candidate);
+    }
+    return { snapshot: candidate, changed: true };
+  }
+
+  delete(nativeId: string): void {
+    this.entries.delete(nativeId);
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
 }

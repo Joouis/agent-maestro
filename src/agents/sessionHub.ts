@@ -34,6 +34,7 @@ import {
   type SessionDelta,
   type SessionQueueSnapshot,
   type SessionStreamEvent,
+  type SessionTaskSnapshot,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
@@ -254,6 +255,38 @@ export class SessionHub {
     return this.queueManager.getCachedSnapshot(sessionId, session);
   }
 
+  /**
+   * Synchronous read of cached task projection for non-blocking SSE replay
+   * before `replay_complete`.
+   */
+  getCachedTaskSnapshot(sessionId: string): SessionTaskSnapshot | undefined {
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      return undefined;
+    }
+    return this.drivers
+      .get(parsed.agentId)
+      ?.getCachedTaskSnapshot?.(parsed.nativeId);
+  }
+
+  /**
+   * Async task projection refresh triggered after `replay_complete` (e.g. live
+   * Codex `thread/backgroundTerminals/list` RPC or best-effort metadata read).
+   */
+  async refreshTaskSnapshot(
+    sessionId: string,
+  ): Promise<SessionTaskSnapshot | undefined> {
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      return undefined;
+    }
+    const driver = this.drivers.get(parsed.agentId);
+    if (driver?.refreshTaskSnapshot) {
+      return driver.refreshTaskSnapshot(parsed.nativeId);
+    }
+    return driver?.getCachedTaskSnapshot?.(parsed.nativeId);
+  }
+
   hasActiveManagedTurn(sessionId: string): boolean {
     const parsed = parseSessionId(sessionId);
     if (!parsed) {
@@ -293,6 +326,13 @@ export class SessionHub {
       this.emitSessionEvent(sessionId, {
         kind: "queue_state",
         queue: snapshot,
+      });
+    });
+    driver.setOnTaskStateChanged?.((nativeId, snapshot) => {
+      const sessionId = makeSessionId(driver.id, nativeId);
+      this.emitSessionEvent(sessionId, {
+        kind: "task_state",
+        snapshot,
       });
     });
     if (this.watching) {

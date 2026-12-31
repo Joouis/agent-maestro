@@ -289,8 +289,64 @@ export interface SessionActivitySummary {
   evidence: "runtime" | "transcript";
 }
 
+export type SessionTaskKind = "shell" | "subagent" | "timer";
+
+export const SAFE_TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
+
 export type SessionTaskState =
   "running" | "idle" | "completed" | "failed" | "cancelled" | "unknown";
+
+export type SessionTaskStateEvidence = "runtime" | "transcript" | "inferred";
+
+export interface ToolTaskRef {
+  taskId: string;
+  kind: SessionTaskKind;
+  openTranscript?: boolean;
+  childSessionId?: string;
+}
+
+export interface SessionTaskUsage {
+  toolCalls?: number;
+  tokens?: number;
+}
+
+export interface SessionTaskCapabilities {
+  stop: boolean;
+  readOutput: boolean;
+  openTranscript: boolean;
+}
+
+export interface SessionTask {
+  id: string;
+  kind: SessionTaskKind;
+  nativeTaskId: string;
+  label: string;
+  detail?: string;
+  resultSummary?: string;
+  originCallId?: string;
+  childSessionId?: string;
+  activeChildTurnId?: string;
+  state: SessionTaskState;
+  stateEvidence: SessionTaskStateEvidence;
+  startedAt?: string;
+  endedAt?: string;
+  durationMs?: number;
+  exitCode?: number;
+  usage?: SessionTaskUsage;
+  pendingInteractionIds?: string[];
+  capabilities: SessionTaskCapabilities;
+}
+
+export interface SessionTaskSnapshot {
+  sessionId: string;
+  generation: string;
+  revision: number;
+  counts: SessionActivitySummary;
+  tasks: SessionTask[];
+  truncatedActive?: number;
+  truncatedUnknown?: number;
+  truncatedFinished?: number;
+}
 
 export type AgentNoticeOrigin = "background_task" | "subagent" | "system";
 
@@ -400,6 +456,7 @@ export type UnifiedEvent =
       summary?: string;
       input?: unknown;
       meta?: Record<string, unknown>;
+      task?: ToolTaskRef;
       status: "running" | "done" | "error";
     }
   | {
@@ -408,6 +465,7 @@ export type UnifiedEvent =
       turnId?: string;
       type: "tool_result";
       backgrounded?: boolean;
+      task?: ToolTaskRef;
       callId: string;
       output: string;
       questionAnswers?: Record<string, string>;

@@ -17,7 +17,12 @@ import {
   DEFAULT_BACKGROUND_IDLE_MAX_MS,
   ManagedBackgroundTaskTracker,
   type ManagedBackgroundTaskTrackerOptions,
+  PHASE1_TASK_CAPABILITIES,
+  SessionTaskProjectionStore,
   activitySummariesEqual,
+  sanitizeTaskId,
+  truncateTaskMultiline,
+  truncateTaskSingleLine,
 } from "../backgroundTasks";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
@@ -49,8 +54,12 @@ import {
   type SessionLockState,
   type SessionStatus,
   type SessionStreamEvent,
+  type SessionTask,
+  type SessionTaskKind,
+  type SessionTaskSnapshot,
   type SessionTaskState,
   type ToolKind,
+  type ToolTaskRef,
   type TurnFinishedEvent,
   type UnifiedEvent,
   type UnifiedSession,
@@ -482,6 +491,28 @@ interface ConversationSummariesCache {
   byId: Map<string, ConversationSummaryMeta>;
 }
 
+interface AgyDiskTaskState {
+  id: string;
+  kind: SessionTaskKind;
+  nativeTaskId: string;
+  label: string;
+  detail?: string;
+  resultSummary?: string;
+  originCallId?: string;
+  childSessionId?: string;
+  state: SessionTaskState;
+  stateEvidence: "transcript" | "inferred";
+  startedAt?: string;
+  endedAt?: string;
+  durationMs?: number;
+  exitCode?: number;
+}
+
+interface AgySubagentDescriptorMeta {
+  role?: string;
+  typeName?: string;
+}
+
 interface AgyNormalizerState {
   unresolved?: number;
   anonymousResults?: number;
@@ -499,6 +530,18 @@ interface AgyNormalizerState {
     nativeId?: string;
     question?: boolean;
   }>;
+  /** Remembered metadata for task-launching tool calls keyed by Podium `callId`. */
+  taskLaunchMetaByCallId?: Map<
+    string,
+    {
+      toolName: string;
+      label: string;
+      detail?: string;
+      startedAt: string;
+    }
+  >;
+  /** Disk-projected shell, subagent, and timer tasks keyed by canonical task ID. */
+  diskTasks?: Map<string, AgyDiskTaskState>;
   firstUserText?: string;
   createdAt?: string;
   model?: string;
@@ -678,53 +721,50 @@ function summarizeAgyToolCall(
     const action = asString(args?.Action)?.toLowerCase();
     const taskId = asString(args?.TaskId);
     if (action === "list") {
-      return "Listed tasks";
+      return "list";
     }
     if (action === "kill") {
-      return taskId ? truncateTitle(`Stopped task ${taskId}`) : "Stopped task";
+      return taskId ? truncateTitle(`stop ${taskId}`) : "stop";
     }
     if (action === "send_input") {
-      return taskId
-        ? truncateTitle(`Sent input to task ${taskId}`)
-        : "Sent task input";
+      return taskId ? truncateTitle(`input ${taskId}`) : "input";
     }
     if (action === "status") {
-      return taskId ? truncateTitle(`Checked task ${taskId}`) : "Checked task";
+      return taskId ? truncateTitle(`status ${taskId}`) : "status";
     }
-    return "Managed task";
+    return taskId ? truncateTitle(taskId) : undefined;
   }
   if (lower === "schedule") {
     const prompt = asString(args?.Prompt);
     const cron = asString(args?.CronExpression);
     if (prompt) {
-      return truncateTitle(`Scheduled reminder: ${prompt}`);
+      return truncateTitle(prompt);
     }
     if (cron) {
-      return truncateTitle(`Scheduled reminder (${cron})`);
+      return truncateTitle(cron);
     }
-    return "Scheduled reminder";
+    if (typeof args?.DurationSeconds === "number") {
+      return `${args.DurationSeconds}s`;
+    }
+    return undefined;
   }
   if (lower === "manage_subagents") {
     const action = asString(args?.Action)?.toLowerCase();
     if (action === "list") {
-      return "Checked subagents";
+      return "list";
     }
     if (action === "kill" || action === "kill_all") {
-      return "Stopped subagent";
+      return action === "kill_all" ? "stop all" : "stop";
     }
-    return "Managed subagents";
+    return action;
   }
   if (lower === "send_message") {
     const recipient = asString(args?.Recipient);
-    return recipient
-      ? truncateTitle(`Messaged agent ${recipient}`)
-      : "Messaged agent";
+    return recipient ? truncateTitle(recipient) : undefined;
   }
   if (lower === "define_subagent") {
     const name = asString(args?.Name);
-    return name
-      ? truncateTitle(`Defined subagent ${name}`)
-      : "Defined subagent";
+    return name ? truncateTitle(name) : undefined;
   }
   if (!args) {
     return toolName;
@@ -747,7 +787,41 @@ interface ParsedAgySystemNotice {
   status: SessionTaskState;
   label?: string;
   text: string;
+  exitCode?: number;
+  durationMs?: number;
   stopAllShellTasks?: boolean;
+}
+
+const AGY_DURATION_LINE_PATTERN = /^Duration:\s*([^\r\n]+)/im;
+
+function parseAgyDurationMs(rawBody: string): number | undefined {
+  const match = AGY_DURATION_LINE_PATTERN.exec(rawBody);
+  if (!match) {
+    return undefined;
+  }
+  const token = match[1].trim();
+  const re = /(\d+(?:\.\d+)?)\s*(ms|s|m|h)/gi;
+  let totalMs = 0;
+  let matched = false;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(token)) !== null) {
+    const val = Number(m[1]);
+    if (!Number.isFinite(val)) {
+      continue;
+    }
+    matched = true;
+    const unit = m[2].toLowerCase();
+    if (unit === "ms") {
+      totalMs += val;
+    } else if (unit === "s") {
+      totalMs += val * 1000;
+    } else if (unit === "m") {
+      totalMs += val * 60_000;
+    } else if (unit === "h") {
+      totalMs += val * 3_600_000;
+    }
+  }
+  return matched ? Math.round(totalMs) : undefined;
 }
 
 /**
@@ -862,10 +936,15 @@ export function parseAgySystemMessageNotice(
   if (taskSenderMatch) {
     const taskNum = taskSenderMatch[2];
     const status = classifyAgyTaskNoticeStatus(cleanedBody);
+    const exitMatch = COMMAND_EXIT_CODE_PATTERN.exec(cleanedBody);
+    const exitCode = exitMatch ? Number(exitMatch[1]) : undefined;
+    const durationMs = parseAgyDurationMs(cleanedBody);
     return {
       origin: "background_task",
       taskId: `shell-task-${taskNum}`,
       status,
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
       text: cleanedBody || `Background task ${taskNum} ${status}`,
     };
   }
@@ -883,10 +962,15 @@ export function parseAgySystemMessageNotice(
     if (bodyTaskMatch) {
       const taskNum = bodyTaskMatch[2];
       const status = classifyAgyTaskNoticeStatus(cleanedBody);
+      const exitMatch = COMMAND_EXIT_CODE_PATTERN.exec(cleanedBody);
+      const exitCode = exitMatch ? Number(exitMatch[1]) : undefined;
+      const durationMs = parseAgyDurationMs(cleanedBody);
       return {
         origin: "background_task",
         taskId: `shell-task-${taskNum}`,
         status,
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
         text: cleanedBody || `Background task ${taskNum} ${status}`,
       };
     }
@@ -1090,6 +1174,75 @@ export function normalizeAgyTranscriptLine(
           const callId = `agy-step-${stepIndex}-${idx}`;
           const kind = classifyAgyToolKind(toolName);
           const summary = summarizeAgyToolCall(toolName, args);
+          const lowerToolName = toolName.toLowerCase();
+          if (
+            lowerToolName === "run_command" ||
+            lowerToolName === "invoke_subagent" ||
+            lowerToolName === "schedule"
+          ) {
+            let launchLabel: string | undefined;
+            let launchDetail: string | undefined;
+            if (lowerToolName === "run_command") {
+              launchLabel =
+                truncateTaskSingleLine(
+                  asString(args?.toolSummary) ?? asString(args?.CommandLine),
+                  160,
+                ) ?? "Background command";
+              launchDetail = truncateTaskSingleLine(
+                asString(args?.CommandLine),
+                240,
+              );
+            } else if (lowerToolName === "invoke_subagent") {
+              launchLabel =
+                truncateTaskSingleLine(
+                  asString(args?.Role) ?? asString(args?.TypeName),
+                  160,
+                ) ?? "Subagent";
+              launchDetail = truncateTaskSingleLine(
+                asString(args?.Prompt),
+                240,
+              );
+            } else {
+              launchLabel =
+                truncateTaskSingleLine(
+                  asString(args?.Prompt) ??
+                    asString(args?.CronExpression) ??
+                    (typeof args?.DurationSeconds === "number"
+                      ? `Timer (${args.DurationSeconds}s)`
+                      : undefined),
+                  160,
+                ) ?? "Scheduled task";
+              launchDetail = truncateTaskSingleLine(
+                asString(args?.CronExpression) ??
+                  (typeof args?.DurationSeconds === "number"
+                    ? `Duration: ${args.DurationSeconds}s`
+                    : undefined),
+                240,
+              );
+            }
+            (state.taskLaunchMetaByCallId ??= new Map()).set(callId, {
+              toolName: lowerToolName,
+              label: launchLabel,
+              ...(launchDetail && launchDetail !== launchLabel
+                ? { detail: launchDetail }
+                : {}),
+              startedAt: ts,
+            });
+          } else if (lowerToolName === "send_message") {
+            const recipient = asString(args?.Recipient);
+            if (recipient) {
+              const canonicalSubId = sanitizeTaskId("sub", recipient);
+              const existingSub = state.diskTasks?.get(canonicalSubId);
+              if (existingSub) {
+                existingSub.state = "unknown";
+                existingSub.stateEvidence = "transcript";
+                existingSub.startedAt = ts;
+                existingSub.endedAt = undefined;
+                existingSub.durationMs = undefined;
+                existingSub.resultSummary = undefined;
+              }
+            }
+          }
           push({
             ts,
             type: "tool_call",
@@ -1164,11 +1317,144 @@ export function normalizeAgyTranscriptLine(
           ? "agy-batch-" + state.batch + "-result-" + stepIndex
           : "agy-result-" + stepIndex);
       const rawContent = typeof entry.content === "string" ? entry.content : "";
-      if (status === "DONE") {
-        const createdChildId = extractAgyCreatedSubagentId(rawContent);
-        if (createdChildId) {
-          (state.knownSubagentIds ??= new Set()).add(createdChildId);
+      const launchMeta = state.taskLaunchMetaByCallId?.get(callId);
+      let taskRef: ToolTaskRef | undefined;
+      if (status === "RUNNING") {
+        const taskMatch = AGY_RUNNING_TASK_ID_PATTERN.exec(rawContent);
+        if (taskMatch) {
+          const taskNum = taskMatch[2];
+          const isSchedule = launchMeta?.toolName === "schedule";
+          const canonicalId = isSchedule
+            ? sanitizeTaskId("timer", `task-${taskNum}`)
+            : sanitizeTaskId("shell-task", taskNum);
+          const descMatch = AGY_TASK_DESCRIPTION_PATTERN.exec(rawContent);
+          const descLabel = truncateTaskSingleLine(descMatch?.[1], 160);
+          const diskTasks = (state.diskTasks ??= new Map());
+          const existing = diskTasks.get(canonicalId);
+          const isRelaunch =
+            Boolean(existing?.originCallId) &&
+            existing!.originCallId !== callId;
+          const label =
+            launchMeta?.label &&
+            launchMeta.label !== "Background command" &&
+            launchMeta.label !== "Scheduled task"
+              ? launchMeta.label
+              : (descLabel ??
+                existing?.label ??
+                (isSchedule ? `Scheduled task ${taskNum}` : `Task ${taskNum}`));
+          const detail =
+            launchMeta?.detail ??
+            (!isRelaunch ? existing?.detail : undefined) ??
+            descLabel;
+          diskTasks.set(canonicalId, {
+            ...(existing && !isRelaunch
+              ? existing
+              : {
+                  id: canonicalId,
+                  kind: isSchedule ? "timer" : "shell",
+                  nativeTaskId: `task-${taskNum}`,
+                  label,
+                  state: "unknown",
+                  stateEvidence: "transcript",
+                  startedAt: launchMeta?.startedAt ?? ts,
+                }),
+            label,
+            ...(detail && detail !== label ? { detail } : {}),
+            originCallId: callId,
+          });
+          taskRef = {
+            taskId: canonicalId,
+            kind: isSchedule ? "timer" : "shell",
+          };
         }
+      } else if (status && AGY_TERMINAL_GENERIC_STATUSES.has(status)) {
+        const diskTasks = (state.diskTasks ??= new Map());
+        const stepShellId = sanitizeTaskId("shell-task", String(stepIndex));
+        const stepTimerId = sanitizeTaskId("timer", `task-${stepIndex}`);
+        const existingRunning =
+          diskTasks.get(stepShellId) ?? diskTasks.get(stepTimerId);
+        if (existingRunning && existingRunning.state === "unknown") {
+          const cleanedBody = rawContent
+            .replace(TRANSCRIPT_TIMESTAMP_HEADER_PATTERN, "")
+            .trim();
+          const termExit = COMMAND_EXIT_CODE_PATTERN.exec(cleanedBody);
+          const termExitCode = termExit ? Number(termExit[1]) : undefined;
+          existingRunning.state =
+            status === "CANCELED"
+              ? "cancelled"
+              : status === "ERROR" ||
+                  status === "INVALID" ||
+                  (termExitCode !== undefined && termExitCode !== 0)
+                ? "failed"
+                : "completed";
+          existingRunning.stateEvidence = "transcript";
+          existingRunning.endedAt = ts;
+          if (termExitCode !== undefined) {
+            existingRunning.exitCode = termExitCode;
+          }
+          taskRef = { taskId: existingRunning.id, kind: existingRunning.kind };
+        }
+        if (status === "DONE") {
+          const createdChildId = extractAgyCreatedSubagentId(rawContent);
+          if (createdChildId) {
+            (state.knownSubagentIds ??= new Set()).add(createdChildId);
+            const canonicalSubId = sanitizeTaskId("sub", createdChildId);
+            const existingSub = diskTasks.get(canonicalSubId);
+            const subLabel =
+              launchMeta?.label ??
+              existingSub?.label ??
+              `Subagent ${createdChildId.slice(0, 8)}`;
+            const subDetail = launchMeta?.detail ?? existingSub?.detail;
+            const childSessionId = makeSessionId("antigravity", createdChildId);
+            diskTasks.set(canonicalSubId, {
+              ...(existingSub ?? {
+                id: canonicalSubId,
+                kind: "subagent",
+                nativeTaskId: createdChildId,
+                label: subLabel,
+                state: "unknown",
+                stateEvidence: "transcript",
+                startedAt: launchMeta?.startedAt ?? ts,
+              }),
+              label: subLabel,
+              ...(subDetail ? { detail: subDetail } : {}),
+              originCallId: callId,
+              childSessionId,
+            });
+            taskRef = {
+              taskId: canonicalSubId,
+              kind: "subagent",
+              childSessionId,
+            };
+          } else if (launchMeta?.toolName === "schedule") {
+            const scheduleMatch = AGY_RUNNING_TASK_ID_PATTERN.exec(rawContent);
+            const timerRaw = scheduleMatch
+              ? `task-${scheduleMatch[2]}`
+              : `step-${stepIndex}`;
+            const canonicalTimerId = sanitizeTaskId("timer", timerRaw);
+            const existingTimer = diskTasks.get(canonicalTimerId);
+            const isRelaunch =
+              Boolean(existingTimer?.originCallId) &&
+              existingTimer!.originCallId !== callId;
+            diskTasks.set(canonicalTimerId, {
+              ...(existingTimer && !isRelaunch
+                ? existingTimer
+                : {
+                    id: canonicalTimerId,
+                    kind: "timer",
+                    nativeTaskId: timerRaw,
+                    label: launchMeta.label,
+                    ...(launchMeta.detail ? { detail: launchMeta.detail } : {}),
+                    state: "unknown",
+                    stateEvidence: "transcript",
+                    startedAt: launchMeta.startedAt,
+                  }),
+              originCallId: callId,
+            });
+            taskRef = { taskId: canonicalTimerId, kind: "timer" };
+          }
+        }
+        state.taskLaunchMetaByCallId?.delete(callId);
       }
       const cleaned = rawContent
         .replace(TRANSCRIPT_TIMESTAMP_HEADER_PATTERN, "")
@@ -1205,6 +1491,7 @@ export function normalizeAgyTranscriptLine(
           : ["DONE", "CANCELED", "ERROR", "INVALID"].includes(status ?? "")
             ? { backgrounded: false }
             : {}),
+        ...(taskRef ? { task: taskRef } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
       });
       break;
@@ -1233,6 +1520,74 @@ export function normalizeAgyTranscriptLine(
       if (!notice) {
         break;
       }
+      const diskTasks = (state.diskTasks ??= new Map());
+      let resolvedNoticeTaskId = notice.taskId;
+      if (notice.stopAllShellTasks) {
+        for (const task of diskTasks.values()) {
+          if (task.kind === "shell" && task.state === "unknown") {
+            task.state = "cancelled";
+            task.stateEvidence = "transcript";
+            task.endedAt = ts;
+          }
+        }
+      } else if (notice.taskId) {
+        const isSubagent = notice.origin === "subagent";
+        const rawNative = isSubagent
+          ? notice.taskId.replace(/^sub-/, "")
+          : notice.taskId.replace(/^shell-/, "");
+        const timerCanonicalId = !isSubagent
+          ? sanitizeTaskId("timer", rawNative)
+          : undefined;
+        const matchedTimer = timerCanonicalId
+          ? diskTasks.get(timerCanonicalId)
+          : undefined;
+        const canonicalId = isSubagent
+          ? sanitizeTaskId("sub", rawNative)
+          : matchedTimer
+            ? matchedTimer.id
+            : sanitizeTaskId("shell", rawNative);
+        resolvedNoticeTaskId = canonicalId;
+        const existing = matchedTimer ?? diskTasks.get(canonicalId);
+        const startMs = existing?.startedAt
+          ? Date.parse(existing.startedAt)
+          : Number.NaN;
+        const endMs = Date.parse(ts);
+        const inferredDuration =
+          notice.durationMs ??
+          (Number.isFinite(startMs) &&
+          Number.isFinite(endMs) &&
+          endMs >= startMs
+            ? endMs - startMs
+            : existing?.durationMs);
+        const summary = isSubagent
+          ? truncateTaskMultiline(notice.text, 2_000)
+          : existing?.resultSummary;
+        diskTasks.set(canonicalId, {
+          ...(existing ?? {
+            id: canonicalId,
+            kind: isSubagent ? "subagent" : "shell",
+            nativeTaskId: rawNative,
+            label:
+              notice.label ??
+              (isSubagent
+                ? `Subagent ${rawNative.slice(0, 8)}`
+                : `Task ${rawNative.replace(/^task-/, "")}`),
+            ...(isSubagent
+              ? { childSessionId: makeSessionId("antigravity", rawNative) }
+              : {}),
+          }),
+          state: notice.status,
+          stateEvidence: "transcript",
+          endedAt: ts,
+          ...(inferredDuration !== undefined
+            ? { durationMs: inferredDuration }
+            : {}),
+          ...(notice.exitCode !== undefined
+            ? { exitCode: notice.exitCode }
+            : {}),
+          ...(summary ? { resultSummary: summary } : {}),
+        });
+      }
       // Passive `agent_notice` (`opensTurn` omitted): deliberately do NOT
       // mutate `hasPrompt`, `lastStepKind`, `contentStep`, or `finalStep`.
       push({
@@ -1240,7 +1595,7 @@ export function normalizeAgyTranscriptLine(
         type: "agent_notice",
         id: `agy-notice-${stepIndex}`,
         origin: notice.origin,
-        ...(notice.taskId ? { taskId: notice.taskId } : {}),
+        ...(resolvedNoticeTaskId ? { taskId: resolvedNoticeTaskId } : {}),
         status: notice.status,
         ...(notice.label ? { label: notice.label } : {}),
         text: notice.text,
@@ -1505,6 +1860,12 @@ export class AgyDriver implements AgentDriver {
   private readonly backgroundTrackers = new Map<
     string,
     AgyBackgroundRuntimeState
+  >();
+  private readonly taskProjection = new SessionTaskProjectionStore();
+  /** Cached descriptor role/typeName read from `.system_generated/subagents/<childId>.json` (never trusts `state`). */
+  private readonly subagentDescriptorCache = new Map<
+    string,
+    Map<string, AgySubagentDescriptorMeta>
   >();
   private cliModelsCache?: {
     fetchedAt: number;
@@ -2344,6 +2705,7 @@ export class AgyDriver implements AgentDriver {
           const res = bgState.tracker.reconcileTasks([], new Set(["shell"]));
           if (res.changed) {
             this.scheduleActivityUpdate(nativeId);
+            this.publishTaskSnapshot(nativeId);
           }
           bgState.pendingShellCancelReconcile = !pollVerified;
         }
@@ -2356,6 +2718,7 @@ export class AgyDriver implements AgentDriver {
         const res = bgState.tracker.reconcileTasks([], new Set(["shell"]));
         if (res.changed) {
           this.scheduleActivityUpdate(nativeId);
+          this.publishTaskSnapshot(nativeId);
         }
         bgState.pendingShellCancelReconcile = true;
         void this.pollSessionTail(nativeId, true).catch(() => undefined);
@@ -2412,6 +2775,7 @@ export class AgyDriver implements AgentDriver {
       },
       onRuntimeClosed: async (nativeId, _pid, terminalError, closeOpts) => {
         this.clearBackgroundRuntimeTracker(nativeId);
+        this.publishTaskSnapshot(nativeId);
         const confirmedPerm = this.confirmedLivePermission.get(nativeId);
         this.confirmedLivePermission.delete(nativeId);
         const replayed = this.unconfirmedReplayConfig.get(nativeId);
@@ -2477,6 +2841,243 @@ export class AgyDriver implements AgentDriver {
 
   setOnPendingInteractionsChanged(cb: (() => void) | undefined): void {
     this.managed.setOnPendingInteractionsChanged(cb);
+  }
+
+  setOnTaskStateChanged(
+    cb: ((nativeId: string, snapshot: SessionTaskSnapshot) => void) | undefined,
+  ): void {
+    this.taskProjection.setOnChanged(cb);
+  }
+
+  getCachedTaskSnapshot(nativeId: string): SessionTaskSnapshot | undefined {
+    if (!isSafeNativeId(nativeId)) {
+      return undefined;
+    }
+    const existing = this.taskProjection.getCached(nativeId);
+    if (existing) {
+      return existing;
+    }
+    if (
+      !this.activeTails.has(nativeId) &&
+      !this.backgroundTrackers.has(nativeId)
+    ) {
+      return undefined;
+    }
+    return this.publishTaskSnapshot(nativeId, { emit: false });
+  }
+
+  async refreshTaskSnapshot(
+    nativeId: string,
+  ): Promise<SessionTaskSnapshot | undefined> {
+    if (!isSafeNativeId(nativeId) || this.disposed) {
+      return undefined;
+    }
+    const tail = await this.ensureTail(nativeId);
+    if (tail) {
+      await this.pollTail(tail, false);
+    } else if (!this.backgroundTrackers.has(nativeId)) {
+      return undefined;
+    }
+    await this.enrichAgySubagentDescriptorsBestEffort(nativeId);
+    return this.publishTaskSnapshot(nativeId, { emit: true });
+  }
+
+  private async enrichAgySubagentDescriptorsBestEffort(
+    nativeId: string,
+  ): Promise<void> {
+    const tail = this.activeTails.get(nativeId);
+    const childIds = new Set<string>();
+    if (tail?.normalizer.diskTasks) {
+      for (const task of tail.normalizer.diskTasks.values()) {
+        if (task.kind === "subagent" && isSafeNativeId(task.nativeTaskId)) {
+          childIds.add(task.nativeTaskId);
+        }
+      }
+    }
+    if (childIds.size === 0) {
+      return;
+    }
+    const cached =
+      this.subagentDescriptorCache.get(nativeId) ??
+      new Map<string, AgySubagentDescriptorMeta>();
+    const missing = Array.from(childIds).filter((id) => !cached.has(id));
+    if (missing.length === 0) {
+      return;
+    }
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = await fsPromises.realpath(this.getAgyHome());
+    } catch {
+      return;
+    }
+    const subagentsDir = path.join(
+      canonicalRoot,
+      "brain",
+      nativeId,
+      ".system_generated",
+      "subagents",
+    );
+    try {
+      await assertSafeDescendantDir(canonicalRoot, subagentsDir, this.platform);
+    } catch {
+      return;
+    }
+    let anyLoaded = false;
+    for (const childId of missing) {
+      try {
+        const raw = await readSafeBoundedTextFile(
+          path.join(subagentsDir, `${childId}.json`),
+          32 * 1024,
+        );
+        if (!raw) {
+          continue;
+        }
+        const parsed = asRecord(JSON.parse(raw));
+        // Strictly read descriptive `subagentDescriptor.role` / `typeName` ONLY.
+        // Never trust `parsed.state` (e.g. stale `SUBAGENT_STATE_ALIVE`) as liveness.
+        const desc = asRecord(parsed?.subagentDescriptor);
+        const role = asString(desc?.role);
+        const typeName = asString(desc?.typeName);
+        cached.set(childId, {
+          ...(role ? { role } : {}),
+          ...(typeName ? { typeName } : {}),
+        });
+        anyLoaded = true;
+      } catch {
+        // Best-effort metadata only; ignore missing/unreadable descriptor files.
+      }
+    }
+    if (anyLoaded) {
+      this.subagentDescriptorCache.set(nativeId, cached);
+    }
+  }
+
+  private buildProjectedTasks(nativeId: string): SessionTask[] {
+    const tasks = new Map<string, SessionTask>();
+    const tail = this.activeTails.get(nativeId);
+    const descriptors = this.subagentDescriptorCache.get(nativeId);
+    if (tail?.normalizer.diskTasks) {
+      for (const disk of tail.normalizer.diskTasks.values()) {
+        let label = disk.label;
+        if (disk.kind === "subagent") {
+          const desc = descriptors?.get(disk.nativeTaskId);
+          if (
+            desc?.role &&
+            (label === "Subagent" || label.startsWith("Subagent "))
+          ) {
+            label = desc.role;
+          } else if (
+            desc?.typeName &&
+            (label === "Subagent" || label.startsWith("Subagent "))
+          ) {
+            label = desc.typeName;
+          }
+        }
+        tasks.set(disk.id, {
+          id: disk.id,
+          kind: disk.kind,
+          nativeTaskId: disk.nativeTaskId,
+          label,
+          ...(disk.detail ? { detail: disk.detail } : {}),
+          ...(disk.resultSummary ? { resultSummary: disk.resultSummary } : {}),
+          ...(disk.originCallId ? { originCallId: disk.originCallId } : {}),
+          ...(disk.childSessionId
+            ? { childSessionId: disk.childSessionId }
+            : {}),
+          state: disk.state === "running" ? "unknown" : disk.state,
+          stateEvidence: disk.stateEvidence,
+          ...(disk.startedAt ? { startedAt: disk.startedAt } : {}),
+          ...(disk.endedAt ? { endedAt: disk.endedAt } : {}),
+          ...(disk.durationMs !== undefined
+            ? { durationMs: disk.durationMs }
+            : {}),
+          ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
+          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+        });
+      }
+    }
+
+    const bgState = this.managed.hasRuntime(nativeId)
+      ? this.backgroundTrackers.get(nativeId)
+      : undefined;
+    if (bgState) {
+      for (const tracked of bgState.tracker.getActiveTasks()) {
+        const rawTaskNum = tracked.id.startsWith("shell-task-")
+          ? tracked.id.slice("shell-task-".length)
+          : undefined;
+        const timerCanonicalId = rawTaskNum
+          ? sanitizeTaskId("timer", `task-${rawTaskNum}`)
+          : undefined;
+        const matchedTimer = timerCanonicalId
+          ? tasks.get(timerCanonicalId)
+          : undefined;
+        const canonicalId = matchedTimer
+          ? matchedTimer.id
+          : rawTaskNum !== undefined
+            ? sanitizeTaskId("shell-task", rawTaskNum)
+            : tracked.id.startsWith("sub-")
+              ? sanitizeTaskId("sub", tracked.id.slice("sub-".length))
+              : sanitizeTaskId(tracked.kind, tracked.id);
+        const existing = matchedTimer ?? tasks.get(canonicalId);
+        const nativeRaw = tracked.id.replace(/^(?:shell-|sub-)/, "");
+        const desc =
+          tracked.kind === "subagent" ? descriptors?.get(nativeRaw) : undefined;
+        const fallbackLabel =
+          tracked.label ??
+          desc?.role ??
+          desc?.typeName ??
+          (tracked.kind === "subagent"
+            ? `Subagent ${nativeRaw.slice(0, 8)}`
+            : "Background command");
+        tasks.set(canonicalId, {
+          ...(existing ?? {
+            id: canonicalId,
+            kind: tracked.kind,
+            nativeTaskId: nativeRaw,
+            label: fallbackLabel,
+            ...(tracked.kind === "subagent" && isSafeNativeId(nativeRaw)
+              ? { childSessionId: makeSessionId("antigravity", nativeRaw) }
+              : {}),
+            capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          }),
+          label:
+            existing?.label &&
+            existing.label !== "Subagent" &&
+            !existing.label.startsWith("Subagent ") &&
+            existing.label !== "Background command"
+              ? existing.label
+              : fallbackLabel,
+          state: "running",
+          stateEvidence: "runtime",
+          startedAt:
+            existing?.startedAt ?? new Date(tracked.startedAt).toISOString(),
+          endedAt: undefined,
+          durationMs: undefined,
+          exitCode: undefined,
+          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+        });
+      }
+    }
+
+    return Array.from(tasks.values());
+  }
+
+  private publishTaskSnapshot(
+    nativeId: string,
+    options?: { rotateGeneration?: boolean; emit?: boolean },
+  ): SessionTaskSnapshot | undefined {
+    const tasks = this.buildProjectedTasks(nativeId);
+    const hadCached = this.taskProjection.getCached(nativeId) !== undefined;
+    if (tasks.length === 0 && !hadCached) {
+      return undefined;
+    }
+    const { snapshot } = this.taskProjection.publish(nativeId, {
+      sessionId: makeSessionId("antigravity", nativeId),
+      tasks,
+      rotateGeneration: options?.rotateGeneration,
+      emit: options?.emit,
+    });
+    return snapshot;
   }
 
   setOnTurnFinished(cb: (event: TurnFinishedEvent) => void): void {
@@ -3772,6 +4373,8 @@ export class AgyDriver implements AgentDriver {
     );
     this.activeTails.delete(nativeId);
     this.pendingTails.delete(nativeId);
+    this.taskProjection.delete(nativeId);
+    this.subagentDescriptorCache.delete(nativeId);
     this.viewedNativeIds.delete(nativeId);
     this.lastEmittedState.delete(nativeId);
     this.lockProbeCache.delete(nativeId);
@@ -4236,6 +4839,12 @@ export class AgyDriver implements AgentDriver {
       clearInterval(this.pollTimer);
       this.pollTimer = undefined;
     }
+    for (const nativeId of Array.from(this.activeTails.keys())) {
+      if (!this.managed.hasRuntime(nativeId)) {
+        this.taskProjection.delete(nativeId);
+        this.subagentDescriptorCache.delete(nativeId);
+      }
+    }
     this.activeTails.clear();
     this.lastEmittedState.clear();
   }
@@ -4263,6 +4872,8 @@ export class AgyDriver implements AgentDriver {
     for (const id of Array.from(this.backgroundTrackers.keys())) {
       this.clearBackgroundRuntimeTracker(id);
     }
+    this.taskProjection.clear();
+    this.subagentDescriptorCache.clear();
     this.latestAcpCatalog = undefined;
     this.cliModelsCache = undefined;
     this.cliModelsInFlight = undefined;
@@ -6279,6 +6890,7 @@ export class AgyDriver implements AgentDriver {
           this.onEventCb?.(tail.nativeId, { kind: "reset" });
         }
       }
+      let bgChanged = false;
       if (update.lines.length > 0 && this.managed.hasRuntime(tail.nativeId)) {
         const bgState = this.backgroundTrackers.get(tail.nativeId);
         if (bgState) {
@@ -6292,6 +6904,7 @@ export class AgyDriver implements AgentDriver {
               update.lines,
             );
           if (changed) {
+            bgChanged = true;
             this.scheduleActivityUpdate(tail.nativeId);
           }
           if (becameEmpty || followUpSettled) {
@@ -6345,6 +6958,7 @@ export class AgyDriver implements AgentDriver {
             bgState.pendingShellCancelReconcile = false;
             const res = bgState.tracker.reconcileTasks([], new Set(["shell"]));
             if (res.changed) {
+              bgChanged = true;
               this.scheduleActivityUpdate(tail.nativeId);
             }
           }
@@ -6357,6 +6971,12 @@ export class AgyDriver implements AgentDriver {
         tail.normalizer.finalStep,
         tail.normalizer.contentStep,
       );
+      if (update.reset || update.lines.length > 0 || bgChanged) {
+        this.publishTaskSnapshot(tail.nativeId, {
+          rotateGeneration: Boolean(update.reset),
+          emit: shouldEmit || bgChanged,
+        });
+      }
     };
     tail.polling = run().finally(() => {
       tail.polling = undefined;
@@ -7449,6 +8069,8 @@ export class AgyDriver implements AgentDriver {
         continue;
       }
       this.activeTails.delete(tail.nativeId);
+      this.taskProjection.delete(tail.nativeId);
+      this.subagentDescriptorCache.delete(tail.nativeId);
     }
   }
 }

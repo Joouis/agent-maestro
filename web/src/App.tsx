@@ -141,6 +141,7 @@ import {
   type SessionConfigOptions,
   type SessionDelta,
   type SessionQueueSnapshot,
+  type SessionTaskSnapshot,
   type TurnOutcome,
   type UnifiedEvent,
   type UnifiedSession,
@@ -251,6 +252,68 @@ function mergeSessionQueueSnapshot(
     return incoming.revision >= prev.revision ? incoming : prev;
   }
   return source === "sse" ? incoming : prev;
+}
+
+export function mergeSessionTaskSnapshot(
+  prev: SessionTaskSnapshot | null,
+  incoming: SessionTaskSnapshot,
+): SessionTaskSnapshot {
+  if (!prev || prev.sessionId !== incoming.sessionId) {
+    return incoming;
+  }
+  if (incoming.generation === prev.generation) {
+    return incoming.revision >= prev.revision ? incoming : prev;
+  }
+  return incoming;
+}
+
+/**
+ * Retires runtime-only liveness and stop controls on SSE disconnect or stream
+ * reset until a fresh `task_state` snapshot arrives from the live stream.
+ */
+export function downgradeTaskSnapshotOnDisconnect(
+  prev: SessionTaskSnapshot | null,
+): SessionTaskSnapshot | null {
+  if (!prev) {
+    return null;
+  }
+  let changed = false;
+  const tasks = prev.tasks.map((task) => {
+    const needsDowngrade =
+      task.state === "running" && task.stateEvidence === "runtime";
+    const needsRetireStop = task.capabilities.stop;
+    if (!needsDowngrade && !needsRetireStop) {
+      return task;
+    }
+    changed = true;
+    return {
+      ...task,
+      ...(needsDowngrade
+        ? { state: "unknown" as const, stateEvidence: "inferred" as const }
+        : {}),
+      capabilities: {
+        ...task.capabilities,
+        stop: false,
+      },
+    };
+  });
+  const unverifiedFromCounts =
+    prev.counts.backgroundRunning + prev.counts.subagentsRunning;
+  const countsNeedDowngrade =
+    unverifiedFromCounts > 0 || prev.counts.evidence === "runtime";
+  if (!changed && !countsNeedDowngrade) {
+    return prev;
+  }
+  return {
+    ...prev,
+    counts: {
+      backgroundRunning: 0,
+      subagentsRunning: 0,
+      unknown: prev.counts.unknown + unverifiedFromCounts,
+      evidence: "transcript",
+    },
+    tasks,
+  };
 }
 
 export function App() {
@@ -420,6 +483,7 @@ export function App() {
       setOptimisticUserMessage(null);
       setSessionConfigOptions(null);
       setSessionQueue(null);
+      setSessionTaskSnapshot(null);
       if (verifiedPrimary !== localNode.nodeId) {
         verifyHosts(undefined);
         refreshIdentity((n) => n + 1);
@@ -457,6 +521,8 @@ export function App() {
   const [sessionQueue, setSessionQueue] = useState<SessionQueueSnapshot | null>(
     null,
   );
+  const [sessionTaskSnapshot, setSessionTaskSnapshot] =
+    useState<SessionTaskSnapshot | null>(null);
   const applySessionQueue = useCallback(
     (incoming: SessionQueueSnapshot, source: "sse" | "http") => {
       if (incoming.sessionId !== selectedSessionIdRef.current) {
@@ -464,6 +530,17 @@ export function App() {
       }
       setSessionQueue((prev) =>
         mergeSessionQueueSnapshot(prev, incoming, source),
+      );
+    },
+    [],
+  );
+  const applySessionTaskSnapshot = useCallback(
+    (incoming: SessionTaskSnapshot) => {
+      if (incoming.sessionId !== selectedSessionIdRef.current) {
+        return;
+      }
+      setSessionTaskSnapshot((prev) =>
+        mergeSessionTaskSnapshot(prev, incoming),
       );
     },
     [],
@@ -1836,6 +1913,7 @@ export function App() {
       setEvents([]);
       setPendingInteractions([]);
       setSessionQueue(null);
+      setSessionTaskSnapshot(null);
       setPeerStreamError(null);
       highestSeqRef.current = 0;
       setSessionConn("offline");
@@ -1847,6 +1925,7 @@ export function App() {
       subscription.current = {};
       setHistory({ outcomes: [] });
       setSessionQueue(null);
+      setSessionTaskSnapshot(null);
     }
     if (selectedEndpointDegraded) {
       if (sessionChanged) {
@@ -1855,7 +1934,12 @@ export function App() {
         setEvents([]);
         setPendingInteractions([]);
         setSessionQueue(null);
+        setSessionTaskSnapshot(null);
         highestSeqRef.current = 0;
+      } else {
+        setSessionTaskSnapshot((prev) =>
+          downgradeTaskSnapshotOnDisconnect(prev),
+        );
       }
       setSessionConn("offline");
       setEventsLoading(false);
@@ -1906,6 +1990,7 @@ export function App() {
       }
       setTranscriptReplay({ id: selectedSessionId, complete: false });
       let replayComplete = false;
+      let sawTaskStateDuringReplay = false;
       const epoch = subscription.current;
       const staged: UnifiedEvent[] = [];
       const facts: TurnOutcome[] = [];
@@ -1968,6 +2053,9 @@ export function App() {
           const payload = JSON.parse(raw.data) as PeerStreamErrorEvent;
           handledPeerError = true;
           flush();
+          setSessionTaskSnapshot((prev) =>
+            downgradeTaskSnapshotOnDisconnect(prev),
+          );
           source?.close();
           source = null;
 
@@ -2038,6 +2126,9 @@ export function App() {
         setReplayEpoch((n) => n + 1);
         setEvents([]);
         setPendingInteractions([]);
+        setSessionTaskSnapshot((prev) =>
+          downgradeTaskSnapshotOnDisconnect(prev),
+        );
         setEventsLoading(true);
         setStreamRetryNonce((n) => n + 1);
       };
@@ -2109,6 +2200,9 @@ export function App() {
           initialReplayComplete.current = true;
           // Replace even the first snapshot. Cards can resolve before subscribe.
           syncCards();
+          if (!sawTaskStateDuringReplay) {
+            setSessionTaskSnapshot(null);
+          }
           setEventsLoading(false);
           setTranscriptReplay({ id: selectedSessionId, complete: true });
           dropRetryAttempt = 0;
@@ -2258,6 +2352,29 @@ export function App() {
         }
       });
 
+      source.addEventListener("task_state", (raw: MessageEvent) => {
+        if (closed || source !== stream) {
+          return;
+        }
+        try {
+          const snapshot = JSON.parse(raw.data) as SessionTaskSnapshot;
+          if (
+            snapshot &&
+            typeof snapshot.sessionId === "string" &&
+            snapshot.sessionId === selectedSessionId &&
+            typeof snapshot.generation === "string" &&
+            typeof snapshot.revision === "number" &&
+            snapshot.counts &&
+            Array.isArray(snapshot.tasks)
+          ) {
+            sawTaskStateDuringReplay = true;
+            applySessionTaskSnapshot(snapshot);
+          }
+        } catch {
+          // Ignore malformed task_state payload.
+        }
+      });
+
       source.onerror = () => {
         if (
           closed ||
@@ -2268,6 +2385,9 @@ export function App() {
           return;
         }
         flush();
+        setSessionTaskSnapshot((prev) =>
+          downgradeTaskSnapshotOnDisconnect(prev),
+        );
         if (selectedEndpointDegradedRef.current) {
           setSessionConn("offline");
           setEventsLoading(false);
@@ -5033,6 +5153,11 @@ export function App() {
                 sessionQueue={
                   sessionQueue?.sessionId === selectedSessionId
                     ? sessionQueue
+                    : null
+                }
+                taskSnapshot={
+                  sessionTaskSnapshot?.sessionId === selectedSessionId
+                    ? sessionTaskSnapshot
                     : null
                 }
                 onEnqueueMessage={handleEnqueueMessage}

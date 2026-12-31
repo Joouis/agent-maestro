@@ -3,6 +3,7 @@ import { z } from "@hono/zod-openapi";
 import {
   AGENT_IDS,
   MAX_SESSION_TITLE_LENGTH,
+  SAFE_TASK_ID_PATTERN,
   normalizeSessionTitle,
 } from "../../agents/types";
 
@@ -315,6 +316,8 @@ export const SessionActivitySummarySchema = z
   })
   .openapi("SessionActivitySummary");
 
+export const SessionTaskKindSchema = z.enum(["shell", "subagent", "timer"]);
+
 export const SessionTaskStateSchema = z.enum([
   "running",
   "idle",
@@ -323,6 +326,78 @@ export const SessionTaskStateSchema = z.enum([
   "cancelled",
   "unknown",
 ]);
+
+export const SessionTaskStateEvidenceSchema = z.enum([
+  "runtime",
+  "transcript",
+  "inferred",
+]);
+
+export const ToolTaskRefSchema = z.object({
+  taskId: z.string().regex(SAFE_TASK_ID_PATTERN),
+  kind: SessionTaskKindSchema,
+  openTranscript: z.boolean().optional(),
+  childSessionId: z.string().min(1).max(256).optional(),
+});
+
+export const SessionTaskUsageSchema = z.object({
+  toolCalls: z.number().int().nonnegative().optional(),
+  tokens: z.number().int().nonnegative().optional(),
+});
+
+export const SessionTaskCapabilitiesSchema = z.object({
+  stop: z.boolean(),
+  readOutput: z.boolean(),
+  openTranscript: z.boolean(),
+});
+
+export const SessionTaskSchema = z
+  .object({
+    id: z.string().regex(SAFE_TASK_ID_PATTERN),
+    kind: SessionTaskKindSchema,
+    nativeTaskId: z.string().min(1).max(256),
+    label: z.string().min(1).max(200),
+    detail: z.string().max(320).optional(),
+    resultSummary: z.string().max(4000).optional(),
+    originCallId: z.string().min(1).max(256).optional(),
+    childSessionId: z.string().min(1).max(256).optional(),
+    activeChildTurnId: z.string().min(1).max(256).optional(),
+    state: SessionTaskStateSchema,
+    stateEvidence: SessionTaskStateEvidenceSchema,
+    startedAt: z.string().optional(),
+    endedAt: z.string().optional(),
+    durationMs: z.number().int().nonnegative().optional(),
+    exitCode: z.number().int().optional(),
+    usage: SessionTaskUsageSchema.optional(),
+    pendingInteractionIds: z.array(z.string().min(1).max(256)).optional(),
+    capabilities: SessionTaskCapabilitiesSchema,
+  })
+  .openapi("SessionTask");
+
+export const SessionTaskSnapshotSchema = z
+  .object({
+    sessionId: z.string().min(1).max(256),
+    generation: z.string().min(1).max(128),
+    revision: z.number().int().nonnegative(),
+    counts: SessionActivitySummarySchema,
+    // Parse task items leniently so a single future `kind` or malformed entry
+    // from a newer peer drops only that entry without discarding the snapshot
+    // or its authoritative `counts`.
+    tasks: z.preprocess(
+      (value) =>
+        Array.isArray(value)
+          ? value
+              .map((entry) => SessionTaskSchema.safeParse(entry))
+              .filter((res) => res.success)
+              .map((res) => res.data)
+          : value,
+      z.array(SessionTaskSchema),
+    ),
+    truncatedActive: z.number().int().nonnegative().optional(),
+    truncatedUnknown: z.number().int().nonnegative().optional(),
+    truncatedFinished: z.number().int().nonnegative().optional(),
+  })
+  .openapi("SessionTaskSnapshot");
 
 export const AgentNoticeOriginSchema = z.enum([
   "background_task",
@@ -664,6 +739,10 @@ export const UnifiedEventSchema = z
       summary: z.string().optional(),
       input: z.unknown().optional(),
       meta: z.record(z.string(), z.unknown()).optional(),
+      task: z.preprocess(
+        (value) => ToolTaskRefSchema.safeParse(value).data,
+        ToolTaskRefSchema.optional(),
+      ),
       status: z.enum(["running", "done", "error"]),
     }),
     z.object({
@@ -674,6 +753,10 @@ export const UnifiedEventSchema = z
       backgrounded: z.preprocess(
         (value) => (typeof value === "boolean" ? value : undefined),
         z.boolean().optional(),
+      ),
+      task: z.preprocess(
+        (value) => ToolTaskRefSchema.safeParse(value).data,
+        ToolTaskRefSchema.optional(),
       ),
       callId: z.string(),
       output: z.string(),

@@ -112,13 +112,13 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
 
       assert.ok(waitCall, "expected wait_agent tool_call");
       assert.strictEqual(waitCall.kind, "other");
-      assert.strictEqual(waitCall.summary, "Waited for agents");
+      assert.strictEqual(waitCall.summary, undefined);
 
       // Additional companion tools: send_message, close_agent, list_agents.
-      for (const [toolName, expectedSummary] of [
-        ["list_agents", "Checked agents"],
-        ["send_message", "Messaged agent"],
-        ["close_agent", "Closed agent"],
+      for (const toolName of [
+        "list_agents",
+        "send_message",
+        "close_agent",
       ] as const) {
         const produced = normalizer.feedLine(
           JSON.stringify({
@@ -136,7 +136,7 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
         const call = produced.find((e) => e.type === "tool_call");
         assert.ok(call);
         assert.strictEqual(call.kind, "other");
-        assert.strictEqual(call.summary, expectedSummary);
+        assert.strictEqual(call.summary, undefined);
       }
     });
   });
@@ -990,13 +990,13 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
       assert.strictEqual(notices[0].origin, "background_task");
       assert.strictEqual(
         notices[0].taskId,
-        CLAUDE_BACKGROUND_TASK_FIXTURES.completedBashTaskId,
+        `shell-${CLAUDE_BACKGROUND_TASK_FIXTURES.completedBashTaskId}`,
       );
       assert.strictEqual(notices[0].status, "completed");
       assert.strictEqual(notices[0].opensTurn, true);
 
       assert.strictEqual(notices[1].origin, "subagent");
-      assert.strictEqual(notices[1].taskId, "a396abf9aa182fd72");
+      assert.strictEqual(notices[1].taskId, "sub-a396abf9aa182fd72");
       assert.strictEqual(notices[1].opensTurn, undefined);
 
       assert.strictEqual(
@@ -1004,22 +1004,23 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
         "background_task",
         "b* shell taskId must not be misclassified as subagent when summary contains 'agent'",
       );
-      assert.strictEqual(notices[2].taskId, "b99xyz123");
+      assert.strictEqual(notices[2].taskId, "shell-b99xyz123");
 
       assert.strictEqual(notices[3].id, "att-notice-1");
       assert.strictEqual(notices[3].origin, "background_task");
+      assert.strictEqual(notices[3].taskId, "shell-b5ijwduy9");
       assert.strictEqual(notices[3].opensTurn, undefined);
       assert.strictEqual(notices[3].turnId, notices[0].id);
 
       assert.strictEqual(notices[4].id, "att-notice-2");
       assert.strictEqual(notices[4].origin, "subagent");
-      assert.strictEqual(notices[4].taskId, "a9876543210");
+      assert.strictEqual(notices[4].taskId, "sub-a9876543210");
       assert.strictEqual(notices[4].opensTurn, undefined);
       assert.strictEqual(notices[4].turnId, notices[0].id);
 
       assert.strictEqual(notices[5].id, "att-notice-3");
       assert.strictEqual(notices[5].origin, "background_task");
-      assert.strictEqual(notices[5].taskId, "b77block123");
+      assert.strictEqual(notices[5].taskId, "shell-b77block123");
       assert.strictEqual(notices[5].opensTurn, undefined);
       assert.strictEqual(notices[5].turnId, notices[0].id);
 

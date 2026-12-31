@@ -330,8 +330,80 @@ export interface SessionActivitySummary {
   evidence: "runtime" | "transcript";
 }
 
+export type SessionTaskKind = "shell" | "subagent" | "timer";
+
+export const SAFE_TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
+
 export type SessionTaskState =
   "running" | "idle" | "completed" | "failed" | "cancelled" | "unknown";
+
+export type SessionTaskStateEvidence = "runtime" | "transcript" | "inferred";
+
+export interface ToolTaskRef {
+  taskId: string;
+  kind: SessionTaskKind;
+  openTranscript?: boolean;
+  childSessionId?: string;
+}
+
+export interface SessionTaskUsage {
+  toolCalls?: number;
+  tokens?: number;
+}
+
+export interface SessionTaskCapabilities {
+  stop: boolean;
+  readOutput: boolean;
+  openTranscript: boolean;
+}
+
+export interface SessionTask {
+  /** Opaque URL-safe ID matching `SAFE_TASK_ID_PATTERN` (never contains `/` or `:`). */
+  id: string;
+  kind: SessionTaskKind;
+  /** Host-internal native identifier (e.g. Codex `itemId`, Claude `b6rhac7i7`, Agy `task-72`, Copilot `shellId` / `agentId`). */
+  nativeTaskId: string;
+  /** Concise bounded display title (<= 160 chars). */
+  label: string;
+  /** Optional bounded secondary line (<= 240 chars: command, model, agentPath, live activity snippet). */
+  detail?: string;
+  /** Optional bounded Markdown/plain-text completion summary preview (<= 2000 chars). */
+  resultSummary?: string;
+  /** Launching `tool_call.callId` in the parent transcript. */
+  originCallId?: string;
+  /** Native child session ID ONLY for agents with real native child sessions (`codex:<id>`, `antigravity:<id>`). */
+  childSessionId?: string;
+  /** Current child turn ID when a managed child thread supports turn-scoped interruption. */
+  activeChildTurnId?: string;
+  state: SessionTaskState;
+  stateEvidence: SessionTaskStateEvidence;
+  startedAt?: string;
+  endedAt?: string;
+  durationMs?: number;
+  exitCode?: number;
+  usage?: SessionTaskUsage;
+  pendingInteractionIds?: string[];
+  capabilities: SessionTaskCapabilities;
+}
+
+export interface SessionTaskSnapshot {
+  /** Agent-qualified session ID (`${agentId}:${nativeId}`, rewritten on peer federation). */
+  sessionId: string;
+  /** Independent task-projection generation (runtime tasks can outlive a transcript tail reset). */
+  generation: string;
+  /** Monotonic per-session revision within `generation`. */
+  revision: number;
+  /** Authoritative unclipped counts across all projected tasks (independent of array trimming). */
+  counts: SessionActivitySummary;
+  /** Priority-ordered tasks bounded to fit within the 64 KiB serialized cap. */
+  tasks: SessionTask[];
+  /** Count of older runtime-active tasks omitted due to the 64 KiB cap (including any trimmed waiting tasks). */
+  truncatedActive?: number;
+  /** Count of older `unknown` tasks omitted. */
+  truncatedUnknown?: number;
+  /** Count of older finished tasks omitted. */
+  truncatedFinished?: number;
+}
 
 export type AgentNoticeOrigin = "background_task" | "subagent" | "system";
 
@@ -452,6 +524,7 @@ export type UnifiedEvent =
       summary?: string;
       input?: unknown;
       meta?: Record<string, unknown>;
+      task?: ToolTaskRef;
       status: "running" | "done" | "error";
     }
   | {
@@ -460,6 +533,7 @@ export type UnifiedEvent =
       turnId?: string;
       type: "tool_result";
       backgrounded?: boolean;
+      task?: ToolTaskRef;
       callId: string;
       output: string;
       questionAnswers?: Record<string, string>;
@@ -586,7 +660,8 @@ export type SessionStreamEvent =
   | { kind: "reset" }
   | { kind: "interaction_request"; interaction: PendingInteraction }
   | { kind: "interaction_resolved"; resolution: InteractionResolution }
-  | { kind: "queue_state"; queue: SessionQueueSnapshot };
+  | { kind: "queue_state"; queue: SessionQueueSnapshot }
+  | { kind: "task_state"; snapshot: SessionTaskSnapshot };
 
 export function makeSessionId(agentId: AgentId, nativeId: string): string {
   return `${agentId}:${nativeId}`;

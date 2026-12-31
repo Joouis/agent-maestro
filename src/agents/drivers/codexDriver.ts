@@ -10,7 +10,12 @@ import { createCliVersionCache, probeCliVersion } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
 import {
   ManagedBackgroundTaskTracker,
+  PHASE1_TASK_CAPABILITIES,
+  SessionTaskProjectionStore,
   activitySummariesEqual,
+  sanitizeTaskId,
+  truncateTaskMultiline,
+  truncateTaskSingleLine,
 } from "../backgroundTasks";
 import {
   isCodexQuestionReplyEnvelope,
@@ -55,7 +60,11 @@ import {
   type SessionQueueSnapshot,
   type SessionStatus,
   type SessionStreamEvent,
+  type SessionTask,
+  type SessionTaskSnapshot,
+  type SessionTaskState,
   type ToolKind,
+  type ToolTaskRef,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
@@ -560,8 +569,24 @@ interface CodexChildThreadState {
   activeTurnId?: string;
   status: "running" | "idle" | "error";
   active: boolean;
+  /** Most recent explicit runtime turn outcome (preserved across subsequent `thread/status/changed: idle`). */
+  lastOutcome?: "completed" | "failed" | "cancelled";
+  /** Timestamp (ms) when `lastOutcome` was recorded so newer runtime outcomes beat older disk records. */
+  outcomeUpdatedAtMs?: number;
+  startedAt?: string;
+  endedAt?: string;
   /** File paths cached from child `item/started` / `item/fileChange/patchUpdated` keyed by itemId. */
   fileChangePathsByItemId: Map<string, string[]>;
+}
+
+interface CodexLiveBackgroundTerminal {
+  key: string;
+  nativeTaskId: string;
+  processId?: string;
+  threadId: string;
+  command: string;
+  cwd?: string;
+  startedAt: string;
 }
 
 interface ThreadRuntimeState {
@@ -614,6 +639,12 @@ interface ThreadRuntimeState {
   backgroundTasks: ManagedBackgroundTaskTracker;
   /** Live child subagent threads observed over this managed runtime's notifications/requests. */
   childThreads: Map<string, CodexChildThreadState>;
+  /** Monotonic sequence incremented on every live shell `item/completed` so an in-flight `backgroundTerminals/list` poll ignores shells that completed while the RPC was awaiting. */
+  bgShellCompletedSeq: number;
+  /** Qualified shell keys (`itemId` or `${childThreadId}:${itemId}`) completed via live `item/completed` along with the `bgShellCompletedSeq` when they completed. */
+  completedBgShellSeqByKey: Map<string, number>;
+  /** Authoritative live background shells from the latest `thread/backgroundTerminals/list` poll. */
+  liveBgTerminals: Map<string, CodexLiveBackgroundTerminal>;
   /** Set when `thread/backgroundTerminals/list` returns JSON-RPC `-32601` (unsupported). */
   bgTerminalsUnsupported?: boolean;
   /** Coalesced edge-triggered `session_upsert` timer for `activity` changes. */
@@ -1065,15 +1096,48 @@ function extractCodexSubagentLabel(
   return nickname || agentPath || undefined;
 }
 
-const CODEX_COLLAB_COMPANION_SUMMARIES: Readonly<Record<string, string>> = {
-  list_agents: "Checked agents",
-  wait_agent: "Waited for agents",
-  wait: "Waited for agents",
-  send_message: "Messaged agent",
-  send_input: "Messaged agent",
-  close_agent: "Closed agent",
-  resume_agent: "Resumed agent",
-};
+const CODEX_COLLAB_COMPANION_TOOLS = new Set([
+  "list_agents",
+  "wait_agent",
+  "wait",
+  "send_message",
+  "send_input",
+  "close_agent",
+  "resume_agent",
+]);
+
+function summarizeCodexCollabCompanion(
+  lowerName: string,
+  inputRec: Record<string, unknown> | undefined,
+): string | undefined {
+  const target =
+    asString(inputRec?.target)?.trim() ||
+    asString(inputRec?.agent_path)?.trim() ||
+    asString(inputRec?.task_name)?.trim() ||
+    asString(inputRec?.id)?.trim();
+  if (target) {
+    return truncateSummary(target);
+  }
+  const targets = Array.isArray(inputRec?.targets)
+    ? inputRec.targets
+        .filter(
+          (item): item is string =>
+            typeof item === "string" && item.trim().length > 0,
+        )
+        .map((item) => item.trim())
+    : [];
+  if (targets.length > 0) {
+    return truncateSummary(targets.join(", "));
+  }
+  if (lowerName === "send_message" || lowerName === "send_input") {
+    const msg =
+      asString(inputRec?.message)?.trim() || asString(inputRec?.input)?.trim();
+    if (msg) {
+      return truncateSummary(msg);
+    }
+  }
+  return undefined;
+}
 
 function classifyToolCall(
   name: string,
@@ -1097,10 +1161,16 @@ function classifyToolCall(
           : `${namespace}.${name}`,
       };
     }
-    const companionSummary = CODEX_COLLAB_COMPANION_SUMMARIES[lowerName];
+    if (CODEX_COLLAB_COMPANION_TOOLS.has(lowerName)) {
+      const detail = summarizeCodexCollabCompanion(lowerName, inputRec);
+      return {
+        kind: "other",
+        ...(detail ? { summary: detail } : {}),
+      };
+    }
     return {
       kind: "other",
-      summary: companionSummary ?? (namespace ? `${namespace}.${name}` : name),
+      summary: namespace ? `${namespace}.${name}` : name,
     };
   }
 
@@ -1122,10 +1192,11 @@ function classifyToolCall(
     };
   }
 
-  if (CODEX_COLLAB_COMPANION_SUMMARIES[lowerName]) {
+  if (CODEX_COLLAB_COMPANION_TOOLS.has(lowerName)) {
+    const detail = summarizeCodexCollabCompanion(lowerName, inputRec);
     return {
       kind: "other",
-      summary: CODEX_COLLAB_COMPANION_SUMMARIES[lowerName],
+      ...(detail ? { summary: detail } : {}),
     };
   }
 
@@ -1227,6 +1298,122 @@ function normalizeAgentPhase(
   return undefined;
 }
 
+function extractCodexDurationMs(
+  durationObj: unknown,
+  startedAtMs: unknown,
+  completedAtMs: unknown,
+): number | undefined {
+  const rec = asRecord(durationObj);
+  if (rec) {
+    const secs = typeof rec.secs === "number" ? rec.secs : 0;
+    const nanos = typeof rec.nanos === "number" ? rec.nanos : 0;
+    const ms = Math.round(secs * 1000 + nanos / 1_000_000);
+    if (Number.isFinite(ms) && ms >= 0) {
+      return ms;
+    }
+  }
+  if (
+    typeof startedAtMs === "number" &&
+    typeof completedAtMs === "number" &&
+    completedAtMs >= startedAtMs
+  ) {
+    return Math.round(completedAtMs - startedAtMs);
+  }
+  return undefined;
+}
+
+function isoFromEpochMs(raw: unknown): string | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+    return undefined;
+  }
+  // Codex uses epoch seconds in some turn frames and epoch ms in item_completed records.
+  const ms = raw < 10_000_000_000 ? raw * 1000 : raw;
+  return new Date(ms).toISOString();
+}
+
+function extractCodexAgentMessagePayload(raw: string): string | undefined {
+  const normalized = raw.replace(/\r\n/g, "\n").trim();
+  if (!normalized) {
+    return undefined;
+  }
+  const payloadMatch = /\nPayload:\s*\n([\s\S]+)$/i.exec(normalized);
+  if (payloadMatch?.[1]) {
+    return truncateTaskMultiline(payloadMatch[1], 2000);
+  }
+  return truncateTaskMultiline(normalized, 2000);
+}
+
+function extractYieldedCodexProcessIds(rawOutput: unknown): string[] {
+  const found: string[] = [];
+  const inspectText = (text: string): void => {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return;
+    }
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed = asRecord(JSON.parse(trimmed));
+        const val = asRecord(parsed?.value) ?? parsed;
+        const sid = val?.session_id;
+        const hasExitCode =
+          val !== undefined &&
+          val.exit_code !== undefined &&
+          val.exit_code !== null;
+        if (
+          !hasExitCode &&
+          (typeof sid === "number" || typeof sid === "string")
+        ) {
+          const sidStr = String(sid).trim();
+          if (sidStr) {
+            found.push(sidStr);
+            return;
+          }
+        }
+      } catch {
+        // Fall through to text regex check.
+      }
+    }
+    const runningMatch = /running with session\s+ID\s+([A-Za-z0-9._-]+)/gi;
+    let m: RegExpExecArray | null;
+    while ((m = runningMatch.exec(trimmed)) !== null) {
+      if (m[1]) {
+        found.push(m[1]);
+      }
+    }
+  };
+  if (typeof rawOutput === "string") {
+    inspectText(rawOutput);
+  } else if (Array.isArray(rawOutput)) {
+    for (const part of rawOutput) {
+      const rec = asRecord(part);
+      const text = asString(rec?.text);
+      if (text) {
+        inspectText(text);
+      }
+    }
+  }
+  return found;
+}
+
+export interface CodexDiskTaskProjection {
+  id: string;
+  kind: "shell" | "subagent";
+  nativeTaskId: string;
+  label: string;
+  detail?: string;
+  resultSummary?: string;
+  originCallId?: string;
+  /** Completion `SubAgentActivity` item id (or `endedAt` fallback) that owns `resultSummary`. */
+  lastTerminalItemId?: string;
+  childSessionId?: string;
+  agentPath?: string;
+  state: SessionTaskState;
+  startedAt?: string;
+  endedAt?: string;
+  durationMs?: number;
+  exitCode?: number;
+}
+
 function extractTurnId(payload: Record<string, unknown>): string | undefined {
   const direct = asString(payload.turn_id);
   if (direct) {
@@ -1271,6 +1458,19 @@ export class CodexRolloutNormalizer {
   private readonly pendingToolCalls = new Set<string>();
   /** Call IDs already finalized by `CommandExecution` so trailing `function_call_output` is not duplicated. */
   private readonly completedByCommandExec = new Set<string>();
+  /** Unified-exec `session_id`s observed yielding to background in `exec` / `exec_command` tool outputs. */
+  private readonly yieldedProcessIds = new Set<string>();
+  /** Pending `spawn_agent` tool calls keyed by `call_id` so `SubAgentActivity` inherits label/description. */
+  private readonly pendingSpawns = new Map<
+    string,
+    { label?: string; detail?: string; startedAt: string }
+  >();
+  /** Maps launching `spawn_agent` `call_id` -> `agent_thread_id` for attaching `task` refs on `function_call_output`. */
+  private readonly spawnCallToChildThread = new Map<string, string>();
+  /** Maps `agent_path` (e.g. `/root/run_shell`) -> `agent_thread_id` for correlating `agent_message` replies. */
+  private readonly agentPathToChildThread = new Map<string, string>();
+  /** Disk-projected background shells and subagent runs keyed by canonical `SessionTask.id`. */
+  private readonly diskTasks = new Map<string, CodexDiskTaskProjection>();
   /** Buffered fallback messages from `response_item:message` in case an older rollout has no `item_completed` events. */
   private readonly fallbackMessages: {
     beforeSeq: number;
@@ -1415,6 +1615,10 @@ export class CodexRolloutNormalizer {
   beginRevision(): void {
     this.sawItemCompletedMessages = false;
     this.sawSessionMeta = false;
+  }
+
+  getProjectedDiskTasks(): CodexDiskTaskProjection[] {
+    return Array.from(this.diskTasks.values());
   }
 
   buildSession(mtimeMs: number, nowMs: number): UnifiedSession {
@@ -1739,6 +1943,146 @@ export class CodexRolloutNormalizer {
         ];
       }
 
+      case "SubAgentActivity": {
+        const childThreadId = asString(item.agent_thread_id);
+        if (!childThreadId || !isSafeNativeId(childThreadId)) {
+          return [];
+        }
+        const activityKind = asString(item.kind)?.toLowerCase();
+        const taskId = sanitizeTaskId("sub", childThreadId);
+        const childSessionId = makeSessionId("codex", childThreadId);
+        const agentPath = asString(item.agent_path)?.trim();
+        const model = asString(item.model)?.trim();
+        if (agentPath) {
+          this.agentPathToChildThread.set(agentPath, childThreadId);
+        }
+        const existing = this.diskTasks.get(taskId);
+        const spawnInfo =
+          activityKind === "started"
+            ? this.pendingSpawns.get(itemId)
+            : undefined;
+        if (activityKind === "started" && itemId) {
+          this.spawnCallToChildThread.set(itemId, childThreadId);
+        }
+        const startedAt =
+          activityKind === "started"
+            ? (spawnInfo?.startedAt ??
+              isoFromEpochMs(payload.started_at_ms) ??
+              ts)
+            : (existing?.startedAt ??
+              spawnInfo?.startedAt ??
+              isoFromEpochMs(payload.started_at_ms) ??
+              ts);
+        const completedAt = isoFromEpochMs(payload.completed_at_ms) ?? ts;
+        const fallbackPathLabel = agentPath
+          ? agentPath.replace(/^\/root\//, "") || agentPath
+          : undefined;
+        const label =
+          existing?.label ||
+          spawnInfo?.label ||
+          fallbackPathLabel ||
+          "Subagent";
+        const detail =
+          existing?.detail ||
+          spawnInfo?.detail ||
+          (model && agentPath ? `${model} · ${agentPath}` : model || agentPath);
+
+        let nextState: SessionTaskState = existing?.state ?? "unknown";
+        let endedAt = existing?.endedAt;
+        let durationMs = existing?.durationMs;
+        let resultSummary = existing?.resultSummary;
+        let lastTerminalItemId = existing?.lastTerminalItemId;
+        const isTerminalActivity =
+          activityKind === "completed" ||
+          activityKind === "failed" ||
+          activityKind === "cancelled" ||
+          activityKind === "canceled" ||
+          activityKind === "interrupted";
+        let isDistinctCompletion = false;
+        if (activityKind === "started") {
+          nextState = "unknown";
+          endedAt = undefined;
+          durationMs = undefined;
+          resultSummary = undefined;
+          lastTerminalItemId = undefined;
+        } else if (isTerminalActivity) {
+          // A distinct terminal `SubAgentActivity` (e.g. a resumed child turn
+          // completing or failing without a preceding `started` record on disk)
+          // starts a new completion epoch — clear any previous run's summary
+          // unless this record duplicates the exact same completion item.
+          isDistinctCompletion = Boolean(
+            existing &&
+            ((itemId &&
+              existing.lastTerminalItemId &&
+              existing.lastTerminalItemId !== itemId) ||
+              (!itemId &&
+                existing.endedAt &&
+                completedAt &&
+                existing.endedAt !== completedAt) ||
+              (existing.endedAt &&
+                !existing.lastTerminalItemId &&
+                completedAt &&
+                existing.endedAt !== completedAt)),
+          );
+          if (isDistinctCompletion) {
+            resultSummary = undefined;
+            durationMs = undefined;
+          }
+          nextState =
+            activityKind === "completed"
+              ? "completed"
+              : activityKind === "failed"
+                ? "failed"
+                : "cancelled";
+          endedAt = completedAt;
+          if (itemId) {
+            lastTerminalItemId = itemId;
+          }
+        }
+        const terminalRecordStart =
+          isDistinctCompletion &&
+          payload.started_at_ms !== undefined &&
+          payload.completed_at_ms !== undefined &&
+          payload.started_at_ms !== payload.completed_at_ms
+            ? isoFromEpochMs(payload.started_at_ms)
+            : undefined;
+        const resolvedStartedAt =
+          activityKind === "started"
+            ? startedAt
+            : isDistinctCompletion
+              ? terminalRecordStart
+              : startedAt;
+        if (endedAt && resolvedStartedAt) {
+          const delta = Date.parse(endedAt) - Date.parse(resolvedStartedAt);
+          if (Number.isFinite(delta) && delta >= 0) {
+            durationMs = Math.round(delta);
+          }
+        }
+        this.diskTasks.set(taskId, {
+          id: taskId,
+          kind: "subagent",
+          nativeTaskId: childThreadId,
+          label,
+          ...(detail ? { detail } : {}),
+          ...(resultSummary ? { resultSummary } : {}),
+          ...(activityKind === "started" && itemId
+            ? { originCallId: itemId }
+            : existing?.originCallId
+              ? { originCallId: existing.originCallId }
+              : {}),
+          ...(lastTerminalItemId ? { lastTerminalItemId } : {}),
+          childSessionId,
+          ...(agentPath || existing?.agentPath
+            ? { agentPath: agentPath ?? existing?.agentPath }
+            : {}),
+          state: nextState,
+          ...(resolvedStartedAt ? { startedAt: resolvedStartedAt } : {}),
+          ...(endedAt ? { endedAt } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+        });
+        return [];
+      }
+
       case "CommandExecution": {
         const callId = itemId;
         const command = formatShellCommand(item.command);
@@ -1756,6 +2100,66 @@ export class CodexRolloutNormalizer {
         const output = asString(item.aggregated_output) ?? "";
         const classified = classifyCommandExecution(item.parsed_cmd, command);
 
+        const processId = asString(item.process_id);
+        const execSource = asString(item.source)?.toLowerCase();
+        // Codex's unified exec attaches `process_id` and `source: "unified_exec_startup"`
+        // to ordinary foreground commands as well. Require concrete background
+        // evidence: either this `process_id` yielded to background in a prior
+        // `exec`/`exec_command` output, or this `CommandExecution` completed
+        // outside an active matching foreground turn (e.g. after `task_complete`,
+        // in an earlier turn, or in a turnless rollout segment with `unified_exec_startup`).
+        const completedOutsideForegroundTurn =
+          this.lastTurnSignal === "idle" ||
+          (Boolean(nativeTurn) &&
+            Boolean(this.currentTurnId) &&
+            nativeTurn !== this.currentTurnId) ||
+          (this.lastTurnSignal === undefined &&
+            Boolean(processId) &&
+            execSource === "unified_exec_startup");
+        const isBackgroundShell =
+          (Boolean(processId) && this.yieldedProcessIds.has(processId!)) ||
+          ((Boolean(processId) || execSource === "unified_exec_startup") &&
+            completedOutsideForegroundTurn);
+        if (processId) {
+          this.yieldedProcessIds.delete(processId);
+        }
+        let taskRef: ToolTaskRef | undefined;
+        if (isBackgroundShell) {
+          const taskId = sanitizeTaskId("shell", callId);
+          taskRef = { taskId, kind: "shell" };
+          const startedAt = isoFromEpochMs(payload.started_at_ms);
+          const endedAt = isoFromEpochMs(payload.completed_at_ms) ?? ts;
+          const durationMs = extractCodexDurationMs(
+            item.duration,
+            payload.started_at_ms,
+            payload.completed_at_ms,
+          );
+          const shellState: SessionTaskState =
+            statusStr === "cancelled" ||
+            statusStr === "canceled" ||
+            statusStr === "interrupted"
+              ? "cancelled"
+              : isError
+                ? "failed"
+                : "completed";
+          this.diskTasks.set(taskId, {
+            id: taskId,
+            kind: "shell",
+            nativeTaskId: callId,
+            label:
+              truncateTaskSingleLine(command, 160) ||
+              truncateTaskSingleLine(classified.summary, 160) ||
+              "Background command",
+            ...(cwd ? { detail: cwd } : {}),
+            originCallId: callId,
+            state: shellState,
+            ...(startedAt ? { startedAt } : {}),
+            endedAt,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(exitCode !== undefined ? { exitCode } : {}),
+          });
+        }
+
         this.completedByCommandExec.add(callId);
         this.pendingToolCalls.delete(callId);
 
@@ -1771,6 +2175,7 @@ export class CodexRolloutNormalizer {
             summary: classified.summary,
             input: cwd ? { command, cwd } : { command },
             ...(classified.meta ? { meta: classified.meta } : {}),
+            ...(taskRef ? { task: taskRef } : {}),
             status: isError ? "error" : "done",
           },
           {
@@ -1778,6 +2183,7 @@ export class CodexRolloutNormalizer {
             ts,
             ...(turnId ? { turnId } : {}),
             type: "tool_result",
+            ...(taskRef ? { task: taskRef } : {}),
             callId,
             output,
             isError,
@@ -1834,6 +2240,22 @@ export class CodexRolloutNormalizer {
         namespace && namespace !== "functions" ? `${namespace}.${name}` : name;
       const parsedInput = parseMaybeJson(rawInput);
       const classified = classifyToolCall(name, namespace, parsedInput);
+      if (classified.kind === "subagent") {
+        const inputRec = asRecord(parsedInput);
+        const spawnLabel =
+          asString(inputRec?.task_name)?.trim() ||
+          asString(inputRec?.role)?.trim() ||
+          asString(inputRec?.agent_type)?.trim();
+        const spawnDetail =
+          asString(inputRec?.message)?.trim() ||
+          asString(inputRec?.prompt)?.trim() ||
+          asString(inputRec?.description)?.trim();
+        this.pendingSpawns.set(callId, {
+          ...(spawnLabel ? { label: spawnLabel } : {}),
+          ...(spawnDetail ? { detail: spawnDetail } : {}),
+          startedAt: ts,
+        });
+      }
       return [
         {
           seq: this.nextSeq++,
@@ -1854,22 +2276,51 @@ export class CodexRolloutNormalizer {
       itemType === "function_call_output" ||
       itemType === "custom_tool_call_output"
     ) {
+      for (const yieldedPid of extractYieldedCodexProcessIds(payload.output)) {
+        this.yieldedProcessIds.add(yieldedPid);
+      }
       const callId = asString(payload.call_id);
       if (!callId || this.completedByCommandExec.has(callId)) {
         return [];
       }
       this.pendingToolCalls.delete(callId);
       const output = formatToolOutput(payload.output);
+      const childThreadId = this.spawnCallToChildThread.get(callId);
+      const taskRef: ToolTaskRef | undefined = childThreadId
+        ? {
+            taskId: sanitizeTaskId("sub", childThreadId),
+            kind: "subagent",
+            childSessionId: makeSessionId("codex", childThreadId),
+          }
+        : undefined;
       return [
         {
           seq: this.nextSeq++,
           ts,
           ...(turnId ? { turnId } : {}),
           type: "tool_result",
+          ...(taskRef ? { task: taskRef } : {}),
           callId,
           output,
         },
       ];
+    }
+
+    if (itemType === "agent_message") {
+      const author = asString(payload.author)?.trim();
+      const childThreadId = author
+        ? this.agentPathToChildThread.get(author)
+        : undefined;
+      if (childThreadId) {
+        const taskId = sanitizeTaskId("sub", childThreadId);
+        const existing = this.diskTasks.get(taskId);
+        const rawText = extractTextFromContent(payload.content);
+        const summary = extractCodexAgentMessagePayload(rawText);
+        if (existing && summary) {
+          existing.resultSummary = summary;
+        }
+      }
+      return [];
     }
 
     // The explicit objective has no UserMessage counterpart in mixed Desktop rollouts.
@@ -2908,6 +3359,7 @@ export class CodexDriver implements AgentDriver {
     nativeId: string,
     snapshot: SessionQueueSnapshot,
   ) => void;
+  private readonly taskProjection = new SessionTaskProjectionStore();
   private nextConnSeq = 1;
   /** Globally unique pending interactive requests keyed by `requestId`. */
   private readonly pendingInteractions = new Map<
@@ -3044,6 +3496,263 @@ export class CodexDriver implements AgentDriver {
     callback: (nativeId: string, snapshot: SessionQueueSnapshot) => void,
   ): void {
     this.onQueueStateChangedCb = callback;
+  }
+
+  setOnTaskStateChanged(
+    callback:
+      ((nativeId: string, snapshot: SessionTaskSnapshot) => void) | undefined,
+  ): void {
+    this.taskProjection.setOnChanged(callback);
+  }
+
+  getCachedTaskSnapshot(nativeId: string): SessionTaskSnapshot | undefined {
+    const projected = this.publishTaskSnapshot(nativeId, { emit: false });
+    return projected ?? this.taskProjection.getCached(nativeId);
+  }
+
+  async refreshTaskSnapshot(
+    nativeId: string,
+  ): Promise<SessionTaskSnapshot | undefined> {
+    if (this.disposed) {
+      return undefined;
+    }
+    const active = await this.ensureActiveTail(nativeId);
+    if (active) {
+      await this.pollActiveTail(active, this.viewedNativeIds.has(nativeId));
+    }
+    const runtime = this.runtimes.get(nativeId);
+    if (runtime?.mode === "managed" && runtime.client.isOpen) {
+      await this.pollCodexBackgroundTerminals(runtime);
+    }
+    return this.publishTaskSnapshot(nativeId, { emit: true });
+  }
+
+  private collectProjectedTasks(nativeId: string): SessionTask[] {
+    const sessionTasks = new Map<string, SessionTask>();
+    const activeTail = this.activeTails.get(nativeId);
+    if (activeTail) {
+      for (const disk of activeTail.normalizer.getProjectedDiskTasks()) {
+        sessionTasks.set(disk.id, {
+          id: disk.id,
+          kind: disk.kind,
+          nativeTaskId: disk.nativeTaskId,
+          label: disk.label,
+          ...(disk.detail ? { detail: disk.detail } : {}),
+          ...(disk.resultSummary ? { resultSummary: disk.resultSummary } : {}),
+          ...(disk.originCallId ? { originCallId: disk.originCallId } : {}),
+          ...(disk.childSessionId
+            ? { childSessionId: disk.childSessionId }
+            : {}),
+          state: disk.state,
+          stateEvidence: "transcript",
+          ...(disk.startedAt ? { startedAt: disk.startedAt } : {}),
+          ...(disk.endedAt ? { endedAt: disk.endedAt } : {}),
+          ...(disk.durationMs !== undefined
+            ? { durationMs: disk.durationMs }
+            : {}),
+          ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
+          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+        });
+      }
+    }
+
+    const pendingByChild = new Map<string, string[]>();
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.nativeId === nativeId && entry.childThreadId) {
+        const list = pendingByChild.get(entry.childThreadId) ?? [];
+        list.push(entry.pending.requestId);
+        pendingByChild.set(entry.childThreadId, list);
+      }
+    }
+
+    const runtime = this.runtimes.get(nativeId);
+    if (runtime?.mode === "managed") {
+      const staleDiskCompletedKeys: string[] = [];
+      for (const [liveKey, liveShell] of Array.from(
+        runtime.liveBgTerminals.entries(),
+      )) {
+        const taskId = sanitizeTaskId("shell", liveShell.key);
+        const existing = sessionTasks.get(taskId);
+        // A terminal disk `CommandExecution` for the same `itemId` beats a
+        // stale `liveBgTerminals` entry captured by an earlier poll.
+        if (
+          existing &&
+          (existing.state === "completed" ||
+            existing.state === "failed" ||
+            existing.state === "cancelled")
+        ) {
+          staleDiskCompletedKeys.push(liveKey);
+          continue;
+        }
+        sessionTasks.set(taskId, {
+          ...(existing ?? {
+            id: taskId,
+            kind: "shell" as const,
+            nativeTaskId: liveShell.nativeTaskId,
+            label: liveShell.command || "Background command",
+            capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          }),
+          label: liveShell.command || existing?.label || "Background command",
+          ...(liveShell.cwd
+            ? { detail: liveShell.cwd }
+            : existing?.detail
+              ? { detail: existing.detail }
+              : {}),
+          state: "running",
+          stateEvidence: "runtime",
+          startedAt: existing?.startedAt ?? liveShell.startedAt,
+          endedAt: undefined,
+          durationMs: undefined,
+          exitCode: undefined,
+          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+        });
+      }
+      if (staleDiskCompletedKeys.length > 0) {
+        this.retireStaleCodexLiveShells(runtime, staleDiskCompletedKeys);
+      }
+
+      for (const [childId, child] of runtime.childThreads) {
+        const taskId = sanitizeTaskId("sub", childId);
+        const existing = sessionTasks.get(taskId);
+        const pendingIds = pendingByChild.get(childId);
+        const resolvedLabel =
+          child.label ??
+          existing?.label ??
+          this.resolveCachedChildLabel(runtime, childId) ??
+          child.agentPath?.replace(/^\/root\//, "") ??
+          "Subagent";
+        const existingIsTerminal = Boolean(
+          existing &&
+          (existing.state === "completed" ||
+            existing.state === "failed" ||
+            existing.state === "cancelled"),
+        );
+        const existingEndedMs = existing?.endedAt
+          ? Date.parse(existing.endedAt)
+          : Number.NaN;
+        const runtimeStartedMs = child.startedAt
+          ? Date.parse(child.startedAt)
+          : Number.NaN;
+        const runtimeOutcomeMs =
+          child.outcomeUpdatedAtMs ??
+          (child.endedAt ? Date.parse(child.endedAt) : Number.NaN);
+        const runtimeOutcomeIsNewer =
+          child.lastOutcome !== undefined &&
+          (!existingIsTerminal ||
+            !Number.isFinite(existingEndedMs) ||
+            (Number.isFinite(runtimeOutcomeMs) &&
+              runtimeOutcomeMs >= existingEndedMs));
+        // Only invalidate a disk `agent_message` summary when a confirmed new
+        // invocation started strictly after the prior disk run ended (not when
+        // live notification receipt time merely trails disk `completed_at_ms`
+        // for the same run due to normal IPC delivery latency).
+        const isConfirmedNewerInvocation =
+          Number.isFinite(existingEndedMs) &&
+          Number.isFinite(runtimeStartedMs) &&
+          runtimeStartedMs > existingEndedMs;
+        const resolvedState: SessionTaskState = child.active
+          ? "running"
+          : runtimeOutcomeIsNewer
+            ? child.lastOutcome!
+            : existingIsTerminal
+              ? existing!.state
+              : (child.lastOutcome ??
+                (child.status === "error" ? "failed" : "unknown"));
+        const stateEvidence = child.active
+          ? "runtime"
+          : runtimeOutcomeIsNewer
+            ? "runtime"
+            : existing?.stateEvidence === "transcript"
+              ? "transcript"
+              : "runtime";
+        const resolvedStartedAt = child.active
+          ? (child.startedAt ?? existing?.startedAt)
+          : runtimeOutcomeIsNewer
+            ? (child.startedAt ?? existing?.startedAt)
+            : (existing?.startedAt ?? child.startedAt);
+        const resolvedEndedAt = child.active
+          ? undefined
+          : runtimeOutcomeIsNewer
+            ? (child.endedAt ?? existing?.endedAt)
+            : (existing?.endedAt ?? child.endedAt);
+        const computedRuntimeDuration =
+          !child.active &&
+          runtimeOutcomeIsNewer &&
+          resolvedStartedAt &&
+          resolvedEndedAt
+            ? Math.max(
+                0,
+                Math.round(
+                  Date.parse(resolvedEndedAt) - Date.parse(resolvedStartedAt),
+                ),
+              )
+            : undefined;
+        const resolvedDurationMs = child.active
+          ? undefined
+          : runtimeOutcomeIsNewer
+            ? Number.isFinite(computedRuntimeDuration)
+              ? computedRuntimeDuration
+              : undefined
+            : existing?.durationMs;
+        const resolvedResultSummary = child.active
+          ? undefined
+          : isConfirmedNewerInvocation
+            ? undefined
+            : existing?.resultSummary;
+        sessionTasks.set(taskId, {
+          ...(existing ?? {
+            id: taskId,
+            kind: "subagent" as const,
+            nativeTaskId: childId,
+            label: resolvedLabel,
+            childSessionId: makeSessionId("codex", childId),
+            capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          }),
+          label: resolvedLabel,
+          childSessionId:
+            existing?.childSessionId ?? makeSessionId("codex", childId),
+          ...(child.active && child.activeTurnId
+            ? { activeChildTurnId: child.activeTurnId }
+            : { activeChildTurnId: undefined }),
+          state: resolvedState,
+          stateEvidence,
+          ...(resolvedStartedAt ? { startedAt: resolvedStartedAt } : {}),
+          endedAt: resolvedEndedAt,
+          durationMs: resolvedDurationMs,
+          exitCode: child.active ? undefined : existing?.exitCode,
+          resultSummary: resolvedResultSummary,
+          ...(pendingIds && pendingIds.length > 0
+            ? { pendingInteractionIds: pendingIds }
+            : {}),
+          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+        });
+      }
+    }
+
+    return Array.from(sessionTasks.values());
+  }
+
+  private publishTaskSnapshot(
+    nativeId: string,
+    options?: { emit?: boolean; rotateGeneration?: boolean },
+  ): SessionTaskSnapshot | undefined {
+    const activeTail = this.activeTails.get(nativeId);
+    const runtime = this.runtimes.get(nativeId);
+    const hadCached = Boolean(this.taskProjection.getCached(nativeId));
+    if (!activeTail && !runtime && !hadCached) {
+      return undefined;
+    }
+    const tasks = this.collectProjectedTasks(nativeId);
+    if (tasks.length === 0 && !hadCached) {
+      return undefined;
+    }
+    const { snapshot } = this.taskProjection.publish(nativeId, {
+      sessionId: makeSessionId("codex", nativeId),
+      tasks,
+      emit: options?.emit ?? true,
+      rotateGeneration: options?.rotateGeneration,
+    });
+    return snapshot;
   }
 
   hasActiveManagedTurn(nativeId: string): boolean {
@@ -4063,6 +4772,46 @@ export class CodexDriver implements AgentDriver {
     }
   }
 
+  private retireStaleCodexLiveShells(
+    runtime: ThreadRuntimeState,
+    liveKeys: readonly string[],
+  ): boolean {
+    let anyRemoved = false;
+    let anyBecameEmpty = false;
+    for (const liveKey of liveKeys) {
+      if (runtime.liveBgTerminals.delete(liveKey)) {
+        anyRemoved = true;
+      }
+      runtime.bgShellCompletedSeq += 1;
+      runtime.completedBgShellSeqByKey.set(
+        liveKey,
+        runtime.bgShellCompletedSeq,
+      );
+      const { removed, becameEmpty } = runtime.backgroundTasks.completeTask(
+        liveKey,
+        { kind: "shell" },
+      );
+      if (removed) {
+        anyRemoved = true;
+      }
+      if (becameEmpty) {
+        anyBecameEmpty = true;
+      }
+    }
+    if (
+      anyBecameEmpty &&
+      runtime.status !== "running" &&
+      !runtime.activeTurnId &&
+      this.getPendingInteractions(runtime.nativeId).length === 0
+    ) {
+      this.scheduleIdleRelease(runtime);
+    }
+    if (anyRemoved) {
+      this.scheduleActivitySessionEmit(runtime);
+    }
+    return anyRemoved;
+  }
+
   private async runCodexBackgroundTerminalsPoll(
     runtime: ThreadRuntimeState,
   ): Promise<{
@@ -4084,7 +4833,9 @@ export class CodexDriver implements AgentDriver {
       return { status: "error", changed: false, becameEmpty: false };
     }
 
+    const pollStartedCompletedSeq = runtime.bgShellCompletedSeq;
     const entries: Array<{ id: string; kind: "shell"; label?: string }> = [];
+    const nextLiveTerminals = new Map<string, CodexLiveBackgroundTerminal>();
     const seenIds = new Set<string>();
     const polledThreads = new Set<string>();
     const queue: string[] = [
@@ -4119,6 +4870,8 @@ export class CodexDriver implements AgentDriver {
           if (isBgTerminalsUnsupportedError(error)) {
             runtime.bgTerminalsUnsupported = true;
             runtime.bgPollErrorCount = 0;
+            runtime.liveBgTerminals.clear();
+            runtime.completedBgShellSeqByKey.clear();
             const reconciled = runtime.backgroundTasks.reconcileTasks(
               [],
               CODEX_SHELL_SCOPE,
@@ -4126,6 +4879,7 @@ export class CodexDriver implements AgentDriver {
             if (reconciled.changed) {
               this.scheduleActivitySessionEmit(runtime);
             }
+            this.publishTaskSnapshot(runtime.nativeId);
             return {
               status: "unsupported",
               changed: reconciled.changed,
@@ -4176,6 +4930,22 @@ export class CodexDriver implements AgentDriver {
           }
           seenIds.add(qualifiedId);
           const cmd = formatShellCommand(item.command);
+          const prevTerm = runtime.liveBgTerminals.get(qualifiedId);
+          const rawItemCwd = asString(item.cwd);
+          const itemCwd = rawItemCwd?.startsWith("file://")
+            ? rawItemCwd.slice("file://".length)
+            : rawItemCwd;
+          const processId = asString(item.processId);
+          nextLiveTerminals.set(qualifiedId, {
+            key: qualifiedId,
+            nativeTaskId: rawId,
+            ...(processId ? { processId } : {}),
+            threadId: targetThreadId,
+            command: cmd,
+            ...(itemCwd ? { cwd: itemCwd } : {}),
+            startedAt:
+              prevTerm?.startedAt ?? new Date(this.now()).toISOString(),
+          });
           entries.push({
             id: qualifiedId,
             kind: "shell",
@@ -4208,13 +4978,40 @@ export class CodexDriver implements AgentDriver {
 
     runtime.bgPollErrorCount = 0;
     runtime.lastBgPollSuccessAtMs = this.now();
+    // Filter out any shell that completed via live `item/completed` (or terminal
+    // disk reconciliation) after this poll started, so an older RPC response
+    // cannot resurrect a finished shell.
+    const filteredEntries: Array<{
+      id: string;
+      kind: "shell";
+      label?: string;
+    }> = [];
+    for (const entry of entries) {
+      const completedSeq = runtime.completedBgShellSeqByKey.get(entry.id);
+      if (
+        completedSeq !== undefined &&
+        completedSeq > pollStartedCompletedSeq
+      ) {
+        nextLiveTerminals.delete(entry.id);
+        continue;
+      }
+      filteredEntries.push(entry);
+    }
+    // Prune older completion watermarks once superseded by a fresher poll.
+    for (const [k, seq] of runtime.completedBgShellSeqByKey) {
+      if (seq <= pollStartedCompletedSeq) {
+        runtime.completedBgShellSeqByKey.delete(k);
+      }
+    }
+    runtime.liveBgTerminals = nextLiveTerminals;
     const reconciled = runtime.backgroundTasks.reconcileTasks(
-      entries,
+      filteredEntries,
       CODEX_SHELL_SCOPE,
     );
     if (reconciled.changed) {
       this.scheduleActivitySessionEmit(runtime);
     }
+    this.publishTaskSnapshot(runtime.nativeId);
     return {
       status: "ok",
       changed: reconciled.changed,
@@ -4494,6 +5291,9 @@ export class CodexDriver implements AgentDriver {
         idleScheduleSeq: 0,
         backgroundTasks: this.createManagedBackgroundTracker(),
         childThreads: new Map(),
+        bgShellCompletedSeq: 0,
+        completedBgShellSeqByKey: new Map(),
+        liveBgTerminals: new Map(),
         fileChangePathsByItemId: new Map(),
       };
       this.ephemeralClients.delete(client);
@@ -4543,8 +5343,10 @@ export class CodexDriver implements AgentDriver {
             this.clearActivityEmitTimer(runtime);
             runtime.backgroundTasks.clear();
             runtime.childThreads.clear();
+            runtime.liveBgTerminals.clear();
             runtime.lastEmittedActivity = undefined;
             this.runtimes.delete(nativeId);
+            this.publishTaskSnapshot(nativeId);
           }
           this.createdSessions.delete(nativeId);
           this.runtimeConfigSnapshots.delete(nativeId);
@@ -6036,6 +6838,9 @@ export class CodexDriver implements AgentDriver {
 
     this.pendingInteractions.delete(requestId);
     this.emitInteractionResolved(nativeId, requestId, outcome);
+    if (entry.childThreadId) {
+      this.publishTaskSnapshot(nativeId);
+    }
 
     const runtime = this.runtimes.get(nativeId);
     if (runtime) {
@@ -7862,6 +8667,7 @@ export class CodexDriver implements AgentDriver {
     this.unguardedForkIds.delete(nativeId);
     this.activeTails.delete(nativeId);
     this.pendingActiveTails.delete(nativeId);
+    this.taskProjection.delete(nativeId);
     this.createdSessions.delete(nativeId);
     this.revisedThreads.delete(nativeId);
     this.viewedNativeIds.delete(nativeId);
@@ -8130,9 +8936,11 @@ export class CodexDriver implements AgentDriver {
       this.clearActivityEmitTimer(currentRuntime);
       currentRuntime.backgroundTasks.clear();
       currentRuntime.childThreads.clear();
+      currentRuntime.liveBgTerminals.clear();
       currentRuntime.lastEmittedActivity = undefined;
       this.runtimes.delete(nativeId);
       this.runtimeConfigSnapshots.delete(nativeId);
+      this.publishTaskSnapshot(nativeId);
       this.silentClosingClients.add(currentRuntime.client);
       const exited = await currentRuntime.client
         .closeAndWait(CODEX_DELETE_CLOSE_TIMEOUT_MS)
@@ -8314,7 +9122,12 @@ export class CodexDriver implements AgentDriver {
     }
 
     // Release full event buffers when Podium has no active subscribers.
-    this.activeTails.clear();
+    for (const nativeId of Array.from(this.activeTails.keys())) {
+      this.activeTails.delete(nativeId);
+      if (!this.runtimes.has(nativeId)) {
+        this.taskProjection.delete(nativeId);
+      }
+    }
     this.viewedNativeIds.clear();
     this.watchedDayKey = "";
   }
@@ -8334,10 +9147,12 @@ export class CodexDriver implements AgentDriver {
       this.clearActivityEmitTimer(runtime);
       runtime.backgroundTasks.clear();
       runtime.childThreads.clear();
+      runtime.liveBgTerminals.clear();
       if (runtime.mode === "managed") {
         runtime.client.close();
       }
     }
+    this.taskProjection.clear();
     this.runtimes.clear();
     this.pendingRuntimes.clear();
 
@@ -8905,12 +9720,14 @@ export class CodexDriver implements AgentDriver {
                 this.clearActivityEmitTimer(liveRuntime);
                 liveRuntime.backgroundTasks.clear();
                 liveRuntime.childThreads.clear();
+                liveRuntime.liveBgTerminals.clear();
                 liveRuntime.lastEmittedActivity = undefined;
                 this.expireChildPendingInteractionsForClient(
                   nativeId,
                   liveRuntime.client,
                 );
                 this.runtimes.delete(nativeId);
+                this.publishTaskSnapshot(nativeId);
                 this.retainClosingGuard(nativeId, liveRuntime.client);
                 liveRuntime.client.close();
                 evictedOrClosed = true;
@@ -9037,12 +9854,14 @@ export class CodexDriver implements AgentDriver {
                 this.clearActivityEmitTimer(liveRuntime);
                 liveRuntime.backgroundTasks.clear();
                 liveRuntime.childThreads.clear();
+                liveRuntime.liveBgTerminals.clear();
                 liveRuntime.lastEmittedActivity = undefined;
                 this.expireChildPendingInteractionsForClient(
                   nativeId,
                   liveRuntime.client,
                 );
                 this.runtimes.delete(nativeId);
+                this.publishTaskSnapshot(nativeId);
                 this.retainClosingGuard(nativeId, liveRuntime.client);
                 liveRuntime.client.close();
               }
@@ -9428,6 +10247,9 @@ export class CodexDriver implements AgentDriver {
       idleScheduleSeq: 0,
       backgroundTasks: this.createManagedBackgroundTracker(),
       childThreads: new Map(),
+      bgShellCompletedSeq: 0,
+      completedBgShellSeqByKey: new Map(),
+      liveBgTerminals: new Map(),
       fileChangePathsByItemId: new Map(),
     };
     this.runtimes.set(nativeId, runtime);
@@ -9557,6 +10379,9 @@ export class CodexDriver implements AgentDriver {
         idleScheduleSeq: 0,
         backgroundTasks: this.createManagedBackgroundTracker(),
         childThreads: new Map(),
+        bgShellCompletedSeq: 0,
+        completedBgShellSeqByKey: new Map(),
+        liveBgTerminals: new Map(),
         fileChangePathsByItemId: new Map(),
       };
       this.runtimes.set(nativeId, runtime);
@@ -9903,10 +10728,53 @@ export class CodexDriver implements AgentDriver {
       case "item/completed": {
         const item = asRecord(rec.item);
         const itemType = asString(item?.type)?.toLowerCase();
+        if (runtime.mode === "managed" && itemType === "commandexecution") {
+          const completedItemId = asString(item?.id);
+          const completedPid =
+            asString(item?.processId) ?? asString(item?.process_id);
+          const matchedKeys: string[] = [];
+          for (const [liveKey, liveShell] of Array.from(
+            runtime.liveBgTerminals.entries(),
+          )) {
+            if (liveShell.threadId !== threadId) {
+              continue;
+            }
+            // When `completedItemId` is supplied, require an itemId match so a
+            // delayed completion after OS/unified-exec processId reuse can
+            // never retire a newer running shell. Fall back to `processId` only
+            // when `completedItemId` is absent.
+            const matches = completedItemId
+              ? liveShell.nativeTaskId === completedItemId ||
+                liveKey === completedItemId
+              : Boolean(completedPid && liveShell.processId === completedPid);
+            if (matches) {
+              matchedKeys.push(liveKey);
+            }
+          }
+          if (
+            completedItemId &&
+            !runtime.bgTerminalsUnsupported &&
+            (matchedKeys.length > 0 ||
+              runtime.bgPollChain !== undefined ||
+              runtime.liveBgTerminals.size > 0)
+          ) {
+            runtime.bgShellCompletedSeq += 1;
+            runtime.completedBgShellSeqByKey.set(
+              completedItemId,
+              runtime.bgShellCompletedSeq,
+            );
+          }
+          if (
+            matchedKeys.length > 0 &&
+            this.retireStaleCodexLiveShells(runtime, matchedKeys)
+          ) {
+            this.publishTaskSnapshot(threadId);
+          }
+        }
         if (runtime.mode === "managed" && itemType === "subagentactivity") {
           const childId =
             asString(item?.agentThreadId) ?? asString(item?.agent_thread_id);
-          const kind = asString(item?.kind);
+          const kind = asString(item?.kind)?.toLowerCase();
           const agentPath =
             asString(item?.agentPath) ?? asString(item?.agent_path);
           if (childId && childId !== threadId) {
@@ -9916,6 +10784,7 @@ export class CodexDriver implements AgentDriver {
               this.resolveCachedChildLabel(runtime, childId) ??
               agentPath;
             if (kind === "started") {
+              const nowIso = new Date(this.now()).toISOString();
               runtime.childThreads.set(childId, {
                 ...(existingChild ?? {
                   status: "running",
@@ -9926,6 +10795,10 @@ export class CodexDriver implements AgentDriver {
                 ...(agentPath ? { agentPath } : {}),
                 status: "running",
                 active: true,
+                lastOutcome: undefined,
+                outcomeUpdatedAtMs: undefined,
+                startedAt: nowIso,
+                endedAt: undefined,
               });
               runtime.backgroundTasks.upsertTask({
                 id: childId,
@@ -9933,6 +10806,7 @@ export class CodexDriver implements AgentDriver {
                 ...(label ? { label } : {}),
               });
               this.scheduleActivitySessionEmit(runtime);
+              this.publishTaskSnapshot(threadId);
             } else if (
               kind === "completed" ||
               kind === "failed" ||
@@ -9940,6 +10814,13 @@ export class CodexDriver implements AgentDriver {
               kind === "canceled" ||
               kind === "interrupted"
             ) {
+              const nowMs = this.now();
+              const outcome: "completed" | "failed" | "cancelled" =
+                kind === "failed"
+                  ? "failed"
+                  : kind === "completed"
+                    ? "completed"
+                    : "cancelled";
               existingChild?.fileChangePathsByItemId.clear();
               runtime.childThreads.set(childId, {
                 ...(existingChild ?? {
@@ -9950,8 +10831,11 @@ export class CodexDriver implements AgentDriver {
                 ...(label ? { label } : {}),
                 ...(agentPath ? { agentPath } : {}),
                 activeTurnId: undefined,
-                status: kind === "failed" ? "error" : "idle",
+                status: outcome === "failed" ? "error" : "idle",
                 active: false,
+                lastOutcome: outcome,
+                outcomeUpdatedAtMs: nowMs,
+                endedAt: new Date(nowMs).toISOString(),
               });
               const { becameEmpty } =
                 runtime.backgroundTasks.completeTask(childId);
@@ -9964,6 +10848,7 @@ export class CodexDriver implements AgentDriver {
                 this.scheduleIdleRelease(runtime);
               }
               this.scheduleActivitySessionEmit(runtime);
+              this.publishTaskSnapshot(threadId);
             }
           }
         }
@@ -9998,6 +10883,9 @@ export class CodexDriver implements AgentDriver {
                 this.scheduleIdleRelease(runtime);
               }
               void this.emitSessionUpdateForThread(entry.nativeId);
+              if (entry.childThreadId) {
+                this.publishTaskSnapshot(entry.nativeId);
+              }
               break;
             }
           }
@@ -10044,22 +10932,45 @@ export class CodexDriver implements AgentDriver {
         child.activeTurnId = turnId ?? child.activeTurnId;
         child.status = "running";
         child.active = true;
+        child.lastOutcome = undefined;
+        child.outcomeUpdatedAtMs = undefined;
+        child.startedAt =
+          isoFromEpochMs(turn?.startedAt) ?? new Date(this.now()).toISOString();
+        child.endedAt = undefined;
         parentRuntime.backgroundTasks.upsertTask({
           id: childThreadId,
           kind: "subagent",
           ...(child.label ? { label: child.label } : {}),
         });
         this.scheduleActivitySessionEmit(parentRuntime);
+        this.publishTaskSnapshot(parentId);
         break;
       }
 
       case "turn/completed": {
         const turn = asRecord(rec.turn);
-        const turnStatus = asString(turn?.status);
+        const turnStatus = asString(turn?.status)?.toLowerCase();
         const child = ensureChild();
+        const outcome: "completed" | "failed" | "cancelled" =
+          turnStatus === "failed" || turnStatus === "error"
+            ? "failed"
+            : turnStatus === "interrupted" ||
+                turnStatus === "cancelled" ||
+                turnStatus === "canceled"
+              ? "cancelled"
+              : "completed";
+        const endedIso =
+          isoFromEpochMs(turn?.completedAt) ??
+          new Date(this.now()).toISOString();
+        const endedMs = Date.parse(endedIso);
         child.activeTurnId = undefined;
-        child.status = turnStatus === "failed" ? "error" : "idle";
+        child.status = outcome === "failed" ? "error" : "idle";
         child.active = false;
+        child.lastOutcome = outcome;
+        child.outcomeUpdatedAtMs = Number.isFinite(endedMs)
+          ? endedMs
+          : this.now();
+        child.endedAt = endedIso;
         child.fileChangePathsByItemId.clear();
         const { becameEmpty } =
           parentRuntime.backgroundTasks.completeTask(childThreadId);
@@ -10072,6 +10983,7 @@ export class CodexDriver implements AgentDriver {
           this.scheduleIdleRelease(parentRuntime);
         }
         this.scheduleActivitySessionEmit(parentRuntime);
+        this.publishTaskSnapshot(parentId);
         break;
       }
 
@@ -10080,22 +10992,48 @@ export class CodexDriver implements AgentDriver {
         const type = asString(statusObj?.type);
         const child = ensureChild();
         if (type === "active") {
+          const wasActive = child.active;
           child.status = "running";
           child.active = true;
+          if (!wasActive) {
+            child.lastOutcome = undefined;
+            child.outcomeUpdatedAtMs = undefined;
+            child.startedAt = new Date(this.now()).toISOString();
+            child.endedAt = undefined;
+          } else {
+            child.startedAt =
+              child.startedAt ?? new Date(this.now()).toISOString();
+            child.endedAt = undefined;
+          }
           parentRuntime.backgroundTasks.upsertTask({
             id: childThreadId,
             kind: "subagent",
             ...(child.label ? { label: child.label } : {}),
           });
           this.scheduleActivitySessionEmit(parentRuntime);
+          this.publishTaskSnapshot(parentId);
         } else if (
           type === "idle" ||
           type === "notLoaded" ||
           type === "systemError"
         ) {
+          const nowMs = this.now();
           child.activeTurnId = undefined;
-          child.status = type === "systemError" ? "error" : "idle";
           child.active = false;
+          if (type === "systemError") {
+            child.status = "error";
+            child.lastOutcome = "failed";
+            child.outcomeUpdatedAtMs = nowMs;
+            child.endedAt = new Date(nowMs).toISOString();
+          } else {
+            // Do NOT overwrite an explicit `lastOutcome` (`failed` / `cancelled` /
+            // `completed`) recorded by `turn/completed` or `SubAgentActivity` when
+            // a trailing `thread/status/changed: idle` arrives.
+            if (child.lastOutcome !== "failed") {
+              child.status = "idle";
+            }
+            child.endedAt = child.endedAt ?? new Date(nowMs).toISOString();
+          }
           child.fileChangePathsByItemId.clear();
           const { becameEmpty } =
             parentRuntime.backgroundTasks.completeTask(childThreadId);
@@ -10108,6 +11046,7 @@ export class CodexDriver implements AgentDriver {
             this.scheduleIdleRelease(parentRuntime);
           }
           this.scheduleActivitySessionEmit(parentRuntime);
+          this.publishTaskSnapshot(parentId);
         }
         break;
       }
@@ -10139,6 +11078,47 @@ export class CodexDriver implements AgentDriver {
       }
 
       case "item/completed": {
+        const item = asRecord(rec.item);
+        const itemType = asString(item?.type)?.toLowerCase();
+        if (itemType === "commandexecution") {
+          const completedItemId = asString(item?.id);
+          const completedPid =
+            asString(item?.processId) ?? asString(item?.process_id);
+          const matchedKeys: string[] = [];
+          for (const [liveKey, liveShell] of Array.from(
+            parentRuntime.liveBgTerminals.entries(),
+          )) {
+            if (liveShell.threadId !== childThreadId) {
+              continue;
+            }
+            const matches = completedItemId
+              ? liveShell.nativeTaskId === completedItemId ||
+                liveKey === `${childThreadId}:${completedItemId}`
+              : Boolean(completedPid && liveShell.processId === completedPid);
+            if (matches) {
+              matchedKeys.push(liveKey);
+            }
+          }
+          if (
+            completedItemId &&
+            !parentRuntime.bgTerminalsUnsupported &&
+            (matchedKeys.length > 0 ||
+              parentRuntime.bgPollChain !== undefined ||
+              parentRuntime.liveBgTerminals.size > 0)
+          ) {
+            parentRuntime.bgShellCompletedSeq += 1;
+            parentRuntime.completedBgShellSeqByKey.set(
+              `${childThreadId}:${completedItemId}`,
+              parentRuntime.bgShellCompletedSeq,
+            );
+          }
+          if (
+            matchedKeys.length > 0 &&
+            this.retireStaleCodexLiveShells(parentRuntime, matchedKeys)
+          ) {
+            this.publishTaskSnapshot(parentId);
+          }
+        }
         parentRuntime.backgroundTasks.touchActivity();
         break;
       }
@@ -10170,6 +11150,7 @@ export class CodexDriver implements AgentDriver {
                 this.scheduleIdleRelease(parentRuntime);
               }
               void this.emitSessionUpdateForThread(parentId);
+              this.publishTaskSnapshot(parentId);
               break;
             }
           }
@@ -10354,6 +11335,9 @@ export class CodexDriver implements AgentDriver {
       kind: "interaction_request",
       interaction: pending,
     });
+    if (childThreadId) {
+      this.publishTaskSnapshot(ownerNativeId);
+    }
     void this.emitSessionUpdateForThread(ownerNativeId);
   }
 
@@ -10375,6 +11359,7 @@ export class CodexDriver implements AgentDriver {
         this.clearActivityEmitTimer(runtime);
         runtime.backgroundTasks.clear();
         runtime.childThreads.clear();
+        runtime.liveBgTerminals.clear();
         runtime.lastEmittedActivity = undefined;
         if (runtime.status === "running") {
           crashedRunningThreads.add(nativeId);
@@ -10441,6 +11426,7 @@ export class CodexDriver implements AgentDriver {
       this.clearActivityEmitTimer(runtime);
       runtime.backgroundTasks.clear();
       runtime.childThreads.clear();
+      runtime.liveBgTerminals.clear();
       runtime.lastEmittedActivity = undefined;
       this.runtimes.delete(nativeId);
       this.runtimeConfigSnapshots.delete(nativeId);
@@ -10489,6 +11475,7 @@ export class CodexDriver implements AgentDriver {
     if (effectiveError) {
       this.lastErrorBySession.set(nativeId, effectiveError);
     }
+    this.publishTaskSnapshot(nativeId);
     await this.emitSessionUpdateForThread(nativeId);
     this.scheduleQueueStateRefresh(nativeId, { onlyIfViewed: true });
   }
@@ -10649,6 +11636,8 @@ export class CodexDriver implements AgentDriver {
           return;
         }
         runtime.bgPollErrorCount = 0;
+        runtime.liveBgTerminals.clear();
+        runtime.completedBgShellSeqByKey.clear();
         const clearedShells = runtime.backgroundTasks.reconcileTasks(
           [],
           CODEX_SHELL_SCOPE,
@@ -10656,6 +11645,7 @@ export class CodexDriver implements AgentDriver {
         if (clearedShells.changed) {
           this.scheduleActivitySessionEmit(runtime);
         }
+        this.publishTaskSnapshot(runtime.nativeId);
         if (runtime.backgroundTasks.hasActiveWork()) {
           logger.warn(
             `Codex thread/backgroundTerminals/list failed ${nextErrors} consecutive times for ${runtime.nativeId}; keeping runtime alive for active child subagents`,
@@ -10687,6 +11677,7 @@ export class CodexDriver implements AgentDriver {
       this.clearActivityEmitTimer(runtime);
       runtime.backgroundTasks.clear();
       runtime.childThreads.clear();
+      runtime.liveBgTerminals.clear();
       runtime.lastEmittedActivity = undefined;
       this.carryUnpersistedSettingsToPending(runtime);
       this.runtimes.delete(runtime.nativeId);
@@ -11446,6 +12437,12 @@ export class CodexDriver implements AgentDriver {
             this.idToPath.delete(nextSession.nativeId);
           }
         }
+        if (!shouldEmit && !state.pendingEmit) {
+          this.publishTaskSnapshot(state.nativeId, {
+            emit: false,
+            rotateGeneration: restarting,
+          });
+        }
 
         if (shouldEmit || state.pendingEmit) {
           shouldEmit = true;
@@ -11453,6 +12450,10 @@ export class CodexDriver implements AgentDriver {
           for (const ev of newEvents) {
             this.onEventCb?.(state.nativeId, { kind: "event", event: ev });
           }
+          this.publishTaskSnapshot(state.nativeId, {
+            emit: true,
+            rotateGeneration: restarting,
+          });
           if (state.lastSize === 0) {
             if (
               result.truncated &&
