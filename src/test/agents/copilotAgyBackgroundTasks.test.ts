@@ -3173,4 +3173,172 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
       driver.dispose();
     }
   });
+
+  test("Antigravity keeps tracked background work deferred past 3 poll failures until inactivity ceiling; Copilot tracks resumed subagent with same agentId and handles rejected delete polls", async () => {
+    // 1. Antigravity: >3 consecutive poll failures must STILL defer while a tracked
+    //    background command is active within the inactivity ceiling (probing its log).
+    const agyId = "29292929-1111-4222-8333-444444444444";
+    await seedAgyManagedSession(tmpDir, agyId);
+    const agyTranscriptPath = path.join(
+      tmpDir,
+      "brain",
+      agyId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    let nowMs = 12_000_000;
+    const agyTransport = new ScriptedAcpTransport({ pid: 7296 });
+    const agyDriver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      getHomeDir: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      fetchAcpSessionList: async () => [
+        {
+          sessionId: agyId,
+          cwd: workspaceDir,
+          title: "Poll exhaustion + tracked work",
+        },
+      ],
+      createTransport: () => agyTransport,
+      idleTimeoutMs: 30,
+      backgroundIdleMaxMs: 300,
+      now: () => nowMs,
+    });
+    try {
+      await agyDriver.sendMessage(agyId, { text: "Run tracked command" });
+      await fs.appendFile(
+        agyTranscriptPath,
+        jsonl({
+          step_index: 2,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: "2026-12-31T12:00:00Z",
+          content: `Tool is running as a background task with task id: ${agyId}/task-2\nTask Description: active daemon`,
+        }),
+      );
+      agyTransport.resolvePrompt("end_turn");
+      await waitFor(() => !agyDriver.hasActiveManagedTurn(agyId));
+      assert.strictEqual(
+        (await agyDriver.getSession(agyId))?.activity?.backgroundRunning,
+        1,
+      );
+
+      // Force pollSessionTail to fail (> 3 consecutive ticks).
+      (
+        agyDriver as unknown as {
+          pollSessionTail: (
+            nativeId: string,
+            emit: boolean,
+          ) => Promise<boolean>;
+        }
+      ).pollSessionTail = async () => false;
+
+      nowMs += 100;
+      await sleep(160);
+      assert.strictEqual(agyTransport.closed, false);
+
+      // Exceed inactivity ceiling -> now releases cleanly.
+      nowMs += 400;
+      await waitFor(() => agyTransport.closed, 1_500);
+    } finally {
+      agyDriver.dispose();
+    }
+
+    // 2. Copilot: resumable subagent re-invoked with the SAME agentId and a NEW toolCallId
+    //    is tracked normally, AND a rejected pollSessionTail during deleteSession fails closed
+    //    with confirmable `background_tasks_running` while confirmed delete still succeeds.
+    const copId = "30303030-1111-4222-8333-444444444444";
+    const reusableAgentId = "resumable-agent-01";
+    await seedCopilotSession(tmpDir, copId, workspaceDir);
+    const copEventsPath = path.join(
+      tmpDir,
+      "session-state",
+      copId,
+      "events.jsonl",
+    );
+    const copTransport = new ScriptedAcpTransport({ pid: 5545 });
+    const copDriver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      idleTimeoutMs: 5_000,
+      createTransport: () => copTransport,
+    });
+    try {
+      await copDriver.sendMessage(copId, {
+        text: "Invoke resumable subagent twice",
+      });
+      // Invocation 1 starts and completes (with same agentId).
+      await fs.appendFile(
+        copEventsPath,
+        jsonl(
+          {
+            type: "subagent.started",
+            id: "inv1-start",
+            timestamp: "2026-12-31T12:00:01Z",
+            agentId: reusableAgentId,
+            data: { toolCallId: "call-inv-1", agentName: "worker" },
+          },
+          {
+            type: "subagent.completed",
+            id: "inv1-end",
+            timestamp: "2026-12-31T12:00:02Z",
+            agentId: reusableAgentId,
+            data: { toolCallId: "call-inv-1" },
+          },
+        ),
+      );
+      await copDriver.getSession(copId);
+      assert.strictEqual(
+        (await copDriver.getSession(copId))?.activity,
+        undefined,
+      );
+
+      // Invocation 2 resumes the SAME agentId with a NEW toolCallId -> MUST be tracked!
+      await fs.appendFile(
+        copEventsPath,
+        jsonl({
+          type: "subagent.started",
+          id: "inv2-start",
+          timestamp: "2026-12-31T12:00:03Z",
+          agentId: reusableAgentId,
+          data: { toolCallId: "call-inv-2", agentName: "worker" },
+        }),
+      );
+      copTransport.resolvePrompt("end_turn");
+      await waitFor(() => !copDriver.hasActiveManagedTurn(copId));
+      assert.strictEqual(
+        (await copDriver.getSession(copId))?.activity?.subagentsRunning,
+        1,
+      );
+
+      // Reject pollSessionTail during deleteSession -> unconfirmed delete returns
+      // confirmable `background_tasks_running`, and confirmed delete succeeds.
+      (
+        copDriver as unknown as {
+          pollSessionTail: (
+            nativeId: string,
+            emit: boolean,
+          ) => Promise<boolean>;
+        }
+      ).pollSessionTail = async () => {
+        throw new Error("EIO: simulated unread transcript read failure");
+      };
+      await assert.rejects(
+        () => copDriver.deleteSession(copId),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "background_tasks_running",
+      );
+      assert.strictEqual(copTransport.closed, false);
+
+      await copDriver.deleteSession(copId, { confirmBackgroundStop: true });
+      assert.strictEqual(copTransport.closed, true);
+    } finally {
+      copDriver.dispose();
+    }
+  });
 });

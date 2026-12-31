@@ -411,10 +411,12 @@ interface CopilotBackgroundRuntimeState {
   baselineUnverified: boolean;
   /** Maps Copilot `task` toolCallId -> tracker key (`sub-<agentId>` once reconciled, or `sub-call-<toolCallId>`). */
   subagentKeyByToolCallId: Map<string, string>;
-  /** Maps Copilot `agentId` -> `toolCallId` when learned from disk `subagent.started`. */
+  /** Maps Copilot `agentId` -> latest `toolCallId` when learned from `subagent.started`. */
   toolCallIdByAgentId: Map<string, string>;
-  /** Terminal subagent keys already completed during this runtime (prevents late disk `subagent.started` revival). */
-  completedSubagentKeys: Set<string>;
+  /** Invocation-scoped completed `toolCallId`s (suppresses late disk `subagent.started` for that specific invocation without blocking future resumptions of the same `agentId`). */
+  completedSubagentCallIds: Set<string>;
+  /** `agentId`s whose terminal event arrived before its `subagent.started` was mapped; consumed once by the matching delayed `subagent.started` (or cleared when a new invocation starts). */
+  unmatchedCompletedAgentIds: Map<string, number>;
   /** Root async shell calls seen on disk awaiting `tool.execution_complete` to learn `shellId`. */
   asyncShellCalls: Map<string, { label?: string }>;
   activityEmitTimer?: NodeJS.Timeout;
@@ -4413,10 +4415,10 @@ export class CopilotDriver implements AgentDriver {
       }
       const hasDiskEvents = eventsStat.size > 0;
       let polled = hasDiskEvents
-        ? await this.pollSessionTail(nativeId, false)
+        ? await this.pollSessionTail(nativeId, false).catch(() => false)
         : true;
       if (!polled && hasDiskEvents) {
-        polled = await this.pollSessionTail(nativeId, false);
+        polled = await this.pollSessionTail(nativeId, false).catch(() => false);
       }
       if (this.managed.hasClosingRuntime(nativeId)) {
         throw new AgentControlError(
@@ -6883,7 +6885,8 @@ export class CopilotDriver implements AgentDriver {
       baselineUnverified,
       subagentKeyByToolCallId: new Map(),
       toolCallIdByAgentId: new Map(),
-      completedSubagentKeys: new Set(),
+      completedSubagentCallIds: new Set(),
+      unmatchedCompletedAgentIds: new Map(),
       asyncShellCalls: new Map(),
     });
   }
@@ -7029,21 +7032,17 @@ export class CopilotDriver implements AgentDriver {
       ? `sub-${resolvedAgentId}`
       : `sub-call-${toolCallId}`;
     const callKey = toolCallId ? `sub-call-${toolCallId}` : undefined;
-    if (
-      state.completedSubagentKeys.has(canonicalKey) ||
-      (callKey && state.completedSubagentKeys.has(callKey))
-    ) {
+
+    // 1. Invocation-scoped completion: this exact `toolCallId` already finished.
+    if (toolCallId && state.completedSubagentCallIds.has(toolCallId)) {
       let cleanedOrphan = false;
-      if (toolCallId && resolvedAgentId) {
+      if (resolvedAgentId) {
         state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
-        state.completedSubagentKeys.add(canonicalKey);
-        if (callKey) {
-          state.completedSubagentKeys.add(callKey);
-          if (
-            state.tracker.completeTask(callKey, { kind: "subagent" }).removed
-          ) {
-            cleanedOrphan = true;
-          }
+        if (
+          callKey &&
+          state.tracker.completeTask(callKey, { kind: "subagent" }).removed
+        ) {
+          cleanedOrphan = true;
         }
         const prevKey = state.subagentKeyByToolCallId.get(toolCallId);
         if (
@@ -7058,6 +7057,48 @@ export class CopilotDriver implements AgentDriver {
       }
       return cleanedOrphan;
     }
+
+    // 2. Unmatched agent-only terminal arrived earlier (e.g. vendor `agent_idle`
+    //    before disk `subagent.started` revealed `agentId` <-> `toolCallId`).
+    //    Consume one unmatched completion token for this `agentId` so a later
+    //    re-invocation of the same resumable `agentId` with a new `toolCallId`
+    //    is tracked normally!
+    const unmatchedCount = resolvedAgentId
+      ? (state.unmatchedCompletedAgentIds.get(resolvedAgentId) ?? 0)
+      : 0;
+    if (resolvedAgentId && unmatchedCount > 0) {
+      if (unmatchedCount === 1) {
+        state.unmatchedCompletedAgentIds.delete(resolvedAgentId);
+      } else {
+        state.unmatchedCompletedAgentIds.set(
+          resolvedAgentId,
+          unmatchedCount - 1,
+        );
+      }
+      let cleanedOrphan = false;
+      if (toolCallId) {
+        state.completedSubagentCallIds.add(toolCallId);
+        state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
+        if (
+          callKey &&
+          state.tracker.completeTask(callKey, { kind: "subagent" }).removed
+        ) {
+          cleanedOrphan = true;
+        }
+        const prevKey = state.subagentKeyByToolCallId.get(toolCallId);
+        if (
+          prevKey &&
+          prevKey !== canonicalKey &&
+          prevKey !== callKey &&
+          state.tracker.completeTask(prevKey, { kind: "subagent" }).removed
+        ) {
+          cleanedOrphan = true;
+        }
+        state.subagentKeyByToolCallId.set(toolCallId, canonicalKey);
+      }
+      return cleanedOrphan;
+    }
+
     const label =
       asString(data.agentDisplayName) ??
       asString(data.agentDescription) ??
@@ -7104,10 +7145,12 @@ export class CopilotDriver implements AgentDriver {
     const toolCallId = asString(data.toolCallId);
     const resolvedAgentId = agentId ?? asString(data.agentId);
     const keys = new Set<string>();
+    let matchedCallId = toolCallId;
     if (resolvedAgentId) {
       keys.add(`sub-${resolvedAgentId}`);
       const mappedCall = state.toolCallIdByAgentId.get(resolvedAgentId);
       if (mappedCall) {
+        matchedCallId ??= mappedCall;
         keys.add(`sub-call-${mappedCall}`);
         const mappedKey = state.subagentKeyByToolCallId.get(mappedCall);
         if (mappedKey) {
@@ -7122,12 +7165,24 @@ export class CopilotDriver implements AgentDriver {
         keys.add(mappedKey);
       }
     }
+    if (matchedCallId) {
+      state.completedSubagentCallIds.add(matchedCallId);
+    }
     let changed = false;
     for (const key of keys) {
-      state.completedSubagentKeys.add(key);
       if (state.tracker.completeTask(key, { kind: "subagent" }).removed) {
         changed = true;
       }
+    }
+    // If this terminal arrived with only `agentId` (no known `toolCallId` yet
+    // and no active tracker entry removed), remember a single unmatched
+    // completion so a delayed disk `subagent.started` for that invocation does
+    // not revive it (or clean up its orphaned `sub-call-<toolCallId>`).
+    if (resolvedAgentId && !matchedCallId && !changed) {
+      state.unmatchedCompletedAgentIds.set(
+        resolvedAgentId,
+        (state.unmatchedCompletedAgentIds.get(resolvedAgentId) ?? 0) + 1,
+      );
     }
     return changed;
   }

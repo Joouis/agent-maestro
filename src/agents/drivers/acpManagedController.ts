@@ -2369,6 +2369,9 @@ export class AcpManagedSessionController {
           const pendingReschedule = runtime.pendingIdleReschedule;
           runtime.pendingIdleReschedule = undefined;
           if (!this.isRuntimeIdleForRelease(runtime)) {
+            if (pendingReschedule?.refreshRevision) {
+              this.rescheduleIdleRelease(runtime.nativeId, true);
+            }
             return;
           }
           // External ownership always wins over a concurrent background-task

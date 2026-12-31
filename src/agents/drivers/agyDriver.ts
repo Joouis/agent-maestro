@@ -7323,10 +7323,6 @@ export class AgyDriver implements AgentDriver {
       return "defer";
     }
 
-    if (pollExhausted) {
-      return "release";
-    }
-
     if (
       bgState &&
       (bgState.tracker.hasActiveWork() ||
@@ -7340,6 +7336,10 @@ export class AgyDriver implements AgentDriver {
       if (!exceeded) {
         return "defer";
       }
+    }
+
+    if (pollExhausted) {
+      return "release";
     }
 
     return "release";
