@@ -40,6 +40,8 @@ suite("Extension Test Suite", () => {
         "agent-maestro.openPodiumOnPhone",
         "agent-maestro.connectPrivateDevTunnel",
         "agent-maestro.disconnectPrivateDevTunnel",
+        "agent-maestro.exportFleetBundle",
+        "agent-maestro.importFleetBundle",
         "agent-maestro.showPodiumQr",
       ];
 
@@ -106,7 +108,7 @@ suite("Extension Test Suite", () => {
       );
     });
 
-    test("removed orchestration settings are not contributed", () => {
+    test("removed settings are not contributed", () => {
       const config = vscode.workspace.getConfiguration("agent-maestro");
 
       for (const key of [
@@ -114,6 +116,7 @@ suite("Extension Test Suite", () => {
         "mcpServerCorsOrigins",
         "rooVariantIdentifiers",
         "defaultRooIdentifier",
+        "experimental.multiEndpoint",
       ]) {
         assert.strictEqual(
           config.inspect(key)?.defaultValue,

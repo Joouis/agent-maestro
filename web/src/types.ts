@@ -604,7 +604,7 @@ export interface EndpointsListResponse {
   local: PodiumNodeInfo;
   endpoints: EndpointPublicView[];
   federationAllowed: boolean;
-  federationReason?: "admin_key_required" | "disabled";
+  federationReason?: "admin_key_required";
 }
 
 export type EndpointTestResult =

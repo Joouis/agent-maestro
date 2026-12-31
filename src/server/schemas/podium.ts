@@ -850,7 +850,7 @@ export const EndpointsListResponseSchema = z
     local: PodiumNodeInfoSchema,
     endpoints: z.array(EndpointPublicViewSchema),
     federationAllowed: z.boolean(),
-    federationReason: z.enum(["admin_key_required", "disabled"]).optional(),
+    federationReason: z.enum(["admin_key_required"]).optional(),
   })
   .openapi("EndpointsListResponse");
 

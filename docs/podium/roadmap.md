@@ -1,16 +1,5 @@
 # Podium roadmap
 
-## Experimental
-
-### Multiple endpoints
-
-- [ ] **Define version compatibility before enabling multiple endpoints by default.** Start with a newer Podium managing an older [peer](endpoints.md#routing-and-identity). Also test the reverse and a mix of Agent Maestro (AM) versions. Decide which protocol versions can connect and how to detect missing features within the same protocol version.
-  - Check history paging, live updates, notifications, replies, approvals and questions independently. Keep supported actions available and preserve read-only access where possible.
-  - When an upgrade is needed, identify the affected computer. Verify that local sessions and other peers remain usable.
-- [ ] **Scan a QR code to add an endpoint.** In **Endpoints → Add Endpoint** on a phone, use the camera to scan the code displayed by [Podium Setup](../../README.md#remote-access) on the other computer.
-  - Fill in the address only. Let the user confirm the destination and complete the usual [pairing steps](endpoints.md#pairing-and-storage), including the remote Admin API Key.
-  - Keep manual entry available if the camera is unavailable or permission is denied. Exclude photo library access and image uploads.
-
 ## Planned
 
 ### Local resource preview (P1)
@@ -33,7 +22,7 @@
 
 ## Exploring
 
-- [ ] **First sign-in on a phone.** Explore one-time pairing from Podium Setup. After private tunnel sign-in, show a matching code on the phone and in VS Code. Require approval on the computer before signing in that browser. Expire unused requests quickly, keep the Admin API Key out of the QR code and retain manual sign-in. Treat remembering a device across restarts as a separate decision. This flow is distinct from [adding a remote endpoint](#multiple-endpoints).
+- [ ] **First sign-in on a phone.** Explore one-time pairing from Podium Setup. After private tunnel sign-in, show a matching code on the phone and in VS Code. Require approval on the computer before signing in that browser. Expire unused requests quickly, keep the Admin API Key out of the QR code and retain manual sign-in. Treat remembering a device across restarts as a separate decision. This flow is distinct from [adding a remote endpoint](endpoints.md#pairing-and-storage).
 - [ ] **One entry point in VS Code.** Explore an `Agent Maestro: Open` command that shows the current server state and offers common actions such as opening Podium, connecting a phone and configuring a client. Group less frequent maintenance actions separately. Keep existing commands, shortcuts and confirmations. Check whether first-time users can find the right action without reading the command list.
 - [ ] **Evaluate Pele for Mermaid diagrams (P3).** After v3, compare [Pele](https://github.com/obsidianmd/pele) with the [current renderer](experience.md#diffs-and-diagrams) for VSIX size and time to the first diagram on slow connections.
   - Replay all six supported diagram types in both themes and check readability on an iPhone. Verify that diagrams in older conversations still render, especially those with unquoted node labels like `A[login()]` or edge labels like `GET /users/{id}`.

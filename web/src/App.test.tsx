@@ -32,7 +32,8 @@ async function renderLiveConversation({
   missingIdentity = false,
   mode = "running",
   peer = false,
-  multiEndpoint = peer,
+  federationAllowed = true,
+  endpointsPending,
   managed = false,
   pendingMetadata = false,
   hostPage,
@@ -45,7 +46,8 @@ async function renderLiveConversation({
   missingIdentity?: boolean;
   mode?: "running" | "idle" | "replaying";
   peer?: boolean;
-  multiEndpoint?: boolean;
+  federationAllowed?: boolean;
+  endpointsPending?: Promise<void>;
   managed?: boolean;
   pendingMetadata?: boolean;
   hostPage?: () => Response | Promise<Response>;
@@ -111,13 +113,19 @@ async function renderLiveConversation({
       });
     if (missingIdentity && nodeId === "first" && url.includes("/endpoints"))
       return Response.json({}, { status: 503 });
-    if (url.includes("/endpoints"))
+    if (url.includes("/endpoints")) {
+      if (endpointsPending) {
+        await endpointsPending;
+      }
       return Response.json({
         local: { nodeId, version: hostVersion },
         endpoints: peer ? [machine] : [],
-        federationAllowed: multiEndpoint,
-        federationReason: multiEndpoint ? undefined : "disabled",
+        federationAllowed,
+        ...(federationAllowed
+          ? {}
+          : { federationReason: "admin_key_required" as const }),
       });
+    }
     if (url.split("?")[0] === "/api/v1/agents")
       return Response.json([
         {
@@ -195,20 +203,12 @@ async function renderLiveConversation({
   };
 }
 
-it("hides endpoint management and machine pickers for a single host", async () => {
+it("keeps zero-clutter single-host UI when no remote endpoints are paired while exposing Endpoints", async () => {
   await renderLiveConversation();
-  expect(
-    screen.queryByRole("button", {
-      name: "Manage remote Agent Maestro endpoints",
-    }),
-  ).toBeNull();
   expect(screen.queryByTestId("endpoint-filter-strip")).toBeNull();
+  expect(screen.queryByTestId("session-endpoint-badge")).toBeNull();
   fireEvent.click(screen.getByText("New chat"));
   expect(screen.queryByTestId("new-chat-endpoint-select")).toBeNull();
-});
-
-it("allows pairing before a primary has any peers", async () => {
-  await renderLiveConversation({ multiEndpoint: true });
   fireEvent.click(
     await screen.findByRole("button", {
       name: "Manage remote Agent Maestro endpoints",
@@ -216,6 +216,81 @@ it("allows pairing before a primary has any peers", async () => {
   );
   expect(await screen.findByTestId("open-add-endpoint-button")).toBeTruthy();
 });
+
+it("does not render Endpoints before initial endpoint access discovery settles", async () => {
+  let resolveEndpoints!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    resolveEndpoints = resolve;
+  });
+  await renderLiveConversation({ endpointsPending: pending });
+  expect(
+    screen.queryByRole("button", {
+      name: "Manage remote Agent Maestro endpoints",
+    }),
+  ).toBeNull();
+  await act(async () => {
+    resolveEndpoints();
+  });
+  expect(
+    await screen.findByRole("button", {
+      name: "Manage remote Agent Maestro endpoints",
+    }),
+  ).toBeTruthy();
+});
+
+it("shows the Admin API Key required notice in Endpoints when federationReason is admin_key_required", async () => {
+  await renderLiveConversation({ federationAllowed: false });
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Manage remote Agent Maestro endpoints",
+    }),
+  );
+  expect(
+    await screen.findByTestId("federation-key-required-notice"),
+  ).toBeTruthy();
+});
+
+it.each([true, false])(
+  "hides peer controls and clears remote selection if reconnecting to a pre-GA host with federation disabled (list ready: %s)",
+  async (listReady) => {
+    const { replace } = await renderLiveConversation({
+      peer: true,
+      mode: "idle",
+      managed: true,
+    });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Manage remote Agent Maestro endpoints",
+      }),
+    );
+    await screen.findByTestId("endpoints-modal");
+    const { local } = await api.fetchEndpoints();
+    vi.spyOn(api, "fetchEndpoints").mockResolvedValue({
+      local,
+      endpoints: [],
+      federationAllowed: false,
+      federationReason: "disabled" as unknown as "admin_key_required",
+    });
+    if (listReady) vi.spyOn(api, "fetchSessions").mockResolvedValue([]);
+    else
+      vi.spyOn(api, "fetchSessions").mockRejectedValue(
+        new api.ApiError(503, "Temporarily unavailable"),
+      );
+    vi.spyOn(api, "fetchSession").mockRejectedValue(
+      new api.ApiError(503, "Unavailable"),
+    );
+    await act(async () => replace("first"));
+    expect(location.search).not.toContain("session=");
+    expect(screen.queryByText("Live conversation")).toBeNull();
+    expect(screen.queryByTestId("endpoint-filter-strip")).toBeNull();
+    expect(screen.queryByTestId("endpoints-modal")).toBeNull();
+    expect(
+      screen.queryByRole("button", {
+        name: "Manage remote Agent Maestro endpoints",
+      }),
+    ).toBeNull();
+  },
+);
 
 it.each(["this tab", "another tab"])(
   "does not reuse peer controls after sign-out from %s while discovery is pending",
@@ -1737,48 +1812,6 @@ it("keeps a peer draft when a newer sync contradicts a late 404", async () => {
   await act(async () => reject(new api.ApiError(404, "Stale")));
   expect(screen.queryByDisplayValue("keep this")).toBeTruthy();
 });
-
-it.each([true, false])(
-  "returns to the local list after the host turns off multi-endpoint support (list ready: %s)",
-  async (listReady) => {
-    const { replace } = await renderLiveConversation({
-      peer: true,
-      mode: "idle",
-      managed: true,
-    });
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Manage remote Agent Maestro endpoints",
-      }),
-    );
-    await screen.findByTestId("endpoints-modal");
-    const { local } = await api.fetchEndpoints();
-    vi.spyOn(api, "fetchEndpoints").mockResolvedValue({
-      local,
-      endpoints: [],
-      federationAllowed: false,
-      federationReason: "disabled",
-    });
-    if (listReady) vi.spyOn(api, "fetchSessions").mockResolvedValue([]);
-    else
-      vi.spyOn(api, "fetchSessions").mockRejectedValue(
-        new api.ApiError(503, "Temporarily unavailable"),
-      );
-    vi.spyOn(api, "fetchSession").mockRejectedValue(
-      new api.ApiError(503, "Unavailable"),
-    );
-    await act(async () => replace("first"));
-    expect(location.search).not.toContain("session=");
-    expect(screen.queryByText("Live conversation")).toBeNull();
-    expect(screen.queryByTestId("endpoint-filter-strip")).toBeNull();
-    expect(screen.queryByTestId("endpoints-modal")).toBeNull();
-    expect(
-      screen.queryByRole("button", {
-        name: "Manage remote Agent Maestro endpoints",
-      }),
-    ).toBeNull();
-  },
-);
 
 it("leaves a selected peer on discovering it was disabled while offline", async () => {
   const { machine, replace } = await renderLiveConversation({

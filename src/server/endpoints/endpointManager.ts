@@ -477,7 +477,6 @@ export function federateSession(
 }
 
 export class EndpointManager {
-  private multiEndpoint = false;
   private readonly context: vscode.ExtensionContext;
   private readonly getAuthRequired: () => boolean;
   private readonly platform: NodeJS.Platform;
@@ -555,11 +554,14 @@ export class EndpointManager {
       this.now,
     );
     this.nodeId = this.loadOrCreateNodeId();
+    // Start stopped until `resume()` runs on port ownership so a waiting
+    // VS Code window never mutates pairings or opens upstream peer streams.
+    this.discovery.abort();
   }
 
-  /** Only the current port owner can opt into managing other hosts. */
+  /** Only the active port owner (between `resume()` and `stop()`) manages peers. */
   get multiEndpointEnabled(): boolean {
-    return this.multiEndpoint && !this.stopped;
+    return !this.stopped;
   }
 
   private loadOrCreateNodeId(): string {
@@ -775,11 +777,7 @@ export class EndpointManager {
    * and never touches non-retryable / action-required or disabled endpoints.
    */
   wakeOfflineEndpoints(): string[] {
-    if (
-      this.stopped ||
-      !this.multiEndpointEnabled ||
-      this.federatedListeners.size === 0
-    ) {
+    if (this.stopped || this.federatedListeners.size === 0) {
       return [];
     }
     const now = this.now();
@@ -930,19 +928,17 @@ export class EndpointManager {
     return this.mutationQueue;
   }
 
-  // A waiting window may have been open while another owner changed the setting or paired peers.
-  resume(multiEndpoint: boolean): void {
+  // A waiting window may have been open while another owner regenerated the node ID or changed peers.
+  resume(): void {
     this.discovery = new AbortController();
-    this.multiEndpoint = multiEndpoint;
+    this.nodeId = this.loadOrCreateNodeId();
     this.desiredPeerResponder = Boolean(this.getDirectResponderActive());
     this.endpoints.clear();
     this.secretCache.clear();
     for (const origin of this.tunnels.origins()) {
       this.tunnels.remove(origin);
     }
-    if (multiEndpoint) {
-      this.loadPersistedEndpoints();
-    }
+    this.loadPersistedEndpoints();
   }
 
   matchesVerifiedOwner(id: string, nodeId?: string): boolean {
