@@ -8464,6 +8464,11 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
     const modernOrigin = "http://192.168.77.11:23333";
     const offlineOrigin = "http://192.168.77.12:23333";
     let downgradeModernPeer = false;
+    const proxiedOwnerPins: Array<{
+      method?: string;
+      path: string;
+      ownerNodeId?: string;
+    }> = [];
 
     const routeJsonMock = mock.method(
       transport,
@@ -8504,9 +8509,46 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           input.baseUrl === modernOrigin &&
           input.path === "/api/v1/podium/hooks/claude/install"
         ) {
+          proxiedOwnerPins.push({
+            method: input.method,
+            path: input.path,
+            ownerNodeId: (input.body as { ownerNodeId?: string } | undefined)
+              ?.ownerNodeId,
+          });
           throw new PeerTransportError("timeout", "Request timed out", {
             afterDispatch: true,
           });
+        }
+        if (
+          input.baseUrl === modernOrigin &&
+          input.path.startsWith("/api/v1/podium/hooks/claude") &&
+          input.method === "DELETE"
+        ) {
+          const parsedUrl = new URL(`http://peer${input.path}`);
+          proxiedOwnerPins.push({
+            method: input.method,
+            path: input.path,
+            ownerNodeId: parsedUrl.searchParams.get("ownerNodeId") ?? undefined,
+          });
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify({
+              serverInstanceId: "peer-modern",
+              version: 1,
+              awayMode: false,
+              awayModeEffective: false,
+              activeClients: 0,
+              claudeHook: {
+                installed: false,
+                state: "not_installed",
+                settingsPath: "/home/user/.claude/settings.json",
+                expectedUrl:
+                  "http://127.0.0.1:23333/api/v1/hooks/claude/permission-request",
+              },
+            }),
+            target,
+          };
         }
         if (
           input.baseUrl === modernOrigin &&
@@ -8538,6 +8580,12 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           input.path === "/api/v1/podium/settings" &&
           input.method === "PUT"
         ) {
+          proxiedOwnerPins.push({
+            method: input.method,
+            path: input.path,
+            ownerNodeId: (input.body as { ownerNodeId?: string } | undefined)
+              ?.ownerNodeId,
+          });
           const isLegacy = input.baseUrl === legacyOrigin;
           return {
             status: 200,
@@ -8732,6 +8780,38 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       assert.strictEqual(downgradedModern?.upgradeRequired, true);
       assert.strictEqual(downgradedModern?.pendingResponder, undefined);
       downgradeModernPeer = false;
+
+      // Verify all three proxied mutations forwarded the confirmed ownerNodeId to the peer.
+      await routeMgr.proxyUninstallClaudeHook(modernEp.id, {
+        ownerNodeId: modernPeerId,
+      });
+      assert.ok(
+        proxiedOwnerPins.some(
+          (p) =>
+            p.method === "POST" &&
+            p.path === "/api/v1/podium/hooks/claude/install" &&
+            p.ownerNodeId === modernPeerId,
+        ),
+        "proxyInstallClaudeHook must forward ownerNodeId in request body",
+      );
+      assert.ok(
+        proxiedOwnerPins.some(
+          (p) =>
+            p.method === "PUT" &&
+            p.path === "/api/v1/podium/settings" &&
+            p.ownerNodeId === modernPeerId,
+        ),
+        "proxySetAwayMode must forward ownerNodeId in request body",
+      );
+      assert.ok(
+        proxiedOwnerPins.some(
+          (p) =>
+            p.method === "DELETE" &&
+            p.path.startsWith("/api/v1/podium/hooks/claude?") &&
+            p.ownerNodeId === modernPeerId,
+        ),
+        "proxyUninstallClaudeHook must forward ownerNodeId in query string",
+      );
     } finally {
       await routeMgr.stop();
       routeJsonMock.mock.restore();

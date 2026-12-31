@@ -4668,7 +4668,7 @@ export class EndpointManager {
     const result = await this.requestPeerJson(state, {
       path: "/api/v1/podium/settings",
       method: "PUT",
-      body: { awayMode: input.awayMode },
+      body: { awayMode: input.awayMode, ownerNodeId: input.ownerNodeId },
       schema: PodiumSettingsSchema,
       requireAdmin: true,
       isMutation: true,
@@ -4709,10 +4709,12 @@ export class EndpointManager {
     const result = await this.requestPeerJson(state, {
       path: "/api/v1/podium/hooks/claude/install",
       method: "POST",
-      body:
-        input.allowPortRepair !== undefined
+      body: {
+        ownerNodeId: input.ownerNodeId,
+        ...(input.allowPortRepair !== undefined
           ? { allowPortRepair: input.allowPortRepair }
-          : {},
+          : {}),
+      },
       schema: PodiumSettingsSchema,
       requireAdmin: true,
       isMutation: true,
@@ -4748,7 +4750,7 @@ export class EndpointManager {
       );
     }
     const result = await this.requestPeerJson(state, {
-      path: "/api/v1/podium/hooks/claude",
+      path: `/api/v1/podium/hooks/claude?ownerNodeId=${encodeURIComponent(input.ownerNodeId)}`,
       method: "DELETE",
       schema: PodiumSettingsSchema,
       requireAdmin: true,
