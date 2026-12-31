@@ -62,6 +62,12 @@ export class ApiError extends Error {
 }
 
 export function isDeliveryUncertain(error: unknown): boolean {
+  if (
+    error instanceof ApiError &&
+    (error.status === 501 || error.code === "endpoint_feature_unsupported")
+  ) {
+    return false;
+  }
   return (
     !(error instanceof ApiError) ||
     error.code === "delivery_unconfirmed" ||

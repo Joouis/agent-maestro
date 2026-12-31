@@ -2359,8 +2359,12 @@ export class EndpointManager {
             ephemeral.provider,
             ticketStillValid ? ephemeral.ticket : undefined,
           );
+          // Replacing the active grant/ticket via bind() invalidates any
+          // concurrent in-flight probe or verification holding the previous
+          // ticket reference so its stale `endpoint_modified` failure cannot
+          // overwrite this newly reconnected endpoint's status.
+          state.generation++;
           if (priorTunnelId !== ephemeral.id) {
-            state.generation++;
             this.stopEndpointUpstream(state);
           }
           state.verifiedTicket = ticketStillValid

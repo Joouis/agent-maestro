@@ -6216,6 +6216,62 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
             true,
           );
 
+          // Same-tunnelId Reconnect must increment generation so an overlapping
+          // ordinary Test holding the pre-reconnect ticket cannot overwrite the
+          // reconnected endpoint as unreachable when its old ticket fails the
+          // current-ticket check (`endpoint_modified`).
+          const mgr = r1Proxy.getEndpointManager();
+          const epBeforeRace = mgr
+            .listPublicEndpoints()
+            .find((e) => e.id === recEp.id);
+          assert.strictEqual(epBeforeRace?.privateTunnel, true);
+          let holdSlowOrdinaryTest: (() => void) | undefined;
+          let slowTestBlocked = false;
+          const prevMockImpl = transport.safePeerJsonRequest;
+          const raceMock = mock.method(
+            transport,
+            "safePeerJsonRequest",
+            async (input: transport.PeerJsonRequestInput) => {
+              if (
+                input.baseUrl === recreatedOrigin &&
+                input.path === "/health" &&
+                !slowTestBlocked
+              ) {
+                slowTestBlocked = true;
+                await new Promise<void>((r) => {
+                  holdSlowOrdinaryTest = r;
+                });
+              }
+              return prevMockImpl(input);
+            },
+          );
+          try {
+            const slowOrdinaryPromise = mgr.testSavedEndpoint(recEp.id);
+            await waitForCondition(() => Boolean(holdSlowOrdinaryTest));
+            // Same-tunnelId Reconnect completes while ordinary Test is paused on /health.
+            const sameIdReconnect = await mgr.testSavedEndpoint(recEp.id, {
+              reconnectPrivateTunnel: true,
+              allowSilentTunnelObo: true,
+            });
+            assert.strictEqual(sameIdReconnect.ok, true);
+            const releaseSlow = holdSlowOrdinaryTest;
+            holdSlowOrdinaryTest = undefined;
+            releaseSlow?.();
+            const slowResult = await slowOrdinaryPromise;
+            assert.strictEqual(slowResult.ok, false);
+            assert.strictEqual(slowResult.code, "endpoint_modified");
+            const epAfterRace = mgr
+              .listPublicEndpoints()
+              .find((e) => e.id === recEp.id);
+            assert.strictEqual(
+              epAfterRace?.status,
+              "connected",
+              "stale ordinary Test must not overwrite a same-ID reconnected endpoint as unreachable",
+            );
+          } finally {
+            raceMock.mock.restore();
+          }
+
           // 3) Ordinary Test on a stale existing grant after a further recreation
           //    reports tunnel_address_mismatch rather than silently rebinding.
           currentRecTunnelId = "rec1-v4";
