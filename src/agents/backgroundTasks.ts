@@ -46,6 +46,8 @@ export interface ManagedBackgroundTaskEntry {
   readonly kind: ManagedBackgroundTaskKind;
   label?: string;
   readonly startedAt: number;
+  /** Producer start timestamp (ms) when supplied by the CLI (e.g. Claude `start_time` / `written_at`). */
+  producerStartedAtMs?: number;
   lastActivityAt: number;
   /** Optional known log file path used only to detect growth as activity (never as standalone liveness proof). */
   logPath?: string;
@@ -99,6 +101,8 @@ export class ManagedBackgroundTaskTracker {
     kind: ManagedBackgroundTaskKind;
     label?: string;
     logPath?: string;
+    /** Optional producer start timestamp (ms) from the CLI frame (e.g. `start_time` / `written_at` / `timestamp`). */
+    startedAtMs?: number;
   }): boolean {
     const ts = this.now();
     const existing = this.tasks.get(input.id);
@@ -114,13 +118,20 @@ export class ManagedBackgroundTaskTracker {
         existing.lastLogMtimeMs = undefined;
         metadataChanged = true;
       }
+      if (
+        input.startedAtMs !== undefined &&
+        (existing.producerStartedAtMs === undefined ||
+          input.startedAtMs < existing.producerStartedAtMs)
+      ) {
+        existing.producerStartedAtMs = input.startedAtMs;
+      }
       existing.lastActivityAt = ts;
       this.touchActivity(ts);
       return metadataChanged;
     }
     this.touchActivity(ts);
     this.completedTaskIds.delete(input.id);
-    this.completedSubagentTimestamps.delete(input.id);
+    this.completedSubagentIntervals.delete(input.id);
     this.foregroundTaskIds.delete(input.id);
     this.pendingCountSubagentIds.delete(input.id);
     this.tasks.set(input.id, {
@@ -128,6 +139,9 @@ export class ManagedBackgroundTaskTracker {
       kind: input.kind,
       label: input.label,
       startedAt: ts,
+      ...(input.startedAtMs !== undefined
+        ? { producerStartedAtMs: input.startedAtMs }
+        : {}),
       lastActivityAt: ts,
       ...(input.logPath ? { logPath: input.logPath } : {}),
     });
@@ -161,23 +175,31 @@ export class ManagedBackgroundTaskTracker {
     options?: {
       kind?: ManagedBackgroundTaskKind;
       /**
-       * Optional producer timestamp (ms) of the completion frame (e.g. Claude
-       * `written_at`/`timestamp`). When omitted, falls back to `this.now()`.
-       * Used by `setPendingBackgroundAgentCount` to reconcile older disk
-       * `turn_duration` counts that arrive AFTER an untracked subagent already
-       * completed on stdout.
+       * Optional producer completion timestamp (ms) from the CLI frame (e.g.
+       * Claude `patch.end_time` / `written_at` / `timestamp`). Never fall back
+       * to receipt-time `this.now()` for snapshot subtraction so an unstamped
+       * delayed frame cannot clear a later snapshot.
        */
       completedAtMs?: number;
+      /**
+       * Optional producer start timestamp (ms) inferred from the completion
+       * frame (e.g. `completedAtMs - duration_ms` on `task_notification`) so
+       * `setPendingBackgroundAgentCount` can verify the completed subagent was
+       * actually running at `snapshotTimestampMs` (`startedAtMs <= snapshotTs <= completedAtMs`).
+       */
+      startedAtMs?: number;
     },
   ): { removed: boolean; becameEmpty: boolean } {
-    const completionTs = options?.completedAtMs ?? this.now();
     const existing = this.tasks.get(id);
     if (existing) {
       this.tasks.delete(id);
       this.foregroundTaskIds.delete(id);
       this.completedTaskIds.add(id);
       if (existing.kind === "subagent") {
-        this.recordSubagentCompletion(id, completionTs);
+        this.recordSubagentCompletion(id, {
+          startedAtMs: existing.producerStartedAtMs ?? options?.startedAtMs,
+          completedAtMs: options?.completedAtMs,
+        });
       }
       const includedInPendingSnapshot = this.pendingCountSubagentIds.delete(id);
       if (
@@ -199,15 +221,23 @@ export class ManagedBackgroundTaskTracker {
     }
     if (options?.kind === "subagent") {
       if (this.completedTaskIds.has(id)) {
+        // Enrich an already-recorded completion if the paired frame (e.g.
+        // `task_notification` after `task_updated`) supplies producer
+        // `startedAtMs` / `completedAtMs` provenance.
+        this.recordSubagentCompletion(id, {
+          startedAtMs: options.startedAtMs,
+          completedAtMs: options.completedAtMs,
+        });
         return { removed: false, becameEmpty: false };
       }
       // Always record terminal subagent IDs even when `pendingBackgroundAgentCount`
       // is currently 0 so a subsequent paired terminal frame (`task_updated` /
-      // `task_notification`) cannot consume an unrelated count loaded in between,
-      // and so an older disk `turn_duration` arriving AFTER stdout completion
-      // subtracts already-completed subagents instead of restoring finished work.
+      // `task_notification`) cannot consume an unrelated count loaded in between.
       this.completedTaskIds.add(id);
-      this.recordSubagentCompletion(id, completionTs);
+      this.recordSubagentCompletion(id, {
+        startedAtMs: options.startedAtMs,
+        completedAtMs: options.completedAtMs,
+      });
       if (this.pendingBackgroundAgentCount > 0) {
         this.pendingBackgroundAgentCount -= 1;
         this.touchActivity();
@@ -258,6 +288,7 @@ export class ManagedBackgroundTaskTracker {
       kind: ManagedBackgroundTaskKind;
       label?: string;
       logPath?: string;
+      startedAtMs?: number;
     }>,
     scopeKinds?: ReadonlySet<ManagedBackgroundTaskKind>,
   ): { changed: boolean; becameEmpty: boolean } {
@@ -290,9 +321,16 @@ export class ManagedBackgroundTaskTracker {
           existing.lastLogMtimeMs = undefined;
           changed = true;
         }
+        if (
+          entry.startedAtMs !== undefined &&
+          (existing.producerStartedAtMs === undefined ||
+            entry.startedAtMs < existing.producerStartedAtMs)
+        ) {
+          existing.producerStartedAtMs = entry.startedAtMs;
+        }
       } else {
         this.completedTaskIds.delete(entry.id);
-        this.completedSubagentTimestamps.delete(entry.id);
+        this.completedSubagentIntervals.delete(entry.id);
         this.foregroundTaskIds.delete(entry.id);
         this.pendingCountSubagentIds.delete(entry.id);
         this.tasks.set(entry.id, {
@@ -300,6 +338,9 @@ export class ManagedBackgroundTaskTracker {
           kind: entry.kind,
           label: entry.label,
           startedAt: ts,
+          ...(entry.startedAtMs !== undefined
+            ? { producerStartedAtMs: entry.startedAtMs }
+            : {}),
           lastActivityAt: ts,
           ...(entry.logPath ? { logPath: entry.logPath } : {}),
         });
@@ -325,23 +366,50 @@ export class ManagedBackgroundTaskTracker {
   private readonly pendingCountSubagentIds = new Set<string>();
   /** Terminal task IDs already reconciled against this tracker (deduplicates paired `task_updated` + `task_notification` frames for count-only subagents). */
   private readonly completedTaskIds = new Set<string>();
-  /** Completion timestamps (ms) for completed subagents, keyed by task ID, so an older disk `turn_duration` arriving after stdout completion reconciles against completions newer than the disk snapshot. */
-  private readonly completedSubagentTimestamps = new Map<string, number>();
+  /**
+   * Producer-timestamped `[startedAtMs, completedAtMs]` intervals for completed
+   * subagents. Only entries with verified producer provenance on BOTH endpoints
+   * (`startedAtMs <= snapshotTimestampMs <= completedAtMs`) are subtracted from
+   * a lagging disk `turn_duration` count — never subtracting tasks that started
+   * after the snapshot or unstamped frames whose completion time is unverified.
+   */
+  private readonly completedSubagentIntervals = new Map<
+    string,
+    { startedAtMs?: number; completedAtMs?: number }
+  >();
   /** Known foreground-only task IDs that must never decrement count-only `pendingBackgroundAgentCount`. */
   private readonly foregroundTaskIds = new Set<string>();
 
-  private recordSubagentCompletion(id: string, completedAtMs: number): void {
-    if (!this.completedSubagentTimestamps.has(id)) {
-      this.completedSubagentTimestamps.set(id, completedAtMs);
+  private recordSubagentCompletion(
+    id: string,
+    interval: { startedAtMs?: number; completedAtMs?: number },
+  ): void {
+    const prev = this.completedSubagentIntervals.get(id);
+    const startedAtMs =
+      prev?.startedAtMs !== undefined && interval.startedAtMs !== undefined
+        ? Math.min(prev.startedAtMs, interval.startedAtMs)
+        : (prev?.startedAtMs ?? interval.startedAtMs);
+    const completedAtMs =
+      prev?.completedAtMs !== undefined && interval.completedAtMs !== undefined
+        ? Math.min(prev.completedAtMs, interval.completedAtMs)
+        : (prev?.completedAtMs ?? interval.completedAtMs);
+    if (startedAtMs !== undefined || completedAtMs !== undefined) {
+      this.completedSubagentIntervals.set(id, {
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+        ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+      });
     }
   }
 
   /**
    * Update runtime-reported pending background agent count (non-negative
    * integer). When `options.snapshotTimestampMs` is provided (e.g. disk
-   * `turn_duration.timestamp`), any subagent completions recorded at or after
-   * that snapshot timestamp are subtracted so a lagging disk read arriving
-   * after stdout completion cannot resurrect already-finished work.
+   * `turn_duration.timestamp`), only subagents with verified producer
+   * start & completion timestamps straddling the snapshot
+   * (`startedAtMs <= snapshotTimestampMs <= completedAtMs`) are subtracted so
+   * a lagging disk read arriving after stdout completion reconciles finished
+   * members without letting a later-started or unstamped task clear another
+   * running subagent's count.
    */
   setPendingBackgroundAgentCount(
     count: number,
@@ -354,20 +422,38 @@ export class ManagedBackgroundTaskTracker {
     let normalized =
       Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
     if (normalized > 0 && options?.snapshotTimestampMs !== undefined) {
-      let completedAfterSnapshot = 0;
-      for (const completedAtMs of this.completedSubagentTimestamps.values()) {
-        if (completedAtMs >= options.snapshotTimestampMs) {
-          completedAfterSnapshot += 1;
+      const snapshotTs = options.snapshotTimestampMs;
+      let verifiedCompletedMembers = 0;
+      for (const interval of this.completedSubagentIntervals.values()) {
+        if (
+          interval.startedAtMs !== undefined &&
+          interval.completedAtMs !== undefined &&
+          interval.startedAtMs <= snapshotTs &&
+          interval.completedAtMs >= snapshotTs
+        ) {
+          verifiedCompletedMembers += 1;
         }
       }
-      normalized = Math.max(0, normalized - completedAfterSnapshot);
+      normalized = Math.max(0, normalized - verifiedCompletedMembers);
     }
     const snapshotIds = new Set<string>();
     if (normalized > 0) {
+      const snapshotTs = options?.snapshotTimestampMs;
       for (const [id, task] of this.tasks) {
-        if (task.kind === "subagent") {
-          snapshotIds.add(id);
+        if (task.kind !== "subagent") {
+          continue;
         }
+        // Only treat a currently tracked subagent as a member of this disk
+        // snapshot if its producer start time (when known) is not strictly
+        // after `snapshotTimestampMs`.
+        if (
+          snapshotTs !== undefined &&
+          task.producerStartedAtMs !== undefined &&
+          task.producerStartedAtMs > snapshotTs
+        ) {
+          continue;
+        }
+        snapshotIds.add(id);
       }
     }
     this.pendingCountSubagentIds.clear();
@@ -445,7 +531,7 @@ export class ManagedBackgroundTaskTracker {
     this.tasks.clear();
     this.pendingCountSubagentIds.clear();
     this.completedTaskIds.clear();
-    this.completedSubagentTimestamps.clear();
+    this.completedSubagentIntervals.clear();
     this.foregroundTaskIds.clear();
     this.autonomousTurnActive = false;
     this.pendingBackgroundAgentCount = 0;

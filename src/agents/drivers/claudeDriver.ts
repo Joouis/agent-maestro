@@ -967,6 +967,23 @@ function parseClaudeProducerTimestampMs(
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+function parseClaudeEpochMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return Math.floor(value);
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function parseClaudeNonNegativeDurationMs(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : undefined;
+}
+
 function extractClaudeDiskLineEvidence(
   line: string,
   out: ClaudeRuntimeDiskEvidence,
@@ -2729,10 +2746,12 @@ export class ClaudeDriver implements AgentDriver {
         const subtype = asString(message.subtype);
         if (subtype === "background_tasks_changed") {
           const rawTasks = Array.isArray(message.tasks) ? message.tasks : [];
+          const bgProducerTs = parseClaudeProducerTimestampMs(message);
           const entries: Array<{
             id: string;
             kind: "shell" | "subagent";
             label?: string;
+            startedAtMs?: number;
           }> = [];
           for (const raw of rawTasks) {
             const rec = asRecord(raw);
@@ -2742,14 +2761,16 @@ export class ClaudeDriver implements AgentDriver {
             }
             const taskType = asString(rec?.task_type)?.toLowerCase();
             const label = asString(rec?.description)?.trim();
+            const startedAtMs =
+              parseClaudeEpochMs(rec?.start_time) ?? bgProducerTs;
             entries.push({
               id,
               kind: taskType === "local_agent" ? "subagent" : "shell",
               ...(label ? { label: trimSummary(label, 80) } : {}),
+              ...(startedAtMs !== undefined ? { startedAtMs } : {}),
             });
           }
           runtime.authoritativeBgSnapshotTurnEpoch = runtime.turnEpoch;
-          const bgProducerTs = parseClaudeProducerTimestampMs(message);
           if (bgProducerTs !== undefined) {
             runtime.authoritativeBgSnapshotTimestampMs = Math.max(
               runtime.authoritativeBgSnapshotTimestampMs ?? 0,
@@ -2797,12 +2818,16 @@ export class ClaudeDriver implements AgentDriver {
                 kind === "shell"
                   ? asString(message.output_file)?.trim()
                   : undefined;
+              const startedAtMs =
+                parseClaudeEpochMs(message.start_time) ??
+                parseClaudeProducerTimestampMs(message);
               runtime.hadPriorTurnOrTaskEvent = true;
               const changed = runtime.backgroundTasks.upsertTask({
                 id,
                 kind,
                 ...(label ? { label: trimSummary(label, 80) } : {}),
                 ...(outputFile ? { logPath: outputFile } : {}),
+                ...(startedAtMs !== undefined ? { startedAtMs } : {}),
               });
               if (changed) {
                 this.scheduleActivitySessionEmit(runtime);
@@ -2829,18 +2854,23 @@ export class ClaudeDriver implements AgentDriver {
           }
         } else if (subtype === "task_updated") {
           const id = asString(message.task_id)?.trim();
-          const patchStatus = asString(asRecord(message.patch)?.status);
+          const patch = asRecord(message.patch);
+          const patchStatus = asString(patch?.status);
           if (id && isClaudeTerminalTaskStatus(patchStatus)) {
             runtime.hadPriorTurnOrTaskEvent = true;
             const kind = inferClaudeTaskKindFromFrame(id, message);
-            const completedAtMs = parseClaudeProducerTimestampMs(message);
+            const completedAtMs =
+              parseClaudeEpochMs(patch?.end_time) ??
+              parseClaudeProducerTimestampMs(message);
+            const startedAtMs = parseClaudeEpochMs(patch?.start_time);
             const { removed, becameEmpty } =
               runtime.backgroundTasks.completeTask(
                 id,
-                kind || completedAtMs !== undefined
+                kind || completedAtMs !== undefined || startedAtMs !== undefined
                   ? {
                       ...(kind ? { kind } : {}),
                       ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+                      ...(startedAtMs !== undefined ? { startedAtMs } : {}),
                     }
                   : undefined,
               );
@@ -2861,14 +2891,26 @@ export class ClaudeDriver implements AgentDriver {
           runtime.hadPriorTurnOrTaskEvent = true;
           if (id) {
             const kind = inferClaudeTaskKindFromFrame(id, message);
-            const completedAtMs = parseClaudeProducerTimestampMs(message);
+            const completedAtMs =
+              parseClaudeEpochMs(message.end_time) ??
+              parseClaudeProducerTimestampMs(message);
+            const usage = asRecord(message.usage);
+            const durationMs =
+              parseClaudeNonNegativeDurationMs(message.duration_ms) ??
+              parseClaudeNonNegativeDurationMs(usage?.duration_ms);
+            const startedAtMs =
+              parseClaudeEpochMs(message.start_time) ??
+              (completedAtMs !== undefined && durationMs !== undefined
+                ? completedAtMs - durationMs
+                : undefined);
             const { removed, becameEmpty } =
               runtime.backgroundTasks.completeTask(
                 id,
-                kind || completedAtMs !== undefined
+                kind || completedAtMs !== undefined || startedAtMs !== undefined
                   ? {
                       ...(kind ? { kind } : {}),
                       ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+                      ...(startedAtMs !== undefined ? { startedAtMs } : {}),
                     }
                   : undefined,
               );
@@ -2928,12 +2970,14 @@ export class ClaudeDriver implements AgentDriver {
             evidence.agentId
           ) {
             runtime.hadPriorTurnOrTaskEvent = true;
+            const startedAtMs = parseClaudeProducerTimestampMs(message);
             const changed = runtime.backgroundTasks.upsertTask({
               id: evidence.agentId,
               kind: "subagent",
               ...(evidence.agentLabel
                 ? { label: trimSummary(evidence.agentLabel, 80) }
                 : {}),
+              ...(startedAtMs !== undefined ? { startedAtMs } : {}),
             });
             if (changed) {
               this.scheduleActivitySessionEmit(runtime);

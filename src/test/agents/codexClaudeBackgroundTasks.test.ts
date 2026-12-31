@@ -2991,23 +2991,27 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
           }
         });
 
-        // 4. PR #367 R5 Copilot regressions:
-        //    (a) Reverse stdout/disk ordering: untracked subagent A completes on stdout
-        //        BEFORE the disk poll reads an earlier `turn_duration(pendingBackgroundAgentCount: 1)`
-        //        -> disk count reconciles against completions newer than the snapshot so finished work
-        //        is NOT resurrected and unconfirmed Delete succeeds!
+        // 4. PR #367 R5/R6 Copilot regressions:
+        //    (a) Reverse stdout/disk ordering + snapshot-membership provenance:
+        //        - Verified member A (`startedAtMs <= snapshotTs <= completedAtMs`) completing on stdout
+        //          before disk reads `turn_duration(pendingBackgroundAgentCount: 1)` reconciles cleanly to 0.
+        //        - Later-started agent B (`startedAtMs > snapshotTs`) completing before the delayed disk read
+        //          does NOT clear running agent A's snapshot count!
+        //        - Unstamped delayed completion (no producer timestamps) does NOT clear a snapshot count!
         //    (b) Autonomous wake-up (`system/init` or `assistant` fallback) arriving while `sendMessage`
         //        is awaiting a pending config flush (`runtime.dispatching = true`) MUST still be tracked:
         //        - post-flush check rejects the human prompt with `turn_in_progress`, AND
         //        - a `set_permission_mode` timeout during that autonomous turn preserves the runtime
         //          rather than evicting an active autonomous turn!
         await withTempDir(async (claudeHome) => {
-          // Part (a): tracker unit check + full ClaudeDriver reverse stdout/disk ordering.
+          // Part (a): tracker unit checks for producer-provenance membership + full ClaudeDriver tests.
           const tracker = new ManagedBackgroundTaskTracker({
             now: () => Date.parse("2026-12-31T12:10:05.000Z"),
           });
+          // Verified member A: started 12:10:00 <= snapshot 12:10:01 <= completed 12:10:05 -> subtracts!
           tracker.completeTask("a_done_before_disk", {
             kind: "subagent",
+            startedAtMs: Date.parse("2026-12-31T12:10:00.000Z"),
             completedAtMs: Date.parse("2026-12-31T12:10:05.000Z"),
           });
           tracker.setPendingBackgroundAgentCount(1, {
@@ -3016,8 +3020,47 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
           assert.strictEqual(
             tracker.toActivitySummary(),
             undefined,
-            "older disk count of 1 must be reconciled against subagent completed after snapshot",
+            "older disk count of 1 must be reconciled against verified member completed after snapshot",
           );
+
+          // Unrelated later-started agent B: started 12:10:03 > snapshot 12:10:01, finished 12:10:04 ->
+          // MUST NOT subtract running agent A's snapshot count!
+          const trackerLater = new ManagedBackgroundTaskTracker({
+            now: () => Date.parse("2026-12-31T12:10:05.000Z"),
+          });
+          trackerLater.upsertTask({
+            id: "a_later_b",
+            kind: "subagent",
+            startedAtMs: Date.parse("2026-12-31T12:10:03.000Z"),
+          });
+          trackerLater.completeTask("a_later_b", {
+            kind: "subagent",
+            completedAtMs: Date.parse("2026-12-31T12:10:04.000Z"),
+          });
+          trackerLater.setPendingBackgroundAgentCount(1, {
+            snapshotTimestampMs: Date.parse("2026-12-31T12:10:01.000Z"),
+          });
+          assert.strictEqual(
+            trackerLater.toActivitySummary()?.subagentsRunning,
+            1,
+            "subagent B started AFTER snapshot must not clear running subagent A's snapshot count",
+          );
+
+          // Delayed unstamped completion frame arriving after snapshot (receipt time 12:10:05 > snapshot 12:10:01,
+          // no producer timestamps) MUST NOT clear snapshot count!
+          const trackerUnstamped = new ManagedBackgroundTaskTracker({
+            now: () => Date.parse("2026-12-31T12:10:05.000Z"),
+          });
+          trackerUnstamped.completeTask("a_unstamped_b", { kind: "subagent" });
+          trackerUnstamped.setPendingBackgroundAgentCount(1, {
+            snapshotTimestampMs: Date.parse("2026-12-31T12:10:01.000Z"),
+          });
+          assert.strictEqual(
+            trackerUnstamped.toActivitySummary()?.subagentsRunning,
+            1,
+            "unstamped completion frame with only receipt time must not clear a disk snapshot count",
+          );
+
           // A newer count of 2 when 1 agent completed earlier (12:10:05 < 12:10:10) stays 2.
           tracker.setPendingBackgroundAgentCount(2, {
             snapshotTimestampMs: Date.parse("2026-12-31T12:10:10.000Z"),
@@ -3123,15 +3166,29 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
               origin: { kind: "human" },
             });
 
-            // Reverse ordering: A completes on stdout at 12:10:05 BEFORE disk poll reads
-            // Turn 1's earlier `turn_duration(pendingBackgroundAgentCount: 1)` written at 12:10:02!
+            // Reverse ordering (verified member A): A completes on stdout at 12:10:05 with
+            // `duration_ms: 4000` (started 12:10:01 <= snapshot 12:10:02 <= completed 12:10:05)
+            // BEFORE disk poll reads Turn 1's earlier `turn_duration(pendingBackgroundAgentCount: 1)` at 12:10:02!
             fakeNow = Date.parse("2026-12-31T12:10:05.000Z");
             transport.emit({
               type: "system",
               subtype: "task_updated",
               task_id: "a1111222233334444",
-              patch: { status: "completed" },
+              patch: {
+                status: "completed",
+                end_time: Date.parse("2026-12-31T12:10:05.000Z"),
+              },
               written_at: "2026-12-31T12:10:05.000Z",
+              session_id: sid,
+            });
+            transport.emit({
+              type: "system",
+              subtype: "task_notification",
+              task_id: "a1111222233334444",
+              status: "completed",
+              summary: "Done",
+              usage: { duration_ms: 4000 },
+              written_at: "2026-12-31T12:10:05.100Z",
               session_id: sid,
             });
             await fs.appendFile(
@@ -3147,20 +3204,76 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
               "utf8",
             );
             await driver.getEvents(sid);
-            // Paired terminal notification arrives afterward -> count must stay 0!
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity,
+              undefined,
+              "lagging disk turn_duration must not resurrect verified member subagent already completed on stdout",
+            );
+
+            // Reverse ordering (non-member B): B starts at 12:10:07.500 (AFTER snapshot 12:10:07.000)
+            // and finishes at 12:10:08.500 before disk poll reads snapshot(1) at 12:10:07.000 ->
+            // B MUST NOT clear running subagent A's snapshot count!
+            transport.emit({
+              type: "system",
+              subtype: "task_started",
+              task_id: "a2222333344445555",
+              task_type: "local_agent",
+              is_backgrounded: true,
+              start_time: Date.parse("2026-12-31T12:10:07.500Z"),
+              written_at: "2026-12-31T12:10:07.500Z",
+              session_id: sid,
+            });
             transport.emit({
               type: "system",
               subtype: "task_notification",
-              task_id: "a1111222233334444",
+              task_id: "a2222333344445555",
               status: "completed",
-              summary: "Done",
-              written_at: "2026-12-31T12:10:05.100Z",
+              summary: "Short-lived B done",
+              duration_ms: 1000,
+              written_at: "2026-12-31T12:10:08.500Z",
+              session_id: sid,
+            });
+            // Also emit an unstamped delayed completion for C at receipt time 12:10:09 -> must NOT clear A!
+            fakeNow = Date.parse("2026-12-31T12:10:09.000Z");
+            transport.emit({
+              type: "system",
+              subtype: "task_notification",
+              task_id: "a3333444455556666",
+              status: "completed",
+              summary: "Unstamped C done",
+              session_id: sid,
+            });
+            await fs.appendFile(
+              jsonlPath,
+              JSON.stringify({
+                type: "system",
+                subtype: "turn_duration",
+                durationMs: 300,
+                pendingBackgroundAgentCount: 1,
+                timestamp: "2026-12-31T12:10:07.000Z",
+                sessionId: sid,
+              }) + "\n",
+              "utf8",
+            );
+            await driver.getEvents(sid);
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity?.subagentsRunning,
+              1,
+              "later-started B and unstamped delayed C must not clear running subagent A's snapshot count",
+            );
+            // Now A actually finishes -> clears cleanly.
+            transport.emit({
+              type: "system",
+              subtype: "task_notification",
+              task_id: "a4444555566667777",
+              status: "completed",
+              summary: "A done",
+              written_at: "2026-12-31T12:10:09.500Z",
               session_id: sid,
             });
             assert.strictEqual(
               (await driver.getSession(sid))?.activity,
               undefined,
-              "lagging disk turn_duration must not resurrect subagent already completed on stdout",
             );
 
             // Part (b1): Queue a pending model override (via a running turn), then finish the turn
