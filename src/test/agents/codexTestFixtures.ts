@@ -223,7 +223,12 @@ export type CodexRpcRouteMap = Record<
 
 export function codexRpcRoutes(
   routes: CodexRpcRouteMap,
-  fallback: CodexRpcHandler = () => ({ result: {} }),
+  fallback: CodexRpcHandler = (method) => {
+    if (method === "thread/backgroundTerminals/list") {
+      return { result: { data: [], nextCursor: null } };
+    }
+    return { result: {} };
+  },
 ): CodexRpcHandler {
   return (method, params, transport) => {
     if (Object.prototype.hasOwnProperty.call(routes, method)) {

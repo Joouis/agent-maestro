@@ -135,14 +135,44 @@ export class ManagedBackgroundTaskTracker {
    * can restart the full 60s idle timer when the last background task finishes.
    */
   completeTask(id: string): { removed: boolean; becameEmpty: boolean } {
-    const removed = this.tasks.delete(id);
-    if (removed) {
-      this.touchActivity();
+    const existing = this.tasks.get(id);
+    if (!existing) {
+      return { removed: false, becameEmpty: false };
     }
+    this.tasks.delete(id);
+    if (existing.kind === "subagent" && this.pendingBackgroundAgentCount > 0) {
+      this.pendingBackgroundAgentCount -= 1;
+    }
+    this.touchActivity();
     return {
-      removed,
-      becameEmpty: removed && this.tasks.size === 0,
+      removed: true,
+      becameEmpty:
+        this.tasks.size === 0 && this.pendingBackgroundAgentCount === 0,
     };
+  }
+
+  /**
+   * Update an already-tracked task's label/activity (e.g. from `task_progress`)
+   * without creating a new background task for foreground-only work or reviving
+   * a completed task.
+   */
+  updateTrackedTask(
+    id: string,
+    patch: { label?: string },
+  ): { updated: boolean; changed: boolean } {
+    const existing = this.tasks.get(id);
+    if (!existing) {
+      return { updated: false, changed: false };
+    }
+    const ts = this.now();
+    existing.lastActivityAt = ts;
+    this.touchActivity(ts);
+    let changed = false;
+    if (patch.label !== undefined && patch.label !== existing.label) {
+      existing.label = patch.label;
+      changed = true;
+    }
+    return { updated: true, changed };
   }
 
   /**
@@ -207,8 +237,56 @@ export class ManagedBackgroundTaskTracker {
     }
     return {
       changed,
-      becameEmpty: hadAny && this.tasks.size === 0,
+      becameEmpty:
+        hadAny &&
+        this.tasks.size === 0 &&
+        this.pendingBackgroundAgentCount === 0,
     };
+  }
+
+  /** Optional pending background agent count reported by live runtime disk records (e.g. Claude `turn_duration.pendingBackgroundAgentCount`). */
+  private pendingBackgroundAgentCount = 0;
+
+  /** Update runtime-reported pending background agent count (non-negative integer). */
+  setPendingBackgroundAgentCount(count: number): {
+    changed: boolean;
+    becameEmpty: boolean;
+  } {
+    const hadAny = this.tasks.size > 0 || this.pendingBackgroundAgentCount > 0;
+    const normalized =
+      Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+    if (this.pendingBackgroundAgentCount === normalized) {
+      return { changed: false, becameEmpty: false };
+    }
+    this.pendingBackgroundAgentCount = normalized;
+    this.touchActivity();
+    return {
+      changed: true,
+      becameEmpty:
+        hadAny &&
+        this.tasks.size === 0 &&
+        this.pendingBackgroundAgentCount === 0,
+    };
+  }
+
+  get pendingAgentCount(): number {
+    return this.pendingBackgroundAgentCount;
+  }
+
+  /**
+   * Enrich an already-tracked task's `logPath` (e.g. from disk JSONL
+   * `toolUseResult.backgroundOutputPath`) without reviving finished tasks or
+   * importing historical pre-runtime records.
+   */
+  attachTaskLogPath(id: string, logPath: string): boolean {
+    const existing = this.tasks.get(id);
+    if (!existing || existing.logPath === logPath) {
+      return false;
+    }
+    existing.logPath = logPath;
+    existing.lastLogSize = undefined;
+    existing.lastLogMtimeMs = undefined;
+    return true;
   }
 
   setAutonomousTurnActive(active: boolean): boolean {
@@ -229,7 +307,11 @@ export class ManagedBackgroundTaskTracker {
   }
 
   hasActiveWork(): boolean {
-    return this.autonomousTurnActive || this.tasks.size > 0;
+    return (
+      this.autonomousTurnActive ||
+      this.tasks.size > 0 ||
+      this.pendingBackgroundAgentCount > 0
+    );
   }
 
   /**
@@ -237,9 +319,13 @@ export class ManagedBackgroundTaskTracker {
    * handoff, or hard inactivity ceiling expiry).
    */
   clear(): boolean {
-    const had = this.tasks.size > 0 || this.autonomousTurnActive;
+    const had =
+      this.tasks.size > 0 ||
+      this.autonomousTurnActive ||
+      this.pendingBackgroundAgentCount > 0;
     this.tasks.clear();
     this.autonomousTurnActive = false;
+    this.pendingBackgroundAgentCount = 0;
     return had;
   }
 
@@ -250,7 +336,10 @@ export class ManagedBackgroundTaskTracker {
    * log existence as standalone liveness proof.
    */
   async isInactivityCeilingExceeded(): Promise<boolean> {
-    if (this.autonomousTurnActive || this.tasks.size === 0) {
+    if (
+      this.autonomousTurnActive ||
+      (this.tasks.size === 0 && this.pendingBackgroundAgentCount === 0)
+    ) {
       return false;
     }
     if (this.probeLogActivity) {
@@ -285,7 +374,10 @@ export class ManagedBackgroundTaskTracker {
         }
       }
     }
-    if (this.autonomousTurnActive || this.tasks.size === 0) {
+    if (
+      this.autonomousTurnActive ||
+      (this.tasks.size === 0 && this.pendingBackgroundAgentCount === 0)
+    ) {
       return false;
     }
     return this.now() - this.lastRuntimeActivityAt >= this.maxInactivityMs;
@@ -305,6 +397,10 @@ export class ManagedBackgroundTaskTracker {
         backgroundRunning++;
       }
     }
+    subagentsRunning = Math.max(
+      subagentsRunning,
+      this.pendingBackgroundAgentCount,
+    );
     if (backgroundRunning === 0 && subagentsRunning === 0) {
       return undefined;
     }
