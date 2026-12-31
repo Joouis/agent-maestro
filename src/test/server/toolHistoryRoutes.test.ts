@@ -972,6 +972,16 @@ suite("Normalized history through official SDKs", () => {
           if (callCount === 1) {
             return {
               stream: (async function* () {
+                yield new runtime.Thinking("First check ", undefined, {
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
+                yield new runtime.Thinking("lookup status.", undefined, {
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
+                yield new runtime.Thinking("", "", {
+                  vscode_reasoning_done: true,
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
                 yield new vscode.LanguageModelTextPart("Checking files first.");
                 yield new runtime.Thinking("", "gem-sig-1", {
                   encrypted_content: "opaque-gemini-thought-sig",
@@ -987,6 +997,9 @@ suite("Normalized history through official SDKs", () => {
           }
           return {
             stream: (async function* () {
+              yield new runtime.Thinking("Status is clean.", undefined, {
+                vscode_thinking_origin_api: "chatCompletions",
+              });
               yield new vscode.LanguageModelTextPart("All systems healthy.");
               yield new runtime.Thinking("", "gem-sig-2", {
                 encrypted_content: "opaque-gemini-final-sig",
@@ -1019,6 +1032,8 @@ suite("Normalized history through official SDKs", () => {
       });
       let firstOutput: OpenAI.Responses.ResponseOutputItem[] = [];
       const donePhases: Array<string | null | undefined> = [];
+      const streamedReasoningDeltas: string[] = [];
+      const reasoningEventTypes: string[] = [];
       if ("output" in firstResponse) {
         firstOutput = firstResponse.output;
       } else {
@@ -1028,11 +1043,36 @@ suite("Normalized history through official SDKs", () => {
             event.item.type === "message"
           ) {
             donePhases.push(event.item.phase);
+          } else if (
+            event.type === "response.content_part.added" &&
+            event.part.type === "reasoning_text"
+          ) {
+            reasoningEventTypes.push(event.type);
+          } else if (event.type === "response.reasoning_text.delta") {
+            reasoningEventTypes.push(event.type);
+            streamedReasoningDeltas.push(event.delta);
+          } else if (event.type === "response.reasoning_text.done") {
+            reasoningEventTypes.push(event.type);
+          } else if (
+            event.type === "response.content_part.done" &&
+            event.part.type === "reasoning_text"
+          ) {
+            reasoningEventTypes.push(event.type);
           } else if (event.type === "response.completed") {
             firstOutput = event.response.output;
           }
         }
         assert.deepStrictEqual(donePhases, ["commentary"]);
+        assert.deepStrictEqual(reasoningEventTypes, [
+          "response.content_part.added",
+          "response.reasoning_text.delta",
+          "response.reasoning_text.done",
+          "response.content_part.done",
+        ]);
+        assert.strictEqual(
+          streamedReasoningDeltas.join(""),
+          "First check lookup status.",
+        );
       }
       assert.deepStrictEqual(
         firstOutput.map((item) =>
@@ -1061,6 +1101,9 @@ suite("Normalized history through official SDKs", () => {
           "am_reasoning_v2:chatCompletions:",
         ),
       );
+      assert.deepStrictEqual(reasoningItem.content, [
+        { type: "reasoning_text", text: "First check lookup status." },
+      ]);
 
       const secondResponse = await client.responses.create({
         model: model.id,
@@ -1101,16 +1144,32 @@ suite("Normalized history through official SDKs", () => {
       );
 
       // Verify the second upstream dispatch preserved Gemini thoughtSignature on the tool-call assistant message.
+      const secondAssistantMessages = capturedMessages[1].filter(
+        (msg) => msg.role === vscode.LanguageModelChatMessageRole.Assistant,
+      );
+      assert.strictEqual(secondAssistantMessages.length, 1);
       const replayedAssistantWithTool = capturedMessages[1].find((msg) =>
         msg.content.some(
           (part) => part instanceof vscode.LanguageModelToolCallPart,
         ),
       )!;
+      assert.strictEqual(
+        replayedAssistantWithTool.content
+          .filter((part) => part instanceof vscode.LanguageModelTextPart)
+          .map((part) => (part as vscode.LanguageModelTextPart).value)
+          .join(""),
+        "Checking files first.",
+      );
       const replayedThinking = replayedAssistantWithTool.content.find(
         (part) => part instanceof runtime.Thinking,
-      ) as unknown as { id?: string; metadata?: Record<string, unknown> };
+      ) as unknown as {
+        id?: string;
+        value?: string;
+        metadata?: Record<string, unknown>;
+      };
       assert.ok(replayedThinking);
       assert.strictEqual(replayedThinking.id, "gem-sig-1");
+      assert.strictEqual(replayedThinking.value, "First check lookup status.");
       assert.strictEqual(
         replayedThinking.metadata?.encrypted_content,
         "opaque-gemini-thought-sig",
@@ -1119,7 +1178,232 @@ suite("Normalized history through official SDKs", () => {
         replayedThinking.metadata?.vscode_thinking_origin_api,
         "chatCompletions",
       );
+
+      const thirdResponse = await client.responses.create({
+        model: model.id,
+        input: [
+          { role: "user", content: "Check status" },
+          ...(firstOutput as OpenAI.Responses.ResponseInputItem[]),
+          {
+            type: "function_call_output",
+            call_id: "call_1",
+            output: "ok",
+          },
+          ...(secondOutput as OpenAI.Responses.ResponseInputItem[]),
+          { role: "user", content: "Any warnings?" },
+        ],
+        stream,
+      });
+      if (!("output" in thirdResponse)) {
+        for await (const _event of thirdResponse) {
+          // Drain SSE stream so streamSSE dispatches the third model call.
+        }
+      }
+      const thirdAssistantMessages = capturedMessages[2].filter(
+        (msg) => msg.role === vscode.LanguageModelChatMessageRole.Assistant,
+      );
+      assert.strictEqual(thirdAssistantMessages.length, 2);
+      assert.strictEqual(
+        thirdAssistantMessages[1].content
+          .filter((part) => part instanceof vscode.LanguageModelTextPart)
+          .map((part) => (part as vscode.LanguageModelTextPart).value)
+          .join(""),
+        "All systems healthy.",
+      );
+      assert.ok(
+        thirdAssistantMessages[1].content.some(
+          (part) =>
+            part instanceof runtime.Thinking &&
+            (part as unknown as { id?: string; value?: string }).id ===
+              "gem-sig-2" &&
+            (part as unknown as { id?: string; value?: string }).value ===
+              "Status is clean.",
+        ),
+      );
     }
+  });
+
+  test("Responses regroups post-tool-call Gemini chatCompletions reasoning with commentary on SDK replay", async () => {
+    const runtime = getThinkingRuntime()!;
+    for (const stream of [false, true]) {
+      const capturedMessages: vscode.LanguageModelChatMessage[][] = [];
+      let callCount = 0;
+      const model = {
+        ...modelMetadata,
+        id: "gemini-4-neon",
+        family: "gemini-4-neon",
+        sendRequest: async (messages: vscode.LanguageModelChatMessage[]) => {
+          capturedMessages.push(messages);
+          callCount++;
+          if (callCount === 1) {
+            return {
+              stream: (async function* () {
+                yield new runtime.Thinking("Inspect after call.", undefined, {
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
+                yield new vscode.LanguageModelTextPart("Running lookup.");
+                yield new vscode.LanguageModelToolCallPart("call_1", "lookup", {
+                  q: "status",
+                });
+                yield new runtime.Thinking("", "gem-post-call-sig", {
+                  encrypted_content: "opaque-post-call-sig",
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
+              })(),
+              text: (async function* () {})(),
+            };
+          }
+          return {
+            stream: (async function* () {
+              yield new vscode.LanguageModelTextPart("Done.");
+            })(),
+            text: (async function* () {})(),
+          };
+        },
+      } as unknown as vscode.LanguageModelChat;
+
+      const app = responsesApp(model);
+      const client = responsesClient(app);
+      const firstResponse = await client.responses.create({
+        model: model.id,
+        input: "Check status",
+        tools: [
+          {
+            type: "function",
+            name: "lookup",
+            description: "Lookup",
+            parameters: {
+              type: "object",
+              properties: { q: { type: "string" } },
+            },
+            strict: false,
+          },
+        ],
+        stream,
+      });
+      let firstOutput: OpenAI.Responses.ResponseOutputItem[] = [];
+      if ("output" in firstResponse) {
+        firstOutput = firstResponse.output;
+      } else {
+        for await (const event of firstResponse) {
+          if (event.type === "response.completed") {
+            firstOutput = event.response.output;
+          }
+        }
+      }
+      assert.deepStrictEqual(
+        firstOutput.map((item) => item.type),
+        ["message", "function_call", "reasoning"],
+      );
+
+      const secondResponse = await client.responses.create({
+        model: model.id,
+        input: [
+          { role: "user", content: "Check status" },
+          ...(firstOutput as OpenAI.Responses.ResponseInputItem[]),
+          {
+            type: "function_call_output",
+            call_id: "call_1",
+            output: "ok",
+          },
+        ],
+        stream,
+      });
+      if (!("output" in secondResponse)) {
+        for await (const _event of secondResponse) {
+          // Drain SSE stream
+        }
+      }
+
+      const secondAssistantMessages = capturedMessages[1].filter(
+        (msg) => msg.role === vscode.LanguageModelChatMessageRole.Assistant,
+      );
+      assert.strictEqual(secondAssistantMessages.length, 1);
+      assert.deepStrictEqual(
+        secondAssistantMessages[0].content.map((part) => {
+          if (part instanceof runtime.Thinking) {
+            const thinking = part as unknown as {
+              id?: string;
+              value?: string;
+            };
+            return `thinking:${thinking.id}:${thinking.value}`;
+          }
+          if (part instanceof vscode.LanguageModelTextPart) {
+            return `text:${part.value}`;
+          }
+          return `call:${(part as vscode.LanguageModelToolCallPart).callId}`;
+        }),
+        [
+          "thinking:gem-post-call-sig:Inspect after call.",
+          "text:Running lookup.",
+          "call:call_1",
+        ],
+      );
+    }
+  });
+
+  test("Responses client.responses.stream().finalResponse() accumulates chatCompletions reasoning_text", async () => {
+    const runtime = getThinkingRuntime()!;
+    const model = {
+      ...modelMetadata,
+      id: "gemini-4-neon",
+      family: "gemini-4-neon",
+      sendRequest: async () => ({
+        stream: (async function* () {
+          yield new runtime.Thinking("Plan ", undefined, {
+            vscode_thinking_origin_api: "chatCompletions",
+          });
+          yield new runtime.Thinking("response.", undefined, {
+            vscode_thinking_origin_api: "chatCompletions",
+          });
+          yield new vscode.LanguageModelTextPart("Final answer.");
+          yield new runtime.Thinking("", "gem-stream-sig", {
+            encrypted_content: "opaque-stream-sig",
+            vscode_thinking_origin_api: "chatCompletions",
+          });
+        })(),
+        text: (async function* () {})(),
+      }),
+    } as unknown as vscode.LanguageModelChat;
+
+    const app = responsesApp(model);
+    const client = responsesClient(app);
+    const stream = client.responses.stream({
+      model: model.id,
+      input: "Hello",
+    });
+    const events: OpenAI.Responses.ResponseStreamEvent[] = [];
+    stream.on("event", (event) => {
+      events.push(event);
+    });
+    const final = await stream.finalResponse();
+    assert.strictEqual(final.output_text, "Final answer.");
+    const reasoning = final.output.find(
+      (item): item is OpenAI.Responses.ResponseReasoningItem =>
+        item.type === "reasoning",
+    );
+    assert.ok(reasoning);
+    assert.deepStrictEqual(reasoning.content, [
+      { type: "reasoning_text", text: "Plan response." },
+    ]);
+    assert.deepStrictEqual(
+      events
+        .filter(
+          (event) =>
+            event.type === "response.reasoning_text.delta" ||
+            event.type === "response.reasoning_text.done" ||
+            ((event.type === "response.content_part.added" ||
+              event.type === "response.content_part.done") &&
+              event.part.type === "reasoning_text"),
+        )
+        .map((event) => event.type),
+      [
+        "response.content_part.added",
+        "response.reasoning_text.delta",
+        "response.reasoning_text.done",
+        "response.content_part.done",
+      ],
+    );
   });
 
   test("Responses matches JSON and SSE whitespace handling across repeated thinking boundaries", async () => {
@@ -1242,6 +1526,37 @@ suite("Normalized history through official SDKs", () => {
         };
         assert.strictEqual(result.error.code, "invalid_reasoning");
         assert.strictEqual(result.error.param, "input");
+        assert.strictEqual(requests, 0);
+      }
+      for (const badContent of [
+        "not-an-array",
+        [{ type: "reasoning_text", text: 42 }],
+        [{ type: "text", text: "bad-type" }],
+      ]) {
+        const badContentResponse = await app.request("/v1/responses", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: model.id,
+            stream,
+            input: [
+              {
+                type: "reasoning",
+                id: "gem-sig",
+                encrypted_content:
+                  "am_reasoning_v2:chatCompletions:7:gem-sigopaque",
+                summary: [],
+                content: badContent,
+              },
+            ],
+          }),
+        });
+        assert.strictEqual(badContentResponse.status, 400);
+        const badContentResult = (await badContentResponse.json()) as {
+          error: { code: string; param: string };
+        };
+        assert.strictEqual(badContentResult.error.code, "invalid_reasoning");
+        assert.strictEqual(badContentResult.error.param, "input");
         assert.strictEqual(requests, 0);
       }
     }

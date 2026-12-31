@@ -396,7 +396,13 @@ const RefusalContent = z.looseObject({
   refusal: z.string(),
 });
 
+const ReasoningTextContent = z.object({
+  type: z.literal("reasoning_text"),
+  text: z.string(),
+});
+
 const OutputContent = z.union([OutputTextContent, RefusalContent]);
+const StreamContentPart = z.union([OutputContent, ReasoningTextContent]);
 
 const OutputMessage = z.looseObject({
   id: z.string(),
@@ -563,6 +569,7 @@ const ReasoningItem = z.looseObject({
   summary: z.array(
     z.object({ type: z.literal("summary_text"), text: z.string() }),
   ),
+  content: z.array(ReasoningTextContent).nullable().optional(),
   status: z.enum(["in_progress", "completed", "incomplete"]).optional(),
 });
 
@@ -707,7 +714,7 @@ const ResponseContentPartAddedEvent = z.looseObject({
   item_id: z.string(),
   output_index: z.number().int(),
   content_index: z.number().int(),
-  part: OutputContent,
+  part: StreamContentPart,
 });
 
 const ResponseContentPartDoneEvent = z.looseObject({
@@ -715,7 +722,7 @@ const ResponseContentPartDoneEvent = z.looseObject({
   item_id: z.string(),
   output_index: z.number().int(),
   content_index: z.number().int(),
-  part: OutputContent,
+  part: StreamContentPart,
 });
 
 const ResponseCreatedEvent = z.looseObject({
@@ -831,6 +838,22 @@ const ResponseReasoningSummaryTextDoneEvent = z.looseObject({
   text: z.string(),
 });
 
+const ResponseReasoningTextDeltaEvent = z.looseObject({
+  type: z.literal("response.reasoning_text.delta"),
+  item_id: z.string(),
+  output_index: z.number().int(),
+  content_index: z.number().int(),
+  delta: z.string(),
+});
+
+const ResponseReasoningTextDoneEvent = z.looseObject({
+  type: z.literal("response.reasoning_text.done"),
+  item_id: z.string(),
+  output_index: z.number().int(),
+  content_index: z.number().int(),
+  text: z.string(),
+});
+
 const ResponseRefusalDeltaEvent = z.looseObject({
   type: z.literal("response.refusal.delta"),
   item_id: z.string(),
@@ -923,6 +946,8 @@ export const ResponseStreamEvent = z
     ResponseReasoningSummaryPartDoneEvent,
     ResponseReasoningSummaryTextDeltaEvent,
     ResponseReasoningSummaryTextDoneEvent,
+    ResponseReasoningTextDeltaEvent,
+    ResponseReasoningTextDoneEvent,
     ResponseRefusalDeltaEvent,
     ResponseRefusalDoneEvent,
     ResponseTextAnnotationDeltaEvent,

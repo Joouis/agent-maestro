@@ -18,6 +18,34 @@ export interface ThinkingPart {
   metadata?: Readonly<Record<string, unknown>>;
 }
 
+export const thinkingPartText = (part: ThinkingPart): string =>
+  Array.isArray(part.value)
+    ? part.value
+        .filter((entry): entry is string => typeof entry === "string")
+        .join("")
+    : typeof part.value === "string"
+      ? part.value
+      : "";
+
+export class ChatCompletionsThoughtBuffer {
+  private pending = "";
+
+  pushUnencrypted(part: ThinkingPart): void {
+    if (part.metadata?.vscode_thinking_origin_api === "chatCompletions") {
+      this.pending += thinkingPartText(part);
+    }
+  }
+
+  consumeFor(part: ThinkingPart): string {
+    if (part.metadata?.vscode_thinking_origin_api !== "chatCompletions") {
+      return "";
+    }
+    const text = this.pending + thinkingPartText(part);
+    this.pending = "";
+    return text;
+  }
+}
+
 export function hasEncryptedThinking(
   part: ThinkingPart,
 ): part is ThinkingPart & {

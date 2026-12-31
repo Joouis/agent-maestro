@@ -29,7 +29,9 @@ import {
   interruptibleLanguageModelStream,
 } from "../../utils/languageModelRequestLifecycle";
 import {
+  ChatCompletionsThoughtBuffer,
   encryptedThinkingOptions,
+  hasEncryptedThinking,
   isThinkingPart,
 } from "../../utils/languageModelThinking";
 import { extractOpenAIResponsesUsage } from "../../utils/openai";
@@ -632,6 +634,8 @@ export function registerOpenaiResponsesRoutes(
                   // Defer closing an open message across thinking parts until the
                   // next output arrives or the stream ends so `phase` is exact.
                   let pendingThinkingBoundary = false;
+                  const chatCompletionsThoughts =
+                    new ChatCompletionsThoughtBuffer();
                   const pendingReasoningItems: Array<
                     NonNullable<ReturnType<typeof thinkingToResponseReasoning>>
                   > = [];
@@ -806,10 +810,23 @@ export function registerOpenaiResponsesRoutes(
                       if (currentMessageId) {
                         pendingThinkingBoundary = true;
                       }
-                      const item = thinkingToResponseReasoning(chunk);
+                      if (!hasEncryptedThinking(chunk)) {
+                        chatCompletionsThoughts.pushUnencrypted(chunk);
+                        continue;
+                      }
+                      const thoughtText =
+                        chatCompletionsThoughts.consumeFor(chunk);
+                      const item = thinkingToResponseReasoning(
+                        chunk,
+                        thoughtText,
+                      );
                       if (
                         !item ||
-                        !reasoning.accept(item.id, item.encrypted_content)
+                        !reasoning.accept(
+                          item.id,
+                          item.encrypted_content,
+                          thoughtText,
+                        )
                       ) {
                         continue;
                       }
