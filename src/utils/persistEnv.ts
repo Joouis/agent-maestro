@@ -4,6 +4,8 @@ import * as os from "os";
 import * as path from "path";
 import { promisify } from "util";
 
+import { writeClientFile } from "./clientConfigFile";
+
 export type EnvVars = Record<string, string>;
 
 export const BLOCK_START = "# >>> agent-maestro >>>";
@@ -394,6 +396,52 @@ function redactArgs(message: string, step: CommandStep): string {
     .reduce((m, a) => m.split(a).join("<redacted>"), message);
 }
 
+/** Check every destination before confirmation and again before the first write. */
+export function validateProfilePaths(
+  plan: PersistPlan,
+  privateHome?: string,
+): void {
+  const home = privateHome && path.resolve(privateHome);
+  const realHome = home && fs.realpathSync(home);
+  for (const edit of plan.edits) {
+    if (!edit.content) {
+      continue;
+    }
+    // Check the entire path even if the Fish or LaunchAgent file is new.
+    const file = path.resolve(edit.path);
+    let current = file;
+    while (current !== home && current !== path.dirname(current)) {
+      const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink()) {
+        if (privateHome) {
+          throw new Error(
+            `Use a regular file in a private directory before saving credentials. Replace the symbolic link at ${current} and run Configure again.`,
+          );
+        }
+        if (!fs.existsSync(current)) {
+          throw new Error(
+            `Repair the broken link at ${current} and run Configure again.`,
+          );
+        }
+      }
+      if (current === file && stat && !fs.statSync(current).isFile()) {
+        throw new Error(
+          `Use a regular file at ${edit.path} and run Configure again.`,
+        );
+      }
+      // Explicit ZDOTDIR or XDG_CONFIG_HOME may spell the same home differently.
+      if (
+        realHome &&
+        stat?.isDirectory() &&
+        fs.realpathSync(current) === realHome
+      ) {
+        break;
+      }
+      current = path.dirname(current);
+    }
+  }
+}
+
 /**
  * Applies a plan produced by {@link planPersistence} or {@link planRemoval}.
  * `onFirstCommand` runs once, right after the first command succeeds, so a
@@ -403,7 +451,9 @@ export async function applyPlan(
   plan: PersistPlan,
   run: CommandRunner = defaultCommandRunner,
   onFirstCommand?: () => PromiseLike<void>,
+  privateHome?: string,
 ): Promise<void> {
+  validateProfilePaths(plan, privateHome);
   // Compute every block edit first, so a bad marker leaves all files untouched.
   const blockResults = new Map<string, string>();
   for (const edit of plan.edits) {
@@ -427,11 +477,20 @@ export async function applyPlan(
       }
       fs.mkdirSync(path.dirname(edit.path), { recursive: true });
       // Owned files may contain an API key.
-      fs.writeFileSync(edit.path, `${edit.content}\n`, { mode: 0o600 });
-      fs.chmodSync(edit.path, 0o600);
+      const target =
+        !privateHome && fs.existsSync(edit.path)
+          ? fs.realpathSync(edit.path)
+          : edit.path;
+      writeClientFile(target, `${edit.content}\n`, true);
       continue;
     }
 
+    if (privateHome && edit.content && process.platform !== "win32") {
+      const mode = fs.statSync(edit.path).mode;
+      if (mode & 0o077) {
+        fs.chmodSync(edit.path, mode & 0o700);
+      }
+    }
     const next = blockResults.get(edit.path)!;
     if (next !== fs.readFileSync(edit.path, "utf8")) {
       fs.writeFileSync(edit.path, next);
@@ -492,7 +551,17 @@ export function describePlan(plan: PersistPlan, home: string): string[] {
 
 /** Lists what a plan touches, for dialogs: paths, plus a Windows label. */
 export function planTargets(plan: PersistPlan, home: string): string[] {
-  const targets = plan.edits.map((e) => tildify(e.path, home));
+  const targets = plan.edits.map((edit) => {
+    const label = tildify(edit.path, home);
+    if (
+      edit.content &&
+      fs.existsSync(edit.path) &&
+      fs.lstatSync(edit.path, { throwIfNoEntry: false })?.isSymbolicLink()
+    ) {
+      return `${label} → ${tildify(fs.realpathSync(edit.path), home)}`;
+    }
+    return label;
+  });
   if (
     plan.commands.some(
       (c) =>

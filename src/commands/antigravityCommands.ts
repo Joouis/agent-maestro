@@ -17,7 +17,10 @@ import {
   planRemoval,
   planTargets,
   tildify,
+  validateProfilePaths,
 } from "../utils/persistEnv";
+import { parseDotEnv } from "../utils/updateEnvFile";
+import { clientLlmKey } from "./clientCredentials";
 import { createCommandHandler } from "./commandHandler";
 
 const LOOPBACK_HOST = "127.0.0.1";
@@ -37,18 +40,9 @@ function baseUrl(port: number): string {
   return `http://${LOOPBACK_HOST}:${port}/api/gemini`;
 }
 
-function readDotEnv(file: string): Record<string, string> {
+function readDotEnv(file: string): Record<string, string | undefined> {
   try {
-    const out: Record<string, string> = {};
-    for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
-      const m = line.match(
-        /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/,
-      );
-      if (m) {
-        out[m[1]] = m[2].trim().replace(/^(['"])(.*)\1$/, "$2");
-      }
-    }
-    return out;
+    return parseDotEnv(fs.readFileSync(file, "utf8"));
   } catch {
     return {};
   }
@@ -67,17 +61,6 @@ function overridesGeminiEnvFile(vars: EnvVars): boolean {
       (k) => env[k] !== undefined && env[k] !== vars[k],
     );
   });
-}
-
-/** Whether a different GEMINI_API_KEY is already set and would be replaced. */
-function replacesExistingKey(
-  context: vscode.ExtensionContext,
-  value: string,
-): boolean {
-  return [
-    process.env[API_KEY],
-    context.environmentVariableCollection.get(API_KEY)?.value,
-  ].some((v) => v && v !== PLACEHOLDER_API_KEY && v !== value);
 }
 
 /** Reads settings.json up front, so a parse error stops before any write. */
@@ -130,11 +113,7 @@ function manualInstructions(vars: EnvVars, maskKey = false): string {
   return [BLOCK_START, ...exports, BLOCK_END].join("\n");
 }
 
-function confirmationDetail(
-  context: vscode.ExtensionContext,
-  vars: EnvVars,
-  plan: PersistPlan,
-): string {
+function confirmationDetail(vars: EnvVars, plan: PersistPlan): string {
   const lines = [
     "Agent Maestro will update:",
     ...[
@@ -148,14 +127,20 @@ function confirmationDetail(
       'macOS will report the .plist file as a new login item ("Background Items Added").',
     );
   }
-  if (replacesExistingKey(context, vars[API_KEY])) {
-    lines.push("", `Your existing ${API_KEY} will be replaced.`);
-  }
+  lines.push(
+    "",
+    `Setup replaces any existing ${API_KEY} and ${BASE_URL} values for your user account.`,
+  );
   if (vars[API_KEY] !== PLACEHOLDER_API_KEY) {
     lines.push(
       "",
-      "Your Agent Maestro LLM API Key will be stored in plain text in these locations.",
+      "Your Agent Maestro LLM API key will be stored in plain text.",
     );
+    if (plan.edits.length) {
+      lines.push(
+        "Only your user account will have access to the listed environment files, including existing shell profiles.",
+      );
+    }
   }
   if (overridesGeminiEnvFile(vars)) {
     lines.push(
@@ -166,47 +151,6 @@ function confirmationDetail(
   return lines.join("\n");
 }
 
-/**
- * Uses the Agent Maestro LLM API Key when set, otherwise the placeholder.
- * An existing GEMINI_API_KEY is replaced after confirmation, never kept, so
- * no other credential can end up in the user environment.
- */
-async function chooseApiKey(proxy: ProxyServer): Promise<string | undefined> {
-  const { llm, admin } = proxy.getApiKeys();
-  const stop = async (message: string, detail: string) => {
-    await vscode.window.showWarningMessage(message, { modal: true, detail });
-    return undefined;
-  };
-  const setLlmKey =
-    'Run "Agent Maestro: Set LLM API Key" to set a key different from the Admin API Key, then configure Antigravity CLI again.';
-
-  // LLM routes return 503 while either key cannot be read.
-  if (llm.status === "locked" || admin.status === "locked") {
-    return stop(
-      "Agent Maestro cannot read a stored API key.",
-      "LLM requests fail until it is readable. Set the key again, then configure Antigravity CLI again.",
-    );
-  }
-  if (llm.status === "unset") {
-    if (admin.status === "unset") {
-      return PLACEHOLDER_API_KEY;
-    }
-    // The Admin key also opens LLM routes, but it guards control routes too
-    // and must not be copied into the user environment.
-    return stop(
-      "Agent Maestro requires an LLM API Key for Antigravity CLI.",
-      setLlmKey,
-    );
-  }
-  if (admin.status === "set" && admin.value === llm.value) {
-    return stop(
-      "The Agent Maestro LLM API Key is the same as the Admin API Key.",
-      setLlmKey,
-    );
-  }
-  return llm.value;
-}
-
 export function registerAntigravityCommands(
   proxy: ProxyServer,
   context: vscode.ExtensionContext,
@@ -215,16 +159,16 @@ export function registerAntigravityCommands(
     vscode.commands.registerCommand(
       "agent-maestro.configureAntigravityCli",
       createCommandHandler(async () => {
-        const apiKey = await chooseApiKey(proxy);
-        if (!apiKey) {
-          return;
-        }
-
+        const apiKey = clientLlmKey(proxy.getApiKeys()) ?? PLACEHOLDER_API_KEY;
         const vars = {
           [API_KEY]: apiKey,
           [BASE_URL]: baseUrl(proxy.getStatus().port),
         };
-        const plan = planPersistence(vars, defaultPlanContext());
+        const ctx = defaultPlanContext();
+        const plan = planPersistence(vars, ctx);
+        const privateHome =
+          apiKey === PLACEHOLDER_API_KEY ? undefined : ctx.home;
+        validateProfilePaths(plan, privateHome);
         const settingsPath = getAntigravitySettingsPath();
         const shownSettingsPath = tildify(settingsPath, os.homedir());
 
@@ -236,7 +180,7 @@ export function registerAntigravityCommands(
                 "Configure Antigravity CLI to use Agent Maestro?",
                 {
                   modal: true,
-                  detail: confirmationDetail(context, vars, plan),
+                  detail: confirmationDetail(vars, plan),
                 },
                 proceed,
               )
@@ -248,8 +192,13 @@ export function registerAntigravityCommands(
                     "Agent Maestro does not create shell profiles. Create ~/.profile or ~/.bashrc and add these lines:",
                     "",
                     manualInstructions(vars, true),
+                    ...(apiKey === PLACEHOLDER_API_KEY
+                      ? []
+                      : [
+                          "Copy Commands includes your LLM API key in plain text. Keep your shell profile private.",
+                        ]),
                     "",
-                    `Copy Commands also updates ${shownSettingsPath} and the VS Code terminal environment.`,
+                    `Copy Commands also updates ${shownSettingsPath} and replaces ${API_KEY} and ${BASE_URL} in new VS Code terminals.`,
                   ].join("\n"),
                 },
                 copy,
@@ -258,14 +207,24 @@ export function registerAntigravityCommands(
           return;
         }
 
+        if (
+          (clientLlmKey(proxy.getApiKeys()) ?? PLACEHOLDER_API_KEY) !== apiKey
+        ) {
+          throw new Error(
+            "API keys changed during setup. Run Configure again.",
+          );
+        }
         // Parse first and write last, so a failed plan changes nothing else.
         const settings = readSettings(settingsPath);
         if (choice === proceed) {
           // Record ownership once a system write has succeeded: a failure
           // before any write must not let Remove delete the user's own
           // values, and a failure after one must keep it removable.
-          await applyPlan(plan, undefined, () =>
-            context.globalState.update(SYSTEM_VARS_KEY, true),
+          await applyPlan(
+            plan,
+            undefined,
+            () => context.globalState.update(SYSTEM_VARS_KEY, true),
+            privateHome,
           );
         }
         writeSettings(settingsPath, settings);

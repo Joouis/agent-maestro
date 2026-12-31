@@ -33,6 +33,11 @@ export interface SendLanguageModelRequestParams {
   cancellationToken?: vscode.CancellationToken;
   /** Injected by route tests; defaults to {@link getChatModelClient}. */
   resolve?: ResolveChatModelClient;
+  /**
+   * Invoked immediately before each `sendRequest` attempt with the exact
+   * model-prepared message array dispatched to the active handle.
+   */
+  onPreparedMessages?: (messages: vscode.LanguageModelChatMessage[]) => void;
 }
 
 export interface SentLanguageModelRequest {
@@ -91,19 +96,27 @@ async function sendWithStaleModelRetry({
   lifecycle,
   cancellationToken = lifecycle?.token,
   resolve = getChatModelClient,
+  onPreparedMessages,
 }: SendLanguageModelRequestParams): Promise<SentLanguageModelRequest> {
   const send = async (
     lmClient: vscode.LanguageModelChat,
-  ): Promise<SentLanguageModelRequest> => ({
-    response: await lmClient.sendRequest(
-      prepareMessagesForLanguageModel(lmClient, messages),
-      copilotConfiguration === false
-        ? options
-        : withCopilotConfiguration(lmClient, options, copilotConfiguration),
-      cancellationToken,
-    ),
-    client: lmClient,
-  });
+  ): Promise<SentLanguageModelRequest> => {
+    const preparedMessages = prepareMessagesForLanguageModel(
+      lmClient,
+      messages,
+    );
+    onPreparedMessages?.(preparedMessages);
+    return {
+      response: await lmClient.sendRequest(
+        preparedMessages,
+        copilotConfiguration === false
+          ? options
+          : withCopilotConfiguration(lmClient, options, copilotConfiguration),
+        cancellationToken,
+      ),
+      client: lmClient,
+    };
+  };
 
   try {
     return await send(client);

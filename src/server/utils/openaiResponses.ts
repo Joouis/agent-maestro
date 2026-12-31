@@ -457,10 +457,7 @@ export const writeReasoningOutputItem = async (
 };
 
 export type OpenAIResponsesStatus =
-  | "completed"
-  | "failed"
-  | "in_progress"
-  | "incomplete";
+  "completed" | "failed" | "in_progress" | "incomplete";
 
 export interface OpenAIResponsesEnvelope {
   background: false;
@@ -1238,7 +1235,7 @@ export const convertResponsesItemToVSCode = (
     const fco = item as ResponseInputItem.FunctionCallOutput;
     return vscode.LanguageModelChatMessage.User([
       new vscode.LanguageModelToolResultPart(
-        fco.call_id,
+        fco.call_id ?? "",
         convertToolOutputToVSCodeParts(fco.output),
       ),
     ]);

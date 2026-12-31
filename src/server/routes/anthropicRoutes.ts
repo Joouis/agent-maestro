@@ -433,18 +433,20 @@ export function registerAnthropicRoutes(
       );
 
       // 4. Build VS Code Language Model request options
+      // Copilot Chat checks its private _enableThinking flag before applying Claude's effort.
+      const rawThinkingType = msgCreateParams.thinking?.type;
+      const thinkingType =
+        typeof rawThinkingType === "string" ? rawThinkingType.trim() : "";
       const lmRequestOptions: vscode.LanguageModelChatRequestOptions = {
         justification:
           "Anthropic-compatible /v1/messages endpoint with streaming support using VS Code Language Model API",
-        modelOptions: msgCreateParams,
+        modelOptions:
+          thinkingType && thinkingType !== "disabled"
+            ? { ...msgCreateParams, _enableThinking: true }
+            : msgCreateParams,
         tools: preparedTools.tools,
         toolMode: preparedTools.toolMode,
       };
-      // Forwarded to Copilot, which adds `output_config.effort` to Anthropic
-      // Messages requests only when thinking is enabled. Copilot decides that
-      // itself, and LM API requests do not get thinking today (also tried
-      // `modelOptions._enableThinking`), so this has no effect yet. Keep
-      // forwarding so it works once Copilot enables thinking here.
       const copilotConfiguration = getCopilotModelConfiguration({
         reasoningEffort: output_config?.effort,
       });
@@ -559,6 +561,7 @@ export function registerAnthropicRoutes(
           model: client.id,
           container: null,
           content,
+          diagnostics: null,
           stop_details: null,
           stop_reason:
             stopReason === "max_tokens"
@@ -574,8 +577,10 @@ export function registerAnthropicRoutes(
             inference_geo: null,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
+            output_tokens_details: null,
             server_tool_use: null,
             service_tier: null,
+            speed: null,
           },
           // container: null,
         };
@@ -614,6 +619,7 @@ export function registerAnthropicRoutes(
               model: client.id,
               container: null,
               content: [],
+              diagnostics: null,
               stop_details: null,
               stop_reason: null,
               stop_sequence: null,
@@ -621,11 +627,13 @@ export function registerAnthropicRoutes(
                 cache_creation: null,
                 input_tokens: 1,
                 output_tokens: 1,
+                output_tokens_details: null,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
                 inference_geo: null,
                 server_tool_use: null,
                 service_tier: "standard",
+                speed: null,
               },
             },
           });
@@ -771,6 +779,7 @@ export function registerAnthropicRoutes(
             usage: {
               input_tokens: usage.input_tokens,
               output_tokens: usage.output_tokens,
+              output_tokens_details: null,
               cache_creation_input_tokens: usage.cache_creation_input_tokens,
               cache_read_input_tokens: usage.cache_read_input_tokens,
               server_tool_use: null,

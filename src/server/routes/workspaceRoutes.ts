@@ -1,14 +1,21 @@
-import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
+import type { HttpBindings } from "@hono/node-server";
+import { OpenAPIHono, createRoute } from "@hono/zod-openapi";
 import * as fs from "fs/promises";
 import * as vscode from "vscode";
 
+import { readConfiguration } from "../../utils/config";
 import { logger } from "../../utils/logger";
 import { ErrorResponseSchema } from "../schemas/common";
 import {
-  CloseWorkspacesResponseSchema,
+  WorkspaceActionResponseSchema,
   WorkspaceUpdateRequestSchema,
   WorkspaceUpdateResponseSchema,
 } from "../schemas/vsc";
+
+export interface WorkspaceRoutesOptions {
+  /** Override `agent-maestro.allowOutsideWorkspaceAccess` lookup (primarily for tests). */
+  getAllowOutsideWorkspaceAccess?: () => boolean;
+}
 
 // OpenAPI route definitions
 const updateWorkspaceFoldersRoute = createRoute({
@@ -44,6 +51,15 @@ const updateWorkspaceFoldersRoute = createRoute({
       },
       description: "Bad request - invalid parameters",
     },
+    403: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description:
+        "Forbidden - outside workspace access is disabled in settings",
+    },
     500: {
       content: {
         "application/json": {
@@ -66,7 +82,7 @@ const closeAllWorkspacesRoute = createRoute({
     200: {
       content: {
         "application/json": {
-          schema: CloseWorkspacesResponseSchema,
+          schema: WorkspaceActionResponseSchema,
         },
       },
       description: "Workspace folders closed successfully",
@@ -82,10 +98,66 @@ const closeAllWorkspacesRoute = createRoute({
   },
 });
 
-export function registerWorkspaceRoutes(app: OpenAPIHono) {
+const reloadWindowRoute = createRoute({
+  method: "post",
+  path: "/workspace/reloadWindow",
+  tags: ["Workspace"],
+  summary: "Reload the VS Code window running Agent Maestro",
+  description:
+    "Runs Developer: Reload Window after sending the response unless a reload command is already pending. Reloading interrupts connections and may stop active turns managed by Podium.",
+  responses: {
+    202: {
+      content: {
+        "application/json": { schema: WorkspaceActionResponseSchema },
+      },
+      description: "Window reload accepted. Completion is not guaranteed.",
+    },
+  },
+});
+
+export function registerWorkspaceRoutes(
+  app: OpenAPIHono,
+  options: WorkspaceRoutesOptions = {},
+) {
+  const getAllowOutsideWorkspaceAccess =
+    options.getAllowOutsideWorkspaceAccess ??
+    (() => readConfiguration().allowOutsideWorkspaceAccess);
+
+  let reloadInFlight = false;
+  app.openapi(reloadWindowRoute, (c) => {
+    // Reloading shuts down this extension host and its HTTP server.
+    const { outgoing } = c.env as HttpBindings;
+    outgoing.once("finish", async () => {
+      if (outgoing.statusCode !== 202 || reloadInFlight) {
+        return;
+      }
+      reloadInFlight = true;
+      try {
+        logger.info("Requesting VS Code window reload via the control API");
+        await vscode.commands.executeCommand("workbench.action.reloadWindow");
+      } catch (error) {
+        logger.error("Failed to reload the VS Code window", error);
+      } finally {
+        reloadInFlight = false;
+      }
+    });
+    return c.json({ message: "VS Code window reload requested." }, 202);
+  });
+
   // POST /api/v1/workspace/updateWorkspaceFolders - Update workspace folders
   app.openapi(updateWorkspaceFoldersRoute, async (c) => {
     try {
+      if (!getAllowOutsideWorkspaceAccess()) {
+        return c.json(
+          {
+            message:
+              "Updating workspace folders remotely requires enabling 'agent-maestro.allowOutsideWorkspaceAccess' in VS Code settings.",
+            code: "workspace_forbidden",
+          },
+          403,
+        );
+      }
+
       const { folders } = await c.req.json();
 
       // Check if all folders exist before proceeding

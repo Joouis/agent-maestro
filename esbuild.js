@@ -27,6 +27,20 @@ const esbuildProblemMatcherPlugin = {
   },
 };
 
+// Passing the Zod namespace to OpenAPI keeps the entire locale registry alive.
+// Agent Maestro uses Zod's default English messages and never switches locales.
+const zodEnglishOnly = {
+  name: "zod-english-only",
+  setup(build) {
+    build.onLoad(
+      { filter: /[\\/]zod[\\/]v4[\\/]locales[\\/]index\.js$/ },
+      () => ({
+        contents: 'export { default as en } from "./en.js";',
+      }),
+    );
+  },
+};
+
 async function main() {
   const ctx = await esbuild.context({
     entryPoints: ["src/extension.ts"],
@@ -40,10 +54,7 @@ async function main() {
     metafile: !production,
     external: ["vscode", "@valibot/to-json-schema", "effect", "sury"],
     logLevel: "info",
-    plugins: [
-      /* add to the end of plugins array */
-      esbuildProblemMatcherPlugin,
-    ],
+    plugins: [zodEnglishOnly, esbuildProblemMatcherPlugin],
   });
   if (watch) {
     await ctx.watch();

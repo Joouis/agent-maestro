@@ -268,6 +268,156 @@ suite("persistEnv Test Suite", () => {
   });
 
   suite("applyPlan and planRemoval", () => {
+    test("only restricts existing profiles when persisting a personal key", async function () {
+      if (process.platform === "win32") {
+        this.skip();
+      }
+      const profile = touch(".profile", "export EXAMPLE=kept\n");
+      fs.chmodSync(profile, 0o644);
+      const mode = () => fs.statSync(profile).mode & 0o777;
+      await applyPlan(planPersistence(VARS, ctx("linux")));
+      assert.strictEqual(mode(), 0o644);
+      const plan = planPersistence(
+        { ...VARS, GEMINI_API_KEY: "example-key" },
+        ctx("linux"),
+      );
+      await applyPlan(plan, undefined, undefined, home);
+      assert.strictEqual(mode(), 0o600);
+      assert.ok(
+        fs.readFileSync(profile, "utf8").startsWith("export EXAMPLE=kept"),
+      );
+      fs.chmodSync(profile, 0o755);
+      await applyPlan(plan, undefined, undefined, home);
+      assert.strictEqual(mode(), 0o700);
+    });
+
+    test("lists linked profile targets and preserves linked keyless files without partial key writes", async function () {
+      if (process.platform === "win32") {
+        this.skip();
+      }
+      const target = touch("shell-config", "original");
+      fs.symlinkSync(target, path.join(home, ".profile"));
+      const fish = touch("dotfiles/fish");
+      const link = path.join(home, ".config/fish/conf.d/agent-maestro.fish");
+      fs.mkdirSync(path.dirname(link), { recursive: true });
+      fs.symlinkSync(fish, link);
+      const plan = planPersistence(VARS, ctx("linux"));
+      assert.ok(
+        planTargets(plan, home).some((label) => label.includes("shell-config")),
+      );
+      assert.ok(
+        planTargets(plan, home).some((label) =>
+          label.includes("dotfiles/fish"),
+        ),
+      );
+      await assert.rejects(
+        applyPlan(plan, undefined, undefined, home),
+        /regular file/,
+      );
+      assert.strictEqual(fs.readFileSync(target, "utf8"), "original");
+      fs.unlinkSync(path.join(home, ".profile"));
+      touch(".profile", "unchanged");
+      await assert.rejects(
+        applyPlan(plan, undefined, undefined, home),
+        /regular file/,
+      );
+      assert.strictEqual(
+        fs.readFileSync(path.join(home, ".profile"), "utf8"),
+        "unchanged",
+      );
+      await applyPlan(plan);
+      assert.ok(fs.lstatSync(link).isSymbolicLink());
+      assert.ok(fs.readFileSync(fish, "utf8").includes("GEMINI_API_KEY"));
+    });
+
+    test("stops before any profile changes when a Fish directory is linked", async function () {
+      if (process.platform === "win32") {
+        this.skip();
+      }
+      const profile = touch(".profile", "unchanged");
+      fs.chmodSync(profile, 0o644);
+      const fish = path.join(home, "dotfiles/fish");
+      const target = path.join(fish, "conf.d/agent-maestro.fish");
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.mkdirSync(path.join(home, ".config"));
+      fs.symlinkSync(fish, path.join(home, ".config/fish"), "dir");
+      const plan = planPersistence(
+        { ...VARS, GEMINI_API_KEY: "example-key" },
+        ctx("linux"),
+      );
+      for (const existing of [false, true]) {
+        if (existing) {
+          fs.writeFileSync(target, "original");
+        }
+        await assert.rejects(
+          applyPlan(plan, undefined, undefined, home),
+          /symbolic link/,
+        );
+        assert.strictEqual(fs.readFileSync(profile, "utf8"), "unchanged");
+        assert.strictEqual(fs.statSync(profile).mode & 0o777, 0o644);
+        assert.strictEqual(fs.existsSync(target), existing);
+        if (existing) {
+          assert.strictEqual(fs.readFileSync(target, "utf8"), "original");
+        }
+      }
+    });
+
+    test("a broken keyless Fish link leaves earlier profiles untouched", async function () {
+      if (process.platform === "win32") {
+        this.skip();
+      }
+      const profile = touch(".profile", "unchanged");
+      const link = path.join(home, ".config/fish/conf.d/agent-maestro.fish");
+      fs.mkdirSync(path.dirname(link), { recursive: true });
+      fs.symlinkSync(path.join(home, "missing"), link);
+      await assert.rejects(
+        applyPlan(planPersistence(VARS, ctx("linux"))),
+        /broken link/,
+      );
+      assert.strictEqual(fs.readFileSync(profile, "utf8"), "unchanged");
+      assert.ok(fs.lstatSync(link).isSymbolicLink());
+    });
+
+    test("a broken LaunchAgents directory leaves keyless profiles untouched", async function () {
+      if (process.platform === "win32") {
+        this.skip();
+      }
+      const profile = touch(".profile", "unchanged");
+      fs.mkdirSync(path.join(home, "Library"));
+      fs.symlinkSync(
+        path.join(home, "missing"),
+        path.dirname(launchAgentPath(home)),
+        "dir",
+      );
+      await assert.rejects(
+        applyPlan(planPersistence(VARS, ctx("darwin")), async () => {}),
+        /broken link/,
+      );
+      assert.strictEqual(fs.readFileSync(profile, "utf8"), "unchanged");
+    });
+
+    test("a linked home permits regular profiles under either home path", async function () {
+      if (process.platform === "win32") {
+        this.skip();
+      }
+      const real = path.join(home, "personal");
+      const alias = path.join(home, "alias");
+      const profile = touch("personal/.profile");
+      const zsh = touch("personal/.zshrc");
+      fs.symlinkSync(real, alias, "dir");
+      const plan = planPersistence(
+        { GEMINI_API_KEY: "sample" },
+        {
+          ...ctx("linux", { ZDOTDIR: real }),
+          home: alias,
+        },
+      );
+      await applyPlan(plan, undefined, undefined, alias);
+      for (const file of [profile, zsh]) {
+        assert.ok(fs.readFileSync(file, "utf8").includes(BLOCK_START));
+      }
+    });
+
     test("round trip restores user files and deletes owned files", async () => {
       const bashrc = touch(".bashrc", "export PATH=$PATH:~/bin\n");
       fs.mkdirSync(path.join(home, ".config", "fish", "conf.d"), {
