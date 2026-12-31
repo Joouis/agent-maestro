@@ -27,21 +27,49 @@ export type CodexRpcHandler = (
   transport: ScriptedCodexTransport,
 ) => CodexRpcResponse | Promise<CodexRpcResponse>;
 
+export interface ScriptedCodexTransportOptions {
+  notifyOnClose?: boolean;
+  deferExitOnClose?: boolean;
+  closeAndWaitResult?: boolean;
+  /** When true, delivers synchronous handler responses inline instead of via `queueMicrotask`. */
+  syncReply?: boolean;
+}
+
 export class ScriptedCodexTransport implements CodexRpcTransport {
   readonly calls: CodexRpcCallRecord[] = [];
+  readonly sent: Array<Record<string, unknown>> = [];
   readonly serverResponses: Array<{
     id: string | number;
     result?: unknown;
     error?: { code: number; message: string };
   }> = [];
   closed = false;
+  closeAndWaitResult: boolean;
+  closeAndWaitCalls = 0;
+  deferExitOnClose: boolean;
 
   private lineHandler?: (line: string) => void;
   private closeHandler?: (reason?: string) => void;
   private readonly handler: CodexRpcHandler;
+  private readonly notifyOnClose: boolean;
+  private readonly syncReply: boolean;
+  private exited = false;
+  private hasUnfinishedExit = false;
+  private resolveExit!: () => void;
+  private readonly exitPromise: Promise<void>;
 
-  constructor(handler: CodexRpcHandler) {
+  constructor(
+    handler: CodexRpcHandler,
+    options: ScriptedCodexTransportOptions = {},
+  ) {
     this.handler = handler;
+    this.notifyOnClose = options.notifyOnClose ?? false;
+    this.syncReply = options.syncReply ?? false;
+    this.deferExitOnClose = options.deferExitOnClose ?? false;
+    this.closeAndWaitResult = options.closeAndWaitResult ?? true;
+    this.exitPromise = new Promise<void>((resolve) => {
+      this.resolveExit = resolve;
+    });
   }
 
   send(line: string): void {
@@ -49,6 +77,7 @@ export class ScriptedCodexTransport implements CodexRpcTransport {
       throw new Error("transport closed");
     }
     const msg = JSON.parse(line) as Record<string, unknown>;
+    this.sent.push(msg);
     if (typeof msg.method === "string") {
       this.calls.push({ method: msg.method, params: msg.params });
       if (msg.id !== undefined) {
@@ -79,7 +108,11 @@ export class ScriptedCodexTransport implements CodexRpcTransport {
             }
           });
         } else if (response) {
-          queueMicrotask(() => emit(response));
+          if (this.syncReply) {
+            emit(response);
+          } else {
+            queueMicrotask(() => emit(response));
+          }
         }
       }
       return;
@@ -98,7 +131,50 @@ export class ScriptedCodexTransport implements CodexRpcTransport {
   }
 
   close(): void {
+    const wasClosed = this.closed;
     this.closed = true;
+    if (!wasClosed && !this.deferExitOnClose) {
+      this.finishExit();
+    }
+    if (!wasClosed && this.notifyOnClose) {
+      this.closeHandler?.("closed");
+    }
+  }
+
+  emitCloseBeforeExit(reason = "stdin error: EPIPE"): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.hasUnfinishedExit = true;
+    const cb = this.closeHandler;
+    this.closeHandler = undefined;
+    cb?.(reason);
+  }
+
+  finishExit(): void {
+    if (this.exited) {
+      return;
+    }
+    this.exited = true;
+    this.resolveExit();
+  }
+
+  async closeAndWait(): Promise<boolean> {
+    this.closeAndWaitCalls += 1;
+    if (this.closeAndWaitResult) {
+      this.close();
+    } else {
+      this.hasUnfinishedExit = true;
+    }
+    return this.closeAndWaitResult;
+  }
+
+  waitForExit(): Promise<void> {
+    if (this.deferExitOnClose || this.hasUnfinishedExit) {
+      return this.exited ? Promise.resolve() : this.exitPromise;
+    }
+    return Promise.resolve();
   }
 
   onLine(handler: (line: string) => void): void {

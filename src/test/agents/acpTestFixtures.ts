@@ -68,7 +68,14 @@ export interface ScriptedAcpTransportOptions {
     msg: Record<string, unknown>,
     transport: ScriptedAcpTransport,
   ) => boolean;
+  sendAsync?: (line: string, transport: ScriptedAcpTransport) => Promise<void>;
   onCloseCall?: (transport: ScriptedAcpTransport) => void;
+  /** When true, `close()` emits the close callback immediately instead of staying silent. */
+  notifyOnClose?: boolean;
+  /** When true, `waitForExit()` stays pending after `close()` until `finishExit()` is called. */
+  deferExitOnClose?: boolean;
+  /** Return value of default `closeAndWait()` (defaults to `true`). */
+  closeAndWaitResult?: boolean;
   waitForExit?: () => Promise<void>;
   closeAndWait?: (
     transport: ScriptedAcpTransport,
@@ -83,6 +90,10 @@ export class ScriptedAcpTransport implements AcpTransport {
   readonly configState?: Record<string, string>;
   closed = false;
   pendingPromptId?: number;
+  closeAndWaitResult: boolean;
+  closeAndWaitCalls = 0;
+  deferExitOnClose: boolean;
+  sendAsync?: (line: string) => Promise<void>;
 
   private lineHandler?: (line: string) => void;
   private closeHandler?: (reason?: string) => void;
@@ -92,6 +103,11 @@ export class ScriptedAcpTransport implements AcpTransport {
     transport: ScriptedAcpTransport,
   ) => boolean;
   private readonly onCloseCall?: (transport: ScriptedAcpTransport) => void;
+  private readonly notifyOnClose: boolean;
+  private exited = false;
+  private hasUnfinishedExit = false;
+  private resolveExit!: () => void;
+  private readonly exitPromise: Promise<void>;
   private readonly customWaitForExit?: () => Promise<void>;
   private readonly customCloseAndWait?: (
     transport: ScriptedAcpTransport,
@@ -105,8 +121,18 @@ export class ScriptedAcpTransport implements AcpTransport {
     this.configState = options.config?.state;
     this.onSend = options.onSend;
     this.onCloseCall = options.onCloseCall;
+    this.notifyOnClose = options.notifyOnClose ?? false;
+    this.deferExitOnClose = options.deferExitOnClose ?? false;
+    this.closeAndWaitResult = options.closeAndWaitResult ?? true;
     this.customWaitForExit = options.waitForExit;
     this.customCloseAndWait = options.closeAndWait;
+    this.exitPromise = new Promise<void>((resolve) => {
+      this.resolveExit = resolve;
+    });
+    if (options.sendAsync) {
+      const fn = options.sendAsync;
+      this.sendAsync = (line: string) => fn(line, this);
+    }
   }
 
   send(line: string): void {
@@ -259,16 +285,47 @@ export class ScriptedAcpTransport implements AcpTransport {
   }
 
   close(): void {
+    const wasClosed = this.closed;
     this.closed = true;
     this.onCloseCall?.(this);
+    if (!wasClosed && !this.deferExitOnClose) {
+      this.finishExit();
+    }
+    if (!wasClosed && this.notifyOnClose) {
+      this.closeHandler?.("closed");
+    }
+  }
+
+  emitCloseBeforeExit(reason = "stdin error: EPIPE"): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.hasUnfinishedExit = true;
+    const cb = this.closeHandler;
+    this.closeHandler = undefined;
+    cb?.(reason);
+  }
+
+  finishExit(): void {
+    if (this.exited) {
+      return;
+    }
+    this.exited = true;
+    this.resolveExit();
   }
 
   async closeAndWait(timeoutMs?: number): Promise<boolean> {
+    this.closeAndWaitCalls += 1;
     if (this.customCloseAndWait) {
       return this.customCloseAndWait(this, timeoutMs);
     }
-    this.close();
-    return true;
+    if (this.closeAndWaitResult) {
+      this.close();
+    } else {
+      this.hasUnfinishedExit = true;
+    }
+    return this.closeAndWaitResult;
   }
 
   finishClose(reason = "child exited"): void {
@@ -279,6 +336,9 @@ export class ScriptedAcpTransport implements AcpTransport {
   waitForExit(): Promise<void> {
     if (this.customWaitForExit) {
       return this.customWaitForExit();
+    }
+    if (this.deferExitOnClose || this.hasUnfinishedExit) {
+      return this.exited ? Promise.resolve() : this.exitPromise;
     }
     return Promise.resolve();
   }
@@ -306,6 +366,14 @@ export class ScriptedAcpTransport implements AcpTransport {
 
   emit(obj: Record<string, unknown>): void {
     this.lineHandler?.(JSON.stringify(obj));
+  }
+
+  emitRaw(rawChunk: string): void {
+    for (const line of rawChunk.split("\n")) {
+      if (line.trim()) {
+        this.lineHandler?.(line);
+      }
+    }
   }
 
   resolvePrompt(stopReason = "end_turn"): void {
@@ -605,13 +673,13 @@ export async function seedAgyForkSession(
 export function makeCopilotDriver(
   copilotHome: string,
   options: {
-    idleTimeoutMs: number | undefined;
-    createTransport: (
+    idleTimeoutMs?: number;
+    createTransport?: (
       index: number,
       nativeId: string,
       cwd: string,
     ) => ScriptedAcpTransport;
-  } & Omit<CopilotDriverOptions, "getCopilotHome" | "createTransport">,
+  } & Omit<CopilotDriverOptions, "getCopilotHome" | "createTransport"> = {},
 ): { driver: CopilotDriver; transports: ScriptedAcpTransport[] } {
   const { createTransport, idleTimeoutMs, ...rest } = options;
   const transports: ScriptedAcpTransport[] = [];
@@ -621,11 +689,15 @@ export function makeCopilotDriver(
     isPidAlive: () => false,
     ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
     ...rest,
-    createTransport: (nativeId, cwd) => {
-      const t = createTransport(transports.length, nativeId, cwd);
-      transports.push(t);
-      return t;
-    },
+    ...(createTransport
+      ? {
+          createTransport: (nativeId, cwd) => {
+            const t = createTransport(transports.length, nativeId, cwd);
+            transports.push(t);
+            return t;
+          },
+        }
+      : {}),
   });
   return { driver, transports };
 }
@@ -639,14 +711,14 @@ export interface SpawnedAgyTransport {
 export function makeAgyDriver(
   agyHome: string,
   options: {
-    idleTimeoutMs: number | undefined;
-    createTransport: (
+    idleTimeoutMs?: number;
+    createTransport?: (
       index: number,
       nativeId: string,
       cwd: string,
       opts?: { bypassPermissions?: boolean },
     ) => ScriptedAcpTransport;
-  } & Omit<AgyDriverOptions, "getAgyHome" | "createTransport">,
+  } & Omit<AgyDriverOptions, "getAgyHome" | "createTransport"> = {},
 ): {
   driver: AgyDriver;
   transports: ScriptedAcpTransport[];
@@ -661,16 +733,20 @@ export function makeAgyDriver(
     isPresenceLocked: async () => false,
     ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
     ...rest,
-    createTransport: (nativeId, cwd, opts) => {
-      const t = createTransport(transports.length, nativeId, cwd, opts);
-      transports.push(t);
-      spawned.push({
-        nativeId,
-        bypassPermissions: Boolean(opts?.bypassPermissions),
-        transport: t,
-      });
-      return t;
-    },
+    ...(createTransport
+      ? {
+          createTransport: (nativeId, cwd, opts) => {
+            const t = createTransport(transports.length, nativeId, cwd, opts);
+            transports.push(t);
+            spawned.push({
+              nativeId,
+              bypassPermissions: Boolean(opts?.bypassPermissions),
+              transport: t,
+            });
+            return t;
+          },
+        }
+      : {}),
   });
   return { driver, transports, spawned };
 }

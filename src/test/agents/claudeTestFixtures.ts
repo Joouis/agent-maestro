@@ -22,6 +22,10 @@ export interface ScriptedClaudeTransportOptions {
    * and `apply_flag_settings` control requests (after `onControlSend` returns false).
    */
   autoConfig?: boolean | { sync?: boolean };
+  onSend?: (
+    msg: Record<string, unknown>,
+    transport: ScriptedClaudeTransport,
+  ) => boolean;
   onControlSend?: (
     req: Record<string, unknown>,
     reqId: string,
@@ -31,12 +35,22 @@ export interface ScriptedClaudeTransportOptions {
     line: string,
     transport: ScriptedClaudeTransport,
   ) => Promise<void>;
+  notifyOnClose?: boolean;
+  deferExitOnClose?: boolean;
+  closeAndWaitResult?: boolean;
+  closeAndWait?: (
+    transport: ScriptedClaudeTransport,
+    timeoutMs?: number,
+  ) => Promise<boolean>;
 }
 
 export class ScriptedClaudeTransport implements ClaudeStreamTransport {
   readonly pid?: number;
   readonly sent: Array<Record<string, unknown>> = [];
   closed = false;
+  closeAndWaitResult: boolean;
+  closeAndWaitCalls = 0;
+  deferExitOnClose: boolean;
   sendAsync?: (line: string) => Promise<void>;
 
   private lineHandler?: (line: string) => void;
@@ -45,11 +59,24 @@ export class ScriptedClaudeTransport implements ClaudeStreamTransport {
   private readonly deferInitialize: boolean;
   private readonly autoConfig?: { sync?: boolean };
   private pendingInitReqId?: string;
+  private readonly onSend?: (
+    msg: Record<string, unknown>,
+    transport: ScriptedClaudeTransport,
+  ) => boolean;
   private readonly onControlSend?: (
     req: Record<string, unknown>,
     reqId: string,
     transport: ScriptedClaudeTransport,
   ) => boolean;
+  private readonly notifyOnClose: boolean;
+  private exited = false;
+  private hasUnfinishedExit = false;
+  private resolveExit!: () => void;
+  private readonly exitPromise: Promise<void>;
+  private readonly customCloseAndWait?: (
+    transport: ScriptedClaudeTransport,
+    timeoutMs?: number,
+  ) => Promise<boolean>;
 
   constructor(options: ScriptedClaudeTransportOptions = {}) {
     this.pid = options.pid;
@@ -61,7 +88,15 @@ export class ScriptedClaudeTransport implements ClaudeStreamTransport {
         : options.autoConfig === false
           ? undefined
           : options.autoConfig;
+    this.onSend = options.onSend;
     this.onControlSend = options.onControlSend;
+    this.notifyOnClose = options.notifyOnClose ?? false;
+    this.deferExitOnClose = options.deferExitOnClose ?? false;
+    this.closeAndWaitResult = options.closeAndWaitResult ?? true;
+    this.customCloseAndWait = options.closeAndWait;
+    this.exitPromise = new Promise<void>((resolve) => {
+      this.resolveExit = resolve;
+    });
     if (options.sendAsync) {
       const fn = options.sendAsync;
       this.sendAsync = (line: string) => fn(line, this);
@@ -74,6 +109,10 @@ export class ScriptedClaudeTransport implements ClaudeStreamTransport {
     }
     const msg = JSON.parse(line) as Record<string, unknown>;
     this.sent.push(msg);
+
+    if (this.onSend?.(msg, this)) {
+      return;
+    }
 
     if (msg.type === "control_request") {
       const reqId = String(msg.request_id);
@@ -178,7 +217,53 @@ export class ScriptedClaudeTransport implements ClaudeStreamTransport {
   }
 
   close(): void {
+    const wasClosed = this.closed;
     this.closed = true;
+    if (!wasClosed && !this.deferExitOnClose) {
+      this.finishExit();
+    }
+    if (!wasClosed && this.notifyOnClose) {
+      this.closeHandler?.("closed");
+    }
+  }
+
+  emitCloseBeforeExit(reason = "stdin error: EPIPE"): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.hasUnfinishedExit = true;
+    const cb = this.closeHandler;
+    this.closeHandler = undefined;
+    cb?.(reason);
+  }
+
+  finishExit(): void {
+    if (this.exited) {
+      return;
+    }
+    this.exited = true;
+    this.resolveExit();
+  }
+
+  async closeAndWait(timeoutMs?: number): Promise<boolean> {
+    this.closeAndWaitCalls += 1;
+    if (this.customCloseAndWait) {
+      return this.customCloseAndWait(this, timeoutMs);
+    }
+    if (this.closeAndWaitResult) {
+      this.close();
+    } else {
+      this.hasUnfinishedExit = true;
+    }
+    return this.closeAndWaitResult;
+  }
+
+  waitForExit(): Promise<void> {
+    if (this.deferExitOnClose || this.hasUnfinishedExit) {
+      return this.exited ? Promise.resolve() : this.exitPromise;
+    }
+    return Promise.resolve();
   }
 
   onLine(handler: (line: string) => void): void {

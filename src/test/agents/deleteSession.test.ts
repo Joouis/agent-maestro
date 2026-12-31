@@ -6,281 +6,30 @@ import * as os from "os";
 import * as path from "path";
 import { promisify } from "util";
 
-import { type AcpTransport } from "../../agents/drivers/acpClient";
-import { AgyDriver } from "../../agents/drivers/agyDriver";
-import { ClaudeDriver } from "../../agents/drivers/claudeDriver";
 import {
-  ClaudeStreamClient,
-  type ClaudeStreamTransport,
-} from "../../agents/drivers/claudeStreamClient";
-import {
-  CodexAppServerClient,
-  type CodexRpcTransport,
   JSON_RPC_ERROR_METHOD_NOT_FOUND,
   JSON_RPC_ERROR_TIMEOUT,
 } from "../../agents/drivers/codexAppServerClient";
-import { CodexDriver } from "../../agents/drivers/codexDriver";
 import { probeCodexWriterForDelete } from "../../agents/drivers/codexExternalReply";
-import {
-  CopilotDriver,
-  hasLinuxProcLockForInode,
-} from "../../agents/drivers/copilotDriver";
+import { hasLinuxProcLockForInode } from "../../agents/drivers/copilotDriver";
 import { AgentControlError } from "../../agents/types";
+import {
+  ScriptedAcpTransport,
+  makeAgyDriver,
+  makeCopilotDriver,
+  sleep,
+} from "./acpTestFixtures";
+import {
+  ScriptedClaudeTransport,
+  makeClaudeDriver,
+} from "./claudeTestFixtures";
+import {
+  ScriptedCodexTransport,
+  codexRpcRoutes,
+  makeCodexDriver,
+} from "./codexTestFixtures";
 
 const execFileAsync = promisify(execFile);
-
-class MockCodexTransport implements CodexRpcTransport {
-  sent: Array<Record<string, unknown>> = [];
-  closed = false;
-  closeAndWaitResult = true;
-  closeAndWaitCalls = 0;
-  deferExitOnClose = false;
-  private lineHandler?: (line: string) => void;
-  private closeHandler?: (reason?: string) => void;
-  private exited = false;
-  private resolveExit?: () => void;
-  private readonly exitPromise: Promise<void>;
-
-  constructor(
-    private readonly onSend?: (
-      msg: Record<string, unknown>,
-      transport: MockCodexTransport,
-    ) => void,
-  ) {
-    this.exitPromise = new Promise<void>((resolve) => {
-      this.resolveExit = resolve;
-    });
-  }
-
-  send(line: string): void {
-    const parsed = JSON.parse(line) as Record<string, unknown>;
-    this.sent.push(parsed);
-    this.onSend?.(parsed, this);
-  }
-
-  emit(payload: Record<string, unknown>): void {
-    this.lineHandler?.(JSON.stringify(payload));
-  }
-
-  emitCloseBeforeExit(reason = "stdin error: EPIPE"): void {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
-    const cb = this.closeHandler;
-    this.closeHandler = undefined;
-    cb?.(reason);
-  }
-
-  finishExit(): void {
-    if (this.exited) {
-      return;
-    }
-    this.exited = true;
-    this.resolveExit?.();
-  }
-
-  close(): void {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
-    if (!this.deferExitOnClose) {
-      this.finishExit();
-    }
-    this.closeHandler?.("closed");
-  }
-
-  async closeAndWait(): Promise<boolean> {
-    this.closeAndWaitCalls += 1;
-    if (this.closeAndWaitResult) {
-      this.close();
-    }
-    return this.closeAndWaitResult;
-  }
-
-  waitForExit(): Promise<void> {
-    return this.exited ? Promise.resolve() : this.exitPromise;
-  }
-
-  onLine(handler: (line: string) => void): void {
-    this.lineHandler = handler;
-  }
-
-  onClose(handler: (reason?: string) => void): void {
-    this.closeHandler = handler;
-  }
-}
-
-class MockClaudeTransport implements ClaudeStreamTransport {
-  sent: Array<Record<string, unknown>> = [];
-  closed = false;
-  closeAndWaitResult = true;
-  closeAndWaitCalls = 0;
-  deferExitOnClose = false;
-  private lineHandler?: (line: string) => void;
-  private closeHandler?: (reason?: string) => void;
-  private exited = false;
-  private resolveExit!: () => void;
-  private readonly exitPromise: Promise<void>;
-
-  constructor(
-    private readonly onSend?: (
-      msg: Record<string, unknown>,
-      transport: MockClaudeTransport,
-    ) => void,
-  ) {
-    this.exitPromise = new Promise<void>((resolve) => {
-      this.resolveExit = resolve;
-    });
-  }
-
-  send(line: string): void {
-    const parsed = JSON.parse(line) as Record<string, unknown>;
-    this.sent.push(parsed);
-    this.onSend?.(parsed, this);
-  }
-
-  emit(payload: Record<string, unknown>): void {
-    this.lineHandler?.(JSON.stringify(payload));
-  }
-
-  emitCloseBeforeExit(reason = "stdin error: EPIPE"): void {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
-    const cb = this.closeHandler;
-    this.closeHandler = undefined;
-    cb?.(reason);
-  }
-
-  finishExit(): void {
-    if (this.exited) {
-      return;
-    }
-    this.exited = true;
-    this.resolveExit();
-  }
-
-  close(): void {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
-    if (!this.deferExitOnClose) {
-      this.finishExit();
-    }
-    this.closeHandler?.("closed");
-  }
-
-  async closeAndWait(): Promise<boolean> {
-    this.closeAndWaitCalls += 1;
-    if (this.closeAndWaitResult) {
-      this.close();
-    }
-    return this.closeAndWaitResult;
-  }
-
-  waitForExit(): Promise<void> {
-    return this.exited ? Promise.resolve() : this.exitPromise;
-  }
-
-  onLine(handler: (line: string) => void): void {
-    this.lineHandler = handler;
-  }
-
-  onClose(handler: (reason?: string) => void): void {
-    this.closeHandler = handler;
-  }
-}
-
-class MockAcpTransport implements AcpTransport {
-  sent: Array<Record<string, unknown>> = [];
-  closed = false;
-  closeAndWaitResult = true;
-  closeAndWaitCalls = 0;
-  deferExitOnClose = false;
-  private lineHandler?: (line: string) => void;
-  private closeHandler?: (reason?: string) => void;
-  private exited = false;
-  private resolveExit!: () => void;
-  private readonly exitPromise: Promise<void>;
-
-  constructor(
-    private readonly onSend?: (
-      msg: Record<string, unknown>,
-      transport: MockAcpTransport,
-    ) => void,
-  ) {
-    this.exitPromise = new Promise<void>((resolve) => {
-      this.resolveExit = resolve;
-    });
-  }
-
-  send(line: string): void {
-    const parsed = JSON.parse(line) as Record<string, unknown>;
-    this.sent.push(parsed);
-    this.onSend?.(parsed, this);
-  }
-
-  async sendAsync(line: string): Promise<void> {
-    this.send(line);
-  }
-
-  emit(payload: Record<string, unknown>): void {
-    this.lineHandler?.(JSON.stringify(payload));
-  }
-
-  emitCloseBeforeExit(reason = "stdin error: EPIPE"): void {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
-    const cb = this.closeHandler;
-    this.closeHandler = undefined;
-    cb?.(reason);
-  }
-
-  finishExit(): void {
-    if (this.exited) {
-      return;
-    }
-    this.exited = true;
-    this.resolveExit();
-  }
-
-  close(): void {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
-    if (!this.deferExitOnClose) {
-      this.finishExit();
-    }
-    this.closeHandler?.("closed");
-  }
-
-  async closeAndWait(): Promise<boolean> {
-    this.closeAndWaitCalls += 1;
-    if (this.closeAndWaitResult) {
-      this.close();
-    }
-    return this.closeAndWaitResult;
-  }
-
-  waitForExit(): Promise<void> {
-    return this.exited ? Promise.resolve() : this.exitPromise;
-  }
-
-  onLine(handler: (line: string) => void): void {
-    this.lineHandler = handler;
-  }
-
-  onClose(handler: (reason?: string) => void): void {
-    this.closeHandler = handler;
-  }
-}
 
 async function exists(p: string): Promise<boolean> {
   try {
@@ -347,6 +96,42 @@ suite("Session Delete Drivers", () => {
       return filePath;
     }
 
+    function makeCodexIdleDeleteRoutes(
+      nativeId: string,
+      overrides: {
+        onQueueList?: (idx: number) => {
+          result?: unknown;
+          error?: { code: number; message: string };
+        };
+        onResume?: () => {
+          result?: unknown;
+          error?: { code: number; message: string };
+        };
+      } = {},
+    ) {
+      return (idx: number) =>
+        codexRpcRoutes({
+          "thread/resume": () =>
+            overrides.onResume
+              ? overrides.onResume()
+              : { result: { thread: { id: nativeId } } },
+          "turn/start": (_params, tr) => {
+            setTimeout(() => {
+              tr.emitNotification("turn/completed", {
+                threadId: nativeId,
+                turn: { id: "t1" },
+              });
+            }, 5);
+            return { result: { turnId: "t1" } };
+          },
+          "thread/queue/list": () =>
+            overrides.onQueueList
+              ? overrides.onQueueList(idx)
+              : { result: { data: [] } },
+          "thread/delete": () => ({ result: {} }),
+        });
+    }
+
     test("deletes via private short-lived experimentalApi client, checks queue, removes fork sidecar, and tolerates slow helper exit after commit", async () => {
       const codexHome = path.join(tmpDir, "codex-home");
       const nativeId = "codex-del-1";
@@ -363,38 +148,19 @@ suite("Session Delete Drivers", () => {
         }),
       );
 
-      const createdOpts: Array<{
-        mode?: string;
-        codexHome?: string;
-        experimentalApi?: boolean;
-      }> = [];
-      const transports: MockCodexTransport[] = [];
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          createdOpts.push({
-            mode: opts.mode,
-            codexHome: opts.codexHome,
-            experimentalApi: opts.experimentalApi,
-          });
-          const t = new MockCodexTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-            } else if (msg.method === "thread/queue/list") {
-              tr.emit({ id: msg.id, result: { data: [] } });
-            } else if (msg.method === "thread/delete") {
-              void fsPromises.unlink(rolloutPath).finally(() => {
-                tr.emit({ id: msg.id, result: {} });
-              });
-            }
-          });
+      const { driver, transports, spawned } = makeCodexDriver(codexHome, {
+        createTransport: () =>
           // Simulate helper closeAndWait timing out AFTER thread/delete succeeded.
-          t.closeAndWaitResult = false;
-          transports.push(t);
-          return new CodexAppServerClient({ ...opts, transport: t });
-        },
+          new ScriptedCodexTransport(
+            codexRpcRoutes({
+              "thread/queue/list": () => ({ result: { data: [] } }),
+              "thread/delete": async () => {
+                await fsPromises.unlink(rolloutPath).catch(() => undefined);
+                return { result: {} };
+              },
+            }),
+            { syncReply: true, notifyOnClose: true, closeAndWaitResult: false },
+          ),
       });
 
       try {
@@ -404,10 +170,10 @@ suite("Session Delete Drivers", () => {
 
         await driver.deleteSession(nativeId);
 
-        assert.strictEqual(createdOpts.length, 1);
-        assert.strictEqual(createdOpts[0].mode, "managed");
-        assert.strictEqual(createdOpts[0].codexHome, codexHome);
-        assert.strictEqual(createdOpts[0].experimentalApi, true);
+        assert.strictEqual(spawned.length, 1);
+        assert.strictEqual(spawned[0].opts.mode, "managed");
+        assert.strictEqual(spawned[0].opts.codexHome, codexHome);
+        assert.strictEqual(spawned[0].opts.experimentalApi, true);
         assert.deepStrictEqual(
           transports[0].sent.map((m) => m.method),
           ["initialize", "initialized", "thread/queue/list", "thread/delete"],
@@ -432,48 +198,36 @@ suite("Session Delete Drivers", () => {
 
       let mode: "no-queue" | "non-empty-queue" | "queue-error" | "no-delete" =
         "no-queue";
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const t = new MockCodexTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-            } else if (msg.method === "thread/queue/list") {
-              if (mode === "no-queue") {
-                tr.emit({
-                  id: msg.id,
-                  error: {
-                    code: JSON_RPC_ERROR_METHOD_NOT_FOUND,
-                    message: "Method not found",
-                  },
-                });
-              } else if (mode === "non-empty-queue") {
-                tr.emit({
-                  id: msg.id,
-                  result: { data: [{ id: "q1" }] },
-                });
-              } else if (mode === "queue-error") {
-                tr.emit({
-                  id: msg.id,
-                  error: { code: -32000, message: "queue failed" },
-                });
-              } else {
-                tr.emit({ id: msg.id, result: { data: [] } });
-              }
-            } else if (msg.method === "thread/delete") {
-              tr.emit({
-                id: msg.id,
+      const { driver } = makeCodexDriver(codexHome, {
+        createTransport: () =>
+          new ScriptedCodexTransport(
+            codexRpcRoutes({
+              "thread/queue/list": () => {
+                if (mode === "no-queue") {
+                  return {
+                    error: {
+                      code: JSON_RPC_ERROR_METHOD_NOT_FOUND,
+                      message: "Method not found",
+                    },
+                  };
+                }
+                if (mode === "non-empty-queue") {
+                  return { result: { data: [{ id: "q1" }] } };
+                }
+                if (mode === "queue-error") {
+                  return { error: { code: -32000, message: "queue failed" } };
+                }
+                return { result: { data: [] } };
+              },
+              "thread/delete": () => ({
                 error: {
                   code: JSON_RPC_ERROR_METHOD_NOT_FOUND,
                   message: "Method not found",
                 },
-              });
-            }
-          });
-          return new CodexAppServerClient({ ...opts, transport: t });
-        },
+              }),
+            }),
+            { syncReply: true, notifyOnClose: true },
+          ),
       });
 
       try {
@@ -529,86 +283,39 @@ suite("Session Delete Drivers", () => {
         | "mismatched_thread"
         | "mismatched_rollout"
         | "trailing_suffix" = "not_found";
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const t = new MockCodexTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-            } else if (msg.method === "thread/queue/list") {
-              tr.emit({ id: msg.id, result: { data: [] } });
-            } else if (msg.method === "thread/delete") {
-              tr.emit({
-                id: msg.id,
+      const readErrorMessages: Record<string, string> = {
+        not_found: "thread not found",
+        generic_not_found: "sqlite database not found",
+        thread_db_not_found: "thread database not found",
+        auth_session_not_found: "authentication session not found",
+        mismatched_thread: "thread not found: different-thread-id",
+        mismatched_rollout:
+          "no rollout found for thread id: (different-thread-id)",
+        trailing_suffix: `thread ${idTrailingSuffix} not found in cache; lookup failed`,
+      };
+      const { driver } = makeCodexDriver(codexHome, {
+        createTransport: () =>
+          new ScriptedCodexTransport(
+            codexRpcRoutes({
+              "thread/queue/list": () => ({ result: { data: [] } }),
+              "thread/delete": () => ({
                 error: {
                   code: JSON_RPC_ERROR_TIMEOUT,
                   message: "request timed out",
                 },
-              });
-            } else if (msg.method === "thread/read") {
-              if (readMode === "not_found") {
-                tr.emit({
-                  id: msg.id,
-                  error: { code: -32000, message: "thread not found" },
-                });
-              } else if (readMode === "generic_not_found") {
-                tr.emit({
-                  id: msg.id,
-                  error: { code: -32000, message: "sqlite database not found" },
-                });
-              } else if (readMode === "thread_db_not_found") {
-                tr.emit({
-                  id: msg.id,
-                  error: {
-                    code: -32000,
-                    message: "thread database not found",
-                  },
-                });
-              } else if (readMode === "auth_session_not_found") {
-                tr.emit({
-                  id: msg.id,
-                  error: {
-                    code: -32000,
-                    message: "authentication session not found",
-                  },
-                });
-              } else if (readMode === "mismatched_thread") {
-                tr.emit({
-                  id: msg.id,
-                  error: {
-                    code: -32000,
-                    message: "thread not found: different-thread-id",
-                  },
-                });
-              } else if (readMode === "mismatched_rollout") {
-                tr.emit({
-                  id: msg.id,
-                  error: {
-                    code: -32000,
-                    message:
-                      "no rollout found for thread id: (different-thread-id)",
-                  },
-                });
-              } else if (readMode === "trailing_suffix") {
-                tr.emit({
-                  id: msg.id,
-                  error: {
-                    code: -32000,
-                    message: `thread ${idTrailingSuffix} not found in cache; lookup failed`,
-                  },
-                });
-              } else {
-                tr.emit({
-                  id: msg.id,
-                  result: { thread: { id: idUnknown } },
-                });
-              }
-            }
-          });
-          return new CodexAppServerClient({ ...opts, transport: t });
-        },
+              }),
+              "thread/read": () =>
+                readMode === "still_present"
+                  ? { result: { thread: { id: idUnknown } } }
+                  : {
+                      error: {
+                        code: -32000,
+                        message: readErrorMessages[readMode],
+                      },
+                    },
+            }),
+            { syncReply: true, notifyOnClose: true },
+          ),
       });
 
       try {
@@ -788,26 +495,20 @@ suite("Session Delete Drivers", () => {
       const rolloutA = await seedCodexRollout(codexHome, idA);
       const rolloutB = await seedCodexRollout(codexHome, idB);
 
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const t = new MockCodexTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-            } else if (msg.method === "thread/queue/list") {
-              tr.emit({ id: msg.id, result: { data: [] } });
-            } else if (msg.method === "thread/delete") {
-              const target = (msg.params as { threadId?: string })?.threadId;
-              const targetPath = target === idA ? rolloutA : rolloutB;
-              void fsPromises
-                .rm(targetPath, { force: true })
-                .finally(() => tr.emit({ id: msg.id, result: {} }));
-            }
-          });
-          return new CodexAppServerClient({ ...opts, transport: t });
-        },
+      const { driver } = makeCodexDriver(codexHome, {
+        createTransport: () =>
+          new ScriptedCodexTransport(
+            codexRpcRoutes({
+              "thread/queue/list": () => ({ result: { data: [] } }),
+              "thread/delete": async (params) => {
+                const target = (params as { threadId?: string })?.threadId;
+                const targetPath = target === idA ? rolloutA : rolloutB;
+                await fsPromises.rm(targetPath, { force: true });
+                return { result: {} };
+              },
+            }),
+            { syncReply: true, notifyOnClose: true },
+          ),
       });
 
       const internals = driver as unknown as {
@@ -899,11 +600,8 @@ suite("Session Delete Drivers", () => {
       await seedCodexRollout(codexHome, nativeId);
 
       let writerMode: "active" | "throw" = "active";
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
+      const { driver } = makeCodexDriver(codexHome, {
         platform: "darwin",
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
         checkExternalWriter: async () => {
           if (writerMode === "throw") {
             throw new Error("lsof failed");
@@ -932,48 +630,26 @@ suite("Session Delete Drivers", () => {
       const nativeId = "codex-idle-1";
       await seedCodexRollout(codexHome, nativeId);
 
-      const transports: MockCodexTransport[] = [];
-      let callIdx = 0;
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const idx = callIdx++;
-          const t = new MockCodexTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-            } else if (msg.method === "thread/resume") {
-              tr.emit({
-                id: msg.id,
-                result: { thread: { id: nativeId } },
-              });
-            } else if (msg.method === "turn/start") {
-              tr.emit({ id: msg.id, result: { turnId: "t1" } });
-              setTimeout(() => {
-                tr.emit({
-                  method: "turn/completed",
-                  params: { threadId: nativeId, turn: { id: "t1" } },
-                });
-              }, 5);
-            } else if (msg.method === "thread/queue/list") {
-              // Return empty during cold sendMessage (idx === 0) and non-empty
-              // during the subsequent deleteSession pre-check (idx > 0).
-              tr.emit({
-                id: msg.id,
-                result: { data: idx === 0 ? [] : [{ id: "queued-1" }] },
-              });
-            }
-          });
-          transports.push(t);
+      const routeFor = makeCodexIdleDeleteRoutes(nativeId, {
+        // Return empty during cold sendMessage (idx === 0) and non-empty
+        // during the subsequent deleteSession pre-check (idx > 0).
+        onQueueList: (idx) => ({
+          result: { data: idx === 0 ? [] : [{ id: "queued-1" }] },
+        }),
+      });
+      const { driver, transports } = makeCodexDriver(codexHome, {
+        createTransport: (idx) => {
           assert.ok(idx >= 0);
-          return new CodexAppServerClient({ ...opts, transport: t });
+          return new ScriptedCodexTransport(routeFor(idx), {
+            syncReply: true,
+            notifyOnClose: true,
+          });
         },
       });
 
       try {
         await driver.sendMessage(nativeId, { text: "hello" });
-        await new Promise((r) => setTimeout(r, 25));
+        await sleep(25);
         assert.strictEqual(transports.length, 1);
 
         let caught: unknown;
@@ -996,47 +672,21 @@ suite("Session Delete Drivers", () => {
       const nativeId = "codex-ordinary-idle-1";
       await seedCodexRollout(codexHome, nativeId);
 
-      const transports: MockCodexTransport[] = [];
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
+      const routeFor = makeCodexIdleDeleteRoutes(nativeId);
+      const { driver, transports } = makeCodexDriver(codexHome, {
         managedIdleTimeoutMs: 20,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const t = new MockCodexTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-            } else if (msg.method === "thread/resume") {
-              tr.emit({
-                id: msg.id,
-                result: { thread: { id: nativeId } },
-              });
-            } else if (msg.method === "turn/start") {
-              tr.emit({ id: msg.id, result: { turnId: "t1" } });
-              setTimeout(() => {
-                tr.emit({
-                  method: "turn/completed",
-                  params: { threadId: nativeId, turn: { id: "t1" } },
-                });
-              }, 5);
-            } else if (msg.method === "thread/queue/list") {
-              tr.emit({ id: msg.id, result: { data: [] } });
-            } else if (msg.method === "thread/delete") {
-              tr.emit({ id: msg.id, result: {} });
-            }
-          });
-          if (transports.length === 0) {
-            t.deferExitOnClose = true;
-          }
-          transports.push(t);
-          return new CodexAppServerClient({ ...opts, transport: t });
-        },
+        createTransport: (idx) =>
+          new ScriptedCodexTransport(routeFor(idx), {
+            syncReply: true,
+            notifyOnClose: true,
+            deferExitOnClose: idx === 0,
+          }),
       });
 
       try {
         await driver.sendMessage(nativeId, { text: "hello" });
         for (let i = 0; i < 100 && !transports[0]?.closed; i++) {
-          await new Promise((r) => setTimeout(r, 10));
+          await sleep(10);
         }
         assert.strictEqual(transports[0]?.closed, true);
 
@@ -1045,7 +695,7 @@ suite("Session Delete Drivers", () => {
         });
 
         transports[0].finishExit();
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
         await driver.deleteSession(nativeId);
       } finally {
         transports[0]?.finishExit();
@@ -1058,42 +708,18 @@ suite("Session Delete Drivers", () => {
       const nativeId = "codex-stdin-err-1";
       await seedCodexRollout(codexHome, nativeId);
 
-      const transports: MockCodexTransport[] = [];
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const t = new MockCodexTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-            } else if (msg.method === "thread/resume") {
-              tr.emit({
-                id: msg.id,
-                result: { thread: { id: nativeId } },
-              });
-            } else if (msg.method === "turn/start") {
-              tr.emit({ id: msg.id, result: { turnId: "t1" } });
-              setTimeout(() => {
-                tr.emit({
-                  method: "turn/completed",
-                  params: { threadId: nativeId, turn: { id: "t1" } },
-                });
-              }, 5);
-            } else if (msg.method === "thread/queue/list") {
-              tr.emit({ id: msg.id, result: { data: [] } });
-            } else if (msg.method === "thread/delete") {
-              tr.emit({ id: msg.id, result: {} });
-            }
-          });
-          transports.push(t);
-          return new CodexAppServerClient({ ...opts, transport: t });
-        },
+      const routeFor = makeCodexIdleDeleteRoutes(nativeId);
+      const { driver, transports } = makeCodexDriver(codexHome, {
+        createTransport: (idx) =>
+          new ScriptedCodexTransport(routeFor(idx), {
+            syncReply: true,
+            notifyOnClose: true,
+          }),
       });
 
       try {
         await driver.sendMessage(nativeId, { text: "hello" });
-        await new Promise((r) => setTimeout(r, 25));
+        await sleep(25);
         assert.strictEqual(transports.length, 1);
 
         // Simulate `StdioChildTransport.closeWithReason()` firing on stdin error before OS exit.
@@ -1104,7 +730,7 @@ suite("Session Delete Drivers", () => {
         });
 
         transports[0].finishExit();
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
         await driver.deleteSession(nativeId);
       } finally {
         transports[0]?.finishExit();
@@ -1117,32 +743,16 @@ suite("Session Delete Drivers", () => {
       const nativeId = "11111111-1111-4111-8111-111111111111";
       await seedCodexRollout(codexHome, nativeId);
 
-      const transports: MockCodexTransport[] = [];
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const t = new MockCodexTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-            } else if (msg.method === "thread/resume") {
-              tr.emit({
-                id: msg.id,
-                error: { code: -32000, message: "resume failed" },
-              });
-            } else if (msg.method === "thread/queue/list") {
-              tr.emit({ id: msg.id, result: { data: [] } });
-            } else if (msg.method === "thread/delete") {
-              tr.emit({ id: msg.id, result: {} });
-            }
-          });
-          if (transports.length === 0) {
-            t.deferExitOnClose = true;
-          }
-          transports.push(t);
-          return new CodexAppServerClient({ ...opts, transport: t });
-        },
+      const routeFor = makeCodexIdleDeleteRoutes(nativeId, {
+        onResume: () => ({ error: { code: -32000, message: "resume failed" } }),
+      });
+      const { driver, transports } = makeCodexDriver(codexHome, {
+        createTransport: (idx) =>
+          new ScriptedCodexTransport(routeFor(idx), {
+            syncReply: true,
+            notifyOnClose: true,
+            deferExitOnClose: idx === 0,
+          }),
       });
 
       try {
@@ -1158,7 +768,7 @@ suite("Session Delete Drivers", () => {
         });
 
         transports[0].finishExit();
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
         await driver.deleteSession(nativeId);
       } finally {
         transports[0]?.finishExit();
@@ -1175,26 +785,18 @@ suite("Session Delete Drivers", () => {
       const unhyphenatedUpperId = uppercaseId.replace(/-/g, "");
       const rolloutPath = await seedCodexRollout(codexHome, canonicalId);
 
-      let clientSpawnCount = 0;
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          clientSpawnCount += 1;
-          const t = new MockCodexTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-            } else if (msg.method === "thread/queue/list") {
-              tr.emit({ id: msg.id, result: { data: [] } });
-            } else if (msg.method === "thread/delete") {
-              void fsPromises
-                .rm(rolloutPath, { force: true })
-                .finally(() => tr.emit({ id: msg.id, result: {} }));
-            }
-          });
-          return new CodexAppServerClient({ ...opts, transport: t });
-        },
+      const { driver, transports } = makeCodexDriver(codexHome, {
+        createTransport: () =>
+          new ScriptedCodexTransport(
+            codexRpcRoutes({
+              "thread/queue/list": () => ({ result: { data: [] } }),
+              "thread/delete": async () => {
+                await fsPromises.rm(rolloutPath, { force: true });
+                return { result: {} };
+              },
+            }),
+            { syncReply: true, notifyOnClose: true },
+          ),
       });
 
       try {
@@ -1208,11 +810,11 @@ suite("Session Delete Drivers", () => {
             code: "session_not_found",
           });
         }
-        assert.strictEqual(clientSpawnCount, 0);
+        assert.strictEqual(transports.length, 0);
         assert.strictEqual(await exists(rolloutPath), true);
 
         await driver.deleteSession(canonicalId);
-        assert.strictEqual(clientSpawnCount, 1);
+        assert.strictEqual(transports.length, 1);
         assert.strictEqual(await exists(rolloutPath), false);
       } finally {
         driver.dispose();
@@ -1221,6 +823,41 @@ suite("Session Delete Drivers", () => {
   });
 
   suite("ClaudeDriver.deleteSession", () => {
+    function makeClaudeIdleTransport(
+      nativeId: string,
+      opts: {
+        deferExitOnClose?: boolean;
+        closeAndWait?: (
+          transport: ScriptedClaudeTransport,
+          timeoutMs?: number,
+        ) => Promise<boolean>;
+      } = {},
+    ): ScriptedClaudeTransport {
+      return new ScriptedClaudeTransport({
+        notifyOnClose: true,
+        deferExitOnClose: opts.deferExitOnClose,
+        closeAndWait: opts.closeAndWait,
+        onControlSend: (req, reqId, t) => {
+          if (req.subtype === "initialize") {
+            t.replyControlSuccess(
+              reqId,
+              { current_permission_mode: "default" },
+              { sync: true },
+            );
+            return true;
+          }
+          return false;
+        },
+        onSend: (msg, t) => {
+          if (msg.type === "user") {
+            t.emitResult({ session_id: nativeId });
+            return true;
+          }
+          return false;
+        },
+      });
+    }
+
     async function seedClaudeSession(
       claudeHome: string,
       projectSlug: string,
@@ -1287,10 +924,8 @@ suite("Session Delete Drivers", () => {
       await fsPromises.mkdir(fileHistoryDir, { recursive: true });
       await fsPromises.writeFile(path.join(fileHistoryDir, "v1"), "keep");
 
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => linkHome,
+      const { driver } = makeClaudeDriver(linkHome, {
         checkCliAvailable: async () => false,
-        isPidAlive: () => false,
       });
 
       try {
@@ -1365,11 +1000,7 @@ suite("Session Delete Drivers", () => {
       );
       await fsPromises.copyFile(canonicalFile, backupFile);
 
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-      });
+      const { driver } = makeClaudeDriver(claudeHome);
 
       try {
         await assert.rejects(() => driver.deleteSession(dupId), {
@@ -1405,9 +1036,7 @@ suite("Session Delete Drivers", () => {
       await fsPromises.writeFile(path.join(sessionsDir, "999991.json"), "{bad");
 
       let livePids = new Set<number>([999991]);
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
-        checkCliAvailable: async () => true,
+      const { driver } = makeClaudeDriver(claudeHome, {
         isPidAlive: (pid) => livePids.has(pid),
       });
 
@@ -1448,42 +1077,13 @@ suite("Session Delete Drivers", () => {
       const nativeId = "claude-idle-1";
       await seedClaudeSession(claudeHome, "proj-a", nativeId);
 
-      const transports: MockClaudeTransport[] = [];
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-        createStreamClient: (opts) => {
-          const t = new MockClaudeTransport((msg, tr) => {
-            if (msg.type === "control_request") {
-              const req = msg.request as Record<string, unknown>;
-              if (req.subtype === "initialize") {
-                tr.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: msg.request_id,
-                    response: { current_permission_mode: "default" },
-                  },
-                });
-              }
-            } else if (msg.type === "user") {
-              tr.emit({
-                type: "result",
-                subtype: "success",
-                is_error: false,
-                session_id: nativeId,
-              });
-            }
-          });
-          transports.push(t);
-          return new ClaudeStreamClient({ ...opts, transport: t });
-        },
+      const { driver, transports } = makeClaudeDriver(claudeHome, {
+        createTransport: () => makeClaudeIdleTransport(nativeId),
       });
 
       try {
         await driver.sendMessage(nativeId, { text: "hello" });
-        await new Promise((r) => setTimeout(r, 25));
+        await sleep(25);
         assert.strictEqual(transports.length, 1);
 
         await driver.deleteSession(nativeId);
@@ -1499,45 +1099,16 @@ suite("Session Delete Drivers", () => {
       const nativeId = "claude-ordinary-idle-1";
       const filePath = await seedClaudeSession(claudeHome, "proj-a", nativeId);
 
-      const transports: MockClaudeTransport[] = [];
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
+      const { driver, transports } = makeClaudeDriver(claudeHome, {
         managedIdleTimeoutMs: 20,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-        createStreamClient: (opts) => {
-          const t = new MockClaudeTransport((msg, tr) => {
-            if (msg.type === "control_request") {
-              const req = msg.request as Record<string, unknown>;
-              if (req.subtype === "initialize") {
-                tr.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: msg.request_id,
-                    response: { current_permission_mode: "default" },
-                  },
-                });
-              }
-            } else if (msg.type === "user") {
-              tr.emit({
-                type: "result",
-                subtype: "success",
-                is_error: false,
-                session_id: nativeId,
-              });
-            }
-          });
-          t.deferExitOnClose = true;
-          transports.push(t);
-          return new ClaudeStreamClient({ ...opts, transport: t });
-        },
+        createTransport: () =>
+          makeClaudeIdleTransport(nativeId, { deferExitOnClose: true }),
       });
 
       try {
         await driver.sendMessage(nativeId, { text: "hello" });
         for (let i = 0; i < 100 && !transports[0]?.closed; i++) {
-          await new Promise((r) => setTimeout(r, 10));
+          await sleep(10);
         }
         assert.strictEqual(transports[0]?.closed, true);
 
@@ -1547,7 +1118,7 @@ suite("Session Delete Drivers", () => {
         assert.strictEqual(await exists(filePath), true);
 
         transports[0].finishExit();
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
         await driver.deleteSession(nativeId);
         assert.strictEqual(await exists(filePath), false);
       } finally {
@@ -1564,42 +1135,13 @@ suite("Session Delete Drivers", () => {
       const nativeId = "claude-stdin-err-1";
       const filePath = await seedClaudeSession(claudeHome, "proj-a", nativeId);
 
-      const transports: MockClaudeTransport[] = [];
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-        createStreamClient: (opts) => {
-          const t = new MockClaudeTransport((msg, tr) => {
-            if (msg.type === "control_request") {
-              const req = msg.request as Record<string, unknown>;
-              if (req.subtype === "initialize") {
-                tr.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: msg.request_id,
-                    response: { current_permission_mode: "default" },
-                  },
-                });
-              }
-            } else if (msg.type === "user") {
-              tr.emit({
-                type: "result",
-                subtype: "success",
-                is_error: false,
-                session_id: nativeId,
-              });
-            }
-          });
-          transports.push(t);
-          return new ClaudeStreamClient({ ...opts, transport: t });
-        },
+      const { driver, transports } = makeClaudeDriver(claudeHome, {
+        createTransport: () => makeClaudeIdleTransport(nativeId),
       });
 
       try {
         await driver.sendMessage(nativeId, { text: "hello" });
-        await new Promise((r) => setTimeout(r, 25));
+        await sleep(25);
         assert.strictEqual(transports.length, 1);
 
         // Simulate `ClaudeStdioTransport.closeWithReason()` firing on stdin error before OS exit.
@@ -1611,7 +1153,7 @@ suite("Session Delete Drivers", () => {
         assert.strictEqual(await exists(filePath), true);
 
         transports[0].finishExit();
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
         await driver.deleteSession(nativeId);
         assert.strictEqual(await exists(filePath), false);
       } finally {
@@ -1625,39 +1167,10 @@ suite("Session Delete Drivers", () => {
       const nativeId = "claude-preflight-idle-1";
       const filePath = await seedClaudeSession(claudeHome, "proj-a", nativeId);
 
-      const transports: MockClaudeTransport[] = [];
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
+      const { driver, transports } = makeClaudeDriver(claudeHome, {
         managedIdleTimeoutMs: 40,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-        createStreamClient: (opts) => {
-          const t = new MockClaudeTransport((msg, tr) => {
-            if (msg.type === "control_request") {
-              const req = msg.request as Record<string, unknown>;
-              if (req.subtype === "initialize") {
-                tr.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: msg.request_id,
-                    response: { current_permission_mode: "default" },
-                  },
-                });
-              }
-            } else if (msg.type === "user") {
-              tr.emit({
-                type: "result",
-                subtype: "success",
-                is_error: false,
-                session_id: nativeId,
-              });
-            }
-          });
-          t.deferExitOnClose = true;
-          transports.push(t);
-          return new ClaudeStreamClient({ ...opts, transport: t });
-        },
+        createTransport: () =>
+          makeClaudeIdleTransport(nativeId, { deferExitOnClose: true }),
       });
 
       const internals = driver as unknown as {
@@ -1674,7 +1187,7 @@ suite("Session Delete Drivers", () => {
           // Hold preflight open until the idle timer tears down the runtime
           // while the child process has not yet exited at the OS level.
           for (let i = 0; i < 100 && !transports[0]?.closed; i++) {
-            await new Promise((r) => setTimeout(r, 10));
+            await sleep(10);
           }
         }
         return origScan(id);
@@ -1695,7 +1208,7 @@ suite("Session Delete Drivers", () => {
 
         // Once the child confirms OS exit, delete succeeds.
         transports[0].finishExit();
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
         await driver.deleteSession(nativeId);
         assert.strictEqual(await exists(filePath), false);
       } finally {
@@ -1709,31 +1222,19 @@ suite("Session Delete Drivers", () => {
       const nativeId = "claude-failed-resume-1";
       const filePath = await seedClaudeSession(claudeHome, "proj-a", nativeId);
 
-      const transports: MockClaudeTransport[] = [];
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-        createStreamClient: (opts) => {
-          const t = new MockClaudeTransport((msg, tr) => {
-            if (msg.type === "control_request") {
-              const req = msg.request as Record<string, unknown>;
+      const { driver, transports } = makeClaudeDriver(claudeHome, {
+        createTransport: () =>
+          new ScriptedClaudeTransport({
+            notifyOnClose: true,
+            deferExitOnClose: true,
+            onControlSend: (req, reqId, t) => {
               if (req.subtype === "initialize") {
-                tr.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "error",
-                    request_id: msg.request_id,
-                    error: "initialize failed",
-                  },
-                });
+                t.replyControlError(reqId, "initialize failed", { sync: true });
+                return true;
               }
-            }
-          });
-          t.deferExitOnClose = true;
-          transports.push(t);
-          return new ClaudeStreamClient({ ...opts, transport: t });
-        },
+              return false;
+            },
+          }),
       });
 
       try {
@@ -1750,7 +1251,7 @@ suite("Session Delete Drivers", () => {
         assert.strictEqual(await exists(filePath), true);
 
         transports[0].finishExit();
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
         await driver.deleteSession(nativeId);
         assert.strictEqual(await exists(filePath), false);
       } finally {
@@ -1778,11 +1279,7 @@ suite("Session Delete Drivers", () => {
       const fifoPath = path.join(tombstoneDir, hash);
       await execFileAsync("mkfifo", [fifoPath]);
 
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-      });
+      const { driver } = makeClaudeDriver(claudeHome);
 
       try {
         await assert.rejects(() => driver.deleteSession(nativeId), {
@@ -1813,47 +1310,22 @@ suite("Session Delete Drivers", () => {
       const otherProj = path.join(claudeHome, "projects", "proj-b");
       await fsPromises.mkdir(otherProj, { recursive: true });
 
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-        createStreamClient: (opts) => {
-          const t = new MockClaudeTransport((msg, tr) => {
-            if (msg.type === "control_request") {
-              const req = msg.request as Record<string, unknown>;
-              if (req.subtype === "initialize") {
-                tr.emit({
-                  type: "control_response",
-                  response: {
-                    subtype: "success",
-                    request_id: msg.request_id,
-                    response: { current_permission_mode: "default" },
-                  },
-                });
-              }
-            } else if (msg.type === "user") {
-              tr.emit({
-                type: "result",
-                subtype: "success",
-                is_error: false,
-                session_id: nativeId,
-              });
-            }
-          });
-          const origCloseAndWait = t.closeAndWait.bind(t);
-          t.closeAndWait = async () => {
-            // Preflight project scan has completed; make otherProj unreadable
-            // before step-3 sibling scan runs so it hits real EACCES.
-            await fsPromises.chmod(otherProj, 0o000);
-            return origCloseAndWait();
-          };
-          return new ClaudeStreamClient({ ...opts, transport: t });
-        },
+      const { driver } = makeClaudeDriver(claudeHome, {
+        createTransport: () =>
+          makeClaudeIdleTransport(nativeId, {
+            closeAndWait: async (t) => {
+              // Preflight project scan has completed; make otherProj unreadable
+              // before step-3 sibling scan runs so it hits real EACCES.
+              await fsPromises.chmod(otherProj, 0o000);
+              t.close();
+              return true;
+            },
+          }),
       });
 
       try {
         await driver.sendMessage(nativeId, { text: "seed idle runtime" });
-        await new Promise((r) => setTimeout(r, 25));
+        await sleep(25);
 
         await driver.deleteSession(nativeId);
         assert.strictEqual(
@@ -1879,11 +1351,7 @@ suite("Session Delete Drivers", () => {
       const fileA = await seedClaudeSession(claudeHome, "proj-a", idA);
       await seedClaudeSession(claudeHome, "proj-a", idB);
 
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-      });
+      const { driver } = makeClaudeDriver(claudeHome);
 
       const internals = driver as unknown as {
         watching: boolean;
@@ -1991,6 +1459,58 @@ suite("Session Delete Drivers", () => {
   });
 
   suite("CopilotDriver.deleteSession", () => {
+    function makeCopilotDeleteTransport(
+      opts: {
+        closeAndWaitResult?: boolean;
+        deferExitOnClose?: boolean;
+        shouldFailLoad?: () => boolean;
+      } = {},
+    ): ScriptedAcpTransport {
+      return new ScriptedAcpTransport({
+        notifyOnClose: true,
+        closeAndWaitResult: opts.closeAndWaitResult,
+        deferExitOnClose: opts.deferExitOnClose,
+        sendAsync: async (line, t) => {
+          t.send(line);
+        },
+        onSend: (msg, t) => {
+          if (msg.method === "initialize") {
+            t.emit({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { protocolVersion: 1, agentCapabilities: {} },
+            });
+            return true;
+          }
+          if (msg.method === "session/load") {
+            if (opts.shouldFailLoad?.()) {
+              t.emit({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32000, message: "load failed" },
+              });
+            } else {
+              t.emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+            }
+            return true;
+          }
+          if (msg.method === "session/prompt") {
+            t.emit({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { stopReason: "end_turn" },
+            });
+            return true;
+          }
+          if (msg.method === "session/close") {
+            t.emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+            return true;
+          }
+          return false;
+        },
+      });
+    }
+
     async function seedCopilotSession(
       copilotHome: string,
       nativeId: string,
@@ -2068,10 +1588,8 @@ suite("Session Delete Drivers", () => {
         db.close();
       }
 
-      const driver = new CopilotDriver({
-        getCopilotHome: () => copilotHome,
+      const { driver } = makeCopilotDriver(copilotHome, {
         checkCliAvailable: async () => false,
-        isPidAlive: () => false,
       });
 
       try {
@@ -2142,9 +1660,7 @@ suite("Session Delete Drivers", () => {
       const caseId = "CopilotCase-1";
       await seedCopilotSession(copilotHome, caseId);
 
-      const driver = new CopilotDriver({
-        getCopilotHome: () => copilotHome,
-        checkCliAvailable: async () => true,
+      const { driver } = makeCopilotDriver(copilotHome, {
         isPidAlive: (pid) => pid === 777777,
       });
 
@@ -2264,10 +1780,8 @@ suite("Session Delete Drivers", () => {
       let raceProbeCount = 0;
       let swapProbeCount = 0;
       const seenCalls: Array<{ command: string; args: string[] }> = [];
-      const macDriver = new CopilotDriver({
-        getCopilotHome: () => copilotHome,
+      const { driver: macDriver } = makeCopilotDriver(copilotHome, {
         platform: "darwin",
-        checkCliAvailable: async () => true,
         isPidAlive: (pid) => pid === 777777,
         execLockProbe: async (command, args) => {
           seenCalls.push({ command, args });
@@ -2347,11 +1861,8 @@ suite("Session Delete Drivers", () => {
       const winNonEmptyLock = path.join(winNonEmptyDir, ".workspace-fork.lock");
       await fsPromises.writeFile(winNonEmptyLock, "payload");
 
-      const winDriver = new CopilotDriver({
-        getCopilotHome: () => copilotHome,
+      const { driver: winDriver } = makeCopilotDriver(copilotHome, {
         platform: "win32",
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
       });
 
       try {
@@ -2503,11 +2014,7 @@ suite("Session Delete Drivers", () => {
         this.skip();
       }
 
-      const driver = new CopilotDriver({
-        getCopilotHome: () => copilotHome,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-      });
+      const { driver } = makeCopilotDriver(copilotHome);
 
       try {
         const st = await fsPromises.lstat(lockPath, { bigint: true });
@@ -2527,7 +2034,7 @@ suite("Session Delete Drivers", () => {
           if (holder.exitCode !== null || holder.signalCode !== null) {
             break;
           }
-          await new Promise((r) => setTimeout(r, 50));
+          await sleep(50);
         }
         if (!lockedObserved) {
           this.skip();
@@ -2566,35 +2073,9 @@ suite("Session Delete Drivers", () => {
       const nativeId = "copilot-idle-1";
       const sessionDir = await seedCopilotSession(copilotHome, nativeId);
 
-      const transports: MockAcpTransport[] = [];
-      const driver = new CopilotDriver({
-        getCopilotHome: () => copilotHome,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-        createTransport: () => {
-          const t = new MockAcpTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { protocolVersion: 1, agentCapabilities: {} },
-              });
-            } else if (msg.method === "session/load") {
-              tr.emit({ jsonrpc: "2.0", id: msg.id, result: {} });
-            } else if (msg.method === "session/prompt") {
-              tr.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { stopReason: "end_turn" },
-              });
-            } else if (msg.method === "session/close") {
-              tr.emit({ jsonrpc: "2.0", id: msg.id, result: {} });
-            }
-          });
-          t.closeAndWaitResult = false;
-          transports.push(t);
-          return t;
-        },
+      const { driver, transports } = makeCopilotDriver(copilotHome, {
+        createTransport: () =>
+          makeCopilotDeleteTransport({ closeAndWaitResult: false }),
       });
 
       try {
@@ -2626,36 +2107,10 @@ suite("Session Delete Drivers", () => {
       const nativeId = "copilot-ordinary-idle-1";
       const sessionDir = await seedCopilotSession(copilotHome, nativeId);
 
-      const transports: MockAcpTransport[] = [];
-      const driver = new CopilotDriver({
-        getCopilotHome: () => copilotHome,
+      const { driver, transports } = makeCopilotDriver(copilotHome, {
         idleTimeoutMs: 20,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-        createTransport: () => {
-          const t = new MockAcpTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { protocolVersion: 1, agentCapabilities: {} },
-              });
-            } else if (msg.method === "session/load") {
-              tr.emit({ jsonrpc: "2.0", id: msg.id, result: {} });
-            } else if (msg.method === "session/prompt") {
-              tr.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { stopReason: "end_turn" },
-              });
-            } else if (msg.method === "session/close") {
-              tr.emit({ jsonrpc: "2.0", id: msg.id, result: {} });
-            }
-          });
-          t.deferExitOnClose = true;
-          transports.push(t);
-          return t;
-        },
+        createTransport: () =>
+          makeCopilotDeleteTransport({ deferExitOnClose: true }),
       });
 
       try {
@@ -2664,7 +2119,7 @@ suite("Session Delete Drivers", () => {
 
         // Wait for ordinary idle teardown to call client.close() while OS exit is still pending.
         for (let i = 0; i < 100 && !transports[0].closed; i++) {
-          await new Promise((r) => setTimeout(r, 10));
+          await sleep(10);
         }
         assert.strictEqual(transports[0].closed, true);
 
@@ -2676,7 +2131,7 @@ suite("Session Delete Drivers", () => {
 
         // Once the child actually exits, the closing guard clears and delete succeeds.
         transports[0].finishExit();
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
         await driver.deleteSession(nativeId);
         assert.strictEqual(await exists(sessionDir), false);
       } finally {
@@ -2690,42 +2145,13 @@ suite("Session Delete Drivers", () => {
       const nativeId = "copilot-failed-load-1";
       const sessionDir = await seedCopilotSession(copilotHome, nativeId);
 
-      const transports: MockAcpTransport[] = [];
       let failLoad = true;
-      const driver = new CopilotDriver({
-        getCopilotHome: () => copilotHome,
-        checkCliAvailable: async () => true,
-        isPidAlive: () => false,
-        createTransport: () => {
-          const t = new MockAcpTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { protocolVersion: 1, agentCapabilities: {} },
-              });
-            } else if (msg.method === "session/load") {
-              if (failLoad) {
-                tr.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  error: { code: -32000, message: "load failed" },
-                });
-              } else {
-                tr.emit({ jsonrpc: "2.0", id: msg.id, result: {} });
-              }
-            } else if (msg.method === "session/prompt") {
-              tr.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { stopReason: "end_turn" },
-              });
-            }
-          });
-          t.deferExitOnClose = true;
-          transports.push(t);
-          return t;
-        },
+      const { driver, transports } = makeCopilotDriver(copilotHome, {
+        createTransport: () =>
+          makeCopilotDeleteTransport({
+            deferExitOnClose: true,
+            shouldFailLoad: () => failLoad,
+          }),
       });
 
       const internals = driver as unknown as {
@@ -2766,7 +2192,7 @@ suite("Session Delete Drivers", () => {
           );
           i++
         ) {
-          await new Promise((r) => setTimeout(r, 10));
+          await sleep(10);
         }
         assert.strictEqual(
           emittedDeltas.some(
@@ -2805,7 +2231,7 @@ suite("Session Delete Drivers", () => {
           );
           i++
         ) {
-          await new Promise((r) => setTimeout(r, 10));
+          await sleep(10);
         }
         assert.strictEqual(
           emittedDeltas.some(
@@ -2833,10 +2259,8 @@ suite("Session Delete Drivers", () => {
       await seedCopilotSession(copilotHome, nativeId);
       const stateDir = path.join(copilotHome, "session-state");
 
-      const driver = new CopilotDriver({
-        getCopilotHome: () => copilotHome,
+      const { driver } = makeCopilotDriver(copilotHome, {
         checkCliAvailable: async () => false,
-        isPidAlive: () => false,
       });
 
       try {
@@ -2871,10 +2295,8 @@ suite("Session Delete Drivers", () => {
         "utf8",
       );
 
-      const driver = new CopilotDriver({
-        getCopilotHome: () => copilotHome,
+      const { driver } = makeCopilotDriver(copilotHome, {
         checkCliAvailable: async () => false,
-        isPidAlive: () => false,
       });
 
       try {
@@ -2931,10 +2353,9 @@ suite("Session Delete Drivers", () => {
       const customAgyHome = path.join(fakeHome, ".custom", "agy-alt");
       await seedAgySession(customAgyHome, "agy-custom-1");
 
-      const driver = new AgyDriver({
+      const { driver } = makeAgyDriver(customAgyHome, {
         getHomeDir: () => fakeHome,
-        getAgyHome: () => customAgyHome,
-        checkCliAvailable: async () => true,
+        isPresenceLocked: undefined,
       });
 
       try {
@@ -2964,10 +2385,8 @@ suite("Session Delete Drivers", () => {
         withConversation: true,
       });
 
-      const driver = new AgyDriver({
+      const { driver } = makeAgyDriver(agyHome, {
         getHomeDir: () => fakeHome,
-        getAgyHome: () => agyHome,
-        checkCliAvailable: async () => true,
         probePresenceLockForDelete: async () => "unlocked",
         runDeleteCommand: async () => ({
           code: 0,
@@ -3008,10 +2427,8 @@ suite("Session Delete Drivers", () => {
         withConversation: true,
       });
 
-      const driver = new AgyDriver({
+      const { driver } = makeAgyDriver(agyHome, {
         getHomeDir: () => fakeHome,
-        getAgyHome: () => agyHome,
-        checkCliAvailable: async () => true,
         probePresenceLockForDelete: async () => "unlocked",
         // Real `agy conversations clean --yes <id>` deletes `conversations/<id>.*`
         // and exits 0 while leaving `brain/<id>/` intact on disk.
@@ -3040,10 +2457,8 @@ suite("Session Delete Drivers", () => {
       });
 
       let lockCalls = 0;
-      const driver = new AgyDriver({
+      const { driver } = makeAgyDriver(agyHome, {
         getHomeDir: () => fakeHome,
-        getAgyHome: () => agyHome,
-        checkCliAvailable: async () => true,
         probePresenceLockForDelete: async () => {
           lockCalls += 1;
           // Unlocked before and after runtime release, then locked after clean exits.
@@ -3079,10 +2494,8 @@ suite("Session Delete Drivers", () => {
         withConversation: true,
       });
 
-      const driver = new AgyDriver({
+      const { driver } = makeAgyDriver(agyHome, {
         getHomeDir: () => fakeHome,
-        getAgyHome: () => agyHome,
-        checkCliAvailable: async () => true,
         probePresenceLockForDelete: async () => "unlocked",
         runDeleteCommand: async (id) => ({
           code: 1,
@@ -3124,10 +2537,8 @@ suite("Session Delete Drivers", () => {
       await seedAgySession(agyHome, idTimeoutPresent);
 
       let lockState: "locked" | "unlocked" | "unknown" = "unlocked";
-      const driver = new AgyDriver({
+      const { driver } = makeAgyDriver(agyHome, {
         getHomeDir: () => fakeHome,
-        getAgyHome: () => agyHome,
-        checkCliAvailable: async () => true,
         probePresenceLockForDelete: async () => lockState,
         runDeleteCommand: async (id) => {
           if (id === idTimeoutAbsent) {
@@ -3189,10 +2600,8 @@ suite("Session Delete Drivers", () => {
       });
 
       const lockCallsById = new Map<string, number>();
-      const driver = new AgyDriver({
+      const { driver } = makeAgyDriver(agyHome, {
         getHomeDir: () => fakeHome,
-        getAgyHome: () => agyHome,
-        checkCliAvailable: async () => true,
         probePresenceLockForDelete: async (id) => {
           const n = (lockCallsById.get(id) ?? 0) + 1;
           lockCallsById.set(id, n);
@@ -3247,11 +2656,10 @@ suite("Session Delete Drivers", () => {
       );
 
       let stdoutPayload = "unexpected warning banner without table rows\n";
-      const driver = new AgyDriver({
+      const { driver } = makeAgyDriver(agyHome, {
         getHomeDir: () => fakeHome,
-        getAgyHome: () => agyHome,
         platform: "win32",
-        checkCliAvailable: async () => true,
+        isPresenceLocked: undefined,
         execFileFn: async () => ({
           code: 0,
           stdout: stdoutPayload,
@@ -3289,10 +2697,8 @@ suite("Session Delete Drivers", () => {
         return;
       }
 
-      const driverEio = new AgyDriver({
+      const { driver: driverEio } = makeAgyDriver(agyHome, {
         getHomeDir: () => fakeHome,
-        getAgyHome: () => agyHome,
-        checkCliAvailable: async () => true,
         probePresenceLockForDelete: async () => "unlocked",
       });
       const brainDir = path.join(agyHome, "brain");
@@ -3331,10 +2737,8 @@ suite("Session Delete Drivers", () => {
         })}\n`,
       );
 
-      const driver = new AgyDriver({
+      const { driver } = makeAgyDriver(agyHome, {
         getHomeDir: () => fakeHome,
-        getAgyHome: () => agyHome,
-        checkCliAvailable: async () => true,
         probePresenceLockForDelete: async () => "unlocked",
         runDeleteCommand: async () => {
           await fsPromises.rm(seeded.convFile, { force: true });
