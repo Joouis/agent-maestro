@@ -208,11 +208,14 @@ function WorkspaceNotice({
     } catch (err) {
       setConfirm(false);
       setFailure(
-        err instanceof ApiError && err.status === 404
-          ? "Update Agent Maestro on this computer or change the setting in VS Code."
-          : err instanceof ApiError && err.status === 409
-            ? err.message
-            : "Could not confirm the change. Refresh the preview before trying again, or change the setting in VS Code.",
+        err instanceof ApiError &&
+          (err.status === 501 || err.code === "endpoint_feature_unsupported")
+          ? err.message
+          : err instanceof ApiError && err.status === 404
+            ? "Update Agent Maestro on this computer or change the setting in VS Code."
+            : err instanceof ApiError && err.status === 409
+              ? err.message
+              : "Could not confirm the change. Refresh the preview before trying again, or change the setting in VS Code.",
       );
     }
   };
@@ -504,12 +507,16 @@ export function ResourcePreview({
           controller.signal.aborted
             ? "Preview timed out. Try again."
             : err instanceof ApiError &&
-                err.status === 404 &&
-                err.code !== "preview_not_found"
-              ? "Preview unavailable. Check the session and update Agent Maestro on its computer."
-              : err instanceof ApiError
-                ? err
-                : "Could not load this file.",
+                (err.status === 501 ||
+                  err.code === "endpoint_feature_unsupported")
+              ? err.message
+              : err instanceof ApiError &&
+                  err.status === 404 &&
+                  err.code !== "preview_not_found"
+                ? "Preview unavailable. Check the session and update Agent Maestro on its computer."
+                : err instanceof ApiError
+                  ? err
+                  : "Could not load this file.",
         );
       })
       .finally(() => window.clearTimeout(timer));

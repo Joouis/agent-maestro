@@ -62,6 +62,7 @@ import {
   DeletePushSubscriptionResponseSchema,
   DeleteSessionQuerySchema,
   DeleteSessionResponseSchema,
+  DiscoverDevTunnelsResponseSchema,
   EndpointPublicViewSchema,
   EndpointTestResponseSchema,
   EndpointsListResponseSchema,
@@ -96,6 +97,7 @@ import {
   SessionQueueMutationResponseSchema,
   SessionQueueSnapshotSchema,
   TestEndpointRequestSchema,
+  TestSavedEndpointRequestSchema,
   TranscriptPageSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
@@ -168,6 +170,10 @@ const FEDERATION_ERROR_RESPONSES = {
     content: { "application/json": { schema: ErrorResponseSchema } },
     description: "Unexpected internal error",
   },
+  501: {
+    content: { "application/json": { schema: ErrorResponseSchema } },
+    description: "Feature unsupported by remote endpoint version",
+  },
   502: {
     content: { "application/json": { schema: ErrorResponseSchema } },
     description: "Remote endpoint error",
@@ -216,6 +222,14 @@ export interface PodiumRoutesOptions {
   /** Mirrors `agent-maestro.allowOutsideWorkspaceAccess` (defaults to `false`). */
   getAllowOutsideWorkspaceAccess?: () => boolean;
   canSetWorkspaceAccess?: (c: Context) => boolean;
+  /**
+   * Strong host-config / host-account gate (Admin API Key set + authenticated +
+   * exact same-origin for browser requests or non-cookie bearer auth). Gates
+   * silent OBO Dev Tunnel access and active Dev Tunnel discovery.
+   */
+  canMutateHostConfig?: (c: Context) => boolean;
+  /** Local proxy server port used to highlight matching discovered Dev Tunnels. */
+  defaultPort?: number;
   setAllowOutsideWorkspaceAccess?: (enabled: boolean) => Promise<void>;
   /** Returns resolved agent storage homes (excluded from eligible recent dirs). */
   getAgentHomes?: () => string[];
@@ -275,13 +289,38 @@ const testCandidateEndpointRoute = createRoute({
   },
 });
 
+const discoverDevTunnelsRoute = createRoute({
+  method: "post",
+  path: "/endpoints/discover-tunnels",
+  tags: ["Podium"],
+  summary:
+    "List active Dev Tunnels visible to the VS Code account signed in on this Podium host",
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: DiscoverDevTunnelsResponseSchema },
+      },
+      description:
+        "Active Dev Tunnels discovered from the host VS Code account",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
 const testSavedEndpointRoute = createRoute({
   method: "post",
   path: "/endpoints/{id}/test",
   tags: ["Podium"],
-  summary: "Re-test an already saved remote endpoint using its stored API key",
+  summary:
+    "Re-test a saved remote endpoint using its stored API key, or run a non-mutating Edit probe with optional baseUrl, apiKey, clearApiKey, or reconnectPrivateTunnel overrides",
   request: {
     params: z.object({ id: z.string().min(1) }),
+    body: {
+      content: {
+        "application/json": { schema: TestSavedEndpointRequestSchema },
+      },
+      required: false,
+    },
   },
   responses: {
     200: {
@@ -1554,7 +1593,8 @@ function controlErrorStatus(
   }
 }
 
-type PodiumErrorStatus = 400 | 403 | 404 | 409 | 429 | 500 | 502 | 503 | 504;
+type PodiumErrorStatus =
+  400 | 403 | 404 | 409 | 429 | 500 | 501 | 502 | 503 | 504;
 
 function toEndpointErrorResponse(error: EndpointOperationError): {
   status: PodiumErrorStatus;
@@ -2099,11 +2139,174 @@ export function registerPodiumRoutes(
     );
   });
 
+  // Normalize empty/whitespace POST bodies on optional-body routes (`/endpoints/:id/test`,
+  // `/sessions/:id/fork`, and `/sessions/:id/queue/resume`) before `@hono/zod-openapi`
+  // runs JSON validation so callers can send empty bodies with or without
+  // `Content-Type: application/json`. Uses a single-pass peek (up to 1024 bytes)
+  // and forwards any unread chunks cleanly without `.clone()` tee cancellation
+  // deadlocks on chunked requests.
+  const OPTIONAL_JSON_BODY_PEEK_BYTES = 1024;
+  const normalizeOptionalJsonBody: Parameters<typeof app.use>[1] = async (
+    c,
+    next,
+  ) => {
+    if (c.req.method === "POST") {
+      const contentLengthHeader = c.req.raw.headers
+        .get("content-length")
+        ?.trim();
+      const declaredLen =
+        contentLengthHeader !== undefined && /^\d+$/.test(contentLengthHeader)
+          ? Number(contentLengthHeader)
+          : NaN;
+      const replaceRawRequest = (rewritten: Request) => {
+        Object.defineProperty(c.req, "raw", {
+          value: rewritten,
+          configurable: true,
+          writable: true,
+        });
+      };
+      const buildEmptyJsonRequest = () => {
+        const headers = new Headers(c.req.raw.headers);
+        headers.set("content-type", "application/json");
+        headers.set("content-length", "2");
+        headers.delete("transfer-encoding");
+        return new Request(c.req.raw.url, {
+          method: "POST",
+          headers,
+          body: "{}",
+        });
+      };
+
+      if (c.req.raw.body === null || declaredLen === 0) {
+        replaceRawRequest(buildEmptyJsonRequest());
+      } else if (
+        Number.isNaN(declaredLen) ||
+        (declaredLen > 0 && declaredLen <= OPTIONAL_JSON_BODY_PEEK_BYTES)
+      ) {
+        const reader = c.req.raw.body.getReader();
+        let readBytes = 0;
+        let exceeded = false;
+        let streamDone = false;
+        const chunks: Uint8Array[] = [];
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              streamDone = true;
+              break;
+            }
+            if (!value || value.byteLength === 0) {
+              continue;
+            }
+            chunks.push(value);
+            readBytes += value.byteLength;
+            if (readBytes > OPTIONAL_JSON_BODY_PEEK_BYTES) {
+              exceeded = true;
+              break;
+            }
+          }
+        } catch (err) {
+          await reader.cancel().catch(() => undefined);
+          throw err;
+        }
+
+        if (!exceeded && streamDone) {
+          const buf = Buffer.concat(chunks);
+          if (buf.toString("utf8").trim().length === 0) {
+            replaceRawRequest(buildEmptyJsonRequest());
+          } else {
+            const headers = new Headers(c.req.raw.headers);
+            headers.set("content-length", String(buf.byteLength));
+            headers.delete("transfer-encoding");
+            replaceRawRequest(
+              new Request(c.req.raw.url, {
+                method: "POST",
+                headers,
+                body: buf,
+              }),
+            );
+          }
+        } else {
+          // Reconstruct a single-pass ReadableStream that replays peeked chunks
+          // followed by the remaining chunks from `reader`.
+          let chunkIdx = 0;
+          const replayStream = new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              if (chunkIdx < chunks.length) {
+                controller.enqueue(chunks[chunkIdx++]);
+                return;
+              }
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) {
+                  controller.close();
+                  return;
+                }
+                if (value && value.byteLength > 0) {
+                  controller.enqueue(value);
+                  return;
+                }
+              }
+            },
+            async cancel(reason) {
+              await reader.cancel(reason).catch(() => undefined);
+            },
+          });
+          const headers = new Headers(c.req.raw.headers);
+          const init = {
+            method: "POST",
+            headers,
+            body: replayStream,
+            duplex: "half",
+          } as RequestInit;
+          replaceRawRequest(new Request(c.req.raw.url, init));
+        }
+      }
+    }
+    await next();
+  };
+  app.use("/endpoints/:id/test", normalizeOptionalJsonBody);
+  app.use("/sessions/:id/fork", normalizeOptionalJsonBody);
+  app.use("/sessions/:id/queue/resume", normalizeOptionalJsonBody);
+
+  const canUseSilentTunnelObo = (c: Context): boolean =>
+    Boolean(options.canMutateHostConfig?.(c));
+
+  app.openapi(discoverDevTunnelsRoute, async (c) => {
+    try {
+      const manager = requireEndpointManagementAccess(c);
+      if (!canUseSilentTunnelObo(c)) {
+        return c.json(
+          {
+            message:
+              "Set a local Admin API Key in VS Code and sign in on this Podium host to discover Dev Tunnels.",
+            code: "admin_key_required",
+          },
+          403,
+        );
+      }
+      const tunnels = await manager.discoverDevTunnels(
+        options.defaultPort,
+        c.req.raw.signal,
+      );
+      return c.json({ tunnels }, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to discover active Dev Tunnels",
+        "Failed to discover Dev Tunnels",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
   app.openapi(testCandidateEndpointRoute, async (c) => {
     const body = c.req.valid("json");
     try {
       const manager = requireEndpointManagementAccess(c);
-      const result = await manager.testCandidateEndpoint(body);
+      const result = await manager.testCandidateEndpoint(body, {
+        allowSilentTunnelObo: canUseSilentTunnelObo(c),
+      });
       return c.json(result, 200);
     } catch (error) {
       const err = toControlErrorResponse(
@@ -2117,9 +2320,31 @@ export function registerPodiumRoutes(
 
   app.openapi(testSavedEndpointRoute, async (c) => {
     const { id } = c.req.valid("param");
+    const body = c.req.valid("json") ?? {};
     try {
       const manager = requireEndpointManagementAccess(c);
-      const result = await manager.testSavedEndpoint(id);
+      const allowSilentTunnelObo = canUseSilentTunnelObo(c);
+      if (body.reconnectPrivateTunnel && !allowSilentTunnelObo) {
+        return c.json(
+          {
+            message:
+              "Set a local Admin API Key in VS Code and sign in to reconnect Private Dev Tunnel access from Podium.",
+            code: "admin_key_required",
+          },
+          403,
+        );
+      }
+      const result = await manager.testSavedEndpoint(id, {
+        ...(body.baseUrl !== undefined ? { baseUrl: body.baseUrl } : {}),
+        ...(body.apiKey !== undefined ? { apiKey: body.apiKey } : {}),
+        ...(body.clearApiKey !== undefined
+          ? { clearApiKey: body.clearApiKey }
+          : {}),
+        ...(body.reconnectPrivateTunnel !== undefined
+          ? { reconnectPrivateTunnel: body.reconnectPrivateTunnel }
+          : {}),
+        allowSilentTunnelObo,
+      });
       return c.json(result, 200);
     } catch (error) {
       const err = toControlErrorResponse(
@@ -2135,7 +2360,9 @@ export function registerPodiumRoutes(
     const body = c.req.valid("json");
     try {
       const manager = requireEndpointManagementAccess(c);
-      const created = await manager.createEndpoint(body);
+      const created = await manager.createEndpoint(body, {
+        allowSilentTunnelObo: canUseSilentTunnelObo(c),
+      });
       return c.json(created, 201);
     } catch (error) {
       const err = toControlErrorResponse(
@@ -2152,7 +2379,20 @@ export function registerPodiumRoutes(
     const body = c.req.valid("json");
     try {
       const manager = requireEndpointManagementAccess(c);
-      const updated = await manager.updateEndpoint(id, body);
+      const allowSilentTunnelObo = canUseSilentTunnelObo(c);
+      if (body.reconnectPrivateTunnel && !allowSilentTunnelObo) {
+        return c.json(
+          {
+            message:
+              "Set a local Admin API Key in VS Code and sign in to reconnect Private Dev Tunnel access from Podium.",
+            code: "admin_key_required",
+          },
+          403,
+        );
+      }
+      const updated = await manager.updateEndpoint(id, body, {
+        allowSilentTunnelObo,
+      });
       return c.json(updated, 200);
     } catch (error) {
       const err = toControlErrorResponse(
@@ -2976,134 +3216,6 @@ export function registerPodiumRoutes(
       return c.json(err.body, err.status);
     }
   });
-
-  // Normalize empty/whitespace POST bodies on optional-body routes (`/sessions/:id/fork`
-  // and `/sessions/:id/queue/resume`) before `@hono/zod-openapi` runs JSON validation
-  // so callers can send empty bodies with or without `Content-Type: application/json`.
-  // Uses a single-pass peek (up to 1024 bytes) and forwards any unread chunks cleanly
-  // without `.clone()` tee cancellation deadlocks on chunked requests.
-  const OPTIONAL_JSON_BODY_PEEK_BYTES = 1024;
-  const normalizeOptionalJsonBody: Parameters<typeof app.use>[1] = async (
-    c,
-    next,
-  ) => {
-    if (c.req.method === "POST") {
-      const contentLengthHeader = c.req.raw.headers
-        .get("content-length")
-        ?.trim();
-      const declaredLen =
-        contentLengthHeader !== undefined && /^\d+$/.test(contentLengthHeader)
-          ? Number(contentLengthHeader)
-          : NaN;
-      const replaceRawRequest = (rewritten: Request) => {
-        Object.defineProperty(c.req, "raw", {
-          value: rewritten,
-          configurable: true,
-          writable: true,
-        });
-      };
-      const buildEmptyJsonRequest = () => {
-        const headers = new Headers(c.req.raw.headers);
-        headers.set("content-type", "application/json");
-        headers.set("content-length", "2");
-        headers.delete("transfer-encoding");
-        return new Request(c.req.raw.url, {
-          method: "POST",
-          headers,
-          body: "{}",
-        });
-      };
-
-      if (c.req.raw.body === null || declaredLen === 0) {
-        replaceRawRequest(buildEmptyJsonRequest());
-      } else if (
-        Number.isNaN(declaredLen) ||
-        (declaredLen > 0 && declaredLen <= OPTIONAL_JSON_BODY_PEEK_BYTES)
-      ) {
-        const reader = c.req.raw.body.getReader();
-        let readBytes = 0;
-        let exceeded = false;
-        let streamDone = false;
-        const chunks: Uint8Array[] = [];
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) {
-              streamDone = true;
-              break;
-            }
-            if (!value || value.byteLength === 0) {
-              continue;
-            }
-            chunks.push(value);
-            readBytes += value.byteLength;
-            if (readBytes > OPTIONAL_JSON_BODY_PEEK_BYTES) {
-              exceeded = true;
-              break;
-            }
-          }
-        } catch (err) {
-          await reader.cancel().catch(() => undefined);
-          throw err;
-        }
-
-        if (!exceeded && streamDone) {
-          const buf = Buffer.concat(chunks);
-          if (buf.toString("utf8").trim().length === 0) {
-            replaceRawRequest(buildEmptyJsonRequest());
-          } else {
-            const headers = new Headers(c.req.raw.headers);
-            headers.set("content-length", String(buf.byteLength));
-            headers.delete("transfer-encoding");
-            replaceRawRequest(
-              new Request(c.req.raw.url, {
-                method: "POST",
-                headers,
-                body: buf,
-              }),
-            );
-          }
-        } else {
-          // Reconstruct a single-pass ReadableStream that replays peeked chunks
-          // followed by the remaining chunks from `reader`.
-          let chunkIdx = 0;
-          const replayStream = new ReadableStream<Uint8Array>({
-            async pull(controller) {
-              if (chunkIdx < chunks.length) {
-                controller.enqueue(chunks[chunkIdx++]);
-                return;
-              }
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) {
-                  controller.close();
-                  return;
-                }
-                if (value && value.byteLength > 0) {
-                  controller.enqueue(value);
-                  return;
-                }
-              }
-            },
-            async cancel(reason) {
-              await reader.cancel(reason).catch(() => undefined);
-            },
-          });
-          const headers = new Headers(c.req.raw.headers);
-          const init = {
-            method: "POST",
-            headers,
-            body: replayStream,
-            duplex: "half",
-          } as RequestInit;
-          replaceRawRequest(new Request(c.req.raw.url, init));
-        }
-      }
-    }
-    await next();
-  };
-  app.use("/sessions/:id/fork", normalizeOptionalJsonBody);
-  app.use("/sessions/:id/queue/resume", normalizeOptionalJsonBody);
 
   app.openapi(forkSessionRoute, async (c) => {
     const { id } = c.req.valid("param");

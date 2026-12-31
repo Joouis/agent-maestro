@@ -258,11 +258,12 @@ Open **Endpoints** in the sidebar footer and pair each remote Agent Maestro usin
 
 **Private VS Code Dev Tunnels.** Keep the forwarded port **Private**. Pairing uses VS Code's built-in GitHub sign-in on the computer serving Podium. No separate Dev Tunnels CLI installation is required.
 
-1. On the remote machine, set an AM Admin API Key and copy the forwarded address or Podium link from **Podium Setup**.
-2. In the local VS Code window serving Podium, run **Agent Maestro: Connect Private Dev Tunnel**. Paste the link, allow GitHub access using the account that forwarded the port and confirm the destination.
-3. Within ten minutes, open **Endpoints → Add Endpoint**, paste the same link, enter the remote Admin API Key and choose **Test Connection** and **Save**. For a saved endpoint, use **Test** after reconnecting. If the address changes, authorize the new address before editing the endpoint.
+1. On the remote machine, set an AM Admin API Key and forward port `23333` (Private) in VS Code **Ports**.
+2. On the computer serving Podium (with a local Admin API Key configured and signed in to the same GitHub account in VS Code), open **Endpoints → Add Endpoint** and choose **Discover from VS Code account** (or paste the forwarded address / Podium link), enter the remote Admin API Key, then choose **Test Connection** and **Save**. Private access is authorized automatically.
+3. If the forwarded Dev Tunnel URL rotates later for the same machine, open **Edit**, pick or paste the new URL, and leave the remote Admin API Key blank to reuse the saved key after pre-auth identity verification.
+4. If VS Code on the primary needs interactive sign-in/consent (or if the primary is keyless on loopback), run **Agent Maestro: Connect Private Dev Tunnel** in the local VS Code window serving Podium to sign in once or pre-authorize a single URL for ten minutes.
 
-The host requests a connect credential for the selected port. Background renewal uses silent VS Code authentication. **Agent Maestro: Disconnect Private Dev Tunnel** retires the local grant and keeps forwarding, VS Code sign-in and the remote Admin API Key intact. See [troubleshooting and verification](podium/endpoints.md#private-dev-tunnels).
+The host requests a connect credential for the selected port. Background renewal uses silent VS Code authentication. **Agent Maestro: Disconnect Private Dev Tunnel** retires the local grant and keeps forwarding, VS Code sign-in and the remote Admin API Key intact; use **Reconnect** in **Endpoints** (or re-authorize in Edit) to restore private tunnel access explicitly. See [troubleshooting and verification](podium/endpoints.md#private-dev-tunnels).
 
 AM stores keys in VS Code `SecretStorage`. Paired sessions share the sidebar. Choose a machine in **New chat** or **Environment Doctor**. After cloning a VM or profile, run **Agent Maestro: Regenerate Podium Node ID** on the clone.
 

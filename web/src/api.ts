@@ -10,6 +10,7 @@ import type {
   CreateEndpointInput,
   CreateSessionInput,
   CreateSessionResult,
+  DiscoverDevTunnelsResponse,
   EndpointPublicView,
   EndpointTestResult,
   EndpointsListResponse,
@@ -32,6 +33,7 @@ import type {
   SendMessageResult,
   SessionConfigOptions,
   SessionQueueSnapshot,
+  TestSavedEndpointInput,
   TurnOutcome,
   UnifiedEvent,
   UnifiedSession,
@@ -84,7 +86,8 @@ export function isAuthOrOriginError(err: unknown): boolean {
     err.code !== "workspace_forbidden" &&
     err.code !== "preview_outside_workspace" &&
     err.code !== "federation_admin_key_required" &&
-    err.code !== "notifications_admin_key_required"
+    err.code !== "notifications_admin_key_required" &&
+    err.code !== "admin_key_required"
   );
 }
 
@@ -273,12 +276,46 @@ export function testCandidateEndpoint(input: {
   });
 }
 
+export function discoverDevTunnels(
+  signal?: AbortSignal,
+): Promise<DiscoverDevTunnelsResponse> {
+  return requestJson<DiscoverDevTunnelsResponse>(
+    "/api/v1/endpoints/discover-tunnels",
+    {
+      method: "POST",
+      cache: "no-store",
+      signal,
+    },
+  );
+}
+
 export function testSavedEndpoint(
   endpointId: string,
+  options?: TestSavedEndpointInput,
 ): Promise<EndpointTestResult> {
+  const payload: TestSavedEndpointInput = {};
+  if (options?.baseUrl !== undefined) {
+    payload.baseUrl = options.baseUrl;
+  }
+  if (options?.apiKey !== undefined) {
+    payload.apiKey = options.apiKey;
+  }
+  if (options?.clearApiKey !== undefined) {
+    payload.clearApiKey = options.clearApiKey;
+  }
+  if (options?.reconnectPrivateTunnel !== undefined) {
+    payload.reconnectPrivateTunnel = options.reconnectPrivateTunnel;
+  }
+  const hasBody = Object.keys(payload).length > 0;
   return requestJson<EndpointTestResult>(
     `/api/v1/endpoints/${encodeURIComponent(endpointId)}/test`,
-    { method: "POST" },
+    hasBody
+      ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      : { method: "POST" },
   );
 }
 

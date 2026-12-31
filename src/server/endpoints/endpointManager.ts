@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import * as os from "node:os";
 import type * as vscode from "vscode";
 import { z } from "zod";
@@ -8,6 +8,7 @@ import {
   type AgentId,
   type AgentInfo,
   type CreateSessionResult,
+  type DiscoveredDevTunnel,
   type EndpointPublicView,
   type EndpointRemovedEvent,
   type EndpointSessionsSyncEvent,
@@ -28,6 +29,7 @@ import {
   type SessionDelta,
   type SessionQueueSnapshot,
   type StoredEndpointRecord,
+  type TunnelAuthProvider,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
@@ -135,7 +137,17 @@ const PROBE_RATE_LIMIT_WINDOW_MS = 60_000;
 const RECONNECT_BACKOFF_BASE_MS = 1_000;
 const RECONNECT_BACKOFF_MAX_MS = 30_000;
 
-export type PeerHttpStatus = 400 | 403 | 404 | 409 | 429 | 502 | 503 | 504;
+export type PeerHttpStatus =
+  400 | 403 | 404 | 409 | 429 | 501 | 502 | 503 | 504;
+
+export const SUPPORTED_PODIUM_PROTOCOL_VERSION = 1;
+
+export function computeNodeIdHash(nodeId: string): string {
+  return createHash("sha256")
+    .update(`am-node:${nodeId}`, "utf8")
+    .digest("hex")
+    .slice(0, 16);
+}
 
 export class EndpointOperationError extends Error {
   readonly status: PeerHttpStatus;
@@ -271,6 +283,10 @@ export interface EndpointManagerOptions {
 
 const HEALTH_BODY_SCHEMA = z.object({
   name: z.literal("Agent Maestro"),
+  nodeIdHash: z
+    .string()
+    .regex(/^[0-9a-f]{16}$/)
+    .optional(),
 });
 
 const REMOTE_ERROR_BODY_SCHEMA = z.object({
@@ -507,9 +523,13 @@ export class EndpointManager {
       version: this.version,
       platform: this.platform,
       pathSeparator: this.platform === "win32" ? "\\" : "/",
-      protocolVersion: 1,
+      protocolVersion: SUPPORTED_PODIUM_PROTOCOL_VERSION,
       authRequired: this.getAuthRequired(),
     };
+  }
+
+  getLocalNodeIdHash(): string {
+    return computeNodeIdHash(this.nodeId);
   }
 
   private loadPersistedEndpoints(): void {
@@ -560,6 +580,16 @@ export class EndpointManager {
           ...(raw.pathSeparator === "/" || raw.pathSeparator === "\\"
             ? { pathSeparator: raw.pathSeparator }
             : {}),
+          ...(Array.isArray(raw.features)
+            ? {
+                features: raw.features
+                  .filter(
+                    (f): f is string =>
+                      typeof f === "string" && f.length > 0 && f.length <= 64,
+                  )
+                  .slice(0, 64),
+              }
+            : {}),
           createdAt:
             typeof raw.createdAt === "string"
               ? raw.createdAt
@@ -570,8 +600,15 @@ export class EndpointManager {
               : new Date(this.now()).toISOString(),
         };
         if (typeof raw.privateTunnelId === "string" && raw.privateTunnelId) {
-          this.tunnels.bind(record.baseUrl, raw.privateTunnelId);
+          const tunnelProvider: TunnelAuthProvider = "github";
+          this.tunnels.bind(
+            record.baseUrl,
+            raw.privateTunnelId,
+            false,
+            tunnelProvider,
+          );
           record.privateTunnelId = raw.privateTunnelId;
+          record.privateTunnelProvider = tunnelProvider;
         }
         this.endpoints.set(record.id, {
           record,
@@ -777,10 +814,18 @@ export class EndpointManager {
     );
   }
 
-  resetPrivateAuthentication(): void {
-    this.tunnels.stop();
+  resetPrivateAuthentication(provider?: TunnelAuthProvider): void {
+    const affected = provider
+      ? new Set(this.tunnels.resetByProvider(provider))
+      : undefined;
+    if (!provider) {
+      this.tunnels.stop();
+    }
     for (const state of this.endpoints.values()) {
       if (!state.record.privateTunnelId || !state.record.enabled) {
+        continue;
+      }
+      if (affected && !affected.has(state.record.baseUrl)) {
         continue;
       }
       state.generation++;
@@ -796,8 +841,66 @@ export class EndpointManager {
     return this.tunnels.origins();
   }
 
-  /** VS Code command only. Web requests cannot grant the host permission to use its VS Code identity. */
-  async setPrivateTunnel(origin: string, id?: string): Promise<void> {
+  async discoverDevTunnels(
+    defaultPort = 23333,
+    signal?: AbortSignal,
+  ): Promise<DiscoveredDevTunnel[]> {
+    if (!this.multiEndpointEnabled) {
+      throw new EndpointOperationError(
+        503,
+        "endpoints_unavailable",
+        "Endpoint management is unavailable on this host.",
+      );
+    }
+    this.consumeProbeToken();
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, this.discovery.signal])
+      : this.discovery.signal;
+    let active;
+    try {
+      active = await this.tunnels.listActive(combinedSignal);
+    } catch (err) {
+      if (err instanceof TunnelAccessError) {
+        throw new EndpointOperationError(502, err.code, err.message);
+      }
+      throw this.mapTransportError(err, false);
+    }
+    const pairedByOrigin = new Map<string, string>();
+    for (const state of this.endpoints.values()) {
+      pairedByOrigin.set(state.record.baseUrl, state.record.name);
+    }
+    return active
+      .map((entry): DiscoveredDevTunnel => {
+        const paired = pairedByOrigin.get(entry.origin);
+        return {
+          origin: entry.origin,
+          port: entry.port,
+          cluster: entry.cluster,
+          tunnelId: entry.tunnelId,
+          provider: entry.provider,
+          ...(paired ? { alreadyPairedName: paired } : {}),
+          matchesDefaultPort: entry.port === defaultPort,
+        };
+      })
+      .sort((a, b) => {
+        if (a.matchesDefaultPort !== b.matchesDefaultPort) {
+          return a.matchesDefaultPort ? -1 : 1;
+        }
+        const aPaired = a.alreadyPairedName ? 1 : 0;
+        const bPaired = b.alreadyPairedName ? 1 : 0;
+        if (aPaired !== bPaired) {
+          return aPaired - bPaired;
+        }
+        return a.origin.localeCompare(b.origin);
+      });
+  }
+
+  /** Local VS Code command grant (interactive confirmation) or explicit clear. */
+  async setPrivateTunnel(
+    origin: string,
+    id?: string,
+    provider: TunnelAuthProvider = "github",
+  ): Promise<void> {
     const target = devTunnelAddress(origin);
     if (!target || target.origin !== origin) {
       throw new EndpointOperationError(
@@ -823,8 +926,9 @@ export class EndpointManager {
         );
       }
       const prior = this.tunnels.id(origin);
+      const priorProvider = this.tunnels.authProvider(origin) ?? "github";
       if (id) {
-        this.tunnels.bind(origin, id, !state);
+        this.tunnels.bind(origin, id, !state, provider);
       } else {
         this.tunnels.remove(origin);
       }
@@ -832,13 +936,17 @@ export class EndpointManager {
         return;
       }
       const previous = state.record;
-      state.record = { ...previous, privateTunnelId: id };
+      state.record = {
+        ...previous,
+        privateTunnelId: id,
+        privateTunnelProvider: id ? provider : undefined,
+      };
       try {
         await this.persistEndpoints();
       } catch (err) {
         state.record = previous;
         if (prior) {
-          this.tunnels.bind(origin, prior);
+          this.tunnels.bind(origin, prior, false, priorProvider);
         } else {
           this.tunnels.remove(origin);
         }
@@ -887,6 +995,7 @@ export class EndpointManager {
         : {}),
       ...(r.platform ? { platform: r.platform } : {}),
       ...(r.pathSeparator ? { pathSeparator: r.pathSeparator } : {}),
+      ...(r.features ? { features: r.features } : {}),
       ...(replacedEndpointId ? { replacedEndpointId } : {}),
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
@@ -915,6 +1024,7 @@ export class EndpointManager {
                 ? { platform: r.platform as NodeJS.Platform }
                 : {}),
               ...(r.pathSeparator ? { pathSeparator: r.pathSeparator } : {}),
+              ...(r.features ? { features: r.features } : {}),
             },
           }
         : {}),
@@ -1117,7 +1227,10 @@ export class EndpointManager {
         baseUrl,
         path: "/health",
         method: "GET",
-        headers: this.tunnelHeaders(ticket),
+        headers: {
+          "X-AM-Peer-Hop": "1",
+          ...this.tunnelHeaders(ticket),
+        },
         timeoutMs: HEALTH_TIMEOUT_MS,
         maxBodyBytes: HEALTH_MAX_BYTES,
         signal,
@@ -1168,6 +1281,145 @@ export class EndpointManager {
   }
 
   /**
+   * Resolves a Dev Tunnel origin silently via the host's signed-in VS Code
+   * account without mutating `this.tunnels`. Returns `undefined` if the origin
+   * is not a Dev Tunnel URL, already has a grant (unless `forceResolve` is set
+   * for explicit Reconnect), or the provider does not support silent OBO.
+   */
+  private async resolveEphemeralTunnelSilent(
+    origin: string,
+    signal?: AbortSignal,
+    options?: { forceResolve?: boolean },
+  ): Promise<
+    | {
+        id: string;
+        provider: TunnelAuthProvider;
+        ticket: TunnelTicket;
+        authGeneration: number;
+      }
+    | undefined
+  > {
+    const existingGrantId = this.tunnels.id(origin);
+    if (
+      !devTunnelAddress(origin) ||
+      (!options?.forceResolve && existingGrantId)
+    ) {
+      return undefined;
+    }
+    const authGeneration = this.tunnels.generation;
+    const effectiveSignal = signal ?? this.discovery.signal;
+    try {
+      // Bypass the 5s listing cache only when explicitly re-resolving an
+      // already-bound origin (e.g. tunnel recreated under the same alias).
+      const resolved = await this.tunnels.resolveEphemeral(
+        origin,
+        effectiveSignal,
+        options?.forceResolve && existingGrantId
+          ? { bypassCache: true }
+          : undefined,
+      );
+      if (!resolved) {
+        return undefined;
+      }
+      if (this.tunnels.generation !== authGeneration) {
+        throw new EndpointOperationError(
+          409,
+          "endpoint_modified",
+          "Private tunnel sign-in changed during the operation. Please try again.",
+        );
+      }
+      return { ...resolved, authGeneration };
+    } catch (err) {
+      if (err instanceof TunnelAccessError) {
+        throw new EndpointOperationError(502, err.code, err.message);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Runs the §3.4 handshake with probe-first silent OBO:
+   * - If a durable/pending grant exists (and `forceSilentObo` is not set), uses it.
+   * - If `forceSilentObo` is set (explicit Reconnect or saved-key URL rotation),
+   *   resolves a fresh ephemeral `connect` ticket before probing `/health`.
+   * - Otherwise probes `/health` without a tunnel ticket first so public Dev Tunnels
+   *   owned by the same GitHub account stay public and keyless-compatible; only on
+   *   `tunnel_auth_required` does it silently acquire an ephemeral OBO ticket and retry.
+   */
+  private async runHandshakeWithSilentObo(
+    normalized: NormalizedEndpointUrl,
+    apiKey: string | undefined,
+    options?: {
+      signal?: AbortSignal;
+      allowSilentTunnelObo?: boolean;
+      forceSilentObo?: boolean;
+      requireHealthNodeId?: string;
+    },
+  ): Promise<{
+    node: PodiumNodeInfo;
+    latencyMs: number;
+    ticket?: TunnelTicket;
+    ephemeral?: {
+      id: string;
+      provider: TunnelAuthProvider;
+      ticket: TunnelTicket;
+      authGeneration: number;
+    };
+  }> {
+    const isTunnel = Boolean(devTunnelAddress(normalized.baseUrl));
+    const canObo = Boolean(options?.allowSilentTunnelObo && isTunnel);
+
+    if (canObo && options?.forceSilentObo) {
+      const ephemeral = await this.resolveEphemeralTunnelSilent(
+        normalized.baseUrl,
+        options.signal,
+        { forceResolve: true },
+      );
+      const res = await this.runHandshake(normalized, apiKey, {
+        signal: options.signal,
+        ...(ephemeral ? { ephemeralTicket: ephemeral.ticket } : {}),
+        ...(options.requireHealthNodeId
+          ? { requireHealthNodeId: options.requireHealthNodeId }
+          : {}),
+      });
+      return { ...res, ephemeral };
+    }
+
+    try {
+      return await this.runHandshake(normalized, apiKey, {
+        signal: options?.signal,
+        ...(options?.requireHealthNodeId
+          ? { requireHealthNodeId: options.requireHealthNodeId }
+          : {}),
+      });
+    } catch (err) {
+      if (
+        canObo &&
+        !this.tunnels.id(normalized.baseUrl) &&
+        err instanceof EndpointOperationError &&
+        err.code === "tunnel_auth_required"
+      ) {
+        const ephemeral = await this.resolveEphemeralTunnelSilent(
+          normalized.baseUrl,
+          options?.signal,
+        );
+        if (!ephemeral) {
+          throw err;
+        }
+        const res = await this.runHandshake(normalized, apiKey, {
+          signal: options?.signal,
+          ephemeralTicket: ephemeral.ticket,
+          ...(options?.requireHealthNodeId
+            ? { requireHealthNodeId: options.requireHealthNodeId }
+            : {}),
+        });
+        return { ...res, ephemeral };
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Executes the mandatory §3.4 two-step handshake:
    * 1) No AM credentials on `GET /health` with collapsed pre-auth error oracle
    * 2) Authenticated `GET /api/v1/podium/node` with `X-AM-Peer-Hop: 1`
@@ -1179,6 +1431,15 @@ export class EndpointManager {
       signal?: AbortSignal;
       rejected?: TunnelTicket;
       noRenew?: boolean;
+      /** One-shot ticket resolved via silent OBO without holding a grant slot. */
+      ephemeralTicket?: TunnelTicket;
+      /**
+       * When set, `/health` must return a matching `nodeIdHash` BEFORE Step 2
+       * transmits `Authorization: Bearer <apiKey>`. Used for saved-key reuse
+       * on Private Dev Tunnel URL rotation so credentials never leave the host
+       * for an unverified machine.
+       */
+      requireHealthNodeId?: string;
     },
   ): Promise<{
     node: PodiumNodeInfo;
@@ -1202,16 +1463,19 @@ export class EndpointManager {
     };
 
     const origin = normalized.baseUrl;
-    if (options?.rejected && !this.tunnels.id(origin)) {
+    const isEphemeral = options?.ephemeralTicket !== undefined;
+    if (!isEphemeral && options?.rejected && !this.tunnels.id(origin)) {
       throw new EndpointOperationError(
         409,
         "endpoint_modified",
         "Private access changed. Test the endpoint again.",
       );
     }
-    const ticket = this.tunnels.id(origin)
-      ? await this.tunnelTicket(origin, options?.rejected)
-      : undefined;
+    const ticket = isEphemeral
+      ? options.ephemeralTicket
+      : this.tunnels.id(origin)
+        ? await this.tunnelTicket(origin, options?.rejected)
+        : undefined;
     const renew = () =>
       this.runHandshake(normalized, apiKey, {
         ...options,
@@ -1262,6 +1526,7 @@ export class EndpointManager {
     if (gatewayError) {
       if (
         ticket &&
+        !isEphemeral &&
         !options?.noRenew &&
         gatewayError.code === "tunnel_auth_required"
       ) {
@@ -1287,7 +1552,35 @@ export class EndpointManager {
       );
     }
 
-    if (ticket && (!apiKey || this.tunnels.current(origin) !== ticket)) {
+    if (options?.requireHealthNodeId) {
+      if (!ticket) {
+        throw new EndpointOperationError(
+          400,
+          "api_key_required_on_url_change",
+          "Changing the endpoint URL requires providing a new Admin API Key or explicitly clearing the saved key.",
+        );
+      }
+      const receivedHash = parsedHealth.data!.nodeIdHash;
+      if (!receivedHash) {
+        throw new EndpointOperationError(
+          400,
+          "api_key_required_on_url_change",
+          "Remote host did not provide a pre-auth node fingerprint. Enter the remote Admin API Key once or update Agent Maestro on that machine.",
+        );
+      }
+      if (receivedHash !== computeNodeIdHash(options.requireHealthNodeId)) {
+        throw new EndpointOperationError(
+          409,
+          "node_mismatch",
+          "This URL belongs to a different Agent Maestro machine. Enter its Admin API Key explicitly to replace the endpoint.",
+        );
+      }
+    }
+
+    if (
+      ticket &&
+      (!apiKey || (!isEphemeral && this.tunnels.current(origin) !== ticket))
+    ) {
       if (!apiKey) {
         throw new EndpointOperationError(
           502,
@@ -1321,13 +1614,13 @@ export class EndpointManager {
     }
 
     if (await this.rejectedTicket(nodeRes, ticket, options?.signal)) {
-      if (!options?.noRenew) {
+      if (!isEphemeral && !options?.noRenew) {
         return renew();
       }
       throw new EndpointOperationError(
         502,
         "tunnel_auth_required",
-        "Reconnect the private Dev Tunnel on the Podium host.",
+        "Sign in or allow Dev Tunnels access in VS Code on the Podium host.",
       );
     }
     const nodeGate = tunnelProblem(nodeRes);
@@ -1345,9 +1638,42 @@ export class EndpointManager {
       throw this.mapUpstreamHttpError(nodeRes, undefined);
     }
 
-    const parsedNode = PodiumNodeInfoSchema.safeParse(
-      parseJsonSafe(nodeRes.bodyText),
-    );
+    const rawNodeBody = parseJsonSafe(nodeRes.bodyText);
+    // Check protocolVersion BEFORE full schema validation so a future peer that
+    // changes both protocolVersion and descriptor fields still surfaces clear
+    // upgrade guidance instead of retrying `endpoint_invalid_response`.
+    if (
+      rawNodeBody &&
+      typeof rawNodeBody === "object" &&
+      !Array.isArray(rawNodeBody) &&
+      "protocolVersion" in rawNodeBody
+    ) {
+      const rawProto = (rawNodeBody as { protocolVersion?: unknown })
+        .protocolVersion;
+      if (
+        typeof rawProto === "number" &&
+        Number.isInteger(rawProto) &&
+        rawProto > 0 &&
+        rawProto !== SUPPORTED_PODIUM_PROTOCOL_VERSION
+      ) {
+        const rawHostname = (rawNodeBody as { hostname?: unknown }).hostname;
+        const peerName =
+          typeof rawHostname === "string" && rawHostname.trim()
+            ? rawHostname.trim()
+            : normalized.host;
+        const upgradeHint =
+          rawProto > SUPPORTED_PODIUM_PROTOCOL_VERSION
+            ? `Remote host "${peerName}" uses Podium protocol v${rawProto}. Update Agent Maestro on this Podium host, then run Test Connection.`
+            : `Remote host "${peerName}" uses an unsupported Podium protocol v${rawProto}. Update Agent Maestro on "${peerName}", then run Test Connection.`;
+        throw new EndpointOperationError(
+          502,
+          "endpoint_incompatible",
+          upgradeHint,
+        );
+      }
+    }
+
+    const parsedNode = PodiumNodeInfoSchema.safeParse(rawNodeBody);
     if (!parsedNode.success) {
       throw new EndpointOperationError(
         502,
@@ -1363,7 +1689,7 @@ export class EndpointManager {
         "Set an Admin API Key on the remote Agent Maestro before pairing through this private tunnel.",
       );
     }
-    if (ticket && this.tunnels.current(origin) !== ticket) {
+    if (ticket && !isEphemeral && this.tunnels.current(origin) !== ticket) {
       throw new EndpointOperationError(
         409,
         "endpoint_modified",
@@ -1466,13 +1792,25 @@ export class EndpointManager {
       parseJsonSafe(res.bodyText),
     );
     const body = parsedBody.success ? parsedBody.data : undefined;
-    const message =
-      body?.message?.trim() || `Remote endpoint returned HTTP ${status}`;
+    const bodyMessage = body?.message?.trim();
+    const message = bodyMessage || `Remote endpoint returned HTTP ${status}`;
     const code = body?.code?.trim();
     const rewrittenSessionId =
       endpointId && body?.sessionId
         ? rewriteLocalSessionId(endpointId, body.sessionId)
         : undefined;
+
+    if (status === 404 && !bodyMessage && !code) {
+      const peer = endpointId ? this.endpoints.get(endpointId) : undefined;
+      const peerLabel = peer?.record.name ?? "remote host";
+      const peerVersion = peer?.version ?? peer?.record.version;
+      const versionSuffix = peerVersion ? ` (v${peerVersion})` : "";
+      return new EndpointOperationError(
+        501,
+        "endpoint_feature_unsupported",
+        `Remote host "${peerLabel}"${versionSuffix} does not support this feature. Update Agent Maestro on that machine.`,
+      );
+    }
 
     if (status === 401) {
       return new EndpointOperationError(
@@ -1595,10 +1933,13 @@ export class EndpointManager {
     }
   }
 
-  async testCandidateEndpoint(input: {
-    baseUrl: string;
-    apiKey?: string;
-  }): Promise<EndpointTestResult> {
+  async testCandidateEndpoint(
+    input: {
+      baseUrl: string;
+      apiKey?: string;
+    },
+    options?: { allowSilentTunnelObo?: boolean },
+  ): Promise<EndpointTestResult> {
     this.consumeProbeToken();
     let normalized: NormalizedEndpointUrl;
     try {
@@ -1621,9 +1962,14 @@ export class EndpointManager {
 
     try {
       const apiKey = input.apiKey?.trim() || undefined;
-      const { node, latencyMs } = await this.runHandshake(normalized, apiKey, {
-        signal: this.discovery.signal,
-      });
+      const { node, latencyMs } = await this.runHandshakeWithSilentObo(
+        normalized,
+        apiKey,
+        {
+          signal: this.discovery.signal,
+          allowSilentTunnelObo: options?.allowSilentTunnelObo,
+        },
+      );
       if (node.nodeId === this.nodeId) {
         return {
           ok: false,
@@ -1655,7 +2001,16 @@ export class EndpointManager {
     }
   }
 
-  async testSavedEndpoint(endpointId: string): Promise<EndpointTestResult> {
+  async testSavedEndpoint(
+    endpointId: string,
+    options?: {
+      baseUrl?: string;
+      apiKey?: string;
+      clearApiKey?: boolean;
+      reconnectPrivateTunnel?: boolean;
+      allowSilentTunnelObo?: boolean;
+    },
+  ): Promise<EndpointTestResult> {
     const state = this.endpoints.get(endpointId);
     if (!state) {
       throw new EndpointOperationError(
@@ -1678,20 +2033,75 @@ export class EndpointManager {
       state.record.baseUrl === snapshotRecord.baseUrl &&
       state.record.secretRef === snapshotRecord.secretRef;
 
-    let apiKey: string | undefined;
-    try {
-      apiKey = await this.readEndpointSecret(snapshotRecord);
-    } catch (err) {
-      if (err instanceof EndpointOperationError) {
-        if (isStillCurrent() && state.record.enabled) {
-          this.setEndpointStatus(state, "secret_locked", {
-            lastError: err.message,
-            lastErrorCode: err.code,
-          });
+    let candidateNormalized: NormalizedEndpointUrl | undefined;
+    if (options?.baseUrl !== undefined) {
+      try {
+        candidateNormalized = normalizeAndValidateEndpointUrl(
+          devTunnelAddress(options.baseUrl)?.origin ?? options.baseUrl,
+        );
+      } catch (err) {
+        if (err instanceof PeerSsrfError) {
+          return {
+            ok: false,
+            code: "endpoint_ip_blocked",
+            message: err.message,
+          };
+        }
+        return {
+          ok: false,
+          code:
+            err instanceof EndpointUrlValidationError
+              ? err.code
+              : "invalid_endpoint_url",
+          message: err instanceof Error ? err.message : "Invalid endpoint URL",
+        };
+      }
+    }
+
+    const isUrlRotation =
+      candidateNormalized !== undefined &&
+      candidateNormalized.baseUrl !== snapshotRecord.baseUrl;
+    const overrideKeyProvided =
+      options?.apiKey !== undefined && options.apiKey.trim().length > 0;
+    const overrideClearKey = Boolean(options?.clearApiKey);
+    const isNonMutatingCandidateProbe =
+      isUrlRotation || overrideKeyProvided || overrideClearKey;
+
+    if (isUrlRotation) {
+      try {
+        this.assertNoDuplicateBaseUrl(candidateNormalized!.baseUrl, endpointId);
+      } catch (err) {
+        if (err instanceof EndpointOperationError) {
+          return { ok: false, code: err.code, message: err.message };
         }
         throw err;
       }
-      throw err;
+    }
+
+    let apiKey: string | undefined;
+    if (overrideClearKey) {
+      apiKey = undefined;
+    } else if (overrideKeyProvided) {
+      apiKey = options!.apiKey!.trim();
+    } else {
+      try {
+        apiKey = await this.readEndpointSecret(snapshotRecord);
+      } catch (err) {
+        if (err instanceof EndpointOperationError) {
+          if (
+            !isNonMutatingCandidateProbe &&
+            isStillCurrent() &&
+            state.record.enabled
+          ) {
+            this.setEndpointStatus(state, "secret_locked", {
+              lastError: err.message,
+              lastErrorCode: err.code,
+            });
+          }
+          throw err;
+        }
+        throw err;
+      }
     }
 
     if (!isStillCurrent()) {
@@ -1702,11 +2112,136 @@ export class EndpointManager {
       );
     }
 
+    // Non-mutating verification path for Edit-mode URL rotation or key edit
+    // so Test matches Save's exact reconnect & identity policy without
+    // persisting or altering the saved endpoint's live status.
+    if (isNonMutatingCandidateProbe) {
+      const targetNormalized =
+        candidateNormalized ??
+        normalizeAndValidateEndpointUrl(snapshotRecord.baseUrl);
+      const reusingSavedKeyOnUrlChange =
+        isUrlRotation &&
+        snapshotRecord.hasApiKey &&
+        !overrideKeyProvided &&
+        !overrideClearKey;
+      if (reusingSavedKeyOnUrlChange) {
+        if (
+          !snapshotRecord.nodeId ||
+          !devTunnelAddress(targetNormalized.baseUrl)
+        ) {
+          return {
+            ok: false,
+            code: "api_key_required_on_url_change",
+            message:
+              "Changing the endpoint URL requires providing a new Admin API Key or explicitly clearing the saved key.",
+          };
+        }
+      }
+      const wantsReconnect = Boolean(
+        options?.reconnectPrivateTunnel &&
+        devTunnelAddress(targetNormalized.baseUrl),
+      );
+      const allowObo = Boolean(
+        options?.allowSilentTunnelObo && (isUrlRotation || wantsReconnect),
+      );
+      const forceObo = Boolean(
+        allowObo && (wantsReconnect || reusingSavedKeyOnUrlChange),
+      );
+      try {
+        const { node, latencyMs } = await this.runHandshakeWithSilentObo(
+          targetNormalized,
+          apiKey,
+          {
+            signal: this.discovery.signal,
+            allowSilentTunnelObo: allowObo,
+            forceSilentObo: forceObo,
+            ...(reusingSavedKeyOnUrlChange && snapshotRecord.nodeId
+              ? { requireHealthNodeId: snapshotRecord.nodeId }
+              : {}),
+          },
+        );
+        if (!isStillCurrent()) {
+          return {
+            ok: false,
+            code: "endpoint_modified",
+            message:
+              "Endpoint configuration changed while testing; please retry.",
+            latencyMs,
+          };
+        }
+        if (node.nodeId === this.nodeId) {
+          return {
+            ok: false,
+            code: "self_endpoint",
+            message:
+              "Cannot connect to this local Agent Maestro instance as a remote endpoint",
+            latencyMs,
+          };
+        }
+        try {
+          this.assertNoSelfOrDuplicateNode(node.nodeId, endpointId);
+        } catch (err) {
+          if (err instanceof EndpointOperationError) {
+            return {
+              ok: false,
+              code: err.code,
+              message: err.message,
+              latencyMs,
+            };
+          }
+          throw err;
+        }
+        if (
+          (!isUrlRotation || reusingSavedKeyOnUrlChange) &&
+          snapshotRecord.nodeId &&
+          node.nodeId !== snapshotRecord.nodeId
+        ) {
+          return {
+            ok: false,
+            code: "node_mismatch",
+            message: reusingSavedKeyOnUrlChange
+              ? "This URL belongs to a different Agent Maestro machine. Enter its Admin API Key explicitly to replace the endpoint."
+              : "Remote endpoint identity changed at this URL. Remove and re-add the endpoint or update its URL to pair the new machine.",
+            latencyMs,
+          };
+        }
+        return {
+          ok: true,
+          node,
+          latencyMs,
+          ...(!node.authRequired && !targetNormalized.isLoopback
+            ? { unauthenticatedRemoteWarning: true }
+            : {}),
+        };
+      } catch (err) {
+        if (err instanceof EndpointOperationError) {
+          return { ok: false, code: err.code, message: err.message };
+        }
+        return {
+          ok: false,
+          code: "endpoint_unreachable",
+          message:
+            err instanceof Error ? err.message : "Failed to test endpoint",
+        };
+      }
+    }
+
     const normalized = normalizeAndValidateEndpointUrl(snapshotRecord.baseUrl);
     try {
-      const { node, latencyMs } = await this.runHandshake(normalized, apiKey, {
-        signal: this.discovery.signal,
-      });
+      // Explicit Reconnect Private Tunnel rebinds via silent OBO (including
+      // re-resolving a recreated tunnelId at the same alias) without silently
+      // undoing an intentional Disconnect on ordinary Test.
+      const forceReconnect = Boolean(
+        options?.reconnectPrivateTunnel &&
+        options?.allowSilentTunnelObo &&
+        devTunnelAddress(normalized.baseUrl),
+      );
+      const { node, latencyMs, ephemeral } =
+        await this.runHandshakeWithSilentObo(normalized, apiKey, {
+          signal: this.discovery.signal,
+          allowSilentTunnelObo: forceReconnect,
+          forceSilentObo: forceReconnect,
+        });
       if (node.nodeId === this.nodeId) {
         if (isStillCurrent() && state.record.enabled) {
           this.setEndpointStatus(state, "node_mismatch", {
@@ -1767,7 +2302,21 @@ export class EndpointManager {
 
       await this.withMutationLock(async () => {
         if (!isStillCurrent()) {
+          if (ephemeral) {
+            throw new EndpointOperationError(
+              409,
+              "endpoint_modified",
+              "Endpoint changed while reconnecting private tunnel access; please retry.",
+            );
+          }
           return;
+        }
+        if (ephemeral && this.tunnels.generation !== ephemeral.authGeneration) {
+          throw new EndpointOperationError(
+            409,
+            "endpoint_modified",
+            "Private tunnel sign-in changed while reconnecting; please try again.",
+          );
         }
         if (state.record.nodeId && state.record.nodeId !== node.nodeId) {
           throw new EndpointOperationError(
@@ -1780,10 +2329,16 @@ export class EndpointManager {
           this.assertNoSelfOrDuplicateNode(node.nodeId, endpointId);
         }
         const prevRecord = { ...state.record };
+        const priorTunnelId = this.tunnels.id(normalized.baseUrl);
+        if (ephemeral) {
+          state.record.privateTunnelId = ephemeral.id;
+          state.record.privateTunnelProvider = ephemeral.provider;
+        }
         state.record.hostname = node.hostname;
         state.record.version = node.version;
         state.record.platform = node.platform;
         state.record.pathSeparator = node.pathSeparator;
+        state.record.features = node.features;
         if (!state.record.nodeId) {
           state.record.nodeId = node.nodeId;
         }
@@ -1793,6 +2348,25 @@ export class EndpointManager {
           state.record = prevRecord;
           throw err;
         }
+        if (ephemeral) {
+          const ticketStillValid =
+            state.record.enabled &&
+            this.tunnels.generation === ephemeral.authGeneration;
+          this.tunnels.bind(
+            normalized.baseUrl,
+            ephemeral.id,
+            false,
+            ephemeral.provider,
+            ticketStillValid ? ephemeral.ticket : undefined,
+          );
+          if (priorTunnelId !== ephemeral.id) {
+            state.generation++;
+            this.stopEndpointUpstream(state);
+          }
+          state.verifiedTicket = ticketStillValid
+            ? ephemeral.ticket
+            : undefined;
+        }
         state.verifiedNodeId = node.nodeId;
         state.verifiedBaseUrl = state.record.baseUrl;
         state.version = node.version;
@@ -1801,12 +2375,23 @@ export class EndpointManager {
           // skip its backoff but let SSE headers confirm the recovery.
           if (this.federatedListeners.size && !state.sseConnected) {
             state.latencyMs = latencyMs;
+            if (ephemeral) {
+              this.broadcast({
+                event: "endpoint_status",
+                data: this.buildStatusEvent(state),
+              });
+            }
             if (!state.sseAbort) {
               this.startEndpointUpstream(state);
             }
           } else {
             this.setEndpointStatus(state, "connected", { latencyMs });
           }
+        } else if (ephemeral) {
+          this.broadcast({
+            event: "endpoint_status",
+            data: this.buildStatusEvent(state),
+          });
         }
       });
       return {
@@ -1842,13 +2427,16 @@ export class EndpointManager {
     }
   }
 
-  async createEndpoint(input: {
-    name: string;
-    baseUrl: string;
-    apiKey?: string;
-    enabled?: boolean;
-    allowUnauthenticatedRemote?: boolean;
-  }): Promise<EndpointPublicView> {
+  async createEndpoint(
+    input: {
+      name: string;
+      baseUrl: string;
+      apiKey?: string;
+      enabled?: boolean;
+      allowUnauthenticatedRemote?: boolean;
+    },
+    options?: { allowSilentTunnelObo?: boolean },
+  ): Promise<EndpointPublicView> {
     return this.withMutationLock(async () => {
       if (this.endpoints.size >= MAX_ENDPOINTS) {
         throw new EndpointOperationError(
@@ -1871,12 +2459,19 @@ export class EndpointManager {
       this.consumeProbeToken();
 
       const trimmedApiKey = input.apiKey?.trim() || undefined;
-      const { node, latencyMs } = await this.runHandshake(
-        normalized,
-        trimmedApiKey,
-      );
+      const { node, latencyMs, ephemeral } =
+        await this.runHandshakeWithSilentObo(normalized, trimmedApiKey, {
+          allowSilentTunnelObo: options?.allowSilentTunnelObo,
+        });
 
-      // Re-validate capacity & uniqueness immediately before commit.
+      // Re-validate capacity, uniqueness, and tunnel auth generation immediately before commit.
+      if (ephemeral && this.tunnels.generation !== ephemeral.authGeneration) {
+        throw new EndpointOperationError(
+          409,
+          "endpoint_modified",
+          "Private tunnel sign-in changed during pairing; please try again.",
+        );
+      }
       if (this.endpoints.size >= MAX_ENDPOINTS) {
         throw new EndpointOperationError(
           400,
@@ -1914,11 +2509,19 @@ export class EndpointManager {
         );
       }
 
+      const privateTunnelId =
+        ephemeral?.id ?? this.tunnels.id(normalized.baseUrl);
+      const privateTunnelProvider = privateTunnelId
+        ? (ephemeral?.provider ??
+          this.tunnels.authProvider(normalized.baseUrl) ??
+          "github")
+        : undefined;
+
       const record: StoredEndpointRecord = {
         id,
         name: normalizeEndpointName(input.name),
         baseUrl: normalized.baseUrl,
-        privateTunnelId: this.tunnels.id(normalized.baseUrl),
+        ...(privateTunnelId ? { privateTunnelId, privateTunnelProvider } : {}),
         enabled,
         hasApiKey,
         ...(secretRef ? { secretRef } : {}),
@@ -1933,6 +2536,7 @@ export class EndpointManager {
         version: node.version,
         platform: node.platform,
         pathSeparator: node.pathSeparator,
+        ...(node.features ? { features: node.features } : {}),
         createdAt: nowIso,
         updatedAt: nowIso,
       };
@@ -1945,6 +2549,7 @@ export class EndpointManager {
         latencyMs,
         verifiedNodeId: enabled ? node.nodeId : undefined,
         verifiedBaseUrl: enabled ? record.baseUrl : undefined,
+        verifiedTicket: enabled ? ephemeral?.ticket : undefined,
         version: node.version,
         sessionsCache: [],
         reconnectAttempt: 0,
@@ -1969,7 +2574,22 @@ export class EndpointManager {
         throw err;
       }
 
-      this.tunnels.save(record.baseUrl);
+      if (ephemeral) {
+        const ticketStillValid =
+          enabled && this.tunnels.generation === ephemeral.authGeneration;
+        this.tunnels.bind(
+          record.baseUrl,
+          ephemeral.id,
+          false,
+          ephemeral.provider,
+          ticketStillValid ? ephemeral.ticket : undefined,
+        );
+        if (!ticketStillValid) {
+          state.verifiedTicket = undefined;
+        }
+      } else {
+        this.tunnels.save(record.baseUrl);
+      }
       if (!enabled) {
         this.tunnels.reset(record.baseUrl);
       }
@@ -1995,7 +2615,9 @@ export class EndpointManager {
       clearApiKey?: boolean;
       enabled?: boolean;
       allowUnauthenticatedRemote?: boolean;
+      reconnectPrivateTunnel?: boolean;
     },
+    options?: { allowSilentTunnelObo?: boolean },
   ): Promise<EndpointPublicView> {
     return this.withMutationLock(async () => {
       const existing = this.endpoints.get(endpointId);
@@ -2033,12 +2655,12 @@ export class EndpointManager {
 
       const providedApiKey = patch.apiKey?.trim() || undefined;
       const clearApiKey = Boolean(patch.clearApiKey);
+      const reusingSavedKeyOnUrlChange =
+        urlChanged && oldRecord.hasApiKey && !providedApiKey && !clearApiKey;
 
       if (
-        urlChanged &&
-        oldRecord.hasApiKey &&
-        !providedApiKey &&
-        !clearApiKey
+        reusingSavedKeyOnUrlChange &&
+        (!oldRecord.nodeId || !devTunnelAddress(nextNormalized.baseUrl))
       ) {
         throw new EndpointOperationError(
           400,
@@ -2061,37 +2683,74 @@ export class EndpointManager {
       }
 
       const keyChanged = clearApiKey || providedApiKey !== undefined;
+      const wantsReconnectTunnel = Boolean(
+        patch.reconnectPrivateTunnel &&
+        devTunnelAddress(nextNormalized.baseUrl),
+      );
       const needsHandshake =
         urlChanged ||
         keyChanged ||
+        wantsReconnectTunnel ||
         (patch.allowUnauthenticatedRemote !== undefined &&
           patch.allowUnauthenticatedRemote !==
             Boolean(oldRecord.allowUnauthenticatedRemote));
 
       let verifiedNode: PodiumNodeInfo | undefined;
       let latencyMs: number | undefined = existing.latencyMs;
+      let ephemeral:
+        | {
+            id: string;
+            provider: TunnelAuthProvider;
+            ticket: TunnelTicket;
+            authGeneration: number;
+          }
+        | undefined;
 
       if (needsHandshake) {
         this.consumeProbeToken();
-        const handshake = await this.runHandshake(
+        const allowObo = Boolean(
+          options?.allowSilentTunnelObo && (urlChanged || wantsReconnectTunnel),
+        );
+        const forceObo = Boolean(
+          allowObo && (wantsReconnectTunnel || reusingSavedKeyOnUrlChange),
+        );
+        const handshake = await this.runHandshakeWithSilentObo(
           nextNormalized,
           effectiveApiKey,
+          {
+            allowSilentTunnelObo: allowObo,
+            forceSilentObo: forceObo,
+            ...(reusingSavedKeyOnUrlChange && oldRecord.nodeId
+              ? { requireHealthNodeId: oldRecord.nodeId }
+              : {}),
+          },
         );
         verifiedNode = handshake.node;
         latencyMs = handshake.latencyMs;
+        ephemeral = handshake.ephemeral;
+        if (ephemeral && this.tunnels.generation !== ephemeral.authGeneration) {
+          throw new EndpointOperationError(
+            409,
+            "endpoint_modified",
+            "Private tunnel sign-in changed during update; please try again.",
+          );
+        }
         this.assertNoSelfOrDuplicateNode(verifiedNode.nodeId, endpointId);
 
-        // Same-URL key/consent rotation must never silently rebind an existing
-        // endpoint ID to a different machine identity.
+        // Same-URL key/consent rotation AND saved-key reuse across a rotated
+        // Dev Tunnel URL must NEVER silently rebind or store the old key for a
+        // different machine identity.
         if (
-          !urlChanged &&
+          (!urlChanged || reusingSavedKeyOnUrlChange) &&
           oldRecord.nodeId &&
           verifiedNode.nodeId !== oldRecord.nodeId
         ) {
           throw new EndpointOperationError(
             409,
             "node_mismatch",
-            "Remote endpoint identity changed at this URL. Remove and re-add the endpoint or update its URL to pair the new machine.",
+            reusingSavedKeyOnUrlChange
+              ? "This URL belongs to a different Agent Maestro machine. Enter its Admin API Key explicitly to replace the endpoint."
+              : "Remote endpoint identity changed at this URL. Remove and re-add the endpoint or update its URL to pair the new machine.",
           );
         }
 
@@ -2130,6 +2789,14 @@ export class EndpointManager {
               oldRecord.allowUnauthenticatedBaseUrl === nextNormalized.baseUrl,
             );
 
+      const resolvedTunnelId =
+        ephemeral?.id ?? this.tunnels.id(nextNormalized.baseUrl);
+      const resolvedTunnelProvider = resolvedTunnelId
+        ? (ephemeral?.provider ??
+          this.tunnels.authProvider(nextNormalized.baseUrl) ??
+          "github")
+        : undefined;
+
       // If URL changed and the verified remote nodeId differs from the pinned
       // nodeId (or no nodeId was pinned yet), treat as endpoint replacement
       // with a fresh endpoint ID so stale deep links or delayed mutations for
@@ -2157,7 +2824,12 @@ export class EndpointManager {
           id: freshId,
           name: nextName,
           baseUrl: nextNormalized.baseUrl,
-          privateTunnelId: this.tunnels.id(nextNormalized.baseUrl),
+          ...(resolvedTunnelId
+            ? {
+                privateTunnelId: resolvedTunnelId,
+                privateTunnelProvider: resolvedTunnelProvider,
+              }
+            : {}),
           enabled: nextEnabled,
           hasApiKey: nextHasApiKey,
           ...(freshSecretRef ? { secretRef: freshSecretRef } : {}),
@@ -2172,6 +2844,7 @@ export class EndpointManager {
           version: verifiedNode.version,
           platform: verifiedNode.platform,
           pathSeparator: verifiedNode.pathSeparator,
+          ...(verifiedNode.features ? { features: verifiedNode.features } : {}),
           createdAt: nowIso,
           updatedAt: nowIso,
         };
@@ -2184,6 +2857,7 @@ export class EndpointManager {
           latencyMs,
           verifiedNodeId: nextEnabled ? verifiedNode.nodeId : undefined,
           verifiedBaseUrl: nextEnabled ? freshRecord.baseUrl : undefined,
+          verifiedTicket: nextEnabled ? ephemeral?.ticket : undefined,
           version: verifiedNode.version,
           sessionsCache: [],
           reconnectAttempt: 0,
@@ -2214,7 +2888,22 @@ export class EndpointManager {
         }
 
         this.tunnels.remove(oldRecord.baseUrl);
-        this.tunnels.save(nextNormalized.baseUrl);
+        if (ephemeral) {
+          const ticketStillValid =
+            nextEnabled && this.tunnels.generation === ephemeral.authGeneration;
+          this.tunnels.bind(
+            nextNormalized.baseUrl,
+            ephemeral.id,
+            false,
+            ephemeral.provider,
+            ticketStillValid ? ephemeral.ticket : undefined,
+          );
+          if (!ticketStillValid) {
+            freshState.verifiedTicket = undefined;
+          }
+        } else {
+          this.tunnels.save(nextNormalized.baseUrl);
+        }
         if (!nextEnabled) {
           this.tunnels.reset(nextNormalized.baseUrl);
         }
@@ -2263,7 +2952,8 @@ export class EndpointManager {
         ...oldRecord,
         name: nextName,
         baseUrl: nextNormalized.baseUrl,
-        privateTunnelId: this.tunnels.id(nextNormalized.baseUrl),
+        privateTunnelId: resolvedTunnelId,
+        privateTunnelProvider: resolvedTunnelProvider,
         enabled: nextEnabled,
         hasApiKey: nextHasApiKey,
         ...(nextSecretRef
@@ -2278,6 +2968,7 @@ export class EndpointManager {
         version: verifiedNode?.version ?? oldRecord.version,
         platform: verifiedNode?.platform ?? oldRecord.platform,
         pathSeparator: verifiedNode?.pathSeparator ?? oldRecord.pathSeparator,
+        features: verifiedNode ? verifiedNode.features : oldRecord.features,
         updatedAt: nowIso,
       };
 
@@ -2296,13 +2987,30 @@ export class EndpointManager {
 
       if (urlChanged) {
         this.tunnels.remove(oldRecord.baseUrl);
+      }
+      const ephemeralTicketValid = Boolean(
+        ephemeral &&
+        nextEnabled &&
+        this.tunnels.generation === ephemeral.authGeneration,
+      );
+      if (ephemeral) {
+        this.tunnels.bind(
+          nextNormalized.baseUrl,
+          ephemeral.id,
+          false,
+          ephemeral.provider,
+          ephemeralTicketValid ? ephemeral.ticket : undefined,
+        );
+      } else if (urlChanged) {
         this.tunnels.save(nextNormalized.baseUrl);
       }
       if (!nextEnabled) {
         this.tunnels.reset(nextNormalized.baseUrl);
       }
       if (verifiedNode) {
-        existing.verifiedTicket = undefined;
+        existing.verifiedTicket = ephemeralTicketValid
+          ? ephemeral?.ticket
+          : undefined;
         existing.verifiedNodeId = nextEnabled ? verifiedNode.nodeId : undefined;
         existing.verifiedBaseUrl = nextEnabled ? nextRecord.baseUrl : undefined;
         existing.version = verifiedNode.version;
@@ -2438,11 +3146,28 @@ export class EndpointManager {
     return state;
   }
 
+  private isNonRetryableErrorCode(code: string | undefined): boolean {
+    if (!code) {
+      return false;
+    }
+    return (
+      needsTunnelAttention(code) ||
+      code === "secret_locked" ||
+      code === "endpoint_secret_locked" ||
+      code === "node_mismatch" ||
+      code === "self_endpoint" ||
+      code === "remote_auth_recommended" ||
+      code === "endpoint_incompatible" ||
+      code === "endpoint_feature_unsupported"
+    );
+  }
+
   private errorCodeToStatus(code: string): EndpointStatus {
     switch (code) {
       case "endpoint_auth_failed":
       case "endpoint_admin_key_required":
       case "endpoint_host_rejected":
+      case "endpoint_incompatible":
       case "tunnel_auth_required":
       case "tunnel_sign_in_required":
       case "tunnel_address_mismatch":
@@ -2589,12 +3314,16 @@ export class EndpointManager {
       }
 
       const needsFirstPin = !snapshotRecord.nodeId;
+      const featuresChanged =
+        JSON.stringify(state.record.features ?? null) !==
+        JSON.stringify(node.features ?? null);
       const needsMetadataUpdate =
         needsFirstPin ||
         state.record.hostname !== node.hostname ||
         state.record.version !== node.version ||
         state.record.platform !== node.platform ||
-        state.record.pathSeparator !== node.pathSeparator;
+        state.record.pathSeparator !== node.pathSeparator ||
+        featuresChanged;
 
       const persistMetadata = async () => {
         await this.withMutationLock(async () => {
@@ -2621,6 +3350,7 @@ export class EndpointManager {
           state.record.version = node.version;
           state.record.platform = node.platform;
           state.record.pathSeparator = node.pathSeparator;
+          state.record.features = node.features;
           try {
             await this.persistEndpoints();
           } catch (err) {
@@ -4232,15 +4962,8 @@ export class EndpointManager {
         err instanceof EndpointOperationError
           ? err.code
           : "endpoint_unreachable";
-      // Do not tight-loop on permanent config/identity/secret failures.
-      if (
-        needsTunnelAttention(code) ||
-        code === "secret_locked" ||
-        code === "endpoint_secret_locked" ||
-        code === "node_mismatch" ||
-        code === "self_endpoint" ||
-        code === "remote_auth_recommended"
-      ) {
+      // Do not tight-loop on permanent config/identity/secret/protocol failures.
+      if (this.isNonRetryableErrorCode(code)) {
         state.syncDeletedIds.clear();
         return;
       }
@@ -4328,10 +5051,19 @@ export class EndpointManager {
             },
             state.record.id,
           );
-          this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
-            lastError: mapped.message,
-            lastErrorCode: mapped.code,
-          });
+          if (mapped.code === "endpoint_feature_unsupported") {
+            // Live SSE route is missing on an older peer, but HTTP remains
+            // usable — keep the endpoint connected and stop retrying SSE.
+            this.setEndpointStatus(state, "connected", {
+              lastError: mapped.message,
+              lastErrorCode: mapped.code,
+            });
+          } else {
+            this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
+              lastError: mapped.message,
+              lastErrorCode: mapped.code,
+            });
+          }
         } else {
           const mapped = this.mapTransportError(err, false, normalized);
           const interrupted =
@@ -4388,7 +5120,7 @@ export class EndpointManager {
 
     const canReconnect =
       !state.sseAbort &&
-      !needsTunnelAttention(state.lastErrorCode) &&
+      !this.isNonRetryableErrorCode(state.lastErrorCode) &&
       !this.stopped &&
       state.generation === gen &&
       state.record.enabled &&

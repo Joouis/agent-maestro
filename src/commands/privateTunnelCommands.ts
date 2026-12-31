@@ -53,6 +53,39 @@ export function registerPrivateTunnelCommands(
     if (!localHost()) {
       return;
     }
+    const allow = "Allow access";
+    const mode = await vscode.window.showQuickPick(
+      [
+        {
+          label: "Sign in to GitHub for automatic Private Dev Tunnels",
+          description: "Recommended",
+          detail:
+            "Authorize your VS Code GitHub account once so Podium can discover and connect Private Dev Tunnels automatically.",
+          value: "account" as const,
+        },
+        {
+          label: "Authorize a specific Private Dev Tunnel URL",
+          detail:
+            "Paste a single Forwarded Address or Podium link to pre-authorize access for 10 minutes.",
+          value: "url" as const,
+        },
+      ],
+      {
+        title: "Connect Private Dev Tunnel",
+        placeHolder: "Choose how to authorize Private Dev Tunnels on this host",
+      },
+    );
+    if (!mode) {
+      return;
+    }
+    if (mode.value === "account") {
+      await provider.ensureSignedIn();
+      manager.resetPrivateAuthentication("github");
+      void vscode.window.showInformationMessage(
+        "GitHub Dev Tunnels sign-in is ready. Discover or add Private Dev Tunnel endpoints in Podium.",
+      );
+      return;
+    }
     const raw = await vscode.window.showInputBox({
       title: "Connect Private Dev Tunnel",
       prompt:
@@ -71,7 +104,6 @@ export function registerPrivateTunnelCommands(
     if (!id) {
       return;
     }
-    const allow = "Allow access";
     const confirmed = await vscode.window.showWarningMessage(
       `Allow Agent Maestro to connect to ${target.origin}?`,
       {
@@ -83,7 +115,7 @@ export function registerPrivateTunnelCommands(
     if (confirmed !== allow) {
       return;
     }
-    await manager.setPrivateTunnel(target.origin, id);
+    await manager.setPrivateTunnel(target.origin, id, "github");
     const saved = manager
       .listPublicEndpoints()
       .some((e) => e.baseUrl === target.origin);
@@ -120,7 +152,7 @@ export function registerPrivateTunnelCommands(
   context.subscriptions.push(
     vscode.authentication.onDidChangeSessions(({ provider }) => {
       if (provider.id === "github") {
-        manager.resetPrivateAuthentication();
+        manager.resetPrivateAuthentication("github");
       }
     }),
     vscode.commands.registerCommand(

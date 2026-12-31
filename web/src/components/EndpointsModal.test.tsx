@@ -115,7 +115,7 @@ describe("EndpointsModal", () => {
     fireEvent.click(screen.getByTestId("test-endpoint-button"));
     await screen.findByText("Sign in on the primary.");
     expect(
-      screen.getByText("Set up private access").closest("details")?.open,
+      screen.getByText("Private Dev Tunnel access").closest("details")?.open,
     ).toBe(true);
     expect(
       screen.getByText("Agent Maestro: Connect Private Dev Tunnel")
@@ -378,5 +378,329 @@ describe("EndpointsModal", () => {
     expect(
       screen.getByText(/Plain HTTP sends the Admin API Key/i),
     ).toBeTruthy();
+  });
+
+  it("discovers active Dev Tunnels from VS Code account, populates URL, and expands TunnelHelp on sign-in error", async () => {
+    const onDiscoverTunnels = vi
+      .fn()
+      .mockResolvedValueOnce({
+        tunnels: [
+          {
+            origin: "https://devbox-23333.usw2.devtunnels.ms",
+            port: 23333,
+            cluster: "usw2",
+            tunnelId: "devbox",
+            provider: "github" as const,
+            matchesDefaultPort: true,
+          },
+          {
+            origin: REMOTE_ENDPOINT.baseUrl,
+            port: 23333,
+            cluster: "usw2",
+            tunnelId: "mac",
+            provider: "github" as const,
+            alreadyPairedName: "MacBook Pro",
+            matchesDefaultPort: true,
+          },
+        ],
+      })
+      .mockRejectedValueOnce(
+        new ApiError(
+          502,
+          "Sign in or allow Dev Tunnels access in VS Code on the Podium host.",
+          "tunnel_sign_in_required",
+        ),
+      );
+
+    render(
+      <EndpointsModal
+        open={true}
+        localNode={{ ...LOCAL_NODE, authRequired: true }}
+        endpoints={[REMOTE_ENDPOINT]}
+        federationAllowed={true}
+        onClose={vi.fn()}
+        onDiscoverTunnels={onDiscoverTunnels}
+        onTestCandidate={vi.fn()}
+        onTestSaved={vi.fn()}
+        onCreateEndpoint={vi.fn()}
+        onUpdateEndpoint={vi.fn()}
+        onDeleteEndpoint={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("open-add-endpoint-button"));
+    fireEvent.click(screen.getByTestId("discover-tunnels-button"));
+
+    const candidateBtn = await screen.findByTestId(
+      "discovered-tunnel-devbox-23333",
+    );
+    expect(screen.getByText("Paired (MacBook Pro)")).toBeTruthy();
+
+    fireEvent.click(candidateBtn);
+    expect(
+      (screen.getByLabelText("Endpoint URL") as HTMLInputElement).value,
+    ).toBe("https://devbox-23333.usw2.devtunnels.ms");
+    expect(
+      (screen.getByLabelText("Display Name") as HTMLInputElement).value,
+    ).toBe("devbox");
+
+    // Refresh triggers sign-in error -> expands TunnelHelp inside discovery panel.
+    fireEvent.click(screen.getByTestId("discover-tunnels-button"));
+    await screen.findByText(/Sign in or allow Dev Tunnels access/i);
+    expect(
+      screen.getAllByText("Private Dev Tunnel access")[0]?.closest("details")
+        ?.open,
+    ).toBe(true);
+  });
+
+  it("tests rotated Private Dev Tunnel URL in Edit mode via onTestSaved({ baseUrl }) and requires key for non-tunnel URL change", async () => {
+    const onTestCandidate = vi.fn().mockResolvedValue({
+      ok: true,
+      node: { ...LOCAL_NODE, hostname: "lan-host" },
+      latencyMs: 11,
+    });
+    const onTestSaved = vi.fn().mockResolvedValue({
+      ok: true,
+      node: { ...LOCAL_NODE, hostname: "macbook-pro" },
+      latencyMs: 19,
+    });
+
+    render(
+      <EndpointsModal
+        open={true}
+        localNode={{ ...LOCAL_NODE, authRequired: true }}
+        endpoints={[{ ...REMOTE_ENDPOINT, privateTunnel: true }]}
+        federationAllowed={true}
+        onClose={vi.fn()}
+        onTestCandidate={onTestCandidate}
+        onTestSaved={onTestSaved}
+        onCreateEndpoint={vi.fn()}
+        onUpdateEndpoint={vi.fn()}
+        onDeleteEndpoint={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit MacBook Pro" }));
+    const urlInput = screen.getByLabelText("Endpoint URL");
+
+    // Change to another Dev Tunnel URL -> label indicates saved key reuse, Test calls onTestSaved with { baseUrl }.
+    fireEvent.change(urlInput, {
+      target: { value: "https://mac-new-23333.usw2.devtunnels.ms" },
+    });
+    expect(
+      screen.getByLabelText(
+        /leave blank to reuse saved key for the same machine/i,
+      ),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByTestId("test-endpoint-button"));
+    await waitFor(() => {
+      expect(onTestSaved).toHaveBeenCalledWith(REMOTE_ENDPOINT.id, {
+        baseUrl: "https://mac-new-23333.usw2.devtunnels.ms",
+      });
+    });
+    expect(onTestCandidate).not.toHaveBeenCalled();
+
+    // Change to a non-tunnel URL -> label requires key and Test uses onTestCandidate.
+    fireEvent.change(urlInput, {
+      target: { value: "https://lan.example.com:23333" },
+    });
+    expect(screen.getByLabelText(/required when changing URL/i)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("test-endpoint-button"));
+    await waitFor(() => {
+      expect(onTestCandidate).toHaveBeenCalledWith({
+        baseUrl: "https://lan.example.com:23333",
+      });
+    });
+  });
+
+  it("shows Reconnect button for disconnected Dev Tunnel endpoints and Incompatible badge for protocol mismatch", async () => {
+    const onTestSaved = vi.fn().mockResolvedValue({
+      ok: true,
+      node: { ...LOCAL_NODE, hostname: "macbook-pro" },
+      latencyMs: 22,
+    });
+    const disconnectedTunnel: EndpointPublicView = {
+      ...REMOTE_ENDPOINT,
+      privateTunnel: false,
+      status: "auth_error",
+      lastErrorCode: "tunnel_auth_required",
+      lastError: "Sign in to Dev Tunnels on the Podium host.",
+    };
+    const incompatiblePeer: EndpointPublicView = {
+      ...REMOTE_ENDPOINT,
+      id: "ep-incompat",
+      name: "Future Box",
+      baseUrl: "https://future.example.com",
+      status: "auth_error",
+      lastErrorCode: "endpoint_incompatible",
+      lastError:
+        'Remote host "future-box" uses Podium protocol v2. Update Agent Maestro on this Podium host, then run Test Connection.',
+    };
+
+    render(
+      <EndpointsModal
+        open={true}
+        localNode={{ ...LOCAL_NODE, authRequired: true }}
+        endpoints={[disconnectedTunnel, incompatiblePeer]}
+        federationAllowed={true}
+        onClose={vi.fn()}
+        onTestCandidate={vi.fn()}
+        onTestSaved={onTestSaved}
+        onCreateEndpoint={vi.fn()}
+        onUpdateEndpoint={vi.fn()}
+        onDeleteEndpoint={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Incompatible")).toBeTruthy();
+    fireEvent.click(
+      screen.getByTestId(`reconnect-tunnel-${disconnectedTunnel.id}`),
+    );
+    await waitFor(() => {
+      expect(onTestSaved).toHaveBeenCalledWith(disconnectedTunnel.id, {
+        reconnectPrivateTunnel: true,
+      });
+      expect(
+        screen.getByText(/MacBook Pro: private tunnel reconnected/i),
+      ).toBeTruthy();
+    });
+  });
+
+  it("supports explicit reconnectPrivateTunnel with a new key on both Test and Save in Edit mode, keeps checkbox visible when ticked after failed test, hides Reconnect on healthy public tunnel, and requires key on keyless primary URL rotation", async () => {
+    const onTestSaved = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        code: "tunnel_auth_required",
+        message: "Sign in to Dev Tunnels on the Podium host.",
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        node: { ...LOCAL_NODE, hostname: "macbook-pro" },
+        latencyMs: 17,
+      });
+    const onUpdateEndpoint = vi.fn().mockResolvedValue({
+      ...REMOTE_ENDPOINT,
+      privateTunnel: true,
+    });
+    const onTestCandidate = vi.fn();
+    const disconnectedTunnel: EndpointPublicView = {
+      ...REMOTE_ENDPOINT,
+      privateTunnel: false,
+      status: "auth_error",
+      lastErrorCode: "tunnel_auth_required",
+    };
+    const healthyPublicTunnel: EndpointPublicView = {
+      ...REMOTE_ENDPOINT,
+      id: "ep-pub-healthy",
+      name: "Healthy Public",
+      privateTunnel: false,
+      status: "connected",
+    };
+
+    const { unmount } = render(
+      <EndpointsModal
+        open={true}
+        localNode={{ ...LOCAL_NODE, authRequired: true }}
+        endpoints={[disconnectedTunnel, healthyPublicTunnel]}
+        federationAllowed={true}
+        onClose={vi.fn()}
+        onTestCandidate={onTestCandidate}
+        onTestSaved={onTestSaved}
+        onCreateEndpoint={vi.fn()}
+        onUpdateEndpoint={onUpdateEndpoint}
+        onDeleteEndpoint={vi.fn()}
+      />,
+    );
+
+    // Healthy public Dev Tunnel does NOT show a Reconnect button.
+    expect(screen.queryByTestId("reconnect-tunnel-ep-pub-healthy")).toBeNull();
+    expect(
+      screen.getByTestId(`reconnect-tunnel-${disconnectedTunnel.id}`),
+    ).toBeTruthy();
+
+    // Edit healthy public tunnel that later became private: Test fails with tunnel_auth_required,
+    // checkbox appears, ticking it keeps it visible even though testResult cleared.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit Healthy Public" }),
+    );
+    expect(screen.queryByTestId("edit-reconnect-tunnel-checkbox")).toBeNull();
+    fireEvent.change(screen.getByLabelText(/Remote Admin API Key/), {
+      target: { value: "rotated-remote-key" },
+    });
+    // Unchecked Test uses onTestSaved with { apiKey } (NOT onTestCandidate), matching Save policy!
+    fireEvent.click(screen.getByTestId("test-endpoint-button"));
+    await waitFor(() => {
+      expect(onTestSaved).toHaveBeenNthCalledWith(1, healthyPublicTunnel.id, {
+        apiKey: "rotated-remote-key",
+      });
+    });
+    expect(onTestCandidate).not.toHaveBeenCalled();
+
+    // Checkbox appeared due to failed testResult; ticking it clears testResult yet keeps checkbox visible.
+    const checkbox = await screen.findByTestId(
+      "edit-reconnect-tunnel-checkbox",
+    );
+    fireEvent.click(checkbox);
+    expect(
+      (screen.getByTestId("edit-reconnect-tunnel-checkbox") as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+
+    // Checked Test passes BOTH apiKey and reconnectPrivateTunnel: true.
+    fireEvent.click(screen.getByTestId("test-endpoint-button"));
+    await waitFor(() => {
+      expect(onTestSaved).toHaveBeenNthCalledWith(2, healthyPublicTunnel.id, {
+        apiKey: "rotated-remote-key",
+        reconnectPrivateTunnel: true,
+      });
+    });
+
+    // Save passes the exact same reconnectPrivateTunnel + apiKey payload.
+    fireEvent.click(screen.getByTestId("save-endpoint-button"));
+    await waitFor(() => {
+      expect(onUpdateEndpoint).toHaveBeenCalledWith(healthyPublicTunnel.id, {
+        name: "Healthy Public",
+        apiKey: "rotated-remote-key",
+        reconnectPrivateTunnel: true,
+      });
+    });
+
+    unmount();
+
+    // Keyless primary must NOT promise saved-key reuse on Dev Tunnel URL rotation.
+    const keylessCandidate = vi.fn().mockResolvedValue({
+      ok: false,
+      code: "tunnel_auth_required",
+      message: "Sign in required.",
+    });
+    const keylessSaved = vi.fn();
+    render(
+      <EndpointsModal
+        open={true}
+        localNode={{ ...LOCAL_NODE, authRequired: false }}
+        endpoints={[REMOTE_ENDPOINT]}
+        federationAllowed={true}
+        onClose={vi.fn()}
+        onTestCandidate={keylessCandidate}
+        onTestSaved={keylessSaved}
+        onCreateEndpoint={vi.fn()}
+        onUpdateEndpoint={vi.fn()}
+        onDeleteEndpoint={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit MacBook Pro" }));
+    fireEvent.change(screen.getByLabelText("Endpoint URL"), {
+      target: { value: "https://mac-other-23333.usw2.devtunnels.ms" },
+    });
+    expect(screen.getByLabelText(/required when changing URL/i)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("test-endpoint-button"));
+    await waitFor(() => {
+      expect(keylessCandidate).toHaveBeenCalledWith({
+        baseUrl: "https://mac-other-23333.usw2.devtunnels.ms",
+      });
+    });
+    expect(keylessSaved).not.toHaveBeenCalled();
   });
 });

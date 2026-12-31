@@ -724,8 +724,9 @@ export const PodiumNodeInfoSchema = z
     version: z.string().max(64),
     platform: z.string().max(32),
     pathSeparator: z.enum(["/", "\\"]),
-    protocolVersion: z.literal(1),
+    protocolVersion: z.number().int().positive(),
     authRequired: z.boolean(),
+    features: z.array(z.string().min(1).max(64)).max(64).optional(),
   })
   .openapi("PodiumNodeInfo");
 
@@ -746,6 +747,7 @@ export const EndpointPublicViewSchema = z
     version: z.string().optional(),
     platform: z.string().optional(),
     pathSeparator: z.enum(["/", "\\"]).optional(),
+    features: z.array(z.string().min(1).max(64)).max(64).optional(),
     replacedEndpointId: z.string().optional(),
     createdAt: z.string(),
     updatedAt: z.string(),
@@ -767,6 +769,34 @@ export const TestEndpointRequestSchema = z
     apiKey: z.string().max(4096).optional(),
   })
   .openapi("TestEndpointRequest");
+
+export const TestSavedEndpointRequestSchema = z
+  .object({
+    baseUrl: z.string().trim().min(1).max(2048).optional(),
+    apiKey: z.string().max(4096).optional(),
+    clearApiKey: z.boolean().optional(),
+    reconnectPrivateTunnel: z.boolean().optional(),
+  })
+  .strict()
+  .openapi("TestSavedEndpointRequest");
+
+export const DiscoveredDevTunnelSchema = z
+  .object({
+    origin: z.string(),
+    port: z.number().int().min(1).max(65535),
+    cluster: z.string().min(1).max(64),
+    tunnelId: z.string().min(1).max(128),
+    provider: z.enum(["github"]),
+    alreadyPairedName: z.string().optional(),
+    matchesDefaultPort: z.boolean(),
+  })
+  .openapi("DiscoveredDevTunnel");
+
+export const DiscoverDevTunnelsResponseSchema = z
+  .object({
+    tunnels: z.array(DiscoveredDevTunnelSchema),
+  })
+  .openapi("DiscoverDevTunnelsResponse");
 
 export const EndpointTestResponseSchema = z
   .union([
@@ -813,6 +843,7 @@ export const UpdateEndpointRequestSchema = z
     clearApiKey: z.boolean().optional(),
     enabled: z.boolean().optional(),
     allowUnauthenticatedRemote: z.boolean().optional(),
+    reconnectPrivateTunnel: z.boolean().optional(),
   })
   .openapi("UpdateEndpointRequest");
 
