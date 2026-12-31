@@ -474,7 +474,8 @@ function distributeUnionSiblingKeywords(
   let hasUnsatisfiableBranch = false;
   const branches: unknown[] = [];
 
-  for (const branch of rawBranches) {
+  for (let branchIndex = 0; branchIndex < rawBranches.length; branchIndex++) {
+    const branch = rawBranches[branchIndex];
     if (branch === false) {
       hasUnsatisfiableBranch = true;
       continue;
@@ -505,13 +506,17 @@ function distributeUnionSiblingKeywords(
         delete branchObj.nullable;
         branchObj.type = formatSchemaTypes(intersected);
       } else {
+        delete branchObj.nullable;
         branchObj.type = formatSchemaTypes(effectiveParentTypes);
       }
     }
 
     // If propagating parent `type: "array"` created an array-level `enum` on
     // the branch, relocate or strip it immediately.
-    const relocatedBranch = relocateArrayLevelEnum(branchObj);
+    const relocatedBranch = relocateArrayLevelEnum(branchObj, {
+      ...ctx,
+      pointer: `${pointer}/${unionKey}/${branchIndex}`,
+    });
     if (relocatedBranch) {
       branchObj = relocatedBranch;
     }
@@ -569,6 +574,7 @@ function distributeUnionSiblingKeywords(
  */
 function relocateArrayLevelEnum(
   node: Record<string, unknown>,
+  ctx: Pick<NormalizeContext, "pointer" | "refs" | "hasDynamicRef">,
 ): Record<string, unknown> | null {
   if (!Array.isArray(node.enum)) {
     return null;
@@ -584,15 +590,23 @@ function relocateArrayLevelEnum(
 
   const nonNullEnum = node.enum.filter((entry) => entry !== null);
   const { enum: _enumValues, ...rest } = node;
+  const itemsTargetedByRef =
+    Object.hasOwn(node, "items") &&
+    isPathTargetedByRef(ctx.refs, ctx.hasDynamicRef, `${ctx.pointer}/items`);
 
   // A nullable array with `enum: [null]` only permits `null`. Drop `items`
   // (and redundant `nullable`) alongside narrowing `type` because Gemini
-  // rejects `{ type: "null", items: ... }`.
+  // rejects `{ type: "null", items: ... }`. When another schema `$ref`s
+  // `items`, strip only the unsupported array-level `enum` so the target stays
+  // resolvable.
   if (
     nonNullEnum.length === 0 &&
     node.enum.length > 0 &&
     (types.includes("null") || node.nullable === true)
   ) {
+    if (itemsTargetedByRef) {
+      return rest;
+    }
     const { items: _items, nullable: _nullable, ...withoutItems } = rest;
     return {
       ...withoutItems,
@@ -601,6 +615,7 @@ function relocateArrayLevelEnum(
   }
 
   if (
+    itemsTargetedByRef ||
     Array.isArray(node.items) ||
     node.items === false ||
     (isPlainRecord(node.items) &&
@@ -763,7 +778,7 @@ function normalizeSchemaNode(
     // distribution so nullable array enums like `{ type: ["array", "null"],
     // enum: [null] }` still see `"null"` in `type` and array unions still see
     // `type: "array"` prior to redistribution.
-    const relocated = relocateArrayLevelEnum(current);
+    const relocated = relocateArrayLevelEnum(current, ctx);
     if (relocated) {
       current = relocated;
       nodeChanged = true;

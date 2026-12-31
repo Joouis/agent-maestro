@@ -1030,6 +1030,10 @@ suite("Chat Models QuickPick Test Suite", () => {
           required: ["id"],
           anyOf: [{ type: "object", properties: { id: { type: "string" } } }],
         },
+        untypedNullableBranch: {
+          type: "object",
+          anyOf: [{ nullable: true }],
+        },
       },
     };
     assert.deepStrictEqual(normalizeCopilotToolSchema(polymorphicUnion), {
@@ -1067,12 +1071,16 @@ suite("Chat Models QuickPick Test Suite", () => {
             },
           ],
         },
+        untypedNullableBranch: {
+          anyOf: [{ type: "object" }],
+        },
       },
     });
 
     // Array-level `enum` does not inject sibling `enum` into `$ref`/union/
-    // object `items`, and OpenAPI `nullable: true` with `enum: [null]` narrows
-    // cleanly to `{ type: "null" }`.
+    // object `items` or `$ref`-targeted `items`, and OpenAPI `nullable: true`
+    // with `enum: [null]` narrows cleanly to `{ type: "null" }` unless another
+    // schema references `items`.
     const arrayEnumGuards = {
       type: "object",
       $defs: {
@@ -1095,6 +1103,22 @@ suite("Chat Models QuickPick Test Suite", () => {
           enum: [null],
           items: { type: "integer" },
         },
+        referencedNullOnly: {
+          type: ["array", "null"],
+          enum: [null],
+          items: { type: "integer" },
+        },
+        referencedNullOnlyAlias: {
+          $ref: "#/properties/referencedNullOnly/items",
+        },
+        referencedScalarEnum: {
+          type: "array",
+          enum: [1, 2],
+          items: { type: "integer" },
+        },
+        referencedScalarEnumAlias: {
+          $ref: "#/properties/referencedScalarEnum/items",
+        },
       },
     };
     const normalizedGuards = normalizeCopilotToolSchema(arrayEnumGuards);
@@ -1112,6 +1136,20 @@ suite("Chat Models QuickPick Test Suite", () => {
         },
         openApiNullableNullOnly: {
           type: "null",
+        },
+        referencedNullOnly: {
+          type: ["array", "null"],
+          items: { type: "integer" },
+        },
+        referencedNullOnlyAlias: {
+          $ref: "#/properties/referencedNullOnly/items",
+        },
+        referencedScalarEnum: {
+          type: "array",
+          items: { type: "integer" },
+        },
+        referencedScalarEnumAlias: {
+          $ref: "#/properties/referencedScalarEnum/items",
         },
       },
     });
