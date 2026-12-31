@@ -4,9 +4,11 @@ import {
   CheckCircle2,
   Edit3,
   Globe,
+  Link2,
   Loader2,
   Plus,
   Power,
+  Radar,
   RefreshCw,
   Server,
   ShieldAlert,
@@ -20,10 +22,13 @@ import { devTunnelAddress, needsTunnelAttention } from "../../../src/devTunnel";
 import { ApiError } from "../api";
 import type {
   CreateEndpointInput,
+  DiscoverDevTunnelsResponse,
+  DiscoveredDevTunnel,
   EndpointPublicView,
   EndpointStatus,
   EndpointTestResult,
   PodiumNodeInfo,
+  TestSavedEndpointInput,
   UpdateEndpointInput,
 } from "../types";
 import { acquireAppRootInert } from "./modalRootInert";
@@ -34,11 +39,17 @@ export interface EndpointsModalProps {
   endpoints: EndpointPublicView[];
   federationAllowed: boolean;
   onClose: () => void;
+  onDiscoverTunnels?: (
+    signal?: AbortSignal,
+  ) => Promise<DiscoverDevTunnelsResponse>;
   onTestCandidate: (input: {
     baseUrl: string;
     apiKey?: string;
   }) => Promise<EndpointTestResult>;
-  onTestSaved: (endpointId: string) => Promise<EndpointTestResult>;
+  onTestSaved: (
+    endpointId: string,
+    options?: TestSavedEndpointInput,
+  ) => Promise<EndpointTestResult>;
   onCreateEndpoint: (input: CreateEndpointInput) => Promise<EndpointPublicView>;
   onUpdateEndpoint: (
     endpointId: string,
@@ -52,11 +63,22 @@ export interface EndpointsModalProps {
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
-function endpointStatusBadge(status: EndpointStatus): {
+function endpointStatusBadge(
+  status: EndpointStatus,
+  lastErrorCode?: string,
+): {
   label: string;
   dotClass: string;
   badgeClass: string;
 } {
+  if (lastErrorCode === "endpoint_incompatible" && status !== "disabled") {
+    return {
+      label: "Incompatible",
+      dotClass: "bg-red-500",
+      badgeClass:
+        "border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/60 dark:text-red-300",
+    };
+  }
   switch (status) {
     case "connected":
       return {
@@ -109,9 +131,11 @@ function endpointStatusBadge(status: EndpointStatus): {
 function TunnelHelp({
   hostname,
   expanded,
+  authRequired,
 }: {
   hostname?: string;
   expanded?: boolean;
+  authRequired?: boolean;
 }) {
   return (
     <details
@@ -119,17 +143,33 @@ function TunnelHelp({
       className="text-xs leading-relaxed text-slate-600 dark:text-slate-300"
     >
       <summary className="cursor-pointer font-medium text-indigo-700 dark:text-indigo-300">
-        Set up private access
+        Private Dev Tunnel access
       </summary>
-      <p className="mt-1">
-        In VS Code on{" "}
-        <strong>{hostname || "the computer serving Podium"}</strong>, run{" "}
-        <strong>Agent Maestro: Connect Private Dev Tunnel</strong>.
-      </p>
-      <p className="mt-1">
-        Paste this address, sign in as the port owner, then test here with the
-        remote Admin API Key.
-      </p>
+      {authRequired ? (
+        <>
+          <p className="mt-1">
+            Private Dev Tunnels under the same VS Code GitHub account connect
+            automatically when you test or save with the remote Admin API Key.
+          </p>
+          <p className="mt-1">
+            If VS Code on{" "}
+            <strong>{hostname || "the computer serving Podium"}</strong> asks
+            for sign-in or consent, run{" "}
+            <strong>Agent Maestro: Connect Private Dev Tunnel</strong> there
+            once, then retry here.
+          </p>
+        </>
+      ) : (
+        <>
+          <p className="mt-1">
+            Set a local Admin API Key on{" "}
+            <strong>{hostname || "the computer serving Podium"}</strong> to
+            enable automatic discovery and silent Private Dev Tunnel access, or
+            run <strong>Agent Maestro: Connect Private Dev Tunnel</strong> in VS
+            Code to pre-authorize this URL.
+          </p>
+        </>
+      )}
     </details>
   );
 }
@@ -140,6 +180,7 @@ export function EndpointsModal({
   endpoints,
   federationAllowed,
   onClose,
+  onDiscoverTunnels,
   onTestCandidate,
   onTestSaved,
   onCreateEndpoint,
@@ -153,6 +194,7 @@ export function EndpointsModal({
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [clearApiKey, setClearApiKey] = useState(false);
+  const [reconnectTunnelInEdit, setReconnectTunnelInEdit] = useState(false);
   const [allowUnauthenticatedRemote, setAllowUnauthenticatedRemote] =
     useState(false);
   const [promptUnauthenticatedConfirm, setPromptUnauthenticatedConfirm] =
@@ -161,30 +203,64 @@ export function EndpointsModal({
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [formErrorCode, setFormErrorCode] = useState<string | undefined>(
+    undefined,
+  );
   const [listNotice, setListNotice] = useState<string | null>(null);
   const [listError, setListError] = useState<string | null>(null);
-  const [busyEndpointId, setBusyEndpointId] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<{
+    id: string;
+    kind: "test" | "reconnect" | "toggle" | "delete";
+  } | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [discoverOpen, setDiscoverOpen] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoveredTunnels, setDiscoveredTunnels] = useState<
+    DiscoveredDevTunnel[] | null
+  >(null);
+  const [discoverError, setDiscoverError] = useState<{
+    message: string;
+    code?: string;
+  } | null>(null);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const testSeqRef = useRef(0);
+  const submitSeqRef = useRef(0);
+  const discoverAbortRef = useRef<AbortController | null>(null);
+  const discoverSeqRef = useRef(0);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
+  const resetDiscovery = () => {
+    discoverSeqRef.current += 1;
+    discoverAbortRef.current?.abort();
+    discoverAbortRef.current = null;
+    setDiscoverOpen(false);
+    setDiscovering(false);
+    setDiscoveredTunnels(null);
+    setDiscoverError(null);
+  };
+
   const resetForm = () => {
     testSeqRef.current += 1;
+    submitSeqRef.current += 1;
+    resetDiscovery();
     setMode("list");
     setEditingEndpoint(null);
     setName("");
     setBaseUrl("");
     setApiKey("");
     setClearApiKey(false);
+    setReconnectTunnelInEdit(false);
     setAllowUnauthenticatedRemote(false);
     setPromptUnauthenticatedConfirm(false);
     setTestResult(null);
     setFormError(null);
+    setFormErrorCode(undefined);
+    setTesting(false);
+    setSaving(false);
   };
 
   useEffect(() => {
@@ -192,7 +268,7 @@ export function EndpointsModal({
       resetForm();
       setListNotice(null);
       setListError(null);
-      setBusyEndpointId(null);
+      setBusyAction(null);
       setConfirmDeleteId(null);
       return;
     }
@@ -252,6 +328,8 @@ export function EndpointsModal({
 
     window.addEventListener("keydown", onKeyDown);
     return () => {
+      discoverAbortRef.current?.abort();
+      discoverAbortRef.current = null;
       window.removeEventListener("keydown", onKeyDown);
       releaseInert();
       const prev = previouslyFocusedRef.current;
@@ -277,33 +355,90 @@ export function EndpointsModal({
   }
 
   const startAdd = () => {
+    resetDiscovery();
     setMode("add");
     setEditingEndpoint(null);
     setName("");
     setBaseUrl("");
     setApiKey("");
     setClearApiKey(false);
+    setReconnectTunnelInEdit(false);
     setAllowUnauthenticatedRemote(false);
     setPromptUnauthenticatedConfirm(false);
     setTestResult(null);
     setFormError(null);
+    setFormErrorCode(undefined);
     setListError(null);
     setListNotice(null);
   };
 
   const startEdit = (ep: EndpointPublicView) => {
+    resetDiscovery();
     setMode("edit");
     setEditingEndpoint(ep);
     setName(ep.name);
     setBaseUrl(ep.baseUrl);
     setApiKey("");
     setClearApiKey(false);
+    setReconnectTunnelInEdit(false);
     setAllowUnauthenticatedRemote(false);
     setPromptUnauthenticatedConfirm(false);
     setTestResult(null);
     setFormError(null);
+    setFormErrorCode(undefined);
     setListError(null);
     setListNotice(null);
+  };
+
+  const handleDiscoverTunnels = async () => {
+    if (!onDiscoverTunnels) {
+      return;
+    }
+    const seq = ++discoverSeqRef.current;
+    discoverAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    discoverAbortRef.current = ctrl;
+    setDiscoverOpen(true);
+    setDiscovering(true);
+    setDiscoverError(null);
+    try {
+      const res = await onDiscoverTunnels(ctrl.signal);
+      if (discoverSeqRef.current !== seq || ctrl.signal.aborted) {
+        return;
+      }
+      setDiscoveredTunnels(res.tunnels);
+    } catch (err) {
+      if (discoverSeqRef.current !== seq || ctrl.signal.aborted) {
+        return;
+      }
+      setDiscoveredTunnels(null);
+      setDiscoverError({
+        message:
+          err instanceof Error
+            ? err.message
+            : "Could not discover active Dev Tunnels.",
+        code: err instanceof ApiError ? err.code : undefined,
+      });
+    } finally {
+      if (discoverSeqRef.current === seq) {
+        setDiscovering(false);
+        discoverAbortRef.current = null;
+      }
+    }
+  };
+
+  const handleSelectDiscoveredTunnel = (entry: DiscoveredDevTunnel) => {
+    testSeqRef.current += 1;
+    setTesting(false);
+    setBaseUrl(entry.origin);
+    if (mode === "add" && !name.trim()) {
+      setName(entry.tunnelId);
+    }
+    setFormError(null);
+    setFormErrorCode(undefined);
+    setTestResult(null);
+    setAllowUnauthenticatedRemote(false);
+    setPromptUnauthenticatedConfirm(false);
   };
 
   const tunnel = devTunnelAddress(baseUrl);
@@ -327,6 +462,26 @@ export function EndpointsModal({
     mode === "edit" &&
     editingEndpoint !== null &&
     normalizedEditedBaseUrl !== editingEndpoint.baseUrl;
+  const canReuseSavedKeyOnTunnelRotation = Boolean(
+    urlChangedInEdit &&
+    editingEndpoint?.hasApiKey &&
+    editingEndpoint?.nodeId &&
+    localNode?.authRequired &&
+    tunnel,
+  );
+  const showReconnectInEditOption = Boolean(
+    mode === "edit" &&
+    editingEndpoint !== null &&
+    !urlChangedInEdit &&
+    tunnel &&
+    localNode?.authRequired &&
+    (reconnectTunnelInEdit ||
+      needsTunnelAttention(editingEndpoint.lastErrorCode) ||
+      needsTunnelAttention(formErrorCode) ||
+      (testResult && !testResult.ok && needsTunnelAttention(testResult.code)) ||
+      (!editingEndpoint.privateTunnel &&
+        editingEndpoint.status !== "connected")),
+  );
 
   const isPlainHttpNonLoopback = (() => {
     const trimmed = baseUrl.trim().toLowerCase();
@@ -366,20 +521,41 @@ export function EndpointsModal({
     const seq = ++testSeqRef.current;
     setTesting(true);
     setFormError(null);
+    setFormErrorCode(undefined);
     setTestResult(null);
     try {
-      const useSavedEndpointKey =
+      const trimmedKey = apiKey.trim();
+      let result: EndpointTestResult;
+      if (mode === "edit" && editingEndpoint !== null && !urlChangedInEdit) {
+        const opts: TestSavedEndpointInput = {};
+        if (clearApiKey) {
+          opts.clearApiKey = true;
+        } else if (trimmedKey) {
+          opts.apiKey = trimmedKey;
+        }
+        if (reconnectTunnelInEdit) {
+          opts.reconnectPrivateTunnel = true;
+        }
+        result =
+          Object.keys(opts).length > 0
+            ? await onTestSaved(editingEndpoint.id, opts)
+            : await onTestSaved(editingEndpoint.id);
+      } else if (
         mode === "edit" &&
         editingEndpoint !== null &&
-        !urlChangedInEdit &&
-        !apiKey.trim() &&
-        !clearApiKey;
-      const result = useSavedEndpointKey
-        ? await onTestSaved(editingEndpoint.id)
-        : await onTestCandidate({
-            baseUrl: endpointUrl,
-            ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-          });
+        !trimmedKey &&
+        !clearApiKey &&
+        canReuseSavedKeyOnTunnelRotation
+      ) {
+        result = await onTestSaved(editingEndpoint.id, {
+          baseUrl: endpointUrl,
+        });
+      } else {
+        result = await onTestCandidate({
+          baseUrl: endpointUrl,
+          ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+        });
+      }
       if (testSeqRef.current !== seq) {
         return;
       }
@@ -420,8 +596,10 @@ export function EndpointsModal({
       return;
     }
 
+    const seq = ++submitSeqRef.current;
     setSaving(true);
     setFormError(null);
+    setFormErrorCode(undefined);
     try {
       if (mode === "add") {
         await onCreateEndpoint({
@@ -432,6 +610,9 @@ export function EndpointsModal({
             ? { allowUnauthenticatedRemote: true }
             : {}),
         });
+        if (submitSeqRef.current !== seq) {
+          return;
+        }
         resetForm();
         setListNotice(`Added endpoint "${trimmedName}".`);
       } else if (mode === "edit" && editingEndpoint) {
@@ -443,8 +624,14 @@ export function EndpointsModal({
           ...(allowUnauthenticatedRemote
             ? { allowUnauthenticatedRemote: true }
             : {}),
+          ...(reconnectTunnelInEdit && !urlChangedInEdit
+            ? { reconnectPrivateTunnel: true }
+            : {}),
         };
         const updated = await onUpdateEndpoint(editingEndpoint.id, patch);
+        if (submitSeqRef.current !== seq) {
+          return;
+        }
         resetForm();
         setListNotice(
           updated.replacedEndpointId
@@ -453,30 +640,46 @@ export function EndpointsModal({
         );
       }
     } catch (err) {
+      if (submitSeqRef.current !== seq) {
+        return;
+      }
       if (err instanceof ApiError && err.code === "remote_auth_recommended") {
         setPromptUnauthenticatedConfirm(true);
       }
+      setFormErrorCode(err instanceof ApiError ? err.code : undefined);
       setFormError(
         err instanceof Error ? err.message : "Failed to save endpoint",
       );
     } finally {
-      setSaving(false);
+      if (submitSeqRef.current === seq) {
+        setSaving(false);
+      }
     }
   };
 
-  const handleTestSaved = async (ep: EndpointPublicView) => {
-    if (busyEndpointId) {
+  const handleTestSaved = async (
+    ep: EndpointPublicView,
+    options?: TestSavedEndpointInput,
+  ) => {
+    if (busyAction) {
       return;
     }
-    setBusyEndpointId(ep.id);
+    setBusyAction({
+      id: ep.id,
+      kind: options?.reconnectPrivateTunnel ? "reconnect" : "test",
+    });
     setConfirmDeleteId(null);
     setListError(null);
     setListNotice(null);
     try {
-      const result = await onTestSaved(ep.id);
+      const result = options
+        ? await onTestSaved(ep.id, options)
+        : await onTestSaved(ep.id);
       if (result.ok) {
         setListNotice(
-          `${ep.name}: reachable (${result.latencyMs}ms · v${result.node.version})`,
+          options?.reconnectPrivateTunnel
+            ? `${ep.name}: private tunnel reconnected (${result.latencyMs}ms · v${result.node.version})`
+            : `${ep.name}: reachable (${result.latencyMs}ms · v${result.node.version})`,
         );
       } else {
         setListError(`${ep.name}: ${result.message}`);
@@ -486,15 +689,15 @@ export function EndpointsModal({
         `${ep.name}: ${err instanceof Error ? err.message : "Test failed"}`,
       );
     } finally {
-      setBusyEndpointId(null);
+      setBusyAction(null);
     }
   };
 
   const handleToggleEnabled = async (ep: EndpointPublicView) => {
-    if (busyEndpointId) {
+    if (busyAction) {
       return;
     }
-    setBusyEndpointId(ep.id);
+    setBusyAction({ id: ep.id, kind: "toggle" });
     setConfirmDeleteId(null);
     setListError(null);
     setListNotice(null);
@@ -505,15 +708,15 @@ export function EndpointsModal({
         err instanceof Error ? err.message : "Failed to update endpoint",
       );
     } finally {
-      setBusyEndpointId(null);
+      setBusyAction(null);
     }
   };
 
   const handleDelete = async (ep: EndpointPublicView) => {
-    if (busyEndpointId) {
+    if (busyAction) {
       return;
     }
-    setBusyEndpointId(ep.id);
+    setBusyAction({ id: ep.id, kind: "delete" });
     setConfirmDeleteId(null);
     setListError(null);
     setListNotice(null);
@@ -529,7 +732,7 @@ export function EndpointsModal({
         err instanceof Error ? err.message : "Failed to remove endpoint",
       );
     } finally {
-      setBusyEndpointId(null);
+      setBusyAction(null);
     }
   };
 
@@ -695,10 +898,27 @@ export function EndpointsModal({
               ) : (
                 <ul className="space-y-2">
                   {endpoints.map((ep) => {
-                    const badge = endpointStatusBadge(ep.status);
+                    const badge = endpointStatusBadge(
+                      ep.status,
+                      ep.lastErrorCode,
+                    );
                     const needsSetup =
                       ep.enabled && needsTunnelAttention(ep.lastErrorCode);
-                    const busy = busyEndpointId === ep.id;
+                    const isTunnelEndpoint = Boolean(
+                      devTunnelAddress(ep.baseUrl),
+                    );
+                    const showReconnectTunnel =
+                      ep.enabled &&
+                      isTunnelEndpoint &&
+                      Boolean(localNode?.authRequired) &&
+                      (needsSetup ||
+                        (!ep.privateTunnel && ep.status !== "connected"));
+                    const anyBusy = busyAction !== null;
+                    const busyReconnect =
+                      busyAction?.id === ep.id &&
+                      busyAction.kind === "reconnect";
+                    const busyTest =
+                      busyAction?.id === ep.id && busyAction.kind === "test";
                     return (
                       <li
                         key={ep.id}
@@ -752,7 +972,7 @@ export function EndpointsModal({
                               <>
                                 <button
                                   type="button"
-                                  disabled={busy}
+                                  disabled={anyBusy}
                                   onClick={() => void handleDelete(ep)}
                                   data-testid={`confirm-remove-endpoint-${ep.id}`}
                                   className="inline-flex min-h-9 items-center rounded-lg bg-red-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-red-700 disabled:opacity-50"
@@ -761,7 +981,7 @@ export function EndpointsModal({
                                 </button>
                                 <button
                                   type="button"
-                                  disabled={busy}
+                                  disabled={anyBusy}
                                   onClick={() => setConfirmDeleteId(null)}
                                   className="inline-flex min-h-9 items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                                 >
@@ -770,15 +990,37 @@ export function EndpointsModal({
                               </>
                             ) : (
                               <>
+                                {showReconnectTunnel && (
+                                  <button
+                                    type="button"
+                                    disabled={anyBusy}
+                                    onClick={() =>
+                                      void handleTestSaved(ep, {
+                                        reconnectPrivateTunnel: true,
+                                      })
+                                    }
+                                    title="Reconnect private Dev Tunnel access"
+                                    aria-label={`Reconnect private tunnel for ${ep.name}`}
+                                    data-testid={`reconnect-tunnel-${ep.id}`}
+                                    className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 transition hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-800/70 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60"
+                                  >
+                                    {busyReconnect ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <Link2 className="h-3.5 w-3.5" />
+                                    )}
+                                    <span>Reconnect</span>
+                                  </button>
+                                )}
                                 <button
                                   type="button"
-                                  disabled={busy}
+                                  disabled={anyBusy}
                                   onClick={() => void handleTestSaved(ep)}
                                   title="Test connection"
                                   aria-label={`Test ${ep.name}`}
                                   className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                                 >
-                                  {busy ? (
+                                  {busyTest ? (
                                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                   ) : (
                                     <RefreshCw className="h-3.5 w-3.5" />
@@ -787,7 +1029,7 @@ export function EndpointsModal({
                                 </button>
                                 <button
                                   type="button"
-                                  disabled={busy}
+                                  disabled={anyBusy}
                                   onClick={() => void handleToggleEnabled(ep)}
                                   title={
                                     ep.enabled
@@ -805,7 +1047,7 @@ export function EndpointsModal({
                                 </button>
                                 <button
                                   type="button"
-                                  disabled={busy}
+                                  disabled={anyBusy}
                                   onClick={() => startEdit(ep)}
                                   title="Edit endpoint"
                                   aria-label={`Edit ${ep.name}`}
@@ -815,7 +1057,7 @@ export function EndpointsModal({
                                 </button>
                                 <button
                                   type="button"
-                                  disabled={busy}
+                                  disabled={anyBusy}
                                   onClick={() => setConfirmDeleteId(ep.id)}
                                   title="Remove endpoint"
                                   aria-label={`Remove ${ep.name}`}
@@ -837,8 +1079,11 @@ export function EndpointsModal({
                             </span>
                           </div>
                         )}
-                        {needsSetup && devTunnelAddress(ep.baseUrl) && (
-                          <TunnelHelp hostname={localNode?.hostname} />
+                        {needsSetup && isTunnelEndpoint && (
+                          <TunnelHelp
+                            hostname={localNode?.hostname}
+                            authRequired={localNode?.authRequired}
+                          />
                         )}
                       </li>
                     );
@@ -888,12 +1133,34 @@ export function EndpointsModal({
               </div>
 
               <div className="space-y-1">
-                <label
-                  htmlFor="endpoint-url-input"
-                  className="block text-[11px] font-medium text-slate-700 dark:text-slate-300"
-                >
-                  Endpoint URL
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="endpoint-url-input"
+                    className="block text-[11px] font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Endpoint URL
+                  </label>
+                  {onDiscoverTunnels && localNode?.authRequired && (
+                    <button
+                      type="button"
+                      disabled={discovering}
+                      onClick={() => void handleDiscoverTunnels()}
+                      data-testid="discover-tunnels-button"
+                      className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50/80 px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-800/70 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60"
+                    >
+                      {discovering ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Radar className="h-3 w-3" />
+                      )}
+                      <span>
+                        {discoveredTunnels
+                          ? "Refresh Dev Tunnels"
+                          : "Discover from VS Code account"}
+                      </span>
+                    </button>
+                  )}
+                </div>
                 <input
                   id="endpoint-url-input"
                   type="url"
@@ -903,6 +1170,7 @@ export function EndpointsModal({
                     setTesting(false);
                     setBaseUrl(e.target.value);
                     setFormError(null);
+                    setFormErrorCode(undefined);
                     setTestResult(null);
                     setAllowUnauthenticatedRemote(false);
                     setPromptUnauthenticatedConfirm(false);
@@ -910,6 +1178,93 @@ export function EndpointsModal({
                   placeholder="https://abc-23333.usw2.devtunnels.ms"
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                 />
+                {discoverOpen && (
+                  <div
+                    data-testid="discovered-tunnels-panel"
+                    className="mt-1.5 space-y-1.5 rounded-lg border border-slate-200/90 bg-white p-2.5 text-[11px] dark:border-slate-800 dark:bg-slate-900/80"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-slate-700 dark:text-slate-200">
+                        Active VS Code Dev Tunnels
+                      </span>
+                      <button
+                        type="button"
+                        onClick={resetDiscovery}
+                        className="text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      >
+                        Hide
+                      </button>
+                    </div>
+                    {discovering ? (
+                      <div className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Checking active Dev Tunnels…</span>
+                      </div>
+                    ) : discoverError ? (
+                      <div className="space-y-1.5">
+                        <p
+                          role="alert"
+                          className="text-red-700 dark:text-red-300"
+                        >
+                          {discoverError.message}
+                        </p>
+                        {needsTunnelAttention(discoverError.code) && (
+                          <TunnelHelp
+                            hostname={localNode?.hostname}
+                            authRequired={localNode?.authRequired}
+                            expanded
+                          />
+                        )}
+                      </div>
+                    ) : discoveredTunnels && discoveredTunnels.length === 0 ? (
+                      <p className="text-slate-500 dark:text-slate-400">
+                        No active forwarded Dev Tunnels found on this VS Code
+                        GitHub account. Forward port 23333 on the remote machine
+                        first, then refresh.
+                      </p>
+                    ) : (
+                      discoveredTunnels && (
+                        <ul className="max-h-40 space-y-1 overflow-y-auto">
+                          {discoveredTunnels.map((entry) => {
+                            const selected = endpointUrl === entry.origin;
+                            return (
+                              <li key={entry.origin}>
+                                <button
+                                  type="button"
+                                  data-testid={`discovered-tunnel-${entry.tunnelId}-${entry.port}`}
+                                  onClick={() =>
+                                    handleSelectDiscoveredTunnel(entry)
+                                  }
+                                  className={`flex w-full items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left transition ${
+                                    selected
+                                      ? "border-indigo-400 bg-indigo-50/80 dark:border-indigo-500 dark:bg-indigo-950/60"
+                                      : "border-slate-200/80 bg-slate-50/70 hover:border-indigo-300 hover:bg-indigo-50/40 dark:border-slate-800 dark:bg-slate-950/50 dark:hover:border-indigo-700"
+                                  }`}
+                                >
+                                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-800 dark:text-slate-200">
+                                    {entry.origin}
+                                  </span>
+                                  <span className="flex shrink-0 items-center gap-1">
+                                    {entry.matchesDefaultPort && (
+                                      <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300">
+                                        :{entry.port}
+                                      </span>
+                                    )}
+                                    {entry.alreadyPairedName && (
+                                      <span className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                                        Paired ({entry.alreadyPairedName})
+                                      </span>
+                                    )}
+                                  </span>
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )
+                    )}
+                  </div>
+                )}
                 {invalidLink && (
                   <p
                     role="alert"
@@ -926,6 +1281,7 @@ export function EndpointsModal({
                     )}
                     <TunnelHelp
                       hostname={localNode?.hostname}
+                      authRequired={localNode?.authRequired}
                       expanded={
                         !!testResult &&
                         !testResult.ok &&
@@ -953,7 +1309,9 @@ export function EndpointsModal({
                   !urlChangedInEdit
                     ? "(leave blank to keep saved key)"
                     : urlChangedInEdit && editingEndpoint?.hasApiKey
-                      ? "(required when changing URL)"
+                      ? canReuseSavedKeyOnTunnelRotation
+                        ? "(leave blank to reuse saved key for the same machine)"
+                        : "(required when changing URL)"
                       : tunnel
                         ? "(required for private access)"
                         : "(recommended)"}
@@ -990,6 +1348,26 @@ export function EndpointsModal({
                       className="h-3.5 w-3.5 rounded border-slate-300"
                     />
                     <span>Clear saved Admin API Key</span>
+                  </label>
+                )}
+                {showReconnectInEditOption && (
+                  <label className="mt-1 flex cursor-pointer items-center gap-1.5 text-[11px] text-indigo-700 dark:text-indigo-300">
+                    <input
+                      type="checkbox"
+                      data-testid="edit-reconnect-tunnel-checkbox"
+                      checked={reconnectTunnelInEdit}
+                      onChange={(e) => {
+                        testSeqRef.current += 1;
+                        setTesting(false);
+                        setReconnectTunnelInEdit(e.target.checked);
+                        setTestResult(null);
+                      }}
+                      className="h-3.5 w-3.5 rounded border-indigo-300"
+                    />
+                    <span>
+                      Reconnect Private Dev Tunnel access using the host VS Code
+                      GitHub account
+                    </span>
                   </label>
                 )}
               </div>

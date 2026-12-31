@@ -608,14 +608,27 @@ export function parseFederatedSessionId(
   return { scope: "remote", endpointId, remoteSessionId };
 }
 
+export type TunnelAuthProvider = "github";
+
+export interface DiscoveredDevTunnel {
+  origin: string;
+  port: number;
+  cluster: string;
+  tunnelId: string;
+  provider: TunnelAuthProvider;
+  alreadyPairedName?: string;
+  matchesDefaultPort: boolean;
+}
+
 export interface PodiumNodeInfo {
   nodeId: string;
   hostname: string;
   version: string;
   platform: NodeJS.Platform;
   pathSeparator: "/" | "\\";
-  protocolVersion: 1;
+  protocolVersion: number;
   authRequired: boolean;
+  features?: string[];
 }
 
 export type EndpointStatus =
@@ -631,6 +644,7 @@ export type EndpointStatus =
 
 export interface StoredEndpointRecord {
   privateTunnelId?: string;
+  privateTunnelProvider?: TunnelAuthProvider;
   id: string;
   name: string;
   baseUrl: string;
@@ -644,6 +658,7 @@ export interface StoredEndpointRecord {
   version?: string;
   platform?: string;
   pathSeparator?: "/" | "\\";
+  features?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -664,6 +679,7 @@ export interface EndpointPublicView {
   version?: string;
   platform?: string;
   pathSeparator?: "/" | "\\";
+  features?: string[];
   replacedEndpointId?: string;
   createdAt: string;
   updatedAt: string;

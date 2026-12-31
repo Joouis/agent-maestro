@@ -1,10 +1,12 @@
 import * as vscode from "vscode";
 import { z } from "zod";
 
+import type { TunnelAuthProvider } from "../../agents/types";
 import { devTunnelAddress } from "../../devTunnel";
 
 const RENEW_BEFORE_MS = 60_000;
 const SETUP_WINDOW_MS = 10 * 60_000;
+const LIST_CACHE_TTL_MS = 5_000;
 const idPattern = /^[a-z0-9][a-z0-9-]{0,62}\.[a-z0-9]{1,32}$/;
 const API = "api-version=2023-09-27-preview";
 const listSchema = z.object({
@@ -50,7 +52,7 @@ function mismatch() {
 function signIn() {
   return new TunnelAccessError(
     "tunnel_sign_in_required",
-    "Reconnect this private tunnel in VS Code on the Podium host.",
+    "Sign in or allow Dev Tunnels access in VS Code on the Podium host.",
   );
 }
 
@@ -58,12 +60,41 @@ export interface TunnelTicket {
   token: string;
   expiresAt: number;
 }
+
+export interface ActiveTunnelEntry {
+  origin: string;
+  port: number;
+  cluster: string;
+  tunnelId: string;
+  /** Full `<tunnelId>.<clusterId>` identifier persisted in `privateTunnelId`. */
+  id: string;
+  provider: TunnelAuthProvider;
+}
+
 export interface TunnelProvider {
   issue(
     origin: string,
     tunnelId: string,
     signal: AbortSignal,
+    provider?: TunnelAuthProvider,
   ): Promise<TunnelTicket>;
+  /** Lists active forwarded Dev Tunnel origins using silent VS Code authentication. */
+  listActive?(signal?: AbortSignal): Promise<ActiveTunnelEntry[]>;
+  /**
+   * Silently resolves a Dev Tunnel origin to its tunnel ID and issues a one-shot
+   * port-specific `connect` ticket without persisting a grant.
+   */
+  resolveAndIssueSilent?(
+    origin: string,
+    signal: AbortSignal,
+    options?: { bypassCache?: boolean },
+  ): Promise<{
+    id: string;
+    provider: TunnelAuthProvider;
+    ticket: TunnelTicket;
+  }>;
+  /** Clears any short-lived in-memory tunnel listing cache. */
+  clearCache?(provider?: TunnelAuthProvider): void;
 }
 
 // Match the GitHub scopes requested by VS Code's built-in tunnel-forwarding extension.
@@ -75,24 +106,64 @@ async function githubSession(interactive: boolean) {
   );
 }
 
+interface ParsedActiveTunnels {
+  entries: ActiveTunnelEntry[];
+  raw: z.infer<typeof tunnelSchema>[];
+}
+
 /** GitHub authorization is scoped to the Microsoft management service. Only a
  * port-specific connect grant ever travels to the forwarded origin. */
 export class VSCodeTunnelProvider implements TunnelProvider {
+  private listCache?: {
+    expiresAt: number;
+    provider: TunnelAuthProvider;
+    data: ParsedActiveTunnels;
+  };
+  private listInFlight?: {
+    epoch: number;
+    promise: Promise<ParsedActiveTunnels>;
+  };
+  private authEpoch = 0;
+
   constructor(
     private readonly session: (
       interactive: boolean,
     ) => PromiseLike<{ accessToken: string } | undefined> = githubSession,
     private readonly request: typeof fetch = fetch,
+    private readonly now: () => number = () => Date.now(),
   ) {}
 
-  private async management(interactive: boolean, signal?: AbortSignal) {
+  clearCache(provider?: TunnelAuthProvider): void {
+    this.authEpoch += 1;
+    if (!provider || this.listCache?.provider === provider) {
+      this.listCache = undefined;
+    }
+    this.listInFlight = undefined;
+  }
+
+  /** Prompts for interactive GitHub sign-in/consent without requiring a tunnel URL. */
+  async ensureSignedIn(): Promise<void> {
+    const user = await Promise.resolve(this.session(true)).catch(
+      () => undefined,
+    );
+    if (!user) {
+      throw signIn();
+    }
+    this.clearCache("github");
+  }
+
+  private async management(interactive: boolean) {
     const user = await Promise.resolve(this.session(interactive)).catch(
       () => undefined,
     );
     if (!user) {
       throw signIn();
     }
-    return async (route: string, cluster = "global"): Promise<unknown> => {
+    return async (
+      route: string,
+      cluster = "global",
+      callSignal?: AbortSignal,
+    ): Promise<unknown> => {
       if (!/^[a-z0-9]{1,32}$/.test(cluster)) {
         throw mismatch();
       }
@@ -106,9 +177,10 @@ export class VSCodeTunnelProvider implements TunnelProvider {
             "User-Agent": "AgentMaestro/3",
           },
           redirect: "error",
-          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+          signal: callSignal ? AbortSignal.any([callSignal, timeout]) : timeout,
         });
         if (res.status === 401 || res.status === 403) {
+          this.clearCache("github");
           throw signIn();
         }
         if (res.status === 404) {
@@ -124,37 +196,223 @@ export class VSCodeTunnelProvider implements TunnelProvider {
     };
   }
 
+  private extractActiveEntries(
+    rawTunnels: z.infer<typeof tunnelSchema>[],
+    provider: TunnelAuthProvider,
+  ): ActiveTunnelEntry[] {
+    const byOrigin = new Map<string, ActiveTunnelEntry>();
+    for (const tunnel of rawTunnels) {
+      const id = `${tunnel.tunnelId}.${tunnel.clusterId}`;
+      if (!idPattern.test(id)) {
+        continue;
+      }
+      for (const port of tunnel.ports) {
+        if (
+          !Number.isInteger(port.portNumber) ||
+          port.portNumber < 1 ||
+          port.portNumber > 65535
+        ) {
+          continue;
+        }
+        for (const ep of tunnel.endpoints) {
+          const formatted = ep.portUriFormat
+            ?.replace("{port}", String(port.portNumber))
+            .replace(/\/$/, "")
+            .toLowerCase();
+          if (!formatted) {
+            continue;
+          }
+          const parsed = devTunnelAddress(formatted);
+          if (
+            !parsed ||
+            parsed.origin !== formatted ||
+            parsed.cluster !== tunnel.clusterId ||
+            parsed.port !== port.portNumber
+          ) {
+            continue;
+          }
+          if (!byOrigin.has(parsed.origin)) {
+            byOrigin.set(parsed.origin, {
+              origin: parsed.origin,
+              port: parsed.port,
+              cluster: parsed.cluster,
+              tunnelId: tunnel.tunnelId,
+              id,
+              provider,
+            });
+          }
+        }
+      }
+    }
+    return Array.from(byOrigin.values());
+  }
+
+  private async raceWithSignal<T>(
+    promise: Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (!signal) {
+      return promise;
+    }
+    if (signal.aborted) {
+      throw unavailable();
+    }
+    return await new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(unavailable());
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  private async fetchActiveTunnels(
+    interactive: boolean,
+    signal?: AbortSignal,
+    bypassCache = false,
+  ): Promise<{
+    get: (route: string, cluster?: string) => Promise<unknown>;
+    parsed: ParsedActiveTunnels;
+  }> {
+    const startEpoch = this.authEpoch;
+    const rawGet = await this.management(interactive);
+    const get = (route: string, cluster?: string) =>
+      rawGet(route, cluster, signal);
+    const current = this.now();
+    if (
+      !bypassCache &&
+      this.authEpoch === startEpoch &&
+      this.listCache &&
+      this.listCache.provider === "github" &&
+      this.listCache.expiresAt > current
+    ) {
+      return { get, parsed: this.listCache.data };
+    }
+    const load = async (
+      callSignal?: AbortSignal,
+    ): Promise<ParsedActiveTunnels> => {
+      const result = listSchema.safeParse(
+        await rawGet(
+          "/tunnels?global=true&includePorts=true",
+          "global",
+          callSignal,
+        ),
+      );
+      if (!result.success) {
+        throw unavailable();
+      }
+      const raw: z.infer<typeof tunnelSchema>[] = [];
+      for (const region of result.data.value) {
+        for (const candidate of region.value ?? []) {
+          const tunnel = tunnelSchema.safeParse(candidate);
+          if (tunnel.success) {
+            raw.push(tunnel.data);
+          }
+        }
+      }
+      const parsed: ParsedActiveTunnels = {
+        raw,
+        entries: this.extractActiveEntries(raw, "github"),
+      };
+      if (this.authEpoch === startEpoch) {
+        this.listCache = {
+          provider: "github",
+          expiresAt: this.now() + LIST_CACHE_TTL_MS,
+          data: parsed,
+        };
+      }
+      return parsed;
+    };
+    if (!bypassCache && !interactive) {
+      if (this.listInFlight && this.listInFlight.epoch === startEpoch) {
+        return {
+          get,
+          parsed: await this.raceWithSignal(this.listInFlight.promise, signal),
+        };
+      }
+      // Run the shared silent listing without binding it to a single caller's
+      // AbortSignal so one cancelled browser request cannot abort another.
+      const promise = load(undefined);
+      const entry = { epoch: startEpoch, promise };
+      if (this.authEpoch === startEpoch) {
+        this.listInFlight = entry;
+      }
+      // Chain `.catch()` onto `.finally()` so the derived promise never emits
+      // an unhandled rejection when the shared listing fails.
+      void promise
+        .finally(() => {
+          if (this.listInFlight === entry) {
+            this.listInFlight = undefined;
+          }
+        })
+        .catch(() => undefined);
+      return {
+        get,
+        parsed: await this.raceWithSignal(promise, signal),
+      };
+    }
+    return { get, parsed: await load(signal) };
+  }
+
+  async listActive(signal?: AbortSignal): Promise<ActiveTunnelEntry[]> {
+    const { parsed } = await this.fetchActiveTunnels(false, signal, false);
+    return parsed.entries;
+  }
+
   async find(origin: string, signal?: AbortSignal): Promise<string> {
-    return (await this.lookup(origin, true, signal)).id;
+    return (await this.lookup(origin, true, signal, true)).id;
   }
 
   private async lookup(
     origin: string,
     interactive: boolean,
     signal?: AbortSignal,
+    bypassCache = false,
   ) {
     const target = devTunnelAddress(origin);
     if (!target || target.origin !== origin) {
       throw mismatch();
     }
-    const get = await this.management(interactive, signal);
-    const result = listSchema.safeParse(
-      await get("/tunnels?global=true&includePorts=true"),
-    );
-    if (!result.success) {
-      throw unavailable();
-    }
-    for (const region of result.data.value) {
-      for (const candidate of region.value ?? []) {
-        const tunnel = tunnelSchema.safeParse(candidate);
-        if (tunnel.success && this.matches(origin, tunnel.data)) {
+    const findInRaw = (raw: z.infer<typeof tunnelSchema>[]) => {
+      for (const tunnel of raw) {
+        if (this.matches(origin, tunnel)) {
           return {
-            get,
             target,
-            tunnelId: tunnel.data.tunnelId,
-            id: tunnel.data.tunnelId + "." + tunnel.data.clusterId,
+            tunnelId: tunnel.tunnelId,
+            id: tunnel.tunnelId + "." + tunnel.clusterId,
           };
         }
+      }
+      return undefined;
+    };
+
+    const usedCache =
+      !bypassCache &&
+      !!this.listCache &&
+      this.listCache.provider === "github" &&
+      this.listCache.expiresAt > this.now();
+    const { get, parsed } = await this.fetchActiveTunnels(
+      interactive,
+      signal,
+      bypassCache,
+    );
+    const hit = findInRaw(parsed.raw);
+    if (hit) {
+      return { get, ...hit };
+    }
+    if (usedCache) {
+      // Cache miss for a newly forwarded port: bypass cache once before failing.
+      const fresh = await this.fetchActiveTunnels(interactive, signal, true);
+      const freshHit = findInRaw(fresh.parsed.raw);
+      if (freshHit) {
+        return { get: fresh.get, ...freshHit };
       }
     }
     throw mismatch();
@@ -180,15 +438,11 @@ export class VSCodeTunnelProvider implements TunnelProvider {
     );
   }
 
-  async issue(
-    origin: string,
-    id: string,
-    signal: AbortSignal,
-  ): Promise<TunnelTicket> {
-    const current = await this.lookup(origin, false, signal);
-    if (current.id !== id) {
-      throw mismatch();
-    }
+  private async issueFromMatch(current: {
+    get: (route: string, cluster?: string) => Promise<unknown>;
+    target: { port: number; cluster: string };
+    tunnelId: string;
+  }): Promise<TunnelTicket> {
     const { target, get, tunnelId } = current;
     const grant = grantSchema.safeParse(
       await get(
@@ -205,7 +459,7 @@ export class VSCodeTunnelProvider implements TunnelProvider {
     }
     const token = grant.data.accessTokens.connect;
     // Expiry is a cache hint only. The gateway verifies the credential.
-    let expiresAt = Date.now() + 23 * 3600_000;
+    let expiresAt = this.now() + 23 * 3600_000;
     try {
       const exp: unknown = JSON.parse(
         Buffer.from(token.split(".")[1], "base64url").toString(),
@@ -216,15 +470,67 @@ export class VSCodeTunnelProvider implements TunnelProvider {
     } catch {
       /* Opaque tokens also support renewal on a rejected read. */
     }
-    if (expiresAt <= Date.now() + RENEW_BEFORE_MS) {
+    if (expiresAt <= this.now() + RENEW_BEFORE_MS) {
       throw signIn();
     }
     return { token, expiresAt };
+  }
+
+  async resolveAndIssueSilent(
+    origin: string,
+    signal: AbortSignal,
+    options?: { bypassCache?: boolean },
+  ): Promise<{
+    id: string;
+    provider: TunnelAuthProvider;
+    ticket: TunnelTicket;
+  }> {
+    const bypass = Boolean(options?.bypassCache);
+    const hadCache =
+      !bypass &&
+      !!this.listCache &&
+      this.listCache.provider === "github" &&
+      this.listCache.expiresAt > this.now();
+    const current = await this.lookup(origin, false, signal, bypass);
+    try {
+      const ticket = await this.issueFromMatch(current);
+      return { id: current.id, provider: "github", ticket };
+    } catch (err) {
+      if (
+        hadCache &&
+        err instanceof TunnelAccessError &&
+        err.code === "tunnel_address_mismatch"
+      ) {
+        const fresh = await this.lookup(origin, false, signal, true);
+        const ticket = await this.issueFromMatch(fresh);
+        return { id: fresh.id, provider: "github", ticket };
+      }
+      throw err;
+    }
+  }
+
+  async issue(
+    origin: string,
+    id: string,
+    signal: AbortSignal,
+    provider: TunnelAuthProvider = "github",
+  ): Promise<TunnelTicket> {
+    if (provider !== "github") {
+      throw mismatch();
+    }
+    // Renewal verifies live tunnel binding against the management service
+    // without serving a stale listing cache entry.
+    const current = await this.lookup(origin, false, signal, true);
+    if (current.id !== id) {
+      throw mismatch();
+    }
+    return this.issueFromMatch(current);
   }
 }
 
 interface Grant {
   id: string;
+  provider: TunnelAuthProvider;
   pendingUntil?: number;
   ticket?: TunnelTicket;
   request?: Promise<TunnelTicket>;
@@ -234,10 +540,15 @@ interface Grant {
 /** Tokens live only in the host process. A local grant becomes durable only with a saved endpoint. */
 export class DevTunnelAccess {
   private readonly grants = new Map<string, Grant>();
+  private authGeneration = 0;
   constructor(
     private readonly provider: TunnelProvider,
     private readonly now: () => number,
   ) {}
+
+  get generation(): number {
+    return this.authGeneration;
+  }
 
   private get(origin: string) {
     const grant = this.grants.get(origin);
@@ -250,10 +561,19 @@ export class DevTunnelAccess {
   id(origin: string) {
     return this.get(origin)?.id;
   }
+  authProvider(origin: string): TunnelAuthProvider | undefined {
+    return this.get(origin)?.provider;
+  }
   origins() {
     return [...this.grants.keys()].filter((origin) => !!this.get(origin));
   }
-  bind(origin: string, id: string, pending = false) {
+  bind(
+    origin: string,
+    id: string,
+    pending = false,
+    authProvider: TunnelAuthProvider = "github",
+    initialTicket?: TunnelTicket,
+  ) {
     const target = devTunnelAddress(origin);
     if (
       !target ||
@@ -266,7 +586,9 @@ export class DevTunnelAccess {
     this.remove(origin);
     this.grants.set(origin, {
       id,
+      provider: authProvider,
       ...(pending ? { pendingUntil: this.now() + SETUP_WINDOW_MS } : {}),
+      ...(initialTicket ? { ticket: initialTicket } : {}),
     });
   }
   save(origin: string) {
@@ -285,11 +607,31 @@ export class DevTunnelAccess {
       grant.abort?.abort();
       this.grants.set(origin, {
         id: grant.id,
+        provider: grant.provider,
         pendingUntil: grant.pendingUntil,
       });
     }
   }
+  resetByProvider(authProvider: TunnelAuthProvider): string[] {
+    this.authGeneration += 1;
+    this.provider.clearCache?.(authProvider);
+    const affected: string[] = [];
+    for (const [origin, grant] of this.grants.entries()) {
+      if (grant.provider !== authProvider) {
+        continue;
+      }
+      if (grant.pendingUntil) {
+        this.remove(origin);
+      } else {
+        this.reset(origin);
+      }
+      affected.push(origin);
+    }
+    return affected;
+  }
   stop() {
+    this.authGeneration += 1;
+    this.provider.clearCache?.();
     for (const origin of this.grants.keys()) {
       if (this.grants.get(origin)?.pendingUntil) {
         this.remove(origin);
@@ -303,6 +645,25 @@ export class DevTunnelAccess {
     return ticket && ticket.expiresAt > this.now() + RENEW_BEFORE_MS
       ? ticket
       : undefined;
+  }
+  async listActive(signal?: AbortSignal): Promise<ActiveTunnelEntry[]> {
+    if (!this.provider.listActive) {
+      return [];
+    }
+    return this.provider.listActive(signal);
+  }
+  async resolveEphemeral(
+    origin: string,
+    signal: AbortSignal,
+    options?: { bypassCache?: boolean },
+  ): Promise<
+    | { id: string; provider: TunnelAuthProvider; ticket: TunnelTicket }
+    | undefined
+  > {
+    if (!this.provider.resolveAndIssueSilent) {
+      return undefined;
+    }
+    return this.provider.resolveAndIssueSilent(origin, signal, options);
   }
   async ticket(
     origin: string,
@@ -323,7 +684,7 @@ export class DevTunnelAccess {
     grant.abort = ctrl;
     grant.ticket = undefined;
     grant.request = this.provider
-      .issue(origin, grant.id, ctrl.signal)
+      .issue(origin, grant.id, ctrl.signal, grant.provider)
       .then((ticket) => {
         if (ctrl.signal.aborted || grant !== this.get(origin)) {
           throw unavailable();

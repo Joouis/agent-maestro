@@ -436,12 +436,24 @@ export class ProxyServer {
     // Port-conflict detection probes this route, so it needs no key.
     // Direct non-forwarded loopback callers also receive the queue-owner header
     // so sibling local processes can distinguish a live owner from a dead PID.
+    // Non-browser peer handshakes (`X-AM-Peer-Hop: 1` without `Origin`) also
+    // receive a short non-reversible node fingerprint so Private Dev Tunnel URL
+    // rotation can verify machine identity before sending a saved Admin API Key.
     this.app.get(HEALTH_PATH, (c) => {
       if (
         isDirectLocalRequest(c) &&
         !hasProxyForwardingHeader(c.req.raw.headers)
       ) {
         c.header(QUEUE_OWNER_HEADER, this.sessionHub.queueOwnerId);
+      }
+      const isPeerProbe =
+        c.req.header("x-am-peer-hop")?.trim() === "1" &&
+        c.req.header("origin") === undefined;
+      if (isPeerProbe) {
+        return c.json({
+          name: "Agent Maestro",
+          nodeIdHash: this.endpointManager.getLocalNodeIdHash(),
+        });
       }
       return c.json({ name: "Agent Maestro" });
     });
@@ -1249,6 +1261,26 @@ export class ProxyServer {
     return hub;
   }
 
+  /**
+   * Strong host-config / host-account capability gate: requires a local Admin
+   * API Key to be set and validated on the request, plus same-origin (for
+   * browser requests with `Origin`, supporting configured LAN/Tailscale
+   * origins and Dev Tunnel rewritten origins) or non-cookie bearer auth.
+   */
+  private canMutateHostConfig(c: Context): boolean {
+    if (
+      this.stopping ||
+      this.apiKeys.admin.status !== "set" ||
+      !checkAdminRequest(c, this.apiKeys, this.sessionStore).ok
+    ) {
+      return false;
+    }
+    const origin = c.req.header("origin");
+    return origin !== undefined
+      ? isSameOrigin(origin, c, readConfiguration().proxyServerCorsOrigins)
+      : !c.req.header("cookie");
+  }
+
   private getApiV1Routes(): OpenAPIHono {
     const routes = new OpenAPIHono();
 
@@ -1262,20 +1294,9 @@ export class ProxyServer {
       endpointManager: this.endpointManager,
       notificationManager: this.notificationManager,
       checkFederationAccess: (c) => this.checkFederationAccess(c),
-      canSetWorkspaceAccess: (c) => {
-        // Recheck after body parsing. A keyless loopback request must never grant global file writes.
-        if (
-          this.stopping ||
-          this.apiKeys.admin.status !== "set" ||
-          !checkAdminRequest(c, this.apiKeys, this.sessionStore).ok
-        ) {
-          return false;
-        }
-        const origin = c.req.header("origin");
-        return origin !== undefined
-          ? isSameOrigin(origin, c, readConfiguration().proxyServerCorsOrigins)
-          : !c.req.header("cookie");
-      },
+      canSetWorkspaceAccess: (c) => this.canMutateHostConfig(c),
+      canMutateHostConfig: (c) => this.canMutateHostConfig(c),
+      defaultPort: this.port,
       setAllowOutsideWorkspaceAccess: this.setAllowOutsideWorkspaceAccess,
       canUseExternalReplies: (c) =>
         this.checkFederationAccess(c) &&

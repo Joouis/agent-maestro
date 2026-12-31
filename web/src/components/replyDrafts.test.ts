@@ -162,3 +162,30 @@ it("keeps the first lookup without reviving a reset sequence after a refused ret
   store.resolveDelivery(a, draft, "queued");
   expect(store.read(a).preview).toBeUndefined();
 });
+
+it("shows upgrade guidance on 501 endpoint_feature_unsupported without marking drafts uncertain", async () => {
+  const store = new ReplyDrafts();
+  const unsupported = new ApiError(
+    501,
+    'Remote host "Older" (v3.0.0) does not support this feature.',
+    "endpoint_feature_unsupported",
+  );
+  store.edit(b, "queued prompt", "queue");
+  await expect(
+    store.submit(b, store.read(b), "queue", async () => {
+      throw unsupported;
+    }),
+  ).rejects.toThrow(/does not support this feature/);
+  expect(store.read(b).uncertain).toBe(false);
+  expect(store.read(b).failure?.message).toMatch(
+    /does not support this feature/,
+  );
+
+  await store.submitRequest(b, "req-1", "sig-1", "accept", async () => {
+    throw unsupported;
+  });
+  expect(store.readRequest(b, "req-1", "sig-1")).toMatchObject({
+    uncertain: false,
+    error: unsupported.message,
+  });
+});

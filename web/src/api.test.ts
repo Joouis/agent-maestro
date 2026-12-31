@@ -8,6 +8,7 @@ import {
   forkSession,
   generateClientRequestId,
   isAuthOrOriginError,
+  isDeliveryUncertain,
   reorderSessionQueue,
   resumeSessionQueue,
   updateWorkspaceAccess,
@@ -78,6 +79,26 @@ describe("api error and idempotency helpers", () => {
       ),
     ).toBe(false);
     expect(isAuthOrOriginError(new Error("network"))).toBe(false);
+  });
+
+  it("does not classify 501 endpoint_feature_unsupported as uncertain delivery", () => {
+    expect(
+      isDeliveryUncertain(
+        new ApiError(
+          501,
+          'Remote host "Peer" (v3.0.0) does not support this feature.',
+          "endpoint_feature_unsupported",
+        ),
+      ),
+    ).toBe(false);
+    expect(isDeliveryUncertain(new ApiError(501, "Not Implemented"))).toBe(
+      false,
+    );
+    expect(isDeliveryUncertain(new ApiError(502, "Bad Gateway"))).toBe(true);
+    expect(isDeliveryUncertain(new ApiError(504, "Gateway Timeout"))).toBe(
+      true,
+    );
+    expect(isDeliveryUncertain(new Error("offline"))).toBe(true);
   });
 
   it("generates a valid clientRequestId even when crypto.randomUUID is unavailable (plain-HTTP LAN)", () => {

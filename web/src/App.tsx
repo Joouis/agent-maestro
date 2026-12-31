@@ -21,6 +21,7 @@ import {
   deletePushSubscription,
   deleteSession,
   deleteSessionQueueItem,
+  discoverDevTunnels,
   enqueueSessionMessage,
   fetchAgentConfigOptions,
   fetchAgents,
@@ -1136,6 +1137,7 @@ export function App() {
           } else if (
             err instanceof ApiError &&
             err.status === 404 &&
+            err.code !== "endpoint_feature_unsupported" &&
             selectedSessionIdRef.current === currentSelected &&
             !changes.updated.has(currentSelected)
           ) {
@@ -1364,6 +1366,7 @@ export function App() {
                       ? { pathSeparator: ev.node.pathSeparator }
                       : {}),
                     ...(ev.node?.nodeId ? { nodeId: ev.node.nodeId } : {}),
+                    ...(ev.node ? { features: ev.node.features } : {}),
                   }
                 : ep,
             ),
@@ -1585,6 +1588,7 @@ export function App() {
         } else if (
           err instanceof ApiError &&
           err.status === 404 &&
+          err.code !== "endpoint_feature_unsupported" &&
           selectedSessionIdRef.current === selectedSessionId &&
           !sessionsRef.current.some((row) => row.id === selectedSessionId) &&
           !scan.current?.updated.has(selectedSessionId)
@@ -1702,7 +1706,11 @@ export function App() {
   const handleSessionError = useCallback(
     (sessionId: string, error: unknown) => {
       if (sessionId !== selectedSessionIdRef.current) return;
-      if (error instanceof ApiError && error.status === 404)
+      if (
+        error instanceof ApiError &&
+        error.status === 404 &&
+        error.code !== "endpoint_feature_unsupported"
+      )
         handleDeadSelectedSession(sessionId, error.message);
       else handleControlError(error);
     },
@@ -2271,7 +2279,11 @@ export function App() {
               void checkAuth();
               return;
             }
-            if (err instanceof ApiError && err.status === 404) {
+            if (
+              err instanceof ApiError &&
+              err.status === 404 &&
+              err.code !== "endpoint_feature_unsupported"
+            ) {
               if (startRow !== readSessionRow(selectedSessionId))
                 return scheduleRetry();
               terminalPeerError = true;
@@ -3025,7 +3037,11 @@ export function App() {
               }
               return;
             } catch (err) {
-              if (err instanceof ApiError && err.status === 404) {
+              if (
+                err instanceof ApiError &&
+                err.status === 404 &&
+                err.code !== "endpoint_feature_unsupported"
+              ) {
                 // Device was deleted on the server — do not resurrect.
                 writeStoredPushSubscriptionId(null);
                 writeLastSyncedEndpoint(null);
@@ -3319,7 +3335,11 @@ export function App() {
         // can never erase or overwrite newer interaction_request / interaction_resolved events.
         return fresh;
       } catch (err) {
-        if (err instanceof ApiError && err.status === 404) {
+        if (
+          err instanceof ApiError &&
+          err.status === 404 &&
+          err.code !== "endpoint_feature_unsupported"
+        ) {
           if (startRow !== readSessionRow(targetSessionId)) return;
           handleDeadSelectedSession(targetSessionId);
         } else {
@@ -3553,6 +3573,7 @@ export function App() {
             err.status === 400 ||
             err.status === 403 ||
             err.status === 404 ||
+            err.status === 501 ||
             (err.status === 409 &&
               (err.code === "turn_in_progress" ||
                 err.code === "session_busy" ||
@@ -3954,7 +3975,11 @@ export function App() {
     try {
       await interruptSessionTurn(selectedSessionId);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 404) {
+      if (
+        err instanceof ApiError &&
+        err.status === 404 &&
+        err.code !== "endpoint_feature_unsupported"
+      ) {
         handleDeadSelectedSession(selectedSessionId);
       } else {
         handleControlError(err);
@@ -3978,7 +4003,11 @@ export function App() {
         void fetchSessionQueue(targetId)
           .then((snap) => applySessionQueue(snap, "http"))
           .catch(() => undefined);
-      } else if (err instanceof ApiError && err.status === 404) {
+      } else if (
+        err instanceof ApiError &&
+        err.status === 404 &&
+        err.code !== "endpoint_feature_unsupported"
+      ) {
         handleDeadSelectedSession(targetId);
       } else {
         handleControlError(err);
@@ -4286,27 +4315,44 @@ export function App() {
   const endpointProbeInFlightRef = useRef<Set<string>>(new Set());
   const streamOpenEpochRef = useRef(0);
 
-  const handleTestSavedEndpoint = useCallback(async (endpointId: string) => {
-    const scope = endpointScope.current;
-    const result = await testSavedEndpoint(endpointId);
-    if (scope !== endpointScope.current) return result;
-    const startVersion = endpointListMutationVersionRef.current;
-    const refreshed = await fetchEndpoints().catch(() => null);
-    if (
-      refreshed &&
-      scope === endpointScope.current &&
-      endpointListMutationVersionRef.current === startVersion
-    ) {
-      setLocalNode(refreshed.local);
-      setEndpoints(
-        refreshed.endpoints.filter(
-          (ep) => !deletedEndpointsRef.current.has(ep.id),
-        ),
-      );
-      setEndpointAccess(refreshed);
-    }
-    return result;
-  }, []);
+  const handleTestSavedEndpoint = useCallback(
+    async (
+      endpointId: string,
+      options?: {
+        baseUrl?: string;
+        apiKey?: string;
+        clearApiKey?: boolean;
+        reconnectPrivateTunnel?: boolean;
+      },
+    ) => {
+      const scope = endpointScope.current;
+      const result = await testSavedEndpoint(endpointId, options);
+      const isNonMutatingEditProbe =
+        options?.baseUrl !== undefined ||
+        options?.apiKey !== undefined ||
+        Boolean(options?.clearApiKey);
+      if (scope !== endpointScope.current || isNonMutatingEditProbe) {
+        return result;
+      }
+      const startVersion = endpointListMutationVersionRef.current;
+      const refreshed = await fetchEndpoints().catch(() => null);
+      if (
+        refreshed &&
+        scope === endpointScope.current &&
+        endpointListMutationVersionRef.current === startVersion
+      ) {
+        setLocalNode(refreshed.local);
+        setEndpoints(
+          refreshed.endpoints.filter(
+            (ep) => !deletedEndpointsRef.current.has(ep.id),
+          ),
+        );
+        setEndpointAccess(refreshed);
+      }
+      return result;
+    },
+    [],
+  );
 
   const dismissBanner = () => {
     setBannerDismissed(true);
@@ -4749,6 +4795,7 @@ export function App() {
             endpoints={endpoints}
             federationAllowed={endpointAccess.federationAllowed}
             onClose={() => setEndpointsModalOpen(false)}
+            onDiscoverTunnels={discoverDevTunnels}
             onTestCandidate={testCandidateEndpoint}
             onTestSaved={handleTestSavedEndpoint}
             onCreateEndpoint={handleCreateEndpoint}

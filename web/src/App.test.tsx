@@ -3497,3 +3497,43 @@ it("refreshes session queue snapshot when an externally locked Host session unlo
     fetchQueueSpy.mockRestore();
   }
 });
+
+it("keeps selected remote session open when an action returns 501 endpoint_feature_unsupported", async () => {
+  const interruptSpy = vi
+    .spyOn(api, "interruptSessionTurn")
+    .mockRejectedValueOnce(
+      new api.ApiError(
+        501,
+        'Remote host "Other" (v3.0.0) does not support this feature. Update Agent Maestro on "Other".',
+        "endpoint_feature_unsupported",
+      ),
+    );
+  try {
+    const view = await renderLiveConversation({
+      peer: true,
+      mode: "running",
+      managed: true,
+    });
+    await act(async () => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: view.row.id,
+        session: {
+          ...view.row,
+          capabilities: { ...view.row.capabilities, interruptTurn: true },
+        },
+      });
+    });
+
+    const stopBtn = await screen.findByRole("button", { name: /Stop/i });
+    fireEvent.click(stopBtn);
+
+    await waitFor(() => {
+      expect(interruptSpy).toHaveBeenCalledWith(view.row.id);
+    });
+    // Session must NOT be evicted on 501 endpoint_feature_unsupported.
+    expect(screen.getByLabelText("Message input")).toBeTruthy();
+  } finally {
+    interruptSpy.mockRestore();
+  }
+});

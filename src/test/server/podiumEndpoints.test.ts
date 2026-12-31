@@ -27,6 +27,7 @@ import {
 } from "../../server/endpoints/devTunnelAccess";
 import {
   EndpointManager,
+  computeNodeIdHash,
   federateSession,
   tunnelProblem,
 } from "../../server/endpoints/endpointManager";
@@ -617,7 +618,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       await assert.rejects(issue, /No active/);
       assert.strictEqual(grants(), 2);
       signedIn = false;
-      await assert.rejects(issue, /Reconnect/);
+      await assert.rejects(issue, /Sign in or allow Dev Tunnels access/);
       assert.strictEqual(prompts.at(-1), false);
       assert.ok(!requests.some((r) => r.includes("test-account")));
     });
@@ -5210,6 +5211,1439 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           await primaryProxy.stop().catch(() => undefined);
           await peerProxy.stop().catch(() => undefined);
           await fs.rm(queueHomePeer, { recursive: true, force: true });
+        }
+      });
+
+      test("mixed-version 404 classification maps plain-text Hono 404 to 501, preserves JSON 404, and flags incompatible protocolVersion without retrying", async function () {
+        this.timeout(10_000);
+        const peerNodeId = "77777777-7777-4777-8777-777777777777";
+        let peerProtocolVersion = 1;
+        let peerFeatures: string[] | undefined = ["queue"];
+        const customPort = await findFreePort();
+        const customServer = http.createServer((req, res) => {
+          if (req.url === "/health") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                name: "Agent Maestro",
+                nodeIdHash: computeNodeIdHash(peerNodeId),
+              }),
+            );
+            return;
+          }
+          if (req.url === "/api/v1/podium/node") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                nodeId: peerNodeId,
+                hostname: "older-box",
+                version: "3.1.0",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: peerProtocolVersion,
+                authRequired: true,
+                ...(peerFeatures ? { features: peerFeatures } : {}),
+              }),
+            );
+            return;
+          }
+          // Missing route on older peer: plain-text Hono 404 without JSON body.
+          if (req.url?.includes("/queue/reorder")) {
+            res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("404 Not Found");
+            return;
+          }
+          // Genuine codeless JSON 404 (matching v3.0-v3.2 session-not-found responses).
+          if (req.url?.includes("/sessions/codex%3Aghost")) {
+            res.writeHead(404, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ message: "Session not found" }));
+            return;
+          }
+          // Genuine coded JSON 404 (queue item gone).
+          if (req.url?.includes("/queue/missing-item")) {
+            res.writeHead(404, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                code: "queue_item_not_found",
+                message: "Queued item not found",
+              }),
+            );
+            return;
+          }
+          if (req.url?.startsWith("/api/v1/sessions")) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end("[]");
+            return;
+          }
+          res.writeHead(404, { "Content-Type": "text/plain" });
+          res.end("404 Not Found");
+        });
+        await new Promise<void>((r) =>
+          customServer.listen(customPort, "127.0.0.1", r),
+        );
+
+        try {
+          const addRes = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/endpoints`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "Older Box",
+                baseUrl: `http://127.0.0.1:${customPort}`,
+                apiKey: PEER_B_KEY,
+              }),
+            },
+          );
+          assert.strictEqual(addRes.status, 201);
+          const ep = (await addRes.json()) as {
+            id: string;
+            features?: string[];
+          };
+          assert.deepStrictEqual(ep.features, ["queue"]);
+
+          // Plain-text 404 -> 501 endpoint_feature_unsupported; endpoint stays connected.
+          const unsupportedRes = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(`ep:${ep.id}:codex:s1`)}/queue/reorder`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({ itemIds: ["a"] }),
+            },
+          );
+          assert.strictEqual(unsupportedRes.status, 501);
+          const unsupportedBody = (await unsupportedRes.json()) as {
+            code: string;
+            message: string;
+          };
+          assert.strictEqual(
+            unsupportedBody.code,
+            "endpoint_feature_unsupported",
+          );
+          assert.match(unsupportedBody.message, /Older Box/);
+          assert.match(unsupportedBody.message, /v3\.1\.0/);
+          assert.strictEqual(
+            proxyA
+              .getEndpointManager()
+              .listPublicEndpoints()
+              .find((e) => e.id === ep.id)?.status,
+            "connected",
+          );
+
+          // Codeless JSON 404 stays 404 (not misclassified as 501).
+          const missingSession = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(`ep:${ep.id}:codex:ghost`)}`,
+            { headers: { Authorization: `Bearer ${PRIMARY_KEY}` } },
+          );
+          assert.strictEqual(missingSession.status, 404);
+          const missingSessionBody = (await missingSession.json()) as {
+            code?: string;
+            message: string;
+          };
+          assert.notStrictEqual(
+            missingSessionBody.code,
+            "endpoint_feature_unsupported",
+          );
+
+          // Coded JSON 404 preserves upstream code.
+          const missingItem = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(`ep:${ep.id}:codex:s1`)}/queue/missing-item`,
+            {
+              method: "DELETE",
+              headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+            },
+          );
+          assert.strictEqual(missingItem.status, 404);
+          assert.strictEqual(
+            ((await missingItem.json()) as { code: string }).code,
+            "queue_item_not_found",
+          );
+
+          // Incompatible protocolVersion: 2 -> 502 endpoint_incompatible, mapped to auth_error.
+          peerProtocolVersion = 2;
+          const incompatTest = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/endpoints/${ep.id}/test`,
+            { method: "POST", headers: authHeadersA() },
+          );
+          assert.strictEqual(incompatTest.status, 200);
+          const incompatBody = (await incompatTest.json()) as {
+            ok: boolean;
+            code?: string;
+            message?: string;
+          };
+          assert.strictEqual(incompatBody.ok, false);
+          assert.strictEqual(incompatBody.code, "endpoint_incompatible");
+          assert.match(incompatBody.message ?? "", /protocol v2/i);
+          assert.match(incompatBody.message ?? "", /Test Connection/i);
+
+          const updatedEp = proxyA
+            .getEndpointManager()
+            .listPublicEndpoints()
+            .find((e) => e.id === ep.id);
+          assert.strictEqual(updatedEp?.status, "auth_error");
+          assert.strictEqual(updatedEp?.lastErrorCode, "endpoint_incompatible");
+        } finally {
+          customServer.closeAllConnections?.();
+          await new Promise<void>((r) => customServer.close(() => r()));
+        }
+      });
+
+      test("/health exposes nodeIdHash strictly to non-browser peer probes (X-AM-Peer-Hop: 1 without Origin)", async () => {
+        const expectedHash = proxyB.getEndpointManager().getLocalNodeIdHash();
+        assert.match(expectedHash, /^[0-9a-f]{16}$/);
+
+        // Plain health probe omits nodeIdHash.
+        const plainRes = await fetch(`http://127.0.0.1:${portB}/health`);
+        assert.strictEqual(plainRes.status, 200);
+        assert.deepStrictEqual(await plainRes.json(), {
+          name: "Agent Maestro",
+        });
+
+        // Browser-origin probe with spoofed X-AM-Peer-Hop omits nodeIdHash.
+        const browserRes = await fetch(`http://127.0.0.1:${portB}/health`, {
+          headers: {
+            "X-AM-Peer-Hop": "1",
+            Origin: `http://127.0.0.1:${portB}`,
+          },
+        });
+        assert.strictEqual(browserRes.status, 200);
+        assert.deepStrictEqual(await browserRes.json(), {
+          name: "Agent Maestro",
+        });
+
+        // Server-to-server peer probe receives nodeIdHash and no queue-owner header.
+        const peerRes = await fetch(`http://127.0.0.1:${portB}/health`, {
+          headers: { "X-AM-Peer-Hop": "1" },
+        });
+        assert.strictEqual(peerRes.status, 200);
+        assert.deepStrictEqual(await peerRes.json(), {
+          name: "Agent Maestro",
+          nodeIdHash: expectedHash,
+        });
+      });
+
+      test("silent Dev Tunnel OBO, active tunnel discovery, 5s list cache, and Private Dev Tunnel URL-rotation saved-key reuse", async function () {
+        this.timeout(12_000);
+        const origin1 = "https://box1-23333.usw2.devtunnels.ms";
+        const origin2 = "https://box2-23333.usw2.devtunnels.ms";
+        const originOtherPort = "https://box1-8080.usw2.devtunnels.ms";
+        const originWrongMachine = "https://other-23333.usw2.devtunnels.ms";
+        const originLegacy = "https://legacy-23333.usw2.devtunnels.ms";
+        const nodeId1 = "88888888-8888-4888-8888-888888888888";
+        const nodeIdOther = "99999999-9999-4999-8999-999999999999";
+        const authRedirectFor = (targetOrigin: string) =>
+          "https://global.rel.tunnels.api.visualstudio.com/auth/login?redirect=" +
+          encodeURIComponent(targetOrigin);
+
+        let clock = 10_000;
+        let listCalls = 0;
+        let grantCalls = 0;
+        const provider = new VSCodeTunnelProvider(
+          async () => ({ accessToken: "gh-silent-token" }),
+          async (input) => {
+            const url = new URL(String(input));
+            if (url.pathname === "/tunnels") {
+              listCalls++;
+              return Response.json({
+                value: [
+                  {
+                    value: [
+                      {
+                        tunnelId: "box1-id",
+                        clusterId: "usw2",
+                        ports: [{ portNumber: 23333 }, { portNumber: 8080 }],
+                        endpoints: [
+                          {
+                            portUriFormat:
+                              "https://box1-{port}.usw2.devtunnels.ms/",
+                          },
+                        ],
+                      },
+                      {
+                        tunnelId: "box2-id",
+                        clusterId: "usw2",
+                        ports: [{ portNumber: 23333 }],
+                        endpoints: [
+                          {
+                            portUriFormat:
+                              "https://box2-{port}.usw2.devtunnels.ms/",
+                          },
+                        ],
+                      },
+                      {
+                        tunnelId: "other-id",
+                        clusterId: "usw2",
+                        ports: [{ portNumber: 23333 }],
+                        endpoints: [
+                          {
+                            portUriFormat:
+                              "https://other-{port}.usw2.devtunnels.ms/",
+                          },
+                        ],
+                      },
+                      {
+                        tunnelId: "legacy-id",
+                        clusterId: "usw2",
+                        ports: [{ portNumber: 23333 }],
+                        endpoints: [
+                          {
+                            portUriFormat:
+                              "https://legacy-{port}.usw2.devtunnels.ms/",
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              });
+            }
+            if (url.pathname.includes("/ports/")) {
+              grantCalls++;
+              const parts = url.pathname.split("/");
+              const tid = parts[2];
+              const portNum = Number(parts[4]);
+              return Response.json({
+                tunnelId: tid,
+                portNumber: portNum,
+                accessTokens: { connect: `connect-${tid}-${grantCalls}` },
+              });
+            }
+            return new Response("not found", { status: 404 });
+          },
+          () => clock,
+        );
+
+        const oboPort = await findFreePort();
+        const oboFake = createFakeContext(
+          "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        );
+        const oboHub = new SessionHub([], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-obo"),
+        });
+        const oboProxy = new ProxyServer(oboPort, oboFake.context, {
+          sessionHub: oboHub,
+          webDistDir: tmpDir,
+          getMultiEndpoint: () => true,
+          endpointManagerOptions: {
+            hostname: "obo-primary",
+            upstreamIdleGraceMs: 0,
+            probeErrorFloorMs: 0,
+            now: () => clock,
+            tunnelProvider: provider,
+          },
+        });
+        oboProxy.setAdminApiKey(PRIMARY_KEY);
+
+        const sentRequests: Array<{
+          baseUrl: string;
+          path: string;
+          hasAuth: boolean;
+          hasTunnel: boolean;
+        }> = [];
+        const jsonMock = mock.method(
+          transport,
+          "safePeerJsonRequest",
+          async (input: transport.PeerJsonRequestInput) => {
+            sentRequests.push({
+              baseUrl: input.baseUrl,
+              path: input.path,
+              hasAuth: Boolean(input.headers?.Authorization),
+              hasTunnel: Boolean(input.headers?.["X-Tunnel-Authorization"]),
+            });
+            const target = normalizeAndValidateEndpointUrl(input.baseUrl);
+            const ok = (body: unknown, status = 200) => ({
+              target,
+              status,
+              headers: { "content-type": "application/json" },
+              bodyText: JSON.stringify(body),
+            });
+            if (!input.headers?.["X-Tunnel-Authorization"]) {
+              return {
+                target,
+                status: 302,
+                headers: { location: authRedirectFor(input.baseUrl) },
+                bodyText: "",
+              };
+            }
+            if (input.path === "/health") {
+              if (input.baseUrl === originLegacy) {
+                return ok({ name: "Agent Maestro" });
+              }
+              const hash =
+                input.baseUrl === originWrongMachine
+                  ? computeNodeIdHash(nodeIdOther)
+                  : computeNodeIdHash(nodeId1);
+              return ok({ name: "Agent Maestro", nodeIdHash: hash });
+            }
+            if (input.path === "/api/v1/podium/node") {
+              const nid =
+                input.baseUrl === originWrongMachine ? nodeIdOther : nodeId1;
+              return ok({
+                nodeId: nid,
+                hostname: nid === nodeId1 ? "devbox-1" : "other-box",
+                version: "3.2.0",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: 1,
+                authRequired: true,
+              });
+            }
+            return ok([]);
+          },
+        );
+
+        try {
+          await oboProxy.start();
+          const base = `http://127.0.0.1:${oboPort}`;
+
+          // 1) discover-tunnels guards: peer-hop -> 400; cookie without Origin -> 403; keyless -> 403.
+          const peerHopDiscover = await fetch(
+            `${base}/api/v1/endpoints/discover-tunnels`,
+            {
+              method: "POST",
+              headers: { ...authHeadersA(), "X-AM-Peer-Hop": "1" },
+            },
+          );
+          assert.strictEqual(peerHopDiscover.status, 400);
+
+          const login = await fetch(`${base}/api/v1/auth/session`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ apiKey: PRIMARY_KEY }),
+          });
+          const cookie = login.headers.get("set-cookie")?.split(";")[0];
+          assert.ok(cookie);
+
+          const cookieNoOrigin = await fetch(
+            `${base}/api/v1/endpoints/discover-tunnels`,
+            {
+              method: "POST",
+              headers: { Cookie: cookie },
+            },
+          );
+          assert.strictEqual(cookieNoOrigin.status, 403);
+
+          // Same-origin cookie browser discovers tunnels (and populates 5s cache).
+          const discoverRes = await fetch(
+            `${base}/api/v1/endpoints/discover-tunnels`,
+            {
+              method: "POST",
+              headers: { Cookie: cookie, Origin: base },
+            },
+          );
+          assert.strictEqual(discoverRes.status, 200);
+          const discovered = (await discoverRes.json()) as {
+            tunnels: Array<{
+              origin: string;
+              port: number;
+              matchesDefaultPort: boolean;
+              alreadyPairedName?: string;
+            }>;
+          };
+          assert.strictEqual(discovered.tunnels.length, 5);
+          assert.strictEqual(listCalls, 1);
+
+          // 2) Candidate Test uses silent OBO ephemerally without occupying grant slot,
+          //    and reuses the 5s tunnel list cache (no extra /tunnels call!).
+          const candTest = await fetch(`${base}/api/v1/endpoints/test`, {
+            method: "POST",
+            headers: authHeadersA(),
+            body: JSON.stringify({ baseUrl: origin1, apiKey: PEER_B_KEY }),
+          });
+          assert.strictEqual(candTest.status, 200);
+          assert.strictEqual(
+            ((await candTest.json()) as { ok: boolean }).ok,
+            true,
+          );
+          assert.strictEqual(
+            listCalls,
+            1,
+            "expected 5s list cache hit on Test",
+          );
+          assert.deepStrictEqual(
+            oboProxy.getEndpointManager().privateTunnelOrigins(),
+            [],
+            "candidate test must not hold a durable or pending grant slot",
+          );
+
+          // 3) Create Endpoint binds durable grant + privateTunnelProvider via silent OBO,
+          //    still reusing the 5s list cache.
+          const createdRes = await fetch(`${base}/api/v1/endpoints`, {
+            method: "POST",
+            headers: authHeadersA(),
+            body: JSON.stringify({
+              name: "Devbox 1",
+              baseUrl: origin1,
+              apiKey: PEER_B_KEY,
+            }),
+          });
+          assert.strictEqual(createdRes.status, 201);
+          const ep = (await createdRes.json()) as {
+            id: string;
+            privateTunnel?: boolean;
+          };
+          assert.strictEqual(ep.privateTunnel, true);
+          assert.strictEqual(
+            listCalls,
+            1,
+            "expected 5s list cache hit on Save",
+          );
+
+          // Discover now marks origin1 as alreadyPairedName.
+          const discoverAfter = await fetch(
+            `${base}/api/v1/endpoints/discover-tunnels`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+            },
+          );
+          const discoveredAfter = (await discoverAfter.json()) as {
+            tunnels: Array<{ origin: string; alreadyPairedName?: string }>;
+          };
+          assert.strictEqual(
+            discoveredAfter.tunnels.find((t) => t.origin === origin1)
+              ?.alreadyPairedName,
+            "Devbox 1",
+          );
+          assert.strictEqual(
+            discoveredAfter.tunnels.find((t) => t.origin === originOtherPort)
+              ?.alreadyPairedName,
+            undefined,
+          );
+
+          // 4) Edit-mode URL rotation Test via POST /endpoints/{id}/test { baseUrl }
+          //    verifies /health nodeIdHash BEFORE sending saved API key.
+          sentRequests.length = 0;
+          const wrongRotTest = await fetch(
+            `${base}/api/v1/endpoints/${ep.id}/test`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({ baseUrl: originWrongMachine }),
+            },
+          );
+          assert.strictEqual(wrongRotTest.status, 200);
+          const wrongRotBody = (await wrongRotTest.json()) as {
+            ok: boolean;
+            code?: string;
+          };
+          assert.strictEqual(wrongRotBody.ok, false);
+          assert.strictEqual(wrongRotBody.code, "node_mismatch");
+          assert.strictEqual(
+            sentRequests.some((r) => r.hasAuth),
+            false,
+            "saved API key must NEVER be transmitted when /health nodeIdHash mismatches",
+          );
+
+          // Legacy peer lacking nodeIdHash rejects saved-key reuse before Step 2.
+          sentRequests.length = 0;
+          const legacyRotTest = await fetch(
+            `${base}/api/v1/endpoints/${ep.id}/test`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({ baseUrl: originLegacy }),
+            },
+          );
+          const legacyRotBody = (await legacyRotTest.json()) as {
+            ok: boolean;
+            code?: string;
+          };
+          assert.strictEqual(legacyRotBody.ok, false);
+          assert.strictEqual(
+            legacyRotBody.code,
+            "api_key_required_on_url_change",
+          );
+          assert.strictEqual(
+            sentRequests.some((r) => r.hasAuth),
+            false,
+          );
+
+          // Non-tunnel URL rotation without key is still rejected.
+          const nonTunnelRot = await fetch(
+            `${base}/api/v1/endpoints/${ep.id}`,
+            {
+              method: "PATCH",
+              headers: authHeadersA(),
+              body: JSON.stringify({ baseUrl: "https://lan.example:23333" }),
+            },
+          );
+          assert.strictEqual(nonTunnelRot.status, 400);
+          assert.strictEqual(
+            ((await nonTunnelRot.json()) as { code: string }).code,
+            "api_key_required_on_url_change",
+          );
+
+          // Same-node rotated Private Dev Tunnel URL succeeds on Test (non-mutating) and PATCH (rebinds secret & grant).
+          const goodRotTest = await fetch(
+            `${base}/api/v1/endpoints/${ep.id}/test`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({ baseUrl: origin2 }),
+            },
+          );
+          const goodRotBody = (await goodRotTest.json()) as { ok: boolean };
+          assert.strictEqual(goodRotBody.ok, true);
+          assert.strictEqual(
+            oboProxy.getEndpointManager().listPublicEndpoints()[0].baseUrl,
+            origin1,
+            "rotation test must not mutate saved endpoint",
+          );
+
+          const goodRotPatch = await fetch(
+            `${base}/api/v1/endpoints/${ep.id}`,
+            {
+              method: "PATCH",
+              headers: authHeadersA(),
+              body: JSON.stringify({ baseUrl: origin2 }),
+            },
+          );
+          assert.strictEqual(goodRotPatch.status, 200);
+          const patched = (await goodRotPatch.json()) as {
+            id: string;
+            baseUrl: string;
+            hasApiKey: boolean;
+            privateTunnel?: boolean;
+            replacedEndpointId?: string;
+          };
+          assert.strictEqual(patched.id, ep.id);
+          assert.strictEqual(patched.baseUrl, origin2);
+          assert.strictEqual(patched.hasApiKey, true);
+          assert.strictEqual(patched.privateTunnel, true);
+          assert.strictEqual(patched.replacedEndpointId, undefined);
+
+          // 5) Explicit Disconnect is NOT silently undone by ordinary Test,
+          //    and IS restored by reconnectPrivateTunnel: true.
+          await oboProxy.getEndpointManager().setPrivateTunnel(origin2);
+          const ordinaryTest = await fetch(
+            `${base}/api/v1/endpoints/${ep.id}/test`,
+            { method: "POST", headers: authHeadersA() },
+          );
+          const ordinaryBody = (await ordinaryTest.json()) as {
+            ok: boolean;
+            code?: string;
+          };
+          assert.strictEqual(ordinaryBody.ok, false);
+          assert.strictEqual(ordinaryBody.code, "tunnel_auth_required");
+
+          const reconnectTest = await fetch(
+            `${base}/api/v1/endpoints/${ep.id}/test`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({ reconnectPrivateTunnel: true }),
+            },
+          );
+          assert.strictEqual(reconnectTest.status, 200);
+          assert.strictEqual(
+            ((await reconnectTest.json()) as { ok: boolean }).ok,
+            true,
+          );
+          assert.strictEqual(
+            oboProxy.getEndpointManager().listPublicEndpoints()[0]
+              .privateTunnel,
+            true,
+          );
+
+          // 6) Provider-scoped reset invalidates the 5s list cache.
+          oboProxy.getEndpointManager().resetPrivateAuthentication("github");
+          await fetch(`${base}/api/v1/endpoints/discover-tunnels`, {
+            method: "POST",
+            headers: authHeadersA(),
+          });
+          assert.strictEqual(
+            listCalls,
+            2,
+            "resetPrivateAuthentication('github') must clear the list cache",
+          );
+
+          // 7) Keyless primary cannot use discover-tunnels or reconnectPrivateTunnel (403).
+          oboProxy.setAdminApiKey(null);
+          const keylessDiscover = await fetch(
+            `${base}/api/v1/endpoints/discover-tunnels`,
+            { method: "POST" },
+          );
+          assert.strictEqual(keylessDiscover.status, 403);
+          const keylessReconnect = await fetch(
+            `${base}/api/v1/endpoints/${ep.id}/test`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ reconnectPrivateTunnel: true }),
+            },
+          );
+          assert.strictEqual(keylessReconnect.status, 403);
+        } finally {
+          jsonMock.mock.restore();
+          await oboProxy.stop().catch(() => undefined);
+        }
+      });
+
+      test("R1 council regressions: public Dev Tunnel stays public under OBO, same-alias tunnelId recreation reconnects, auth reset invalidates in-flight cache/pairing, concurrent discovery coalesces with signals, and SSE 501 keeps peer connected", async function () {
+        this.timeout(12_000);
+        const publicOrigin = "https://pub1-23333.usw2.devtunnels.ms";
+        const recreatedOrigin = "https://rec1-23333.usw2.devtunnels.ms";
+        const publicNodeId = "12121212-1212-4121-8121-121212121212";
+        const recNodeId = "34343434-3434-4343-8343-343434343434";
+
+        let clock = 50_000;
+        let currentRecTunnelId = "rec1-old";
+        let listCalls = 0;
+        let holdListFetch: (() => void) | undefined;
+        let deferNextList = false;
+        const releaseHeldListFetch = () => {
+          const fn = holdListFetch;
+          holdListFetch = undefined;
+          fn?.();
+        };
+
+        const provider = new VSCodeTunnelProvider(
+          async () => ({ accessToken: "gh-token-r1" }),
+          async (input) => {
+            const url = new URL(String(input));
+            if (url.pathname === "/tunnels") {
+              listCalls++;
+              if (deferNextList) {
+                deferNextList = false;
+                await new Promise<void>((r) => {
+                  holdListFetch = r;
+                });
+              }
+              return Response.json({
+                value: [
+                  {
+                    value: [
+                      {
+                        tunnelId: "pub1-id",
+                        clusterId: "usw2",
+                        ports: [{ portNumber: 23333 }],
+                        endpoints: [
+                          {
+                            portUriFormat:
+                              "https://pub1-{port}.usw2.devtunnels.ms/",
+                          },
+                        ],
+                      },
+                      {
+                        tunnelId: currentRecTunnelId,
+                        clusterId: "usw2",
+                        ports: [{ portNumber: 23333 }],
+                        endpoints: [
+                          {
+                            portUriFormat:
+                              "https://rec1-{port}.usw2.devtunnels.ms/",
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              });
+            }
+            if (url.pathname.includes("/ports/")) {
+              const parts = url.pathname.split("/");
+              const reqTunnelId = parts[2];
+              if (
+                reqTunnelId !== "pub1-id" &&
+                reqTunnelId !== currentRecTunnelId
+              ) {
+                return new Response("not found", { status: 404 });
+              }
+              return Response.json({
+                tunnelId: reqTunnelId,
+                portNumber: Number(parts[4]),
+                accessTokens: { connect: `tok-${reqTunnelId}` },
+              });
+            }
+            return new Response("not found", { status: 404 });
+          },
+          () => clock,
+        );
+
+        // 1) Coalescing with AbortSignals + stale-cache guard across clearCache().
+        deferNextList = true;
+        const c1 = new AbortController();
+        const c2 = new AbortController();
+        const p1 = provider.listActive(c1.signal);
+        const p2 = provider.listActive(c2.signal);
+        await waitForCondition(() => Boolean(holdListFetch));
+        assert.strictEqual(
+          listCalls,
+          1,
+          "concurrent listActive calls with AbortSignals must coalesce",
+        );
+        // Aborting caller 1 must not abort caller 2.
+        c1.abort();
+        await assert.rejects(p1);
+        releaseHeldListFetch();
+        const list2 = await p2;
+        assert.strictEqual(list2.length, 2);
+
+        // Clear cache while a list fetch is in flight -> late result must NOT repopulate cache.
+        provider.clearCache("github");
+        deferNextList = true;
+        const staleListPromise = provider.listActive(
+          new AbortController().signal,
+        );
+        await waitForCondition(() => Boolean(holdListFetch));
+        assert.strictEqual(listCalls, 2);
+        provider.clearCache("github");
+        releaseHeldListFetch();
+        await staleListPromise;
+        // Next call must miss cache and hit /tunnels again.
+        await provider.listActive(new AbortController().signal);
+        assert.strictEqual(
+          listCalls,
+          3,
+          "stale in-flight listing must not repopulate cache after clearCache()",
+        );
+
+        // R2 regression: clearCache() during session() await must prevent stale
+        // session's listing from populating cache, and a failing shared listing
+        // must NOT emit an unhandledRejection.
+        let sessionListCalls = 0;
+        let releaseSession!: () => void;
+        const pendingSessionList = new Promise<void>((r) => {
+          releaseSession = r;
+        });
+        const deferredSessionProvider = new VSCodeTunnelProvider(
+          async () => {
+            await pendingSessionList;
+            return { accessToken: "gh-old-acct" };
+          },
+          async () => {
+            sessionListCalls++;
+            return Response.json({ value: [{ value: [] }] });
+          },
+          () => clock,
+        );
+        const oldAcctPromise = deferredSessionProvider.listActive(
+          new AbortController().signal,
+        );
+        // Reset auth BEFORE session() resolves.
+        deferredSessionProvider.clearCache("github");
+        releaseSession();
+        await oldAcctPromise;
+        assert.strictEqual(sessionListCalls, 1);
+        // Subsequent call must miss cache because oldAcctPromise captured pre-reset epoch.
+        await deferredSessionProvider.listActive(new AbortController().signal);
+        assert.strictEqual(
+          sessionListCalls,
+          2,
+          "auth reset during session() await must invalidate resulting cache write",
+        );
+
+        const failingProvider = new VSCodeTunnelProvider(
+          async () => ({ accessToken: "gh-r2" }),
+          async () => new Response("down", { status: 503 }),
+          () => clock,
+        );
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown) => {
+          unhandled.push(reason);
+        };
+        process.on("unhandledRejection", onUnhandled);
+        try {
+          await assert.rejects(() =>
+            failingProvider.listActive(new AbortController().signal),
+          );
+          await new Promise((r) => setTimeout(r, 20));
+          assert.strictEqual(
+            unhandled.length,
+            0,
+            "failed shared listing must not leak an unhandledRejection",
+          );
+        } finally {
+          process.off("unhandledRejection", onUnhandled);
+        }
+
+        // 2) Public Dev Tunnel owned by the same GitHub account stays public & keyless-compatible,
+        //    and same-alias recreated Private Dev Tunnel can be rebound via Reconnect.
+        const r1Port = await findFreePort();
+        const r1Fake = createFakeContext(
+          "56565656-5656-4565-8565-565656565656",
+        );
+        const r1Proxy = new ProxyServer(r1Port, r1Fake.context, {
+          sessionHub: new SessionHub([], {
+            idleGraceMs: 0,
+            queueHome: path.join(tmpDir, "q-home-r1"),
+          }),
+          webDistDir: tmpDir,
+          getMultiEndpoint: () => true,
+          endpointManagerOptions: {
+            hostname: "r1-primary",
+            upstreamIdleGraceMs: 0,
+            probeErrorFloorMs: 0,
+            reconnectBackoffBaseMs: 25,
+            now: () => clock,
+            tunnelProvider: provider,
+          },
+        });
+        r1Proxy.setAdminApiKey(PRIMARY_KEY);
+
+        const jsonMock = mock.method(
+          transport,
+          "safePeerJsonRequest",
+          async (input: transport.PeerJsonRequestInput) => {
+            const target = normalizeAndValidateEndpointUrl(input.baseUrl);
+            const ok = (body: unknown, status = 200) => ({
+              target,
+              status,
+              headers: { "content-type": "application/json" },
+              bodyText: JSON.stringify(body),
+            });
+            // Public tunnel accepts requests without X-Tunnel-Authorization.
+            if (input.baseUrl === publicOrigin) {
+              if (input.path === "/health") {
+                return ok({ name: "Agent Maestro" });
+              }
+              if (input.path === "/api/v1/podium/node") {
+                return ok({
+                  nodeId: publicNodeId,
+                  hostname: "public-devbox",
+                  version: "3.2.0",
+                  platform: "linux",
+                  pathSeparator: "/",
+                  protocolVersion: 1,
+                  authRequired: false,
+                });
+              }
+              return ok([]);
+            }
+            // Private tunnel requires ticket matching currentRecTunnelId.
+            if (
+              input.headers?.["X-Tunnel-Authorization"] !==
+              `tunnel tok-${currentRecTunnelId}`
+            ) {
+              return {
+                target,
+                status: 302,
+                headers: {
+                  location:
+                    "https://global.rel.tunnels.api.visualstudio.com/auth/login?redirect=" +
+                    encodeURIComponent(input.baseUrl),
+                },
+                bodyText: "",
+              };
+            }
+            if (input.path === "/health") {
+              return ok({
+                name: "Agent Maestro",
+                nodeIdHash: computeNodeIdHash(recNodeId),
+              });
+            }
+            if (input.path === "/api/v1/podium/node") {
+              return ok({
+                nodeId: recNodeId,
+                hostname: "recreated-devbox",
+                version: "3.2.0",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: 1,
+                authRequired: true,
+              });
+            }
+            return ok([]);
+          },
+        );
+
+        try {
+          await r1Proxy.start();
+          const base = `http://127.0.0.1:${r1Port}`;
+
+          // Public tunnel owned by same GitHub account pairs as public (privateTunnel !== true)
+          // and supports allowUnauthenticatedRemote.
+          const pubRes = await fetch(`${base}/api/v1/endpoints`, {
+            method: "POST",
+            headers: authHeadersA(),
+            body: JSON.stringify({
+              name: "Public Box",
+              baseUrl: publicOrigin,
+              allowUnauthenticatedRemote: true,
+            }),
+          });
+          assert.strictEqual(pubRes.status, 201);
+          const pubEp = (await pubRes.json()) as {
+            id: string;
+            privateTunnel?: boolean;
+          };
+          assert.strictEqual(pubEp.privateTunnel, undefined);
+
+          // Private tunnel pairs via silent OBO with rec1-old.
+          const recRes = await fetch(`${base}/api/v1/endpoints`, {
+            method: "POST",
+            headers: authHeadersA(),
+            body: JSON.stringify({
+              name: "Recreated Box",
+              baseUrl: recreatedOrigin,
+              apiKey: PEER_B_KEY,
+            }),
+          });
+          assert.strictEqual(recRes.status, 201);
+          const recEp = (await recRes.json()) as {
+            id: string;
+            privateTunnel?: boolean;
+          };
+          assert.strictEqual(recEp.privateTunnel, true);
+
+          // Tunnel is recreated under the SAME alias with a NEW tunnelId while
+          // the 5s listing cache STILL holds rec1-old:
+          // 1) resolveAndIssueSilent retries once bypassing cache when /ports/ returns 404 for the cached ID.
+          currentRecTunnelId = "rec1-v2";
+          const silentRetry = await provider.resolveAndIssueSilent(
+            recreatedOrigin,
+            new AbortController().signal,
+          );
+          assert.strictEqual(silentRetry.id, "rec1-v2.usw2");
+          assert.strictEqual(silentRetry.ticket.token, "tok-rec1-v2");
+
+          // 2) Recreate again to rec1-new WITHOUT clearing the cache (cache still holds rec1-v2).
+          //    Explicit Reconnect on an existing grant must bypass the stale cache and bind rec1-new.
+          currentRecTunnelId = "rec1-new";
+          const reboundTest = await fetch(
+            `${base}/api/v1/endpoints/${recEp.id}/test`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({ reconnectPrivateTunnel: true }),
+            },
+          );
+          assert.strictEqual(reboundTest.status, 200);
+          assert.strictEqual(
+            ((await reboundTest.json()) as { ok: boolean }).ok,
+            true,
+          );
+
+          // Same-tunnelId Reconnect must increment generation so an overlapping
+          // ordinary Test holding the pre-reconnect ticket cannot overwrite the
+          // reconnected endpoint as unreachable when its old ticket fails the
+          // current-ticket check (`endpoint_modified`).
+          const mgr = r1Proxy.getEndpointManager();
+          const epBeforeRace = mgr
+            .listPublicEndpoints()
+            .find((e) => e.id === recEp.id);
+          assert.strictEqual(epBeforeRace?.privateTunnel, true);
+          let holdSlowOrdinaryTest: (() => void) | undefined;
+          let slowTestBlocked = false;
+          const prevMockImpl = transport.safePeerJsonRequest;
+          const raceMock = mock.method(
+            transport,
+            "safePeerJsonRequest",
+            async (input: transport.PeerJsonRequestInput) => {
+              if (
+                input.baseUrl === recreatedOrigin &&
+                input.path === "/health" &&
+                !slowTestBlocked
+              ) {
+                slowTestBlocked = true;
+                await new Promise<void>((r) => {
+                  holdSlowOrdinaryTest = r;
+                });
+              }
+              return prevMockImpl(input);
+            },
+          );
+          try {
+            const slowOrdinaryPromise = mgr.testSavedEndpoint(recEp.id);
+            await waitForCondition(() => Boolean(holdSlowOrdinaryTest));
+            // Same-tunnelId Reconnect completes while ordinary Test is paused on /health.
+            const sameIdReconnect = await mgr.testSavedEndpoint(recEp.id, {
+              reconnectPrivateTunnel: true,
+              allowSilentTunnelObo: true,
+            });
+            assert.strictEqual(sameIdReconnect.ok, true);
+            const releaseSlow = holdSlowOrdinaryTest;
+            holdSlowOrdinaryTest = undefined;
+            releaseSlow?.();
+            const slowResult = await slowOrdinaryPromise;
+            assert.strictEqual(slowResult.ok, false);
+            assert.strictEqual(slowResult.code, "endpoint_modified");
+            const epAfterRace = mgr
+              .listPublicEndpoints()
+              .find((e) => e.id === recEp.id);
+            assert.strictEqual(
+              epAfterRace?.status,
+              "connected",
+              "stale ordinary Test must not overwrite a same-ID reconnected endpoint as unreachable",
+            );
+
+            // Same-tunnelId Reconnect must also stop and restart an already-open
+            // global SSE stream so live frames under the new generation are not
+            // silently discarded as stale.
+            let sseOpenCount = 0;
+            let sseAbortedFirst = false;
+            const sseMock = mock.method(
+              transport,
+              "safePeerSseRequest",
+              async (input: transport.PeerSseRequestInput) => {
+                if (!input.path.startsWith("/api/v1/events")) {
+                  return;
+                }
+                const isTarget = input.baseUrl === recreatedOrigin;
+                const idx = isTarget ? ++sseOpenCount : 0;
+                input.onOpen?.(
+                  { status: 200, headers: {} },
+                  { pause() {}, resume() {} },
+                );
+                await new Promise<void>((resolve) => {
+                  input.signal?.addEventListener(
+                    "abort",
+                    () => {
+                      if (idx === 1) {
+                        sseAbortedFirst = true;
+                      }
+                      resolve();
+                    },
+                    { once: true },
+                  );
+                });
+              },
+            );
+            const offSse = mgr.subscribeFederatedEvents(() => {});
+            try {
+              await waitForCondition(() => sseOpenCount === 1, 2_000);
+              const sseReconnect = await mgr.testSavedEndpoint(recEp.id, {
+                reconnectPrivateTunnel: true,
+                allowSilentTunnelObo: true,
+              });
+              assert.strictEqual(sseReconnect.ok, true);
+              await waitForCondition(
+                () => sseAbortedFirst && sseOpenCount === 2,
+                2_000,
+              );
+            } finally {
+              offSse();
+              sseMock.mock.restore();
+            }
+          } finally {
+            raceMock.mock.restore();
+          }
+
+          // 3) Ordinary Test on a stale existing grant after a further recreation
+          //    reports tunnel_address_mismatch rather than silently rebinding.
+          currentRecTunnelId = "rec1-v4";
+          const brokenTest = await fetch(
+            `${base}/api/v1/endpoints/${recEp.id}/test`,
+            { method: "POST", headers: authHeadersA() },
+          );
+          const brokenBody = (await brokenTest.json()) as {
+            ok: boolean;
+            code?: string;
+          };
+          assert.strictEqual(brokenBody.ok, false);
+          assert.strictEqual(brokenBody.code, "tunnel_address_mismatch");
+
+          // Edit-mode Test with clearApiKey on a private tunnel fails without
+          // mutating the saved endpoint.
+          const clearKeyProbe = await fetch(
+            `${base}/api/v1/endpoints/${recEp.id}/test`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                clearApiKey: true,
+                reconnectPrivateTunnel: true,
+              }),
+            },
+          );
+          assert.strictEqual(clearKeyProbe.status, 200);
+          const clearKeyBody = (await clearKeyProbe.json()) as {
+            ok: boolean;
+            code?: string;
+          };
+          assert.strictEqual(clearKeyBody.ok, false);
+          assert.strictEqual(clearKeyBody.code, "endpoint_admin_key_required");
+          assert.strictEqual(
+            r1Proxy
+              .getEndpointManager()
+              .listPublicEndpoints()
+              .find((e) => e.id === recEp.id)?.hasApiKey,
+            true,
+          );
+
+          // Edit-mode Test with new key on a disconnected tunnel matches Save policy:
+          // fails without reconnectPrivateTunnel, succeeds with reconnectPrivateTunnel: true
+          // without mutating saved state.
+          await r1Proxy.getEndpointManager().setPrivateTunnel(recreatedOrigin);
+          const editKeyNoReconnect = await fetch(
+            `${base}/api/v1/endpoints/${recEp.id}/test`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({ apiKey: PEER_B_KEY }),
+            },
+          );
+          assert.strictEqual(editKeyNoReconnect.status, 200);
+          const editKeyNoReconnectBody = (await editKeyNoReconnect.json()) as {
+            ok: boolean;
+            code?: string;
+          };
+          assert.strictEqual(editKeyNoReconnectBody.ok, false);
+          assert.strictEqual(
+            editKeyNoReconnectBody.code,
+            "tunnel_auth_required",
+          );
+
+          const editKeyWithReconnect = await fetch(
+            `${base}/api/v1/endpoints/${recEp.id}/test`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                apiKey: PEER_B_KEY,
+                reconnectPrivateTunnel: true,
+              }),
+            },
+          );
+          assert.strictEqual(editKeyWithReconnect.status, 200);
+          assert.strictEqual(
+            ((await editKeyWithReconnect.json()) as { ok: boolean }).ok,
+            true,
+          );
+          assert.strictEqual(
+            r1Proxy
+              .getEndpointManager()
+              .listPublicEndpoints()
+              .find((e) => e.id === recEp.id)?.privateTunnel,
+            undefined,
+            "non-mutating Edit-mode key+reconnect test must not persist tunnel grant before Save",
+          );
+
+          // In-flight createEndpoint whose GitHub auth resets mid-handshake must
+          // reject with 409 endpoint_modified instead of binding a pre-reset ticket.
+          let holdResetHealth: (() => void) | undefined;
+          let triggerResetOnOrigin = "";
+          const resetOrigin = "https://reset1-23333.usw2.devtunnels.ms";
+          const resetProvider = new VSCodeTunnelProvider(
+            async () => ({ accessToken: "gh-token-reset" }),
+            async (input) => {
+              const url = new URL(String(input));
+              if (url.pathname === "/tunnels") {
+                return Response.json({
+                  value: [
+                    {
+                      value: [
+                        {
+                          tunnelId: "reset1-id",
+                          clusterId: "usw2",
+                          ports: [{ portNumber: 23333 }],
+                          endpoints: [
+                            {
+                              portUriFormat:
+                                "https://reset1-{port}.usw2.devtunnels.ms/",
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                });
+              }
+              if (url.pathname.includes("/ports/")) {
+                return Response.json({
+                  tunnelId: "reset1-id",
+                  portNumber: 23333,
+                  accessTokens: { connect: "tok-reset1-old" },
+                });
+              }
+              return new Response("not found", { status: 404 });
+            },
+            () => clock,
+          );
+          const resetFake = createFakeContext(
+            "67676767-6767-4676-8676-676767676767",
+          );
+          const resetMgr = new EndpointManager({
+            context: resetFake.context,
+            getAuthRequired: () => true,
+            probeErrorFloorMs: 0,
+            upstreamIdleGraceMs: 0,
+            now: () => clock,
+            tunnelProvider: resetProvider,
+          });
+          resetMgr.resume(true);
+          jsonMock.mock.restore();
+          const resetJsonMock = mock.method(
+            transport,
+            "safePeerJsonRequest",
+            async (input: transport.PeerJsonRequestInput) => {
+              const target = normalizeAndValidateEndpointUrl(input.baseUrl);
+              const ok = (body: unknown, status = 200) => ({
+                target,
+                status,
+                headers: { "content-type": "application/json" },
+                bodyText: JSON.stringify(body),
+              });
+              if (!input.headers?.["X-Tunnel-Authorization"]) {
+                return {
+                  target,
+                  status: 302,
+                  headers: {
+                    location:
+                      "https://global.rel.tunnels.api.visualstudio.com/auth/login?redirect=" +
+                      encodeURIComponent(input.baseUrl),
+                  },
+                  bodyText: "",
+                };
+              }
+              if (
+                input.baseUrl === triggerResetOnOrigin &&
+                input.path === "/api/v1/podium/node"
+              ) {
+                await new Promise<void>((r) => {
+                  holdResetHealth = r;
+                });
+              }
+              if (input.path === "/health") {
+                return ok({ name: "Agent Maestro" });
+              }
+              return ok({
+                nodeId: "89898989-8989-4898-8898-898989898989",
+                hostname: "reset-peer",
+                version: "3.2.0",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: 1,
+                authRequired: true,
+              });
+            },
+          );
+          try {
+            triggerResetOnOrigin = resetOrigin;
+            const createPromise = resetMgr.createEndpoint(
+              {
+                name: "Reset Peer",
+                baseUrl: resetOrigin,
+                apiKey: PEER_B_KEY,
+              },
+              { allowSilentTunnelObo: true },
+            );
+            await waitForCondition(() => Boolean(holdResetHealth));
+            resetMgr.resetPrivateAuthentication("github");
+            const release = holdResetHealth;
+            holdResetHealth = undefined;
+            release?.();
+            await assert.rejects(createPromise, {
+              status: 409,
+              code: "endpoint_modified",
+            });
+            assert.deepStrictEqual(resetMgr.privateTunnelOrigins(), []);
+          } finally {
+            resetJsonMock.mock.restore();
+            await resetMgr.stop();
+          }
+        } finally {
+          jsonMock.mock.restore();
+          await r1Proxy.stop().catch(() => undefined);
+        }
+
+        // 3) Global SSE plain-text 404 -> 501 endpoint_feature_unsupported keeps
+        //    endpoint connected and does NOT enter a retry loop, and protocolVersion
+        //    is checked before full descriptor schema validation.
+        const sse404Port = await findFreePort();
+        let sseAttempts = 0;
+        let futureProto = false;
+        const sse404Server = http.createServer((req, res) => {
+          if (req.url === "/health") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ name: "Agent Maestro" }));
+            return;
+          }
+          if (req.url === "/api/v1/podium/node") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            if (futureProto) {
+              // Future protocolVersion with a changed schema (missing pathSeparator).
+              res.end(
+                JSON.stringify({
+                  protocolVersion: 99,
+                  hostname: "future-v99",
+                }),
+              );
+              return;
+            }
+            res.end(
+              JSON.stringify({
+                nodeId: "78787878-7878-4787-8787-787878787878",
+                hostname: "no-sse-peer",
+                version: "3.0.1",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: 1,
+                authRequired: true,
+              }),
+            );
+            return;
+          }
+          if (req.url?.startsWith("/api/v1/events")) {
+            sseAttempts++;
+            res.writeHead(404, { "Content-Type": "text/plain" });
+            res.end("404 Not Found");
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("[]");
+        });
+        await new Promise<void>((r) =>
+          sse404Server.listen(sse404Port, "127.0.0.1", r),
+        );
+        try {
+          const addSse404 = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/endpoints`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "No SSE Peer",
+                baseUrl: `http://127.0.0.1:${sse404Port}`,
+                apiKey: PEER_B_KEY,
+              }),
+            },
+          );
+          assert.strictEqual(addSse404.status, 201);
+          const epSse = (await addSse404.json()) as { id: string };
+          const off = proxyA
+            .getEndpointManager()
+            .subscribeFederatedEvents(() => {});
+          try {
+            await waitForCondition(() => sseAttempts >= 1, 2_000);
+            await new Promise((r) => setTimeout(r, 150));
+            const view = proxyA
+              .getEndpointManager()
+              .listPublicEndpoints()
+              .find((e) => e.id === epSse.id);
+            assert.strictEqual(view?.status, "connected");
+            assert.strictEqual(
+              view?.lastErrorCode,
+              "endpoint_feature_unsupported",
+            );
+            assert.strictEqual(
+              sseAttempts,
+              1,
+              "endpoint_feature_unsupported must not retry global SSE",
+            );
+          } finally {
+            off();
+          }
+
+          // Future protocolVersion with changed descriptor schema still returns endpoint_incompatible.
+          futureProto = true;
+          const futureTest = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/endpoints/${epSse.id}/test`,
+            { method: "POST", headers: authHeadersA() },
+          );
+          const futureBody = (await futureTest.json()) as {
+            ok: boolean;
+            code?: string;
+            message?: string;
+          };
+          assert.strictEqual(futureBody.ok, false);
+          assert.strictEqual(futureBody.code, "endpoint_incompatible");
+          assert.match(futureBody.message ?? "", /protocol v99/i);
+        } finally {
+          sse404Server.closeAllConnections?.();
+          await new Promise<void>((r) => sse404Server.close(() => r()));
         }
       });
     },

@@ -460,8 +460,9 @@ export interface PodiumNodeInfo {
   version: string;
   platform: string;
   pathSeparator: "/" | "\\";
-  protocolVersion: 1;
+  protocolVersion: number;
   authRequired: boolean;
+  features?: string[];
 }
 
 export type EndpointStatus =
@@ -491,9 +492,33 @@ export interface EndpointPublicView {
   version?: string;
   platform?: string;
   pathSeparator?: "/" | "\\";
+  features?: string[];
   replacedEndpointId?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export type TunnelAuthProvider = "github";
+
+export interface DiscoveredDevTunnel {
+  origin: string;
+  port: number;
+  cluster: string;
+  tunnelId: string;
+  provider: TunnelAuthProvider;
+  alreadyPairedName?: string;
+  matchesDefaultPort: boolean;
+}
+
+export interface DiscoverDevTunnelsResponse {
+  tunnels: DiscoveredDevTunnel[];
+}
+
+export interface TestSavedEndpointInput {
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  reconnectPrivateTunnel?: boolean;
 }
 
 export interface EndpointsListResponse {
@@ -591,6 +616,7 @@ export interface UpdateEndpointInput {
   clearApiKey?: boolean;
   enabled?: boolean;
   allowUnauthenticatedRemote?: boolean;
+  reconnectPrivateTunnel?: boolean;
 }
 
 export interface EndpointStatusEvent {
