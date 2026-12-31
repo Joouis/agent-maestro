@@ -3067,6 +3067,45 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
           });
           assert.strictEqual(tracker.toActivitySummary()?.subagentsRunning, 2);
 
+          // Snapshot-before-completion (R7 regression): snapshot at t=12:10:10 counts running
+          // agent A; a delayed completion for untracked B with `completedAtMs = 12:10:05 < 12:10:10`
+          // (or an untracked agent C with `startedAtMs = 12:10:11 > 12:10:10`) MUST NOT decrement A's count!
+          const trackerSnapFirst = new ManagedBackgroundTaskTracker({
+            now: () => Date.parse("2026-12-31T12:10:12.000Z"),
+          });
+          trackerSnapFirst.setPendingBackgroundAgentCount(1, {
+            snapshotTimestampMs: Date.parse("2026-12-31T12:10:10.000Z"),
+          });
+          assert.deepStrictEqual(
+            trackerSnapFirst.completeTask("a_stale_predating", {
+              kind: "subagent",
+              completedAtMs: Date.parse("2026-12-31T12:10:05.000Z"),
+            }),
+            { removed: false, becameEmpty: false },
+          );
+          assert.deepStrictEqual(
+            trackerSnapFirst.completeTask("a_started_after_snap", {
+              kind: "subagent",
+              startedAtMs: Date.parse("2026-12-31T12:10:11.000Z"),
+              completedAtMs: Date.parse("2026-12-31T12:10:12.000Z"),
+            }),
+            { removed: false, becameEmpty: false },
+          );
+          assert.strictEqual(
+            trackerSnapFirst.toActivitySummary()?.subagentsRunning,
+            1,
+            "delayed completion predating snapshot and post-snapshot completion must not decrement snapshot count",
+          );
+          assert.deepStrictEqual(
+            trackerSnapFirst.completeTask("a_valid_after_snap", {
+              kind: "subagent",
+              startedAtMs: Date.parse("2026-12-31T12:10:08.000Z"),
+              completedAtMs: Date.parse("2026-12-31T12:10:12.500Z"),
+            }),
+            { removed: true, becameEmpty: true },
+          );
+          assert.strictEqual(trackerSnapFirst.toActivitySummary(), undefined);
+
           const sid = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
           const cwd = path.join(claudeHome, "workspace");
           await fs.mkdir(cwd, { recursive: true });
@@ -3260,6 +3299,22 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
               (await driver.getSession(sid))?.activity?.subagentsRunning,
               1,
               "later-started B and unstamped delayed C must not clear running subagent A's snapshot count",
+            );
+            // Snapshot-before-completion (R7): a delayed completion predating the 12:10:07.000
+            // snapshot (completed at 12:10:06.000) MUST NOT clear running subagent A's count!
+            transport.emit({
+              type: "system",
+              subtype: "task_notification",
+              task_id: "a5555666677778888",
+              status: "completed",
+              summary: "Stale earlier agent",
+              written_at: "2026-12-31T12:10:06.000Z",
+              session_id: sid,
+            });
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity?.subagentsRunning,
+              1,
+              "delayed completion predating the active disk snapshot must not decrement A's count",
             );
             // Now A actually finishes -> clears cleanly.
             transport.emit({

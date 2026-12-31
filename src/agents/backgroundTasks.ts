@@ -190,6 +190,14 @@ export class ManagedBackgroundTaskTracker {
       startedAtMs?: number;
     },
   ): { removed: boolean; becameEmpty: boolean } {
+    const predatesPendingSnapshot =
+      this.pendingCountSnapshotTimestampMs !== undefined &&
+      options?.completedAtMs !== undefined &&
+      options.completedAtMs < this.pendingCountSnapshotTimestampMs;
+    const startedAfterPendingSnapshot =
+      this.pendingCountSnapshotTimestampMs !== undefined &&
+      options?.startedAtMs !== undefined &&
+      options.startedAtMs > this.pendingCountSnapshotTimestampMs;
     const existing = this.tasks.get(id);
     if (existing) {
       this.tasks.delete(id);
@@ -205,9 +213,13 @@ export class ManagedBackgroundTaskTracker {
       if (
         existing.kind === "subagent" &&
         includedInPendingSnapshot &&
+        !predatesPendingSnapshot &&
         this.pendingBackgroundAgentCount > 0
       ) {
         this.pendingBackgroundAgentCount -= 1;
+        if (this.pendingBackgroundAgentCount === 0) {
+          this.pendingCountSnapshotTimestampMs = undefined;
+        }
       }
       this.touchActivity();
       return {
@@ -238,8 +250,15 @@ export class ManagedBackgroundTaskTracker {
         startedAtMs: options.startedAtMs,
         completedAtMs: options.completedAtMs,
       });
-      if (this.pendingBackgroundAgentCount > 0) {
+      if (
+        this.pendingBackgroundAgentCount > 0 &&
+        !predatesPendingSnapshot &&
+        !startedAfterPendingSnapshot
+      ) {
         this.pendingBackgroundAgentCount -= 1;
+        if (this.pendingBackgroundAgentCount === 0) {
+          this.pendingCountSnapshotTimestampMs = undefined;
+        }
         this.touchActivity();
         return {
           removed: true,
@@ -362,6 +381,8 @@ export class ManagedBackgroundTaskTracker {
 
   /** Optional pending background agent count reported by live runtime disk records (e.g. Claude `turn_duration.pendingBackgroundAgentCount`). */
   private pendingBackgroundAgentCount = 0;
+  /** Producer timestamp (ms) of the latest active `pendingBackgroundAgentCount` snapshot, used to exclude delayed completions predating the snapshot or tasks started after it. */
+  private pendingCountSnapshotTimestampMs?: number;
   /** Tracked subagent IDs already present when `pendingBackgroundAgentCount` was last set (only these tracked completions may decrement that snapshot count). */
   private readonly pendingCountSubagentIds = new Set<string>();
   /** Terminal task IDs already reconciled against this tracker (deduplicates paired `task_updated` + `task_notification` frames for count-only subagents). */
@@ -460,6 +481,8 @@ export class ManagedBackgroundTaskTracker {
     for (const id of snapshotIds) {
       this.pendingCountSubagentIds.add(id);
     }
+    this.pendingCountSnapshotTimestampMs =
+      normalized > 0 ? options?.snapshotTimestampMs : undefined;
     if (this.pendingBackgroundAgentCount === normalized) {
       return { changed: false, becameEmpty: false };
     }
@@ -535,6 +558,7 @@ export class ManagedBackgroundTaskTracker {
     this.foregroundTaskIds.clear();
     this.autonomousTurnActive = false;
     this.pendingBackgroundAgentCount = 0;
+    this.pendingCountSnapshotTimestampMs = undefined;
     return had;
   }
 
