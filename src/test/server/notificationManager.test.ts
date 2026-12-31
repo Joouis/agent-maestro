@@ -957,6 +957,76 @@ suite("NotificationManager & Podium Notifications API", () => {
       assert.strictEqual(received.length, 10);
       assert.strictEqual(received[9].kind, "approval");
       assert.ok(!JSON.stringify(received).includes("secret"));
+
+      // Sleep / wake cycle: unreachable (`tunnel_offline`) MUST preserve
+      // `endpointSeeded` so waking laptops never re-push historical alerts,
+      // while genuinely new requests arriving on wake DO push once.
+      ep.emit({
+        event: "endpoint_status",
+        data: {
+          endpointId,
+          status: "unreachable",
+          lastErrorCode: "tunnel_offline",
+          lastError: "Machine may be offline",
+        },
+      });
+      ep.emit({
+        event: "endpoint_status",
+        data: { endpointId, status: "connected" },
+      });
+      const wakeNewApprovalRow = {
+        ...sessions[0],
+        status: "waiting_approval" as const,
+        updatedAt: "2026-12-15T02:00:00.000Z",
+        pendingInteractions: [
+          {
+            sessionId: sessions[0].id,
+            requestId: "secret-approval",
+            kind: "command_approval" as const,
+            title: "secret-command",
+            ts: sessions[0].updatedAt,
+          },
+          {
+            sessionId: sessions[0].id,
+            requestId: "secret-approval-after-wake",
+            kind: "command_approval" as const,
+            title: "new-command-after-wake",
+            ts: "2026-12-15T02:00:00.000Z",
+          },
+        ],
+      };
+      ep.emit({
+        event: "endpoint_sessions_sync",
+        data: {
+          endpointId,
+          sessions: [
+            wakeNewApprovalRow,
+            ...sessions.slice(1).map((row) => ({
+              ...row,
+              status: "waiting_approval" as const,
+              pendingInteractions: [
+                {
+                  sessionId: row.id,
+                  requestId: "secret-approval",
+                  kind: "command_approval" as const,
+                  title: "secret-command",
+                  ts: row.updatedAt,
+                },
+              ],
+            })),
+          ],
+          liveRequestKeys: [],
+        },
+      });
+      await waitFor(() => received.length >= 11);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.strictEqual(
+        received.length,
+        11,
+        "waking from unreachable/tunnel_offline must push only the 1 genuinely new approval, never re-pushing historical remote alerts",
+      );
+      assert.strictEqual(received[10].kind, "approval");
+      assert.strictEqual(received[10].sessionId, sessions[0].id);
     } finally {
       mgr.stop();
     }

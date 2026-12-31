@@ -20,5 +20,9 @@ export function devTunnelAddress(input: string) {
 }
 
 export function needsTunnelAttention(code?: string): boolean {
-  return !!code?.startsWith("tunnel_") && code !== "tunnel_access_unavailable";
+  return (
+    !!code?.startsWith("tunnel_") &&
+    code !== "tunnel_access_unavailable" &&
+    code !== "tunnel_offline"
+  );
 }

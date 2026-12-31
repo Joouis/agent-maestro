@@ -8,6 +8,7 @@ import {
   Loader2,
   Plus,
   Power,
+  QrCode,
   Radar,
   RefreshCw,
   Server,
@@ -31,6 +32,7 @@ import type {
   TestSavedEndpointInput,
   UpdateEndpointInput,
 } from "../types";
+import { QrScannerOverlay, isCameraQrScanSupported } from "./QrScannerOverlay";
 import { acquireAppRootInert } from "./modalRootInert";
 
 export interface EndpointsModalProps {
@@ -222,9 +224,12 @@ export function EndpointsModal({
     message: string;
     code?: string;
   } | null>(null);
+  const [qrScannerOpen, setQrScannerOpen] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const scanQrButtonRef = useRef<HTMLButtonElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const testSeqRef = useRef(0);
   const submitSeqRef = useRef(0);
@@ -247,6 +252,7 @@ export function EndpointsModal({
     testSeqRef.current += 1;
     submitSeqRef.current += 1;
     resetDiscovery();
+    setQrScannerOpen(false);
     setMode("list");
     setEditingEndpoint(null);
     setName("");
@@ -285,6 +291,9 @@ export function EndpointsModal({
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (event.isComposing) {
+          return;
+        }
         event.preventDefault();
         onCloseRef.current();
         return;
@@ -356,6 +365,7 @@ export function EndpointsModal({
 
   const startAdd = () => {
     resetDiscovery();
+    setQrScannerOpen(false);
     setMode("add");
     setEditingEndpoint(null);
     setName("");
@@ -374,6 +384,7 @@ export function EndpointsModal({
 
   const startEdit = (ep: EndpointPublicView) => {
     resetDiscovery();
+    setQrScannerOpen(false);
     setMode("edit");
     setEditingEndpoint(ep);
     setName(ep.name);
@@ -430,6 +441,7 @@ export function EndpointsModal({
   const handleSelectDiscoveredTunnel = (entry: DiscoveredDevTunnel) => {
     testSeqRef.current += 1;
     setTesting(false);
+    setQrScannerOpen(false);
     setBaseUrl(entry.origin);
     if (mode === "add" && !name.trim()) {
       setName(entry.tunnelId);
@@ -440,6 +452,30 @@ export function EndpointsModal({
     setAllowUnauthenticatedRemote(false);
     setPromptUnauthenticatedConfirm(false);
   };
+
+  const handleQrScanned = (scannedUrl: string) => {
+    testSeqRef.current += 1;
+    setTesting(false);
+    setQrScannerOpen(false);
+    setBaseUrl(scannedUrl);
+    setFormError(null);
+    setFormErrorCode(undefined);
+    setTestResult(null);
+    setAllowUnauthenticatedRemote(false);
+    setPromptUnauthenticatedConfirm(false);
+    window.requestAnimationFrame(() => {
+      urlInputRef.current?.focus();
+    });
+  };
+
+  const handleCloseQrScanner = () => {
+    setQrScannerOpen(false);
+    window.requestAnimationFrame(() => {
+      scanQrButtonRef.current?.focus();
+    });
+  };
+
+  const cameraQrSupported = isCameraQrScanSupported();
 
   const tunnel = devTunnelAddress(baseUrl);
   const invalidLink =
@@ -1161,23 +1197,49 @@ export function EndpointsModal({
                     </button>
                   )}
                 </div>
-                <input
-                  id="endpoint-url-input"
-                  type="url"
-                  value={baseUrl}
-                  onChange={(e) => {
-                    testSeqRef.current += 1;
-                    setTesting(false);
-                    setBaseUrl(e.target.value);
-                    setFormError(null);
-                    setFormErrorCode(undefined);
-                    setTestResult(null);
-                    setAllowUnauthenticatedRemote(false);
-                    setPromptUnauthenticatedConfirm(false);
-                  }}
-                  placeholder="https://abc-23333.usw2.devtunnels.ms"
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                />
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={urlInputRef}
+                    id="endpoint-url-input"
+                    type="url"
+                    value={baseUrl}
+                    onChange={(e) => {
+                      testSeqRef.current += 1;
+                      setTesting(false);
+                      setBaseUrl(e.target.value);
+                      setFormError(null);
+                      setFormErrorCode(undefined);
+                      setTestResult(null);
+                      setAllowUnauthenticatedRemote(false);
+                      setPromptUnauthenticatedConfirm(false);
+                    }}
+                    placeholder="https://abc-23333.usw2.devtunnels.ms"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                  {cameraQrSupported && (
+                    <button
+                      ref={scanQrButtonRef}
+                      type="button"
+                      data-testid="scan-qr-button"
+                      aria-expanded={qrScannerOpen}
+                      aria-label={
+                        qrScannerOpen ? "Close QR scanner" : "Scan QR code"
+                      }
+                      title="Scan Endpoint URL QR code with camera"
+                      onClick={() => setQrScannerOpen((prev) => !prev)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Scan QR</span>
+                    </button>
+                  )}
+                </div>
+                {qrScannerOpen && (
+                  <QrScannerOverlay
+                    onScan={handleQrScanned}
+                    onClose={handleCloseQrScanner}
+                  />
+                )}
                 {discoverOpen && (
                   <div
                     data-testid="discovered-tunnels-panel"

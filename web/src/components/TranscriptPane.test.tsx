@@ -6313,4 +6313,38 @@ describe("inline turn disclosure", () => {
     const worked = screen.getByRole("button", { name: /Worked for/ });
     expect(worked.hasAttribute("data-turn-continues")).toBe(true);
   });
+
+  it("shows accurate cached-session-list copy and Retry button when viewing an offline remote peer session", () => {
+    const onRetryStream = vi.fn();
+    const remoteSession = makeSession({
+      id: "ep:ep123456:codex:s1",
+      endpointId: "ep123456",
+      endpointName: "Work Laptop",
+    });
+    renderPane([], {
+      session: remoteSession,
+      connectionState: "offline",
+      onRetryStream,
+      hasRemoteEndpoints: true,
+      sessionOwner: {
+        endpointId: "ep123456",
+        isRemote: true,
+        ownerNodeId: "node-laptop",
+        ownerName: "Work Laptop",
+        ready: false,
+        primaryReady: true,
+        peerStatus: "unreachable",
+        peerLastErrorCode: "tunnel_offline",
+        hasApiKey: true,
+      },
+    });
+    const banner = screen.getByTestId("session-offline-banner");
+    expect(banner.textContent).toContain("Work Laptop offline");
+    expect(banner.textContent).toContain("live messages unavailable");
+    expect(
+      screen.getByTestId("offline-empty-transcript").textContent,
+    ).toContain("Only the session list is cached offline");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetryStream).toHaveBeenCalledTimes(1);
+  });
 });

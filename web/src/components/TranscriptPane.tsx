@@ -42,6 +42,7 @@ import {
   isRemoteSession,
   normalizeSessionTitle,
 } from "../types";
+import { isActionRequiredErrorCode } from "../utils/endpointHealth";
 import { BrandIcon } from "./BrandIcon";
 import { Composer } from "./Composer";
 import { InteractionTray } from "./InteractionTray";
@@ -1096,11 +1097,25 @@ export function TranscriptPane({
     );
   }
 
+  const isRemotePeerOffline = Boolean(
+    session &&
+    isRemoteSession(session) &&
+    sessionOwner?.peerStatus === "unreachable" &&
+    !isActionRequiredErrorCode(sessionOwner.peerLastErrorCode),
+  );
+  const remotePeerLabel =
+    session && isRemoteSession(session)
+      ? session.endpointName?.trim() ||
+        sessionOwner?.ownerName?.trim() ||
+        "Remote machine"
+      : undefined;
   const connectionNotice =
     !timedOut && !loading && connectionState !== "connected"
       ? connectionState === "reconnecting"
         ? "Reconnecting…"
-        : "Session offline"
+        : isRemotePeerOffline
+          ? `${remotePeerLabel} offline — live messages unavailable.`
+          : "Session offline"
       : undefined;
   const isReconnectingNotice =
     !streamError && !!connectionNotice && connectionState === "reconnecting";
@@ -1849,13 +1864,19 @@ export function TranscriptPane({
             ) : emptyTranscript && !compactRequest ? (
               <div
                 data-testid={
-                  session.forkedFrom ? "forked-empty-banner" : undefined
+                  isRemotePeerOffline
+                    ? "offline-empty-transcript"
+                    : session.forkedFrom
+                      ? "forked-empty-banner"
+                      : undefined
                 }
                 className="py-16 text-center text-xs text-slate-500 dark:text-slate-400"
               >
-                {session.forkedFrom
-                  ? "Forked conversation ready — prior context is preserved in memory. Send a message below to continue."
-                  : "Waiting for messages in this session..."}
+                {isRemotePeerOffline
+                  ? `${remotePeerLabel} is offline. Only the session list is cached offline — live messages will load when the machine reconnects.`
+                  : session.forkedFrom
+                    ? "Forked conversation ready — prior context is preserved in memory. Send a message below to continue."
+                    : "Waiting for messages in this session..."}
               </div>
             ) : (
               blocks.map((block, index) => {

@@ -798,6 +798,12 @@ export const DiscoverDevTunnelsResponseSchema = z
   })
   .openapi("DiscoverDevTunnelsResponse");
 
+export const WakeEndpointsResponseSchema = z
+  .object({
+    wokenIds: z.array(z.string()),
+  })
+  .openapi("WakeEndpointsResponse");
+
 export const EndpointTestResponseSchema = z
   .union([
     z.object({

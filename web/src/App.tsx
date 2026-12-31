@@ -56,6 +56,7 @@ import {
   updateSessionConfig,
   updateSessionQueueItem,
   upsertPushSubscription,
+  wakeOfflineEndpoints,
 } from "./api";
 // A resumed PWA must be able to open Doctor even after an upgrade removes old chunks.
 import { DoctorModal } from "./components/DoctorModal";
@@ -144,6 +145,7 @@ import {
   getSessionEndpointId,
   normalizeSessionTitle,
 } from "./types";
+import { isEndpointOffline } from "./utils/endpointHealth";
 import { mergeEndpointSnapshot } from "./utils/endpointSnapshot";
 import {
   type PodiumAlertKind,
@@ -187,6 +189,7 @@ const BANNER_DISMISSED_KEY = "podium.keylessBannerDismissed";
 const AGENT_CONFIG_CACHE_TTL_MS = 60_000;
 const FORK_IDEMPOTENCY_TTL_MS = 2 * 60 * 1000;
 const STATUS_TOAST_DISMISS_MS = 3_500;
+const VISIBILITY_WAKE_THROTTLE_MS = 5_000;
 
 interface ActiveForkDialog {
   session: UnifiedSession;
@@ -511,6 +514,12 @@ export function App() {
   const agentConfigEpochRef = useRef<Record<string, number>>({});
   const endpointsRef = useRef<EndpointPublicView[]>(endpoints);
   endpointsRef.current = endpoints;
+  const endpointAccessRef = useRef(endpointAccess);
+  endpointAccessRef.current = endpointAccess;
+  const globalConnRef = useRef(globalConn);
+  globalConnRef.current = globalConn;
+  const pendingVisibilityWakeRef = useRef(false);
+  const lastVisibilityWakeAtRef = useRef(0);
   const newChatEndpointIdRef = useRef<string>(newChatEndpointId);
   newChatEndpointIdRef.current = newChatEndpointId;
   const deletedEndpointsRef = useRef<Set<string>>(new Set());
@@ -2945,6 +2954,72 @@ export function App() {
     };
   }, [selectedSessionId, dismissSessionOsNotifications]);
 
+  const triggerThrottledWake = useCallback((bypassThrottle = false) => {
+    if (!endpointAccessRef.current?.federationAllowed) {
+      return;
+    }
+    if (!endpointsRef.current.some(isEndpointOffline)) {
+      return;
+    }
+    const now = Date.now();
+    if (
+      !bypassThrottle &&
+      now - lastVisibilityWakeAtRef.current < VISIBILITY_WAKE_THROTTLE_MS
+    ) {
+      return;
+    }
+    lastVisibilityWakeAtRef.current = now;
+    void wakeOfflineEndpoints().catch(() => undefined);
+  }, []);
+
+  // Wake sleeping/offline remote endpoints when returning to a backgrounded tab,
+  // throttled client-side (plus server-side 5s per-endpoint cooldown). If the
+  // global SSE stream is momentarily reconnecting on mobile resume, defer the
+  // wake until `globalConn === "connected"` so `federatedListeners.size > 0`.
+  useEffect(() => {
+    if (!isAuthorized) {
+      pendingVisibilityWakeRef.current = false;
+      return;
+    }
+    const wakeIfOffline = () => {
+      if (typeof document === "undefined") {
+        return;
+      }
+      if (document.visibilityState !== "visible") {
+        pendingVisibilityWakeRef.current = false;
+        return;
+      }
+      if (globalConnRef.current !== "connected") {
+        pendingVisibilityWakeRef.current = true;
+        return;
+      }
+      pendingVisibilityWakeRef.current = false;
+      triggerThrottledWake(false);
+    };
+    document.addEventListener("visibilitychange", wakeIfOffline);
+    return () => {
+      document.removeEventListener("visibilitychange", wakeIfOffline);
+    };
+  }, [isAuthorized, triggerThrottledWake]);
+
+  useEffect(() => {
+    if (
+      !isAuthorized ||
+      globalConn !== "connected" ||
+      !pendingVisibilityWakeRef.current
+    ) {
+      return;
+    }
+    pendingVisibilityWakeRef.current = false;
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState !== "visible"
+    ) {
+      return;
+    }
+    triggerThrottledWake(false);
+  }, [isAuthorized, globalConn, triggerThrottledWake]);
+
   // Lightweight post-auth push reconciliation + visibility re-check: makes ZERO
   // network calls when no local PushSubscription exists in this browser.
   useEffect(() => {
@@ -4366,16 +4441,21 @@ export function App() {
   // Selection changes before the new stream replaces the previous transcript.
   const currentHistory = transcriptReplay?.id === selectedSessionId;
   const replayComplete = currentHistory && !!transcriptReplay?.complete;
+  const selectedPeerOffline = Boolean(
+    selectedPeer && isEndpointOffline(selectedPeer),
+  );
   const streamError =
-    peerStreamError?.sessionId === selectedSessionId
-      ? peerStreamError
-      : !selectedRow && selectedEndpointDegraded
-        ? {
-            code: selectedPeer?.status ?? "unreachable",
-            message:
-              selectedPeer?.lastError || "The remote host is unavailable.",
-          }
-        : null;
+    selectedRow && selectedPeerOffline
+      ? null
+      : peerStreamError?.sessionId === selectedSessionId
+        ? peerStreamError
+        : !selectedRow && selectedEndpointDegraded
+          ? {
+              code: selectedPeer?.status ?? "unreachable",
+              message:
+                selectedPeer?.lastError || "The remote host is unavailable.",
+            }
+          : null;
   const startup = useSessionStartup({
     sessionId: isAuthorized ? selectedSessionId : null,
     replayEpoch,
@@ -4502,6 +4582,7 @@ export function App() {
             resolveOwner={resolveOwnerForSession}
             onRefresh={() => {
               reloadPins((n) => n + 1);
+              triggerThrottledWake(true);
               void loadInitialData();
               void checkForUpdate();
             }}
@@ -4616,6 +4697,22 @@ export function App() {
                       return;
                     }
                     endpointProbeInFlightRef.current.add(epId);
+                    if (
+                      endpointAccessRef.current?.federationAllowed &&
+                      isEndpointOffline(selectedPeer)
+                    ) {
+                      lastVisibilityWakeAtRef.current = Date.now();
+                      void wakeOfflineEndpoints()
+                        .catch((err) => {
+                          if (isAuthOrOriginError(err)) {
+                            void checkAuth();
+                          }
+                        })
+                        .finally(() => {
+                          endpointProbeInFlightRef.current.delete(epId);
+                        });
+                      return;
+                    }
                     void handleTestSavedEndpoint(epId)
                       .then((result) => {
                         if (

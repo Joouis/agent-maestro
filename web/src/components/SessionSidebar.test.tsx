@@ -255,7 +255,7 @@ describe("SessionSidebar", () => {
     expect(props.onRefresh).toHaveBeenCalledTimes(2);
   });
 
-  it("distinguishes interrupted live updates from a failed machine connection", () => {
+  it("stratifies offline sleeping peers from action-required endpoints", () => {
     const peer = {
       id: "peer",
       name: "HP ZBook",
@@ -269,12 +269,38 @@ describe("SessionSidebar", () => {
     };
     const { rerenderWith } = renderSidebar({
       endpoints: [{ ...peer, status: "connecting" }],
+      onOpenEndpointsModal: vi.fn(),
     });
     expect(screen.queryByTestId("endpoint-degraded-banner")).toBeNull();
-    rerenderWith({ endpoints: [{ ...peer, status: "unreachable" }] });
-    const banner = screen.getByTestId("endpoint-degraded-banner");
-    expect(banner.textContent).toContain("Live updates paused for HP ZBook");
-    expect(banner.textContent).not.toContain("30000ms");
+    // Transient offline/sleeping peer does NOT occupy the top sidebar alert banner,
+    // and footer shows calm online count 0/1.
+    rerenderWith({
+      endpoints: [{ ...peer, status: "unreachable" }],
+      onOpenEndpointsModal: vi.fn(),
+    });
+    expect(screen.queryByTestId("endpoint-degraded-banner")).toBeNull();
+    expect(screen.getByTestId("endpoints-online-count").textContent).toBe(
+      "0/1",
+    );
+    expect(screen.queryByTestId("endpoints-attention-dot")).toBeNull();
+
+    // Saved private tunnel offline also stays low-noise offline.
+    rerenderWith({
+      endpoints: [
+        {
+          ...peer,
+          status: "unreachable",
+          lastErrorCode: "tunnel_offline",
+          lastError:
+            "Machine may be offline or its forwarded port stopped. Will retry automatically; if the URL changed, edit the endpoint.",
+        },
+      ],
+      onOpenEndpointsModal: vi.fn(),
+    });
+    expect(screen.queryByTestId("endpoint-degraded-banner")).toBeNull();
+    expect(screen.queryByTestId("endpoints-attention-dot")).toBeNull();
+
+    // Action-required status (auth_error / incompatible / etc.) DOES render the prominent alert banner.
     rerenderWith({
       endpoints: [
         {
@@ -284,9 +310,12 @@ describe("SessionSidebar", () => {
           lastError: "Sign in again",
         },
       ],
+      onOpenEndpointsModal: vi.fn(),
     });
-    expect(banner.textContent).toContain("HP ZBook unavailable");
+    const banner = screen.getByTestId("endpoint-degraded-banner");
+    expect(banner.textContent).toContain("HP ZBook needs attention");
     expect(banner.textContent).toContain("Sign in again");
+    expect(screen.getByTestId("endpoints-attention-dot")).toBeTruthy();
   });
   it.each(["codex", "claude", "copilot", "antigravity"] as const)(
     "applies the same source filter to %s, without guessing from titles",
@@ -1383,7 +1412,11 @@ describe("SessionSidebar", () => {
     });
 
     expect(screen.getByTestId("endpoint-filter-strip")).toBeTruthy();
-    expect(screen.getByTestId("endpoint-degraded-banner")).toBeTruthy();
+    expect(screen.getByTestId("compact-machine-switcher")).toBeTruthy();
+    expect(screen.queryByTestId("endpoint-degraded-banner")).toBeNull();
+    expect(screen.getByTestId("endpoints-online-count").textContent).toBe(
+      "0/1",
+    );
     expect(screen.getByTestId("session-endpoint-badge").textContent).toBe(
       "MacBook Pro",
     );

@@ -259,7 +259,7 @@ Open **Endpoints** in the sidebar footer and pair each remote Agent Maestro usin
 **Private VS Code Dev Tunnels.** Keep the forwarded port **Private**. Pairing uses VS Code's built-in GitHub sign-in on the computer serving Podium. No separate Dev Tunnels CLI installation is required.
 
 1. On the remote machine, set an AM Admin API Key and forward port `23333` (Private) in VS Code **Ports**.
-2. On the computer serving Podium (with a local Admin API Key configured and signed in to the same GitHub account in VS Code), open **Endpoints → Add Endpoint** and choose **Discover from VS Code account** (or paste the forwarded address / Podium link), enter the remote Admin API Key, then choose **Test Connection** and **Save**. Private access is authorized automatically.
+2. On the computer serving Podium (with a local Admin API Key configured and signed in to the same GitHub account in VS Code), open **Endpoints → Add Endpoint** and choose **Discover from VS Code account**, tap **Scan QR** on a phone to scan the **Podium Setup** QR code, or paste the forwarded address / Podium link. Enter the remote Admin API Key, then choose **Test Connection** and **Save**. Private access is authorized automatically.
 3. If the forwarded Dev Tunnel URL rotates later for the same machine, open **Edit**, pick or paste the new URL, and leave the remote Admin API Key blank to reuse the saved key after pre-auth identity verification.
 4. If VS Code on the primary needs interactive sign-in/consent (or if the primary is keyless on loopback), run **Agent Maestro: Connect Private Dev Tunnel** in the local VS Code window serving Podium to sign in once or pre-authorize a single URL for ten minutes.
 
@@ -267,7 +267,7 @@ The host requests a connect credential for the selected port. Background renewal
 
 AM stores keys in VS Code `SecretStorage`. Paired sessions share the sidebar. Choose a machine in **New chat** or **Environment Doctor**. After cloning a VM or profile, run **Agent Maestro: Regenerate Podium Node ID** on the clone.
 
-A pulsing amber dot means live updates are reconnecting. Repeated timeouts show **Live updates paused**. Authentication and machine verification failures appear immediately. Open **Endpoints** for details or choose **Test** to check reachability and retry a pending connection. A newly paired machine can show **Connected** before live updates start. If the stream drops while you are watching, a successful test alone does not confirm recovery. Podium waits for the stream to reopen. If the stream stayed active during a temporary read failure, a verified list refresh can restore the status.
+A pulsing amber dot means live updates are reconnecting. Sleeping or temporarily offline machines (including saved Private Dev Tunnels whose laptop entered sleep) stay quiet in the sidebar—marked with a muted dot in the machine switcher and an online count (such as `1/2`) on **Endpoints**—while retrying automatically in the background and waking when you return to Podium or click **Refresh** / **Retry**. When opening a session from an offline machine, Podium shows that only the session list is cached offline and live messages cannot be loaded right now. Authentication, tunnel sign-in, protocol incompatibility, and machine verification failures still show a top sidebar alert immediately so you can open **Endpoints** and fix them.
 
 ### Install Podium and enable notifications
 
