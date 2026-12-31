@@ -891,8 +891,7 @@ function normalizeTaskForSnapshot(task: SessionTask): SessionTask {
   };
 }
 
-function parseTaskSortTimestamp(task: SessionTask): number {
-  const raw = task.startedAt ?? task.endedAt;
+function parseIsoTimestampMs(raw: string | undefined): number {
   if (!raw) {
     return Number.NEGATIVE_INFINITY;
   }
@@ -901,17 +900,32 @@ function parseTaskSortTimestamp(task: SessionTask): number {
 }
 
 function compareTasksNewestFirst(a: SessionTask, b: SessionTask): number {
-  const ta = parseTaskSortTimestamp(a);
-  const tb = parseTaskSortTimestamp(b);
+  const ta = parseIsoTimestampMs(a.startedAt ?? a.endedAt);
+  const tb = parseIsoTimestampMs(b.startedAt ?? b.endedAt);
   if (ta !== tb) {
     return tb - ta;
   }
-  const ea = a.endedAt ? Date.parse(a.endedAt) : Number.NEGATIVE_INFINITY;
-  const eb = b.endedAt ? Date.parse(b.endedAt) : Number.NEGATIVE_INFINITY;
-  const eNormA = Number.isFinite(ea) ? ea : Number.NEGATIVE_INFINITY;
-  const eNormB = Number.isFinite(eb) ? eb : Number.NEGATIVE_INFINITY;
-  if (eNormA !== eNormB) {
-    return eNormB - eNormA;
+  const ea = parseIsoTimestampMs(a.endedAt);
+  const eb = parseIsoTimestampMs(b.endedAt);
+  if (ea !== eb) {
+    return eb - ea;
+  }
+  return a.id.localeCompare(b.id);
+}
+
+function compareFinishedTasksNewestFirst(
+  a: SessionTask,
+  b: SessionTask,
+): number {
+  const ea = parseIsoTimestampMs(a.endedAt ?? a.startedAt);
+  const eb = parseIsoTimestampMs(b.endedAt ?? b.startedAt);
+  if (ea !== eb) {
+    return eb - ea;
+  }
+  const sa = parseIsoTimestampMs(a.startedAt);
+  const sb = parseIsoTimestampMs(b.startedAt);
+  if (sa !== sb) {
+    return sb - sa;
   }
   return a.id.localeCompare(b.id);
 }
@@ -1008,7 +1022,7 @@ export function buildBoundedSessionTaskSnapshot(
   waitingActive.sort(compareTasksNewestFirst);
   otherActive.sort(compareTasksNewestFirst);
   unknownAll.sort(compareTasksNewestFirst);
-  finishedAll.sort(compareTasksNewestFirst);
+  finishedAll.sort(compareFinishedTasksNewestFirst);
 
   let truncatedActive = 0;
   let truncatedUnknown = Math.max(

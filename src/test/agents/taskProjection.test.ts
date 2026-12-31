@@ -334,6 +334,32 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
       assert.equal(cappedByTier.truncatedFinished, 5);
       assert.equal(cappedByTier.counts.unknown, 25);
 
+      // Finished tasks must be sorted by completion time (`endedAt`), not `startedAt`,
+      // so a long-running task that started earliest but finished most recently is kept!
+      const longRunningLatestFinish = makeTask({
+        id: "sub-long-running-latest-finish",
+        kind: "subagent",
+        state: "completed",
+        stateEvidence: "transcript",
+        startedAt: new Date(1_699_000_000_000).toISOString(),
+        endedAt: new Date(1_700_000_999_000).toISOString(),
+      });
+      const finishedByEndSnap = buildBoundedSessionTaskSnapshot({
+        sessionId: "codex:demo",
+        generation: "g1b",
+        revision: 1,
+        tasks: [
+          ...tasks.filter((t) => t.state === "completed"),
+          longRunningLatestFinish,
+        ],
+      });
+      assert.equal(
+        finishedByEndSnap.tasks[0]?.id,
+        "sub-long-running-latest-finish",
+        "long-running task that finished most recently must sort first and survive finished pruning",
+      );
+      assert.equal(finishedByEndSnap.truncatedFinished, 6);
+
       // Force byte-budget overflow across all 4 tiers including waiting-active tasks.
       const bigPayload = "X".repeat(1_800);
       const waitingTasks: SessionTask[] = [];
@@ -1892,6 +1918,102 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
             undefined,
             "terminal task_updated on a relaunched invocation must not inherit prior disk run's durationMs",
           );
+
+          // When a matching terminal disk `<task-notification>` arrives for a live
+          // `running` invocation whose stdout completion frame was dropped/delayed,
+          // the matching terminal disk record MUST supersede the stale live running state!
+          transport.emit({
+            type: "user",
+            tool_use_result: {
+              status: "async_launched",
+              agentId: fallbackAgentId,
+              description: "Third live run",
+            },
+            message: {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: "call_fb_3",
+                  content: "launched run 3",
+                },
+              ],
+            },
+          });
+          await waitFor(() => {
+            const t = driver
+              .getCachedTaskSnapshot(okSid)
+              ?.tasks.find((x) => x.id === `sub-${fallbackAgentId}`);
+            return t?.state === "running" && t.originCallId === "call_fb_3";
+          });
+          await fs.appendFile(
+            okFile,
+            jsonl(
+              {
+                type: "assistant",
+                uuid: "a-fb-3",
+                timestamp: "2026-12-31T12:15:00.000Z",
+                sessionId: okSid,
+                message: {
+                  role: "assistant",
+                  content: [
+                    {
+                      type: "tool_use",
+                      id: "call_fb_3",
+                      name: "Agent",
+                      input: {
+                        description: "Third live run",
+                        run_in_background: true,
+                      },
+                    },
+                  ],
+                },
+              },
+              {
+                type: "user",
+                uuid: "u-fb-3",
+                timestamp: "2026-12-31T12:15:01.000Z",
+                sessionId: okSid,
+                toolUseResult: {
+                  status: "async_launched",
+                  agentId: fallbackAgentId,
+                },
+                message: {
+                  role: "user",
+                  content: [
+                    {
+                      type: "tool_result",
+                      tool_use_id: "call_fb_3",
+                      content: "launched run 3",
+                    },
+                  ],
+                },
+              },
+              {
+                type: "user",
+                uuid: "u-fb-3-done",
+                timestamp: "2026-12-31T12:15:10.000Z",
+                sessionId: okSid,
+                message: {
+                  role: "user",
+                  content: `<task-notification><task-id>${fallbackAgentId}</task-id><status>failed</status><result>Disk run 3 failed</result></task-notification>`,
+                },
+              },
+            ),
+            "utf8",
+          );
+          const snapAfterDiskSupersede =
+            await driver.refreshTaskSnapshot(okSid);
+          const supersededRun3 = snapAfterDiskSupersede?.tasks.find(
+            (x) => x.id === `sub-${fallbackAgentId}`,
+          );
+          assert.equal(
+            supersededRun3?.state,
+            "failed",
+            "matching terminal disk notification must supersede stale live running state",
+          );
+          assert.equal(supersededRun3?.resultSummary, "Disk run 3 failed");
+          assert.equal(snapAfterDiskSupersede?.counts.subagentsRunning, 0);
         } finally {
           driver.dispose();
         }
@@ -2507,6 +2629,77 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
             "delayed duplicate failure from Run 1 must not overwrite completed Run 2",
           );
           assert.equal(afterDelayedRun1Fail?.originCallId, "call_retry_2");
+
+          // If `agent_idle` arrives BEFORE `subagent.failed` for the SAME invocation
+          // (`call_idle_fail`), `alreadyCompleted` must NOT block the failure update on
+          // canonical `sub-<agentId>`!
+          const idleThenFailAgentId = "agent-idle-then-fail";
+          transport.emit({
+            jsonrpc: "2.0",
+            method: "github.com/copilot/sessionEvent",
+            params: {
+              sessionId: sid,
+              type: "subagent.started",
+              timestamp: "2026-12-31T12:02:00Z",
+              agentId: idleThenFailAgentId,
+              data: {
+                toolCallId: "call_idle_fail",
+                agentDisplayName: "Idle Then Fail",
+                executionMode: "background",
+              },
+            },
+          });
+          transport.emit({
+            jsonrpc: "2.0",
+            method: "github.com/copilot/sessionEvent",
+            params: {
+              sessionId: sid,
+              type: "system.notification",
+              timestamp: "2026-12-31T12:02:04Z",
+              data: {
+                kind: { type: "agent_idle", agentId: idleThenFailAgentId },
+              },
+            },
+          });
+          await waitFor(
+            () =>
+              driver
+                .getCachedTaskSnapshot(sid)
+                ?.tasks.find(
+                  (t) => t.id === sanitizeTaskId("sub", idleThenFailAgentId),
+                )?.state === "completed",
+          );
+          transport.emit({
+            jsonrpc: "2.0",
+            method: "github.com/copilot/sessionEvent",
+            params: {
+              sessionId: sid,
+              type: "subagent.failed",
+              timestamp: "2026-12-31T12:02:05Z",
+              agentId: idleThenFailAgentId,
+              data: {
+                toolCallId: "call_idle_fail",
+                agentId: idleThenFailAgentId,
+                durationMs: 5_000,
+              },
+            },
+          });
+          await waitFor(
+            () =>
+              driver
+                .getCachedTaskSnapshot(sid)
+                ?.tasks.find(
+                  (t) => t.id === sanitizeTaskId("sub", idleThenFailAgentId),
+                )?.state === "failed",
+          );
+          const correctedFail = driver
+            .getCachedTaskSnapshot(sid)
+            ?.tasks.find(
+              (t) => t.id === sanitizeTaskId("sub", idleThenFailAgentId),
+            );
+          assert.equal(correctedFail?.state, "failed");
+          assert.equal(correctedFail?.originCallId, "call_idle_fail");
+          assert.equal(correctedFail?.durationMs, 5_000);
 
           // Simulate `events.jsonl` atomic replacement (new inode) whose historical async shell
           // spans TWO polls (start line on replacement poll + partial buffered completion line

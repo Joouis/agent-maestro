@@ -8259,16 +8259,21 @@ export class CopilotDriver implements AgentDriver {
     const toolCallId = asString(data.toolCallId);
     const resolvedAgentId = agentId ?? asString(data.agentId);
     const keys = new Set<string>();
+    const metadataKeys = new Set<string>();
     let matchedCallId = toolCallId;
 
     if (toolCallId) {
-      // Deduplicate repeated completions for an already-completed invocation
-      // (e.g. disk `subagent.completed(call1)` already ran, `call2` resumed the
-      // same `agentId`, and a delayed vendor `subagent.completed(call1)` arrives):
-      // never let a stale completion touch the newer invocation's `sub-<agentId>`.
+      // Deduplicate repeated tracker completions for an already-completed
+      // invocation (e.g. disk `subagent.completed(call1)` already ran, `call2`
+      // resumed the same `agentId`, and a delayed vendor `subagent.completed(call1)`
+      // arrives): never let a stale completion touch a newer invocation's
+      // `sub-<agentId>`, while still allowing a richer terminal correction
+      // (e.g. `subagent.failed` arriving after `agent_idle`) to update metadata
+      // when `sub-<agentId>` still belongs to `toolCallId`.
       const alreadyCompleted = state.completedSubagentCallIds.has(toolCallId);
       state.completedSubagentCallIds.add(toolCallId);
       keys.add(`sub-call-${toolCallId}`);
+      metadataKeys.add(`sub-call-${toolCallId}`);
       const mappedKey = state.subagentKeyByToolCallId.get(toolCallId);
       const canonicalAgentId =
         resolvedAgentId ??
@@ -8288,19 +8293,20 @@ export class CopilotDriver implements AgentDriver {
           state.toolCallIdByAgentId.set(canonicalAgentId, toolCallId);
         }
       }
-      if (
-        !alreadyCompleted &&
-        canonicalAgentId &&
-        (!activeOwner || activeOwner === toolCallId)
-      ) {
-        keys.add(`sub-${canonicalAgentId}`);
+      if (canonicalAgentId && (!activeOwner || activeOwner === toolCallId)) {
+        metadataKeys.add(`sub-${canonicalAgentId}`);
+        if (!alreadyCompleted) {
+          keys.add(`sub-${canonicalAgentId}`);
+        }
       } else if (
-        !alreadyCompleted &&
         mappedKey &&
         mappedKey !== `sub-call-${toolCallId}` &&
         (!canonicalAgentId || !activeOwner || activeOwner === toolCallId)
       ) {
-        keys.add(mappedKey);
+        metadataKeys.add(mappedKey);
+        if (!alreadyCompleted) {
+          keys.add(mappedKey);
+        }
       }
       if (canonicalAgentId && activeOwner === toolCallId) {
         state.activeCallIdByAgentId.delete(canonicalAgentId);
@@ -8314,9 +8320,12 @@ export class CopilotDriver implements AgentDriver {
         state.activeCallIdByAgentId.delete(resolvedAgentId);
         keys.add(`sub-${resolvedAgentId}`);
         keys.add(`sub-call-${activeOwner}`);
+        metadataKeys.add(`sub-${resolvedAgentId}`);
+        metadataKeys.add(`sub-call-${activeOwner}`);
         const mappedKey = state.subagentKeyByToolCallId.get(activeOwner);
         if (mappedKey) {
           keys.add(mappedKey);
+          metadataKeys.add(mappedKey);
         }
       } else if (
         lastKnownCall &&
@@ -8329,15 +8338,20 @@ export class CopilotDriver implements AgentDriver {
         matchedCallId = lastKnownCall;
         keys.add(`sub-${resolvedAgentId}`);
         keys.add(`sub-call-${lastKnownCall}`);
+        metadataKeys.add(`sub-${resolvedAgentId}`);
+        metadataKeys.add(`sub-call-${lastKnownCall}`);
       } else {
         keys.add(`sub-${resolvedAgentId}`);
+        metadataKeys.add(`sub-${resolvedAgentId}`);
         if (lastKnownCall) {
           matchedCallId = lastKnownCall;
           state.completedSubagentCallIds.add(lastKnownCall);
           keys.add(`sub-call-${lastKnownCall}`);
+          metadataKeys.add(`sub-call-${lastKnownCall}`);
           const mappedKey = state.subagentKeyByToolCallId.get(lastKnownCall);
           if (mappedKey) {
             keys.add(mappedKey);
+            metadataKeys.add(mappedKey);
           }
         }
       }
@@ -8348,6 +8362,9 @@ export class CopilotDriver implements AgentDriver {
       if (state.tracker.completeTask(key, { kind: "subagent" }).removed) {
         changed = true;
       }
+    }
+    let metadataChanged = false;
+    for (const key of metadataKeys) {
       const metaId = key.startsWith("sub-call-")
         ? sanitizeTaskId("sub-call", key.slice("sub-call-".length))
         : key.startsWith("sub-")
@@ -8365,6 +8382,9 @@ export class CopilotDriver implements AgentDriver {
         ) {
           continue;
         }
+        const nextState =
+          prevMeta.state === "failed" ? "failed" : terminalState;
+        const nextEndedAt = timestamp ?? prevMeta.endedAt;
         const nextDuration =
           typeof data.durationMs === "number" &&
           Number.isFinite(data.durationMs)
@@ -8380,10 +8400,19 @@ export class CopilotDriver implements AgentDriver {
           Number.isFinite(data.totalTokens)
             ? Math.max(0, Math.floor(data.totalTokens))
             : prevMeta.tokens;
+        if (
+          nextState !== prevMeta.state ||
+          nextEndedAt !== prevMeta.endedAt ||
+          nextDuration !== prevMeta.durationMs ||
+          nextToolCalls !== prevMeta.toolCalls ||
+          nextTokens !== prevMeta.tokens
+        ) {
+          metadataChanged = true;
+        }
         state.liveTaskMeta.set(metaId, {
           ...prevMeta,
-          state: prevMeta.state === "failed" ? "failed" : terminalState,
-          endedAt: timestamp ?? prevMeta.endedAt,
+          state: nextState,
+          endedAt: nextEndedAt,
           ...(nextDuration !== undefined ? { durationMs: nextDuration } : {}),
           ...(nextToolCalls !== undefined ? { toolCalls: nextToolCalls } : {}),
           ...(nextTokens !== undefined ? { tokens: nextTokens } : {}),
@@ -8438,9 +8467,10 @@ export class CopilotDriver implements AgentDriver {
           ...(nextToolCalls !== undefined ? { toolCalls: nextToolCalls } : {}),
           ...(nextTokens !== undefined ? { tokens: nextTokens } : {}),
         });
+        metadataChanged = true;
       }
     }
-    return changed;
+    return changed || metadataChanged;
   }
 
   private recordCopilotSystemNotificationCompletion(

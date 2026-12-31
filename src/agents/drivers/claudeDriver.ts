@@ -3941,16 +3941,34 @@ export class ClaudeDriver implements AgentDriver {
         const liveStartedMs = live.startedAt
           ? Date.parse(live.startedAt)
           : Number.NaN;
+        const hasBothOriginCallIds = Boolean(
+          live.originCallId && existing?.originCallId,
+        );
         const isDifferentInvocation = Boolean(
           existing &&
-          ((live.originCallId &&
-            existing.originCallId &&
-            live.originCallId !== existing.originCallId) ||
-            (Number.isFinite(existingEndedMs) &&
+          (hasBothOriginCallIds
+            ? live.originCallId !== existing.originCallId
+            : Number.isFinite(existingEndedMs) &&
               Number.isFinite(liveStartedMs) &&
-              liveStartedMs > existingEndedMs)),
+              liveStartedMs > existingEndedMs),
         );
-        const allowDiskFallback = !isLiveRunning && !isDifferentInvocation;
+        const existingIsTerminal = Boolean(
+          existing &&
+          (existing.state === "completed" ||
+            existing.state === "failed" ||
+            existing.state === "cancelled"),
+        );
+        // When a matching (non-older) terminal disk `<task-notification>` is
+        // recorded for a live `running` task whose stdout completion frame was
+        // delayed or dropped, let the terminal disk record supersede the stale
+        // live launch instead of sticking at `"running"`.
+        const diskSupersedesLiveRunning = Boolean(
+          isLiveRunning && existingIsTerminal && !isDifferentInvocation,
+        );
+        const effectiveLiveRunning =
+          isLiveRunning && !diskSupersedesLiveRunning;
+        const allowDiskFallback =
+          !effectiveLiveRunning && !isDifferentInvocation;
         const label =
           live.label ??
           existing?.label ??
@@ -3970,13 +3988,15 @@ export class ClaudeDriver implements AgentDriver {
         const resultSummary = allowDiskFallback
           ? (live.resultSummary ?? existing?.resultSummary)
           : live.resultSummary;
-        const resolvedState: SessionTaskState = isLiveRunning
+        const resolvedState: SessionTaskState = effectiveLiveRunning
           ? "running"
-          : live.state !== "unknown"
-            ? live.state
-            : ((!isDifferentInvocation ? existing?.state : undefined) ??
-              "unknown");
-        const stateEvidence = isLiveRunning
+          : diskSupersedesLiveRunning
+            ? existing!.state
+            : live.state !== "unknown"
+              ? live.state
+              : ((!isDifferentInvocation ? existing?.state : undefined) ??
+                "unknown");
+        const stateEvidence = effectiveLiveRunning
           ? "runtime"
           : !isDifferentInvocation && existing?.stateEvidence === "transcript"
             ? "transcript"
@@ -4000,7 +4020,7 @@ export class ClaudeDriver implements AgentDriver {
                   (!isDifferentInvocation ? existing?.startedAt : undefined),
               }
             : {}),
-          ...(!isLiveRunning &&
+          ...(!effectiveLiveRunning &&
           (live.endedAt || (allowDiskFallback && existing?.endedAt))
             ? {
                 endedAt:
@@ -4026,6 +4046,7 @@ export class ClaudeDriver implements AgentDriver {
       const trackerSummary = runtime.backgroundTasks.toActivitySummary();
       if (trackerSummary && trackerSummary.subagentsRunning > 0) {
         let projectedRunningSubagents = 0;
+        let supersededLiveSubagents = 0;
         for (const t of byId.values()) {
           if (
             t.kind === "subagent" &&
@@ -4033,11 +4054,19 @@ export class ClaudeDriver implements AgentDriver {
             t.stateEvidence === "runtime"
           ) {
             projectedRunningSubagents += 1;
+          } else if (
+            t.kind === "subagent" &&
+            liveIds.has(t.id) &&
+            t.state !== "running"
+          ) {
+            supersededLiveSubagents += 1;
           }
         }
         extraRunningSubagents = Math.max(
           0,
-          trackerSummary.subagentsRunning - projectedRunningSubagents,
+          trackerSummary.subagentsRunning -
+            projectedRunningSubagents -
+            supersededLiveSubagents,
         );
       }
     }
