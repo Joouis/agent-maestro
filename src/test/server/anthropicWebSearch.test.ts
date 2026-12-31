@@ -1748,6 +1748,190 @@ suite("Anthropic Server Web Search Test Suite", () => {
           lifecycle.dispose();
         }
       });
+
+      test("preserves Copilot Gemini normalized client tool schemas in hosted web search requests", async () => {
+        const requests: Array<{
+          messages: readonly vscode.LanguageModelChatMessage[];
+          options: vscode.LanguageModelChatRequestOptions;
+        }> = [];
+        const geminiModel: vscode.LanguageModelChat = {
+          ...createRoundModel(
+            [
+              {
+                chunks: [new vscode.LanguageModelTextPart("Done"), usagePart()],
+              },
+            ],
+            requests,
+          ),
+          id: "gemini-4-neon",
+          name: "Gemini 4 Neon",
+          family: "gemini-4-neon",
+        };
+        const app = new OpenAPIHono();
+        registerAnthropicRoutes(app, {
+          heartbeatIntervalMs: 5,
+          providerTimeoutMs: 100,
+          requestTimeoutMs: 1_000,
+          resolveChatModelClient: async () => ({ client: geminiModel }),
+          webSearchProvider: { search: async () => [] },
+        });
+
+        const response = await app.request("/v1/messages", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "gemini-4-neon",
+            max_tokens: 64,
+            messages: [{ role: "user", content: "Check incidents" }],
+            tools: [
+              serverTool(),
+              {
+                name: "search_incidents",
+                description: "Search incidents",
+                input_schema: {
+                  type: "object",
+                  properties: {
+                    severity: {
+                      type: "array",
+                      enum: [1, 2, 3],
+                      items: { type: "integer" },
+                    },
+                    value: true,
+                  },
+                },
+              },
+            ],
+          }),
+        });
+
+        assert.strictEqual(response.status, 200);
+        assert.strictEqual(requests.length, 1);
+        const searchIncidents = requests[0].options.tools?.find(
+          (t) => t.name === "search_incidents",
+        );
+        assert.deepStrictEqual(searchIncidents?.inputSchema, {
+          type: "object",
+          properties: {
+            severity: {
+              type: "array",
+              items: { type: "integer", enum: [1, 2, 3] },
+            },
+            value: {},
+          },
+        });
+      });
+
+      test("re-applies Copilot tool schema normalization per attempt across stale auto-handle family switches", async () => {
+        const rawInputSchema = {
+          type: "object",
+          properties: {
+            severity: {
+              type: "array",
+              enum: [1, 2],
+              items: { type: "integer" },
+            },
+            value: true,
+          },
+        };
+        const normalizedInputSchema = {
+          type: "object",
+          properties: {
+            severity: {
+              type: "array",
+              items: { type: "integer", enum: [1, 2] },
+            },
+            value: {},
+          },
+        };
+
+        const runFamilySwitch = async (
+          staleFamily: string,
+          freshFamily: string,
+        ) => {
+          const requests: Array<{
+            messages: readonly vscode.LanguageModelChatMessage[];
+            options: vscode.LanguageModelChatRequestOptions;
+          }> = [];
+          const freshModel: vscode.LanguageModelChat = {
+            ...createRoundModel(
+              [
+                {
+                  chunks: [
+                    new vscode.LanguageModelTextPart("Done"),
+                    usagePart(),
+                  ],
+                },
+              ],
+              requests,
+            ),
+            id: "auto",
+            name: "Auto",
+            family: freshFamily,
+          };
+          const staleModel: vscode.LanguageModelChat = {
+            ...freshModel,
+            family: staleFamily,
+            sendRequest: async (messages, options) => {
+              requests.push({ messages, options: options ?? {} });
+              throw vscode.LanguageModelError.NotFound("auto");
+            },
+          };
+
+          let resolves = 0;
+          const app = new OpenAPIHono();
+          registerAnthropicRoutes(app, {
+            heartbeatIntervalMs: 5,
+            providerTimeoutMs: 100,
+            requestTimeoutMs: 1_000,
+            resolveChatModelClient: async () => ({
+              client: resolves++ === 0 ? staleModel : freshModel,
+            }),
+            webSearchProvider: { search: async () => [] },
+          });
+
+          const response = await app.request("/v1/messages", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              model: "auto",
+              max_tokens: 64,
+              messages: [{ role: "user", content: "Check incidents" }],
+              tools: [
+                serverTool(),
+                {
+                  name: "search_incidents",
+                  description: "Search incidents",
+                  input_schema: rawInputSchema,
+                },
+              ],
+            }),
+          });
+
+          assert.strictEqual(response.status, 200);
+          assert.strictEqual(requests.length, 2);
+          return requests.map(
+            (r) =>
+              r.options.tools?.find((t) => t.name === "search_incidents")
+                ?.inputSchema,
+          );
+        };
+
+        // GPT stale -> Gemini fresh: retry must receive Gemini-normalized schema.
+        const [gptAttempt, geminiRetry] = await runFamilySwitch(
+          "gpt-5",
+          "gemini-4-neon",
+        );
+        assert.deepStrictEqual(gptAttempt, rawInputSchema);
+        assert.deepStrictEqual(geminiRetry, normalizedInputSchema);
+
+        // Gemini stale -> GPT fresh: retry must receive the original raw schema.
+        const [geminiAttempt, gptRetry] = await runFamilySwitch(
+          "gemini-4-neon",
+          "gpt-5",
+        );
+        assert.deepStrictEqual(geminiAttempt, normalizedInputSchema);
+        assert.deepStrictEqual(gptRetry, rawInputSchema);
+      });
     });
   });
 });

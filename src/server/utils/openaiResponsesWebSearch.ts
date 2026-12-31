@@ -7,6 +7,7 @@ import {
 } from "openai/resources/responses/responses";
 import * as vscode from "vscode";
 
+import { CopilotModelConfiguration } from "../../utils/chatModels";
 import { logger } from "../../utils/logger";
 import {
   MAX_WEB_SEARCH_RESULTS,
@@ -21,7 +22,10 @@ import {
 } from "../webSearch/webSearchProvider";
 import { logMissingToolCallBoundaryDiagnostic } from "./errorDiagnostics";
 import { isResponseTooLongError } from "./languageModelErrors";
-import { sendLanguageModelRequest } from "./languageModelRequest";
+import {
+  SendLanguageModelRequestParams,
+  sendLanguageModelRequest,
+} from "./languageModelRequest";
 import {
   LanguageModelRequestLifecycle,
   interruptibleLanguageModelStream,
@@ -710,28 +714,30 @@ const modelOptionsWithinBudget = (
 
 const collectModelRound = async ({
   client,
+  copilotConfiguration,
   messages,
   requestOptions,
   lifecycle,
+  resolve,
 }: {
   client: vscode.LanguageModelChat;
+  copilotConfiguration?: CopilotModelConfiguration;
   messages: vscode.LanguageModelChatMessage[];
   requestOptions: vscode.LanguageModelChatRequestOptions;
   lifecycle: LanguageModelRequestLifecycle;
+  resolve?: SendLanguageModelRequestParams["resolve"];
 }): Promise<CollectedModelRound> => {
   let dispatchedMessages = messages;
   let streamPartArrived = false;
   let sent: Awaited<ReturnType<typeof sendLanguageModelRequest>>;
   try {
-    // Request options were configured for this model; a re-resolved handle of
-    // the same model shares its context size, so they are reused as is.
     sent = await sendLanguageModelRequest({
       client,
       messages,
       options: requestOptions,
-      // Already configured for this model by the caller.,
-      copilotConfiguration: false,
+      copilotConfiguration,
       lifecycle,
+      resolve,
       onPreparedMessages: (prepared) => {
         dispatchedMessages = prepared;
       },
@@ -1043,6 +1049,7 @@ export interface OpenAIResponsesSearchLoopCallbacks {
 
 export async function runOpenAIResponsesWebSearchLoop({
   client,
+  copilotConfiguration,
   messages,
   baseRequestOptions,
   preparedTools,
@@ -1050,9 +1057,11 @@ export async function runOpenAIResponsesWebSearchLoop({
   lifecycle,
   maxOutputTokens,
   providerTimeoutMs,
+  resolve,
   callbacks = {},
 }: {
   client: vscode.LanguageModelChat;
+  copilotConfiguration?: CopilotModelConfiguration;
   messages: vscode.LanguageModelChatMessage[];
   baseRequestOptions: vscode.LanguageModelChatRequestOptions;
   preparedTools: PreparedOpenAIResponsesTools;
@@ -1060,6 +1069,7 @@ export async function runOpenAIResponsesWebSearchLoop({
   lifecycle: LanguageModelRequestLifecycle;
   maxOutputTokens?: number;
   providerTimeoutMs: number;
+  resolve?: SendLanguageModelRequestParams["resolve"];
   callbacks?: OpenAIResponsesSearchLoopCallbacks;
 }): Promise<OpenAIResponsesSearchLoopResult> {
   if (
@@ -1072,8 +1082,10 @@ export async function runOpenAIResponsesWebSearchLoop({
 
   const firstRound = await collectModelRound({
     client,
+    copilotConfiguration,
     messages,
     lifecycle,
+    resolve,
     requestOptions: {
       ...modelOptionsWithinBudget(baseRequestOptions, maxOutputTokens),
       tools: baseRequestOptions.tools ?? preparedTools.tools,
@@ -1272,6 +1284,7 @@ export async function runOpenAIResponsesWebSearchLoop({
   }
   const synthesisRound = await collectModelRound({
     client,
+    copilotConfiguration,
     messages: [
       ...messages,
       createModelMessage(
@@ -1281,6 +1294,7 @@ export async function runOpenAIResponsesWebSearchLoop({
       vscode.LanguageModelChatMessage.User(toolResults),
     ],
     lifecycle,
+    resolve,
     requestOptions: {
       ...modelOptionsWithinBudget(baseRequestOptions, remainingTokens),
       tools: undefined,

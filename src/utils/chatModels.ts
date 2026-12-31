@@ -355,7 +355,7 @@ export function withCopilotConfiguration(
   options: vscode.LanguageModelChatRequestOptions,
   configuration: CopilotModelConfiguration = {},
 ): vscode.LanguageModelChatRequestOptions {
-  if (client.vendor !== SUPPORTED_VENDOR || client.maxInputTokens <= 0) {
+  if (client.vendor !== SUPPORTED_VENDOR) {
     return options;
   }
 
@@ -364,6 +364,12 @@ export function withCopilotConfiguration(
     options.tools,
     SUPPORTED_VENDOR,
   );
+
+  if (client.maxInputTokens <= 0) {
+    return normalizedTools !== options.tools
+      ? { ...options, tools: normalizedTools }
+      : options;
+  }
 
   // Copilot treats contextSize as the prompt/input budget; response tokens stay
   // controlled separately by max_tokens/max_output_tokens in modelOptions.

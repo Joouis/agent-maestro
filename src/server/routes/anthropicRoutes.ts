@@ -8,7 +8,6 @@ import {
   chatModelsCache,
   getChatModelClient,
   getCopilotModelConfiguration,
-  withCopilotConfiguration,
 } from "../../utils/chatModels";
 import { logger } from "../../utils/logger";
 import { AnthropicErrorResponseSchema } from "../schemas/anthropic";
@@ -454,6 +453,7 @@ export function registerAnthropicRoutes(
         return await handleAnthropicWebSearch({
           c,
           client,
+          copilotConfiguration,
           heartbeatIntervalMs: options.heartbeatIntervalMs,
           lifecycle: requestLifecycle,
           maxTokens: requestBody.max_tokens,
@@ -462,11 +462,8 @@ export function registerAnthropicRoutes(
           preparedTools,
           provider: options.webSearchProvider!,
           providerTimeoutMs,
-          requestOptions: withCopilotConfiguration(
-            client,
-            lmRequestOptions,
-            copilotConfiguration,
-          ),
+          requestOptions: lmRequestOptions,
+          resolve: resolveChatModelClient,
           stream: msgCreateParams.stream,
         });
       }

@@ -3,12 +3,14 @@ import { Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import * as vscode from "vscode";
 
+import { CopilotModelConfiguration } from "../../utils/chatModels";
 import { logger } from "../../utils/logger";
 import {
   AnthropicSearchLoopResult,
   PreparedAnthropicTools,
   runAnthropicWebSearchLoop,
 } from "../utils/anthropicWebSearch";
+import { SendLanguageModelRequestParams } from "../utils/languageModelRequest";
 import {
   LanguageModelClientDisconnectedError,
   LanguageModelRequestLifecycle,
@@ -20,6 +22,7 @@ import { WebSearchProvider } from "../webSearch/webSearchProvider";
 interface AnthropicWebSearchHandlerOptions {
   c: Context;
   client: vscode.LanguageModelChat;
+  copilotConfiguration?: CopilotModelConfiguration;
   heartbeatIntervalMs?: number;
   lifecycle: LanguageModelRequestLifecycle;
   maxTokens: number;
@@ -29,6 +32,7 @@ interface AnthropicWebSearchHandlerOptions {
   provider: WebSearchProvider;
   providerTimeoutMs: number;
   requestOptions: vscode.LanguageModelChatRequestOptions;
+  resolve?: SendLanguageModelRequestParams["resolve"];
   stream?: boolean;
 }
 
@@ -43,6 +47,7 @@ const createServerToolUsage = (webSearchRequests: number) =>
 export async function handleAnthropicWebSearch({
   c,
   client,
+  copilotConfiguration,
   heartbeatIntervalMs,
   lifecycle,
   maxTokens,
@@ -52,11 +57,13 @@ export async function handleAnthropicWebSearch({
   provider,
   providerTimeoutMs,
   requestOptions,
+  resolve,
   stream: shouldStream,
 }: AnthropicWebSearchHandlerOptions): Promise<Response> {
   const runSearchLoop = () =>
     runAnthropicWebSearchLoop({
       client,
+      copilotConfiguration,
       messages,
       baseRequestOptions: requestOptions,
       preparedTools,
@@ -64,6 +71,7 @@ export async function handleAnthropicWebSearch({
       lifecycle,
       maxTokens,
       providerTimeoutMs,
+      resolve,
     });
 
   if (!shouldStream) {
