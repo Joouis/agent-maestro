@@ -27,6 +27,13 @@ export function waiting(s: UnifiedSession) {
     !!s.pendingInteractions?.length
   );
 }
+function foregroundWaiting(s: UnifiedSession) {
+  return (
+    s.status === "waiting_approval" ||
+    s.status === "waiting_question" ||
+    !!s.pendingInteractions?.some((p) => !p.origin)
+  );
+}
 function newest(a: UnifiedSession, b: UnifiedSession) {
   return b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id);
 }
@@ -78,7 +85,7 @@ export function observeResults(
       unread.delete(s.id);
       continue;
     }
-    if (waiting(s) || s.status === "running") {
+    if (foregroundWaiting(s) || s.status === "running") {
       active.add(s.id);
       unread.delete(s.id);
     } else if (active.delete(s.id)) unread.add(s.id);
@@ -106,6 +113,9 @@ export function applyProgress(
     row.controlMode === "discovered"
       ? (changes.status ?? row.status)
       : row.status;
+  const foregroundPendingCount = changes.pendingInteractions?.filter(
+    (p) => !p.origin,
+  ).length;
   return {
     ...row,
     ...(row.controlMode === "discovered" && "activeTurnId" in changes
@@ -114,7 +124,7 @@ export function applyProgress(
     pendingInteractions,
     status:
       !row.observedRequestId &&
-      changes.pendingInteractions?.length === 0 &&
+      foregroundPendingCount === 0 &&
       status.startsWith("waiting_")
         ? "running"
         : status,

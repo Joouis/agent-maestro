@@ -3667,3 +3667,204 @@ it("wakes offline endpoints with throttle on visibility return, sidebar refresh,
     }
   }
 });
+
+it("refreshes DeleteSessionDialog on 409 background_tasks_running and sends confirmBackgroundStop=1 only after warning is shown", async () => {
+  const view = await renderLiveConversation({
+    mode: "idle",
+    managed: true,
+    deletable: true,
+  });
+
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  expect(
+    await screen.findByRole("dialog", { name: "Delete session" }),
+  ).toBeTruthy();
+  expect(screen.queryByTestId("delete-background-work-warning")).toBeNull();
+
+  // First confirm without background warning sends NO confirmBackgroundStop option.
+  const deleteSpy = vi
+    .spyOn(api, "deleteSession")
+    .mockRejectedValueOnce(
+      new api.ApiError(
+        409,
+        "Active background work is running",
+        "background_tasks_running",
+      ),
+    )
+    .mockResolvedValueOnce({ deleted: true, sessionId: view.row.id });
+  const fetchSessionSpy = vi.spyOn(api, "fetchSession").mockResolvedValueOnce({
+    ...view.row,
+    activity: {
+      backgroundRunning: 1,
+      subagentsRunning: 0,
+      unknown: 0,
+      evidence: "runtime",
+    },
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+
+  // Dialog refreshes live session state, switches into warning state, and requires a second click.
+  await waitFor(() => {
+    expect(
+      screen.getByTestId("delete-background-work-warning").textContent,
+    ).toContain("1 background command");
+  });
+  expect(fetchSessionSpy).toHaveBeenCalledWith(view.row.id);
+  expect(deleteSpy).toHaveBeenCalledTimes(1);
+  expect(deleteSpy).toHaveBeenNthCalledWith(1, view.row.id, "first");
+
+  // Second confirmation sends confirmBackgroundStop: true.
+  fireEvent.click(
+    screen.getByRole("button", { name: "Stop tasks and delete" }),
+  );
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+  expect(deleteSpy).toHaveBeenCalledTimes(2);
+  expect(deleteSpy).toHaveBeenNthCalledWith(2, view.row.id, "first", {
+    confirmBackgroundStop: true,
+  });
+});
+
+it("updates an open DeleteSessionDialog live when session_upsert adds active background work", async () => {
+  const view = await renderLiveConversation({
+    mode: "idle",
+    managed: true,
+    deletable: true,
+  });
+
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  expect(
+    await screen.findByRole("dialog", { name: "Delete session" }),
+  ).toBeTruthy();
+  expect(screen.queryByTestId("delete-background-work-warning")).toBeNull();
+
+  await act(async () => {
+    view.currentGlobal().send("session_upsert", {
+      type: "session_upsert",
+      sessionId: view.row.id,
+      session: {
+        ...view.row,
+        activity: {
+          backgroundRunning: 0,
+          subagentsRunning: 2,
+          unknown: 0,
+          evidence: "runtime",
+        },
+      },
+    });
+  });
+
+  await waitFor(() => {
+    expect(
+      screen.getByTestId("delete-background-work-warning").textContent,
+    ).toContain("2 subagents");
+  });
+
+  const deleteSpy = vi
+    .spyOn(api, "deleteSession")
+    .mockResolvedValueOnce({ deleted: true, sessionId: view.row.id });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Stop tasks and delete" }),
+  );
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+  expect(deleteSpy).toHaveBeenCalledWith(view.row.id, "first", {
+    confirmBackgroundStop: true,
+  });
+});
+
+it("surfaces the error message when a second 409 background_tasks_running arrives after the warning was already shown, and does not overwrite newer SSE state on refresh", async () => {
+  const view = await renderLiveConversation({
+    mode: "idle",
+    managed: true,
+    deletable: true,
+  });
+
+  // Start with active background work so warning is already rendered on first click.
+  await act(async () => {
+    view.currentGlobal().send("session_upsert", {
+      type: "session_upsert",
+      sessionId: view.row.id,
+      session: {
+        ...view.row,
+        activity: {
+          backgroundRunning: 1,
+          subagentsRunning: 0,
+          unknown: 0,
+          evidence: "runtime",
+        },
+      },
+    });
+  });
+
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  expect(
+    await screen.findByTestId("delete-background-work-warning"),
+  ).toBeTruthy();
+
+  let resolveFetch!: (s: UnifiedSession) => void;
+  const fetchPromise = new Promise<UnifiedSession>((resolve) => {
+    resolveFetch = resolve;
+  });
+  vi.spyOn(api, "fetchSession").mockReturnValueOnce(fetchPromise);
+  vi.spyOn(api, "deleteSession").mockRejectedValueOnce(
+    new api.ApiError(
+      409,
+      "Background tasks still stopping; retry shortly",
+      "background_tasks_running",
+    ),
+  );
+
+  fireEvent.click(
+    screen.getByRole("button", { name: "Stop tasks and delete" }),
+  );
+
+  // Error message must be shown rather than silently cleared.
+  await waitFor(() => {
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Background tasks still stopping; retry shortly",
+    );
+  });
+
+  // A newer SSE session_upsert updates title while the stale fetchSession is in flight.
+  await act(async () => {
+    view.currentGlobal().send("session_upsert", {
+      type: "session_upsert",
+      sessionId: view.row.id,
+      session: {
+        ...view.row,
+        title: "Fresh SSE Title",
+        activity: {
+          backgroundRunning: 2,
+          subagentsRunning: 0,
+          unknown: 0,
+          evidence: "runtime",
+        },
+      },
+    });
+  });
+
+  // Stale fetchSession resolves with an older title — must NOT overwrite sessions list.
+  await act(async () => {
+    resolveFetch({
+      ...view.row,
+      title: "Stale HTTP Title",
+      activity: {
+        backgroundRunning: 1,
+        subagentsRunning: 0,
+        unknown: 0,
+        evidence: "runtime",
+      },
+    });
+    await Promise.resolve();
+  });
+
+  expect(screen.queryByText("Stale HTTP Title")).toBeNull();
+  expect(screen.getAllByText("Fresh SSE Title").length).toBeGreaterThan(0);
+});

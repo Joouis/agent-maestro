@@ -2,7 +2,6 @@ import { expect, it } from "vitest";
 
 import type { UnifiedEvent } from "../types";
 import { buildTranscriptBlocks } from "./TranscriptItem";
-import { promptIndex } from "./promptIndex";
 import { collectChanges } from "./turnChanges";
 
 const ts = "2026-12-15T00:00:00Z";
@@ -40,12 +39,7 @@ const result = (
   exitCode,
 });
 const collect = (events: UnifiedEvent[], settled = true) => [
-  ...collectChanges(
-    events,
-    buildTranscriptBlocks(events),
-    promptIndex(events),
-    settled,
-  ).values(),
+  ...collectChanges(events, buildTranscriptBlocks(events), settled).values(),
 ];
 const patch =
   "*** Begin Patch\n*** Update File: old.ts\n*** Move to: new.ts\n@@\n-old\n+new\n*** Add File: added.txt\n+first\n*** End Patch";
@@ -146,12 +140,7 @@ it("honors a native call ID when a buffered prompt follows its tool", () => {
     result(3, 2),
     prompt(4, "b"),
   ];
-  const footers = collectChanges(
-    events,
-    buildTranscriptBlocks(events),
-    promptIndex(events),
-    true,
-  );
+  const footers = collectChanges(events, buildTranscriptBlocks(events), true);
   expect([...footers.keys()][0]).toMatchObject({
     kind: "user_message",
     seq: 4,
@@ -235,12 +224,7 @@ it("marks truncated JSON results partial and resolves the owner on a later call 
     tool(6, "Edit", { path: "b" }),
     result(7, 6, JSON.stringify({ note: "x".repeat(20000) })),
   ];
-  const cards = collectChanges(
-    events,
-    buildTranscriptBlocks(events),
-    promptIndex(events),
-    true,
-  );
+  const cards = collectChanges(events, buildTranscriptBlocks(events), true);
   expect(cards.size).toBe(1);
   expect([...cards.keys()][0]).toMatchObject({
     kind: "work_log",

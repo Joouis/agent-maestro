@@ -31,7 +31,9 @@ import { isVisualizationMessage } from "../../../src/agents/codexVisualization";
 import type { ResolvedTheme } from "../theme";
 import type {
   AgentId,
+  AgentNoticeOrigin,
   PendingInteraction,
+  SessionTaskState,
   ToolKind,
   UnifiedEvent,
 } from "../types";
@@ -123,6 +125,19 @@ export type TranscriptBlock =
       ts: string;
       id: string;
       text: string;
+    }
+  | {
+      kind: "agent_notice";
+      readingKey?: string;
+      seq: number;
+      ts: string;
+      id: string;
+      origin: AgentNoticeOrigin;
+      taskId?: string;
+      status?: SessionTaskState;
+      label?: string;
+      text: string;
+      opensTurn?: boolean;
     }
   | WorkLogBlock;
 
@@ -478,6 +493,27 @@ export function buildTranscriptBlocks(
             else blocks.push(error);
           }
         }
+        break;
+      }
+
+      case "agent_notice": {
+        if (event.opensTurn && event.turnId) {
+          latestTurnId = event.turnId;
+        }
+        closeWorkLog();
+        blocks.push({
+          kind: "agent_notice",
+          readingKey: "notice:" + event.id,
+          seq: event.seq,
+          ts: event.ts,
+          id: event.id,
+          origin: event.origin,
+          taskId: event.taskId,
+          status: event.status,
+          label: event.label,
+          text: event.text,
+          opensTurn: event.opensTurn,
+        });
         break;
       }
 
@@ -1811,6 +1847,46 @@ export function TranscriptBlockView({
             replies={block.replies}
             ts={block.ts}
           />
+        </div>
+      );
+    }
+
+    case "agent_notice": {
+      const NoticeIcon =
+        block.origin === "subagent"
+          ? Bot
+          : block.origin === "background_task"
+            ? Terminal
+            : Layers;
+      return (
+        <div
+          data-reading-key={block.readingKey ?? "notice:" + block.id}
+          data-reading-seq={block.seq}
+          data-testid="agent-notice-row"
+          className="px-1 py-1"
+        >
+          <div className="flex items-start gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-300">
+            <NoticeIcon
+              aria-hidden="true"
+              className="mt-0.5 size-3.5 shrink-0 text-slate-500 dark:text-slate-400"
+            />
+            <div className="min-w-0 flex-1">
+              {block.label && (
+                <p className="wrap-anywhere font-medium text-slate-700 dark:text-slate-200">
+                  {block.label}
+                </p>
+              )}
+              <p
+                className={
+                  block.label
+                    ? "mt-0.5 wrap-anywhere text-slate-500 dark:text-slate-400"
+                    : "wrap-anywhere font-medium text-slate-700 dark:text-slate-200"
+                }
+              >
+                {block.text}
+              </p>
+            </div>
+          </div>
         </div>
       );
     }

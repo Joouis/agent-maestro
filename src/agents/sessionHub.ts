@@ -15,6 +15,7 @@ import {
   type AuthorizedCwdIdentity,
   type CreateSessionInput,
   type CreateSessionResult,
+  type DeleteSessionOptions,
   type EnqueueSessionMessageInput,
   type EnqueueSessionMessageResult,
   type ForkSessionResult,
@@ -194,7 +195,10 @@ export class SessionHub {
       ...options.queueManagerOptions,
       deps: {
         getSession: (id) => this.getSession(id),
-        getPendingInteractions: (id) => this.getPendingInteractions(id),
+        // Pass foreground-only pending interactions to SessionQueueManager so
+        // child-only subagent approvals never block queued parent messages or `canResume`.
+        getPendingInteractions: (id) =>
+          this.getPendingInteractions(id).filter((p) => !p.origin),
         hasActiveManagedTurn: (id) => this.hasActiveManagedTurn(id),
         hasPendingQuestion: (id) => this.hasPendingQuestion(id),
         sendMessage: (id, input) => this.sendMessage(id, input),
@@ -1055,7 +1059,10 @@ export class SessionHub {
     }
   }
 
-  async deleteSession(sessionId: string): Promise<void> {
+  async deleteSession(
+    sessionId: string,
+    options?: DeleteSessionOptions,
+  ): Promise<void> {
     if (this.disposed) {
       throw new AgentControlError(
         "runtime_unavailable",
@@ -1112,7 +1119,7 @@ export class SessionHub {
 
     try {
       try {
-        await driver.deleteSession(parsed.nativeId);
+        await driver.deleteSession(parsed.nativeId, options);
         succeeded = true;
         this.externalReplies.clearSession(sessionId);
         this.suppressedDeleteDeltas.delete(sessionId);

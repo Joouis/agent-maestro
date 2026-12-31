@@ -491,18 +491,29 @@ export function TranscriptPane({
     replayComplete &&
     connectionState === "connected" &&
     globalConnectionState === "connected";
-  const lastBlock = blocks.at(-1);
+  // Passive mid-turn or trailing `agent_notice` blocks are informational only
+  // and must never mask trailing assistant prompts, errors, or streaming state.
+  let lastContentBlockIndex = blocks.length - 1;
+  while (lastContentBlockIndex >= 0) {
+    const candidate = blocks[lastContentBlockIndex];
+    if (candidate.kind !== "agent_notice" || candidate.opensTurn) {
+      break;
+    }
+    lastContentBlockIndex -= 1;
+  }
+  const lastContentBlock =
+    lastContentBlockIndex >= 0 ? blocks[lastContentBlockIndex] : undefined;
   const turnCompletion =
     turnIndex.current?.notice?.completion ?? turnIndex.current?.completion;
   // Agy goes idle after ask_question without recording a turn_status. Its ACP
   // client applies the same text to every question in a multi-question call.
   const agyPrompt =
-    lastBlock?.kind === "assistant_final" &&
-    lastBlock.prompt?.agent === "antigravity" &&
-    lastBlock.prompt.questions.length === 1 &&
-    !lastBlock.prompt.replies &&
+    lastContentBlock?.kind === "assistant_final" &&
+    lastContentBlock.prompt?.agent === "antigravity" &&
+    lastContentBlock.prompt.questions.length === 1 &&
+    !lastContentBlock.prompt.replies &&
     (!turnCompletion || turnCompletion.outcome === "completed")
-      ? lastBlock
+      ? lastContentBlock
       : undefined;
   // A consumed Desktop offer can return an idle observation without a send token.
   const observedQuestionId =
@@ -520,7 +531,11 @@ export function TranscriptPane({
     >[] = [];
     for (let i = blocks.length - 1; i >= 0; i--) {
       const b = blocks[i];
-      if (b.kind === "user_message") break;
+      if (
+        b.kind === "user_message" ||
+        (b.kind === "agent_notice" && b.opensTurn)
+      )
+        break;
       if (
         b.kind === "assistant_final" &&
         b.prompt?.tool === "request_user_input_async"
@@ -575,7 +590,10 @@ export function TranscriptPane({
       if (ev.type === "assistant_text" && ev.id === latestPrompt.id) {
         break;
       }
-      if (ev.type === "user_message") {
+      if (
+        ev.type === "user_message" ||
+        (ev.type === "agent_notice" && ev.opensTurn)
+      ) {
         return { completed: false };
       }
       if (ev.type === "turn_status") {
@@ -813,25 +831,25 @@ export function TranscriptPane({
     return undefined;
   }, [events]);
   const trailingErrorMatchesTurn =
-    lastBlock?.kind === "turn_error" &&
+    lastContentBlock?.kind === "turn_error" &&
     (!latestRunningTurn ||
-      (lastBlock.turnId && latestRunningTurn.turnId
-        ? lastBlock.turnId === latestRunningTurn.turnId
-        : lastBlock.seq > latestRunningTurn.seq));
+      (lastContentBlock.turnId && latestRunningTurn.turnId
+        ? lastContentBlock.turnId === latestRunningTurn.turnId
+        : lastContentBlock.seq > latestRunningTurn.seq));
   // Suppress the duplicate fallback banner only when the trailing inline
   // turn_error already represents the same failure (or the generic fallback
   // string emitted when turn/completed omits an error message for the same turn).
   const errorInTranscript =
-    (lastBlock?.kind === "assistant_final" &&
-      lastBlock.failure &&
-      lastBlock.text.trim() === session?.lastError) ||
-    (lastBlock?.kind === "turn_error" &&
-      lastBlock.confirmed &&
-      turnIndex.owners.get(lastBlock.seq) === turnIndex.current &&
+    (lastContentBlock?.kind === "assistant_final" &&
+      lastContentBlock.failure &&
+      lastContentBlock.text.trim() === session?.lastError) ||
+    (lastContentBlock?.kind === "turn_error" &&
+      lastContentBlock.confirmed &&
+      turnIndex.owners.get(lastContentBlock.seq) === turnIndex.current &&
       (trailingErrorMatchesTurn ||
-        lastBlock.id === "outcome-" + turnIndex.current?.opener.seq) &&
+        lastContentBlock.id === "outcome-" + turnIndex.current?.opener.seq) &&
       (!session?.lastError ||
-        lastBlock.text === session.lastError ||
+        lastContentBlock.text === session.lastError ||
         session.lastError === "Codex turn failed"));
 
   // Announce newly arriving live inline turn errors after replay completes via
@@ -917,21 +935,12 @@ export function TranscriptPane({
       collectChanges(
         events,
         blocks,
-        prompts,
         replayComplete &&
           (session?.status === "idle" || session?.status === "error"),
         cache,
         turnIndex,
       ),
-    [
-      events,
-      blocks,
-      prompts,
-      replayComplete,
-      session?.status,
-      cache,
-      turnIndex,
-    ],
+    [events, blocks, replayComplete, session?.status, cache, turnIndex],
   );
   const activity = useTurnActivity(
     sessionId,
@@ -1122,21 +1131,31 @@ export function TranscriptPane({
   const isOfflineNotice =
     !streamError && !!connectionNotice && connectionState === "offline";
 
-  const waitingForApproval =
+  const foregroundPendingInteractions = pendingInteractions.filter(
+    (p) => !p.origin,
+  );
+  const foregroundWaitingForApproval =
     session.status === "waiting_approval" ||
+    foregroundPendingInteractions.some((p) => p.kind !== "user_input");
+  const foregroundWaitingForQuestion =
+    !foregroundWaitingForApproval &&
+    (session.status === "waiting_question" ||
+      foregroundPendingInteractions.length > 0);
+  const waitingForApproval =
+    foregroundWaitingForApproval ||
     pendingInteractions.some((p) => p.kind !== "user_input");
-  const compactRequest = narrow && pendingInteractions.length > 0;
-  const inlineApproval = compactRequest && waitingForApproval;
+  const compactRequest = narrow && foregroundPendingInteractions.length > 0;
+  const inlineApproval = compactRequest && foregroundWaitingForApproval;
   const hasTurns = prompts.length > 0 || !!earlierTurns;
   const waitingForQuestion =
     !waitingForApproval &&
-    (session.status === "waiting_question" || pendingInteractions.length > 0);
+    (foregroundWaitingForQuestion || pendingInteractions.length > 0);
   const working =
     session.status === "running" &&
     connected &&
     replayComplete &&
-    !waitingForApproval &&
-    !waitingForQuestion &&
+    !foregroundWaitingForApproval &&
+    !foregroundWaitingForQuestion &&
     (turnIndex.awaitingOpener ||
       (!turnIndex.current?.completion && !turnIndex.current?.reconciling));
   const liveTool =
@@ -1148,7 +1167,7 @@ export function TranscriptPane({
   const questionReady =
     requestsReady &&
     deliveryReady &&
-    !pendingInteractions.length &&
+    !foregroundPendingInteractions.length &&
     !awaitingEcho;
   if (agyPrompt && questionReady) {
     const agyDraft: QuestionAction = {
@@ -1293,8 +1312,8 @@ export function TranscriptPane({
   const trailingReadOnlyHint =
     !questionAction &&
     latestPrompt &&
-    !pendingInteractions.length &&
-    (waitingForQuestion ||
+    !foregroundPendingInteractions.length &&
+    (foregroundWaitingForQuestion ||
       (hasUnansweredCompletedCodexPrompt &&
         (session.lockState === "busy" ||
           Boolean(session.externalReplyBlockedReason))))
@@ -1678,13 +1697,13 @@ export function TranscriptPane({
       {!questionAction &&
         !session.externalReplyContext &&
         session.observedRequestId &&
-        !pendingInteractions.length &&
-        (waitingForQuestion || waitingForApproval) && (
+        !foregroundPendingInteractions.length &&
+        (foregroundWaitingForQuestion || foregroundWaitingForApproval) && (
           <div
             role="status"
             className="px-4 py-1.5 text-center text-xs text-podium-status"
           >
-            {waitingForQuestion
+            {foregroundWaitingForQuestion
               ? "Answer in the original client."
               : "Review this request in the original client."}
           </div>
@@ -1937,9 +1956,9 @@ export function TranscriptPane({
                       resolvedTheme={resolvedTheme}
                       isStreaming={
                         session.status === "running" &&
-                        !waitingForApproval &&
-                        !waitingForQuestion &&
-                        index === blocks.length - 1
+                        !foregroundWaitingForApproval &&
+                        !foregroundWaitingForQuestion &&
+                        index === lastContentBlockIndex
                       }
                     />
                     {summaries.has(block) && (
@@ -2121,10 +2140,10 @@ export function TranscriptPane({
             queue={sessionQueue}
             configOptions={configOptions}
             configOptionsLoading={
-              configOptionsLoading && !pendingInteractions.length
+              configOptionsLoading && !foregroundPendingInteractions.length
             }
             compactRequest={compactRequest}
-            hasPendingInteractions={pendingInteractions.length > 0}
+            hasPendingInteractions={foregroundPendingInteractions.length > 0}
             podiumSettings={podiumSettings}
             globalConnectionState={globalConnectionState}
             replyDrafts={drafts}

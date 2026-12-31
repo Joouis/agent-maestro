@@ -42,6 +42,28 @@ it("keeps newer stream rows, partial progress and completed edits ahead of an ol
   expect(merged).toEqual([active, peer, { ...edits, status: "running" }]);
 });
 
+it("preserves live activity updates arriving during an in-flight snapshot scan", () => {
+  const liveRow: UnifiedSession = {
+    ...row("bg", "Live BG"),
+    activity: {
+      backgroundRunning: 1,
+      subagentsRunning: 0,
+      unknown: 0,
+      evidence: "runtime",
+    },
+  };
+  const changes = startSessionScan();
+  changes.updated.add(liveRow.id);
+  const merged = mergeSessionSnapshot([liveRow], [row("bg", "Stale BG")], {
+    changes,
+    selected: null,
+    created: new Set(),
+    removed: new Map(),
+    excluded: new Set(),
+  });
+  expect(merged).toEqual([liveRow]);
+});
+
 it("limits a peer snapshot to its machine and retains selected and new conversations only while valid", () => {
   const local = row("codex:one"),
     selected = row("ep:peer:codex:one"),

@@ -79,8 +79,9 @@ function resolveReadingTarget(
     : undefined;
   const rows = content.children;
   const cached = rows[row.index];
+  const isOpenerKey = key.startsWith("user:") || key.startsWith("notice:");
   const matchesPrompt = (el: Element) =>
-    !key.startsWith("user:") ||
+    !isOpenerKey ||
     Number(el.getAttribute("data-reading-seq")) === position.seq;
   const sameRow =
     cached?.getAttribute("data-reading-key") === row.key &&
@@ -106,7 +107,7 @@ function resolveReadingTarget(
         (el) => el.getAttribute("data-reading-key") === id && matchesPrompt(el),
       );
     let index = indexOf(key);
-    if (index < 0 && !position.repeatedPrompt && key.startsWith("user:")) {
+    if (index < 0 && !position.repeatedPrompt && isOpenerKey) {
       // A replay can renumber a unique message. Repeated IDs need exact sequences.
       const matches = elements.filter(
         (el) => el.getAttribute("data-reading-key") === key,
@@ -177,8 +178,9 @@ export function useTranscriptScroll({
     const seen = new Set<string>(),
       duplicates = new Set<string>();
     for (const block of blocks)
-      if (block.kind === "user_message") {
-        const key = "user:" + block.id;
+      if (block.kind === "user_message" || block.kind === "agent_notice") {
+        const key =
+          (block.kind === "user_message" ? "user:" : "notice:") + block.id;
         if (seen.has(key)) duplicates.add(key);
         seen.add(key);
       }

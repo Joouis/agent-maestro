@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import { isPassiveAgentNotice, isTurnOpener } from "./backgroundTasks";
 import type {
   AgentId,
   SessionStreamEvent,
@@ -229,15 +230,34 @@ export class TurnJournal {
     agyFinal?: number,
     agyContent?: number,
   ): { opener: TurnAnchor; content?: TurnAnchor; ready: boolean } | undefined {
-    const batch = events.slice(run.after);
-    const prompts = batch.filter((e) => e.type === "user_message");
-    if (prompts.length !== 1) {
+    const rawBatch = events.slice(run.after);
+    const firstUserIdx = rawBatch.findIndex((e) => e.type === "user_message");
+    if (firstUserIdx === -1) {
       return;
     }
-    const opener = prompts[0];
+    const opener = rawBatch[firstUserIdx] as Extract<
+      UnifiedEvent,
+      { type: "user_message" }
+    >;
     if (opener.text.trim() !== run.text || this.recorded.has(opener.seq)) {
       return;
     }
+    // End the human dispatch batch at the next turn opener (`user_message` or
+    // autonomous `agent_notice` with `opensTurn: true`) so a subsequent
+    // autonomous wake-up never causes `prompts.length !== 1` or leaks into this
+    // human turn's outcome. Reject if a second human prompt exists after the opener.
+    let batchEnd = rawBatch.length;
+    for (let i = firstUserIdx + 1; i < rawBatch.length; i++) {
+      const candidate = rawBatch[i];
+      if (candidate.type === "user_message") {
+        return;
+      }
+      if (isTurnOpener(candidate)) {
+        batchEnd = i;
+        break;
+      }
+    }
+    const batch = rawBatch.slice(0, batchEnd);
     const success = run.result.outcome === "completed";
     const pending = new Set<string>();
     let content: Extract<UnifiedEvent, { type: "assistant_text" }> | undefined;
@@ -245,6 +265,12 @@ export class TurnJournal {
     let resumed = false;
     for (const e of batch) {
       if (e.seq <= opener.seq) {
+        continue;
+      }
+      // Passive notices are turn-neutral; skip BEFORE turn-ID checks so an
+      // untagged Copilot background notification inside a human dispatch batch
+      // never invalidates confirmed completion.
+      if (isPassiveAgentNotice(e)) {
         continue;
       }
       if (e.turnId && opener.turnId && e.turnId !== opener.turnId) {

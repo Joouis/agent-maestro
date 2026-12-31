@@ -1107,6 +1107,7 @@ export interface DeleteDialogProps {
   session: UnifiedSession;
   ownerName: string;
   hasUnsentDraft: boolean;
+  backgroundWarningVisible: boolean;
   submitting: boolean;
   hostStatus?: SessionMenuHostStatus;
   error: string | null;
@@ -1114,10 +1115,42 @@ export interface DeleteDialogProps {
   onConfirm: () => void;
 }
 
+function summarizeBackgroundWork(session: UnifiedSession): string {
+  const parts: string[] = [];
+  const runtime = session.activity?.evidence === "runtime";
+  const bgCount = runtime ? (session.activity?.backgroundRunning ?? 0) : 0;
+  const subCount = runtime ? (session.activity?.subagentsRunning ?? 0) : 0;
+  const childPendingCount =
+    session.pendingInteractions?.filter((p) => Boolean(p.origin)).length ?? 0;
+
+  if (bgCount > 0) {
+    parts.push(
+      `${bgCount} background ${bgCount === 1 ? "command" : "commands"}`,
+    );
+  }
+  if (subCount > 0) {
+    parts.push(`${subCount} ${subCount === 1 ? "subagent" : "subagents"}`);
+  }
+  if (childPendingCount > 0 && subCount === 0) {
+    parts.push(
+      `${childPendingCount} pending subagent ${childPendingCount === 1 ? "request" : "requests"}`,
+    );
+  }
+  if (parts.length === 0) {
+    return "Active background work is running in this session.";
+  }
+  const summary =
+    parts.length === 1
+      ? parts[0]
+      : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`;
+  return `This session still has ${summary} running.`;
+}
+
 export function DeleteSessionDialog({
   session,
   ownerName,
   hasUnsentDraft,
+  backgroundWarningVisible,
   submitting,
   hostStatus,
   error,
@@ -1162,6 +1195,18 @@ export function DeleteSessionDialog({
       }
     };
   }, []);
+
+  // When a live update flips the dialog into background-work warning mode, the
+  // destructive button remounts under a new key to prevent click carry-over.
+  // If keyboard focus was on that removed button (and fell out to body), return
+  // focus safely to Cancel.
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog || !backgroundWarningVisible) return;
+    if (!dialog.contains(document.activeElement)) {
+      cancelButtonRef.current?.focus({ preventScroll: true });
+    }
+  }, [backgroundWarningVisible]);
 
   // Reopen if Chromium double-Escape closed the dialog before an error settled.
   useEffect(() => {
@@ -1258,6 +1303,27 @@ export function DeleteSessionDialog({
         )}
       </div>
 
+      {backgroundWarningVisible && (
+        <div
+          role="status"
+          data-testid="delete-background-work-warning"
+          className="mt-3 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200"
+        >
+          <AlertCircle
+            aria-hidden="true"
+            className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-300"
+          />
+          <div className="min-w-0 flex-1 space-y-1">
+            <p className="font-semibold">{summarizeBackgroundWork(session)}</p>
+            <p>
+              Deleting permanently closes Podium&apos;s managed CLI runtime to
+              stop active tasks. Detached grandchild processes on macOS/Linux
+              may still need manual cleanup.
+            </p>
+          </div>
+        </div>
+      )}
+
       {hostStatus && !submitting && (
         <div
           role="status"
@@ -1303,13 +1369,20 @@ export function DeleteSessionDialog({
           Cancel
         </button>
         <button
+          key={backgroundWarningVisible ? "confirm-bg-stop" : "confirm-delete"}
           type="button"
           disabled={confirmBlocked}
           onClick={onConfirm}
           className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-red-700 disabled:opacity-60 md:min-h-9 md:px-3.5 md:py-1.5 md:text-xs"
         >
           {submitting && <Loader2 className="size-3.5 animate-spin" />}
-          <span>{submitting ? "Deleting…" : "Delete permanently"}</span>
+          <span>
+            {submitting
+              ? "Deleting…"
+              : backgroundWarningVisible
+                ? "Stop tasks and delete"
+                : "Delete permanently"}
+          </span>
         </button>
       </div>
     </dialog>,
