@@ -13,7 +13,10 @@ import {
   generateFleetPassphrase,
 } from "../../server/endpoints/fleetBundle";
 
-suite("Fleet Bundle Encryption Test Suite", () => {
+suite("Fleet Bundle Encryption Test Suite", function () {
+  // Five sequential scrypt (N=2^17) derivations take ~1.4s on Apple Silicon
+  // and >2s on GitHub Actions Linux runners.
+  this.timeout(20_000);
   const samplePayload: FleetBundlePayload = {
     exportedAt: "2026-12-31T00:00:00.000Z",
     sourceNode: {
