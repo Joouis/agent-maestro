@@ -237,6 +237,47 @@ export const InteractionQuestionSchema = z.object({
   optional: z.boolean().optional(),
 });
 
+export const PendingInteractionOriginSchema = z
+  .object({
+    taskId: z.preprocess(
+      (value) =>
+        typeof value === "string" && value.length >= 1 && value.length <= 128
+          ? value
+          : undefined,
+      z.string().min(1).max(128).optional(),
+    ),
+    childSessionId: z.preprocess(
+      (value) =>
+        typeof value === "string" && value.length >= 1 && value.length <= 256
+          ? value
+          : undefined,
+      z.string().min(1).max(256).optional(),
+    ),
+    label: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.length > 160
+            ? value.slice(0, 160)
+            : value
+          : undefined,
+      z.string().max(160).optional(),
+    ),
+  })
+  .transform((value) => {
+    const out: { taskId?: string; childSessionId?: string; label?: string } =
+      {};
+    if (value.taskId !== undefined) {
+      out.taskId = value.taskId;
+    }
+    if (value.childSessionId !== undefined) {
+      out.childSessionId = value.childSessionId;
+    }
+    if (value.label !== undefined) {
+      out.label = value.label;
+    }
+    return out;
+  });
+
 export const PendingInteractionSchema = z
   .object({
     requestId: z.string(),
@@ -253,8 +294,41 @@ export const PendingInteractionSchema = z
     sessionScopeRules: z.array(z.string()).optional(),
     actions: z.array(ApprovalActionSchema).optional(),
     questions: z.array(InteractionQuestionSchema).optional(),
+    // Always preserve an object `origin` (even if all sub-fields are dropped)
+    // so a child-origin interaction can never downgrade into a foreground request.
+    origin: z.preprocess(
+      (value) =>
+        value && typeof value === "object" && !Array.isArray(value)
+          ? value
+          : undefined,
+      PendingInteractionOriginSchema.optional(),
+    ),
   })
   .openapi("PendingInteraction");
+
+export const SessionActivitySummarySchema = z
+  .object({
+    backgroundRunning: z.number().int().nonnegative(),
+    subagentsRunning: z.number().int().nonnegative(),
+    unknown: z.number().int().nonnegative(),
+    evidence: z.enum(["runtime", "transcript"]),
+  })
+  .openapi("SessionActivitySummary");
+
+export const SessionTaskStateSchema = z.enum([
+  "running",
+  "idle",
+  "completed",
+  "failed",
+  "cancelled",
+  "unknown",
+]);
+
+export const AgentNoticeOriginSchema = z.enum([
+  "background_task",
+  "subagent",
+  "system",
+]);
 
 export const UnifiedSessionSchema = z
   .object({
@@ -280,6 +354,10 @@ export const UnifiedSessionSchema = z
     lockReason: z.string().optional(),
     lastError: z.string().optional(),
     forkedFrom: z.string().optional(),
+    activity: z.preprocess(
+      (value) => SessionActivitySummarySchema.safeParse(value).data,
+      SessionActivitySummarySchema.optional(),
+    ),
     pendingInteractions: z.array(PendingInteractionSchema).optional(),
     observedRequestId: z.string().min(1).max(512).optional(),
     additionalApprovalIds: z
@@ -622,6 +700,26 @@ export const UnifiedEventSchema = z
       status: SessionStatusSchema,
       aborted: z.boolean().optional(),
       error: z.string().optional(),
+    }),
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("agent_notice"),
+      id: z.string(),
+      origin: z.preprocess(
+        (value) =>
+          AgentNoticeOriginSchema.safeParse(value).success ? value : "system",
+        AgentNoticeOriginSchema,
+      ),
+      taskId: z.string().optional(),
+      status: z.preprocess(
+        (value) => SessionTaskStateSchema.safeParse(value).data,
+        SessionTaskStateSchema.optional(),
+      ),
+      label: z.string().optional(),
+      text: z.string(),
+      opensTurn: z.boolean().optional(),
     }),
   ])
   .openapi("UnifiedEvent");
@@ -1044,6 +1142,7 @@ export const InteractionResolutionSchema = z.object({
 
 export const DeleteSessionQuerySchema = z.object({
   ownerNodeId: z.string().min(1).max(128).optional(),
+  confirmBackgroundStop: z.literal("1").optional(),
 });
 
 export const DeleteSessionResponseSchema = z

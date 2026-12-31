@@ -120,6 +120,12 @@ export interface InteractionQuestion {
   optional?: boolean;
 }
 
+export interface PendingInteractionOrigin {
+  taskId?: string;
+  childSessionId?: string;
+  label?: string;
+}
+
 export interface PendingInteraction {
   requestId: string;
   sessionId: string;
@@ -135,6 +141,7 @@ export interface PendingInteraction {
   sessionScopeRules?: string[];
   actions?: ApprovalAction[];
   questions?: InteractionQuestion[];
+  origin?: PendingInteractionOrigin;
 }
 
 export type InteractionOutcome =
@@ -275,6 +282,18 @@ export type InteractionReply =
   | { kind: "user_input"; answers: Record<string, string[]> }
   | { kind: "cancel" };
 
+export interface SessionActivitySummary {
+  backgroundRunning: number;
+  subagentsRunning: number;
+  unknown: number;
+  evidence: "runtime" | "transcript";
+}
+
+export type SessionTaskState =
+  "running" | "idle" | "completed" | "failed" | "cancelled" | "unknown";
+
+export type AgentNoticeOrigin = "background_task" | "subagent" | "system";
+
 export interface UnifiedSession {
   id: string;
   agentId: AgentId;
@@ -299,6 +318,7 @@ export interface UnifiedSession {
   lastError?: string;
   forkedFrom?: string;
   pendingInteractions?: PendingInteraction[];
+  activity?: SessionActivitySummary;
   /** Native prompt visible in a transcript. Never a control request ID. */
   observedRequestId?: string;
   /** Concurrent approval prompts beyond the first, for alert deduplication only. */
@@ -408,7 +428,48 @@ export type UnifiedEvent =
       status: SessionStatus;
       aborted?: boolean;
       error?: string;
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "agent_notice";
+      id: string;
+      origin: AgentNoticeOrigin;
+      taskId?: string;
+      status?: SessionTaskState;
+      label?: string;
+      text: string;
+      opensTurn?: boolean;
     };
+
+export function isTurnOpener(
+  event: UnifiedEvent,
+): event is Extract<UnifiedEvent, { type: "user_message" | "agent_notice" }> {
+  return (
+    event.type === "user_message" ||
+    (event.type === "agent_notice" && event.opensTurn === true)
+  );
+}
+
+export function isPassiveAgentNotice(
+  event: UnifiedEvent,
+): event is Extract<UnifiedEvent, { type: "agent_notice" }> {
+  return event.type === "agent_notice" && event.opensTurn !== true;
+}
+
+export function hasActiveManagedBackgroundWork(
+  session: UnifiedSession | undefined,
+): boolean {
+  if (!session) return false;
+  const runtimeTasks =
+    session.activity?.evidence === "runtime" &&
+    session.activity.backgroundRunning + session.activity.subagentsRunning > 0;
+  const childPending = Boolean(
+    session.pendingInteractions?.some((p) => Boolean(p.origin)),
+  );
+  return runtimeTasks || childPending;
+}
 
 export interface SessionDelta {
   type: "session_upsert" | "session_removed";

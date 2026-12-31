@@ -222,12 +222,10 @@ function cached(step: PairedToolStep, cache: ChangeCache) {
 export function collectChanges(
   events: UnifiedEvent[],
   blocks: TranscriptBlock[],
-  prompts: Prompt[],
   settled: boolean,
   cache: ChangeCache = new Map(),
   index: TurnIndex = indexTurns(events),
 ) {
-  const numbers = new Map(prompts.map((p) => [p.seq, p.turn]));
   const footers = new Map<TranscriptBlock, TurnChanges>();
   const failed = new Set<string>();
   for (const ev of events) {
@@ -237,20 +235,28 @@ export function collectChanges(
     )
       failed.add(ev.callId);
   }
-  let turn = 0,
-    prompt = 0;
-  const incomplete = new Set<number>();
-  const ends = new Map<number, TranscriptBlock>();
+  let turnKey: string | undefined;
+  const incomplete = new Set<string>();
+  const ends = new Map<string, TranscriptBlock>();
   const byTurn = new Map<
-    number,
+    string,
     TurnChanges & { inspected: number; links: number }
   >();
   for (const block of blocks) {
-    if (block.kind === "user_message") turn = prompts[prompt++].turn;
-    if (!turn) continue;
+    if (
+      block.kind === "user_message" ||
+      (block.kind === "agent_notice" && block.opensTurn)
+    ) {
+      turnKey =
+        index.owners.get(block.seq)?.key ??
+        JSON.stringify([block.id, block.seq]);
+    }
+    if (!turnKey) continue;
     const blockSeq = block.kind === "work_log" ? block.steps[0].seq : block.seq;
     const owned = index.owners.get(blockSeq);
-    ends.set(owned ? (numbers.get(owned.opener.seq) ?? turn) : turn, block);
+    if (block.kind !== "agent_notice" || block.opensTurn) {
+      ends.set(owned?.key ?? turnKey, block);
+    }
     if (block.kind !== "work_log") continue;
     for (const step of block.steps) {
       if (
@@ -268,9 +274,9 @@ export function collectChanges(
       )
         continue;
       const t = index.owners.get(step.seq);
-      const owner = t && numbers.get(t.opener.seq);
+      const owner = t?.key;
       if (!t || !owner || t.uncertain || index.exposed.has(step.seq)) {
-        incomplete.add(owner ?? turn);
+        incomplete.add(owner ?? turnKey);
         continue;
       }
       if (
@@ -284,7 +290,7 @@ export function collectChanges(
       let changes = byTurn.get(owner);
       if (!changes) {
         changes = {
-          opener: t.opener,
+          opener: { id: t.opener.id, seq: t.opener.seq },
           files: new Map(),
           partial: false,
           inspected: 0,

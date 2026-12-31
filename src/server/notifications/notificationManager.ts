@@ -3163,13 +3163,16 @@ export class NotificationManager {
       this.enqueueSessionNotification(session, "error");
     }
 
-    // 3. Turn-complete notifications (opt-in; strictly observed running -> idle)
+    // 3. Turn-complete notifications (opt-in; strictly observed running -> idle).
+    // Filter to foreground pending interactions (`!p.origin`) so a concurrent
+    // subagent approval never suppresses a genuine parent turn completion push.
+    const foregroundPending = pending.filter((p) => !p.origin);
     if (
       !options.suppressTurnComplete &&
       prev !== undefined &&
       prev.status === "running" &&
       session.status === "idle" &&
-      pending.length === 0 &&
+      foregroundPending.length === 0 &&
       !this.isSessionOnCooldown(session.id, "turn_complete")
     ) {
       this.enqueueSessionNotification(session, "turn_complete");

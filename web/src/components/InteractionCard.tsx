@@ -120,6 +120,14 @@ const APPROVAL_META: Record<
   },
 };
 
+function interactionOriginLabel(
+  interaction: PendingInteraction,
+): string | undefined {
+  if (!interaction.origin) return undefined;
+  const label = interaction.origin.label?.trim();
+  return label ? `From subagent ${label}` : "From subagent";
+}
+
 function ApprovalCard({
   interaction,
   hasComposerStop,
@@ -153,6 +161,8 @@ function ApprovalCard({
   const scopeDescription = agentDefinesScope
     ? "The agent decides how long this permission lasts."
     : APPROVAL_META.accept_session.title;
+  const isChildOrigin = Boolean(interaction.origin);
+  const originText = interactionOriginLabel(interaction);
   const order: ApprovalAction[] = [
     "accept_session",
     "accept",
@@ -162,7 +172,7 @@ function ApprovalCard({
   const actions = order.filter(
     (action) =>
       interaction.actions?.includes(action) &&
-      !(action === "cancel" && hasComposerStop),
+      !(action === "cancel" && hasComposerStop && !isChildOrigin),
   );
   const primary = actions.find(
     (action) => action === "accept_session" || action === "accept",
@@ -226,6 +236,14 @@ function ApprovalCard({
           <ShieldAlert className="podium-pending-icon size-3.5 shrink-0" />{" "}
           Approval needed
         </div>
+      )}
+      {originText && (
+        <p
+          data-testid="interaction-origin-label"
+          className="mb-1.5 wrap-anywhere text-xs font-medium text-slate-600 dark:text-slate-400"
+        >
+          {originText}
+        </p>
       )}
       <div className="flex items-start gap-2 text-sm font-semibold text-slate-700 dark:text-slate-100">
         <Icon className="podium-pending-icon mt-0.5 size-4 shrink-0" />
@@ -502,8 +520,11 @@ function UserInputCard({
   };
   const isBusy = !!draft?.phase;
   const blocked = isBusy || !!draft?.uncertain;
+  const isChildOrigin = Boolean(interaction.origin);
+  const originText = interactionOriginLabel(interaction);
   const allowCancel =
-    !hasComposerStop && interaction.actions?.includes("cancel");
+    (!hasComposerStop || isChildOrigin) &&
+    interaction.actions?.includes("cancel");
 
   const isQuestionAnswered = (
     q: InteractionQuestion,
@@ -687,6 +708,14 @@ function UserInputCard({
         ref={scrollContainerRef}
         className="min-h-0 min-w-0 overflow-y-auto scroll-py-1 px-4 pt-3.5 pb-3.5 sm:px-5 sm:pt-4 sm:pb-4 max-lg:overscroll-y-contain"
       >
+        {originText && (
+          <p
+            data-testid="interaction-origin-label"
+            className="mb-2 wrap-anywhere text-xs font-medium text-slate-600 dark:text-slate-400"
+          >
+            {originText}
+          </p>
+        )}
         {showHeader && (
           <QuestionStepHeader
             label={meaningfulHeader}

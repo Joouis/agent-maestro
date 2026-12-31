@@ -113,19 +113,22 @@ describe("Podium turn paging", () => {
   });
   it("limits cold replays, extends for a saved anchor, and never clips reconnects", () => {
     const path = "/api/v1/sessions/codex%3Alocal/events?stream=1&afterSeq=";
+    const optIn = "&includeNotices=1&includeSubagentInteractions=1";
     expect(getSessionEventsStreamUrl("codex:local", 0)).toBe(
-      path + "0&turnLimit=5",
+      path + "0" + optIn + "&turnLimit=5",
     );
     expect(getSessionEventsStreamUrl("codex:local", 0, 29, "user:a&b")).toBe(
-      path + "0&turnLimit=5&includeSeq=29&anchorKey=user%3Aa%26b",
+      path + "0" + optIn + "&turnLimit=5&includeSeq=29&anchorKey=user%3Aa%26b",
     );
     expect(getSessionEventsStreamUrl("codex:local", 0, 29, "tools:edit")).toBe(
-      path + "0&turnLimit=5&includeSeq=29&anchorKey=tool%3Aedit",
+      path + "0" + optIn + "&turnLimit=5&includeSeq=29&anchorKey=tool%3Aedit",
     );
     expect(getSessionEventsStreamUrl("codex:local", 0, 29)).toBe(
-      path + "0&turnLimit=5&includeSeq=29",
+      path + "0" + optIn + "&turnLimit=5&includeSeq=29",
     );
-    expect(getSessionEventsStreamUrl("codex:local", 80, 29)).toBe(path + "80");
+    expect(getSessionEventsStreamUrl("codex:local", 80, 29)).toBe(
+      path + "80" + optIn,
+    );
   });
   it("claims the exclusive cursor once, keeps live arrivals and stops at the oldest event", async () => {
     const pending = deferredPage();
@@ -140,7 +143,7 @@ describe("Podium turn paging", () => {
     });
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch.mock.calls[0][0]).toBe(
-      "/api/v1/sessions/codex%3Alocal/events?turnLimit=10&beforeSeq=3",
+      "/api/v1/sessions/codex%3Alocal/events?turnLimit=10&beforeSeq=3&includeNotices=1",
     );
     expect(result.current.earlier?.state).toBe("loading");
     await act(async () => {

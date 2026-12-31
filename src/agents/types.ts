@@ -111,6 +111,12 @@ export interface InteractionQuestion {
   optional?: boolean;
 }
 
+export interface PendingInteractionOrigin {
+  taskId?: string;
+  childSessionId?: string;
+  label?: string;
+}
+
 export interface PendingInteraction {
   /** Globally unique across child processes/threads (e.g. `${nativeId}:${connSeq}:${rpcId}`). */
   requestId: string;
@@ -129,6 +135,8 @@ export interface PendingInteraction {
   sessionScopeRules?: string[];
   actions?: ApprovalAction[];
   questions?: InteractionQuestion[];
+  /** Present when this interaction originated from a subagent/child thread and bubbled up to the parent session. */
+  origin?: PendingInteractionOrigin;
 }
 
 export type ClaudeHookState =
@@ -264,6 +272,7 @@ export type AgentControlErrorCode =
   | "workspace_forbidden"
   | "idempotency_conflict"
   | "session_busy"
+  | "background_tasks_running"
   | "delivery_unconfirmed"
   | "turn_in_progress"
   | "interaction_not_found"
@@ -311,6 +320,26 @@ export class AgentControlError extends Error {
   }
 }
 
+export interface SessionActivitySummary {
+  /** Runtime-confirmed running background shells/timers. */
+  backgroundRunning: number;
+  /** Runtime-confirmed running subagents. */
+  subagentsRunning: number;
+  /** Tasks started with no recorded completion and no runtime liveness proof. */
+  unknown: number;
+  evidence: "runtime" | "transcript";
+}
+
+export type SessionTaskState =
+  "running" | "idle" | "completed" | "failed" | "cancelled" | "unknown";
+
+export type AgentNoticeOrigin = "background_task" | "subagent" | "system";
+
+export interface DeleteSessionOptions {
+  /** User explicitly confirmed stopping active managed background work before deleting. */
+  confirmBackgroundStop?: boolean;
+}
+
 export interface UnifiedSession {
   /** Globally unique within AM: `${agentId}:${nativeId}` */
   id: string;
@@ -337,6 +366,8 @@ export interface UnifiedSession {
   lastError?: string;
   /** Canonical session ID (`${agentId}:${nativeId}`) this session was forked from, when applicable. */
   forkedFrom?: string;
+  /** Background task & subagent activity summary (runtime-confirmed counts in Phase 0b). */
+  activity?: SessionActivitySummary;
   pendingInteractions?: PendingInteraction[];
   /** Native prompt visible in a transcript. Never a control request ID. */
   observedRequestId?: string;
@@ -449,6 +480,20 @@ export type UnifiedEvent =
       status: SessionStatus;
       aborted?: boolean;
       error?: string;
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "agent_notice";
+      id: string;
+      origin: AgentNoticeOrigin;
+      taskId?: string;
+      status?: SessionTaskState;
+      label?: string;
+      text: string;
+      /** True ONLY when a completion woke an idle session into an autonomous follow-up turn. */
+      opensTurn?: boolean;
     };
 
 export interface SessionDelta {

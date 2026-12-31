@@ -1,3 +1,4 @@
+import { isTurnOpener } from "../../agents/backgroundTasks";
 import type { UnifiedEvent } from "../../agents/types";
 
 export interface TranscriptWindow {
@@ -12,6 +13,8 @@ function readingKey(event: UnifiedEvent): string | undefined {
   switch (event.type) {
     case "user_message":
       return "user:" + event.id;
+    case "agent_notice":
+      return "notice:" + event.id;
     case "assistant_text":
       return "assistant:" + event.id;
     case "assistant_thinking":
@@ -34,8 +37,17 @@ function anchorSequence(
   key: string,
 ): number | undefined {
   if (!key.startsWith("tool:")) {
-    const target = key.replace(/^(?:activity|outcome|files):/, "user:");
-    const matches = events.filter((e) => readingKey(e) === target);
+    if (/^(?:activity|outcome|files):/.test(key)) {
+      const id = key.replace(/^(?:activity|outcome|files):/, "");
+      const userTarget = "user:" + id;
+      const noticeTarget = "notice:" + id;
+      const matches = events.filter((e) => {
+        const rk = readingKey(e);
+        return rk === userTarget || rk === noticeTarget;
+      });
+      return matches.length === 1 ? matches[0].seq : undefined;
+    }
+    const matches = events.filter((e) => readingKey(e) === key);
     return matches.length === 1 ? matches[0].seq : undefined;
   }
 
@@ -48,7 +60,7 @@ function anchorSequence(
   let crossedPrompt = false;
   const results: number[] = [];
   for (const e of events) {
-    if (e.type === "user_message") {
+    if (isTurnOpener(e)) {
       if (first && (!owner || owner !== e.turnId)) {
         crossedPrompt = true;
       }
@@ -83,6 +95,7 @@ function anchorSequence(
 export function transcriptWindow(
   events: UnifiedEvent[],
   page?: TranscriptWindow,
+  options?: { excludeNotices?: boolean },
 ): UnifiedEvent[] {
   if (!page || !events.length) {
     return events;
@@ -91,6 +104,18 @@ export function transcriptWindow(
   if (page.beforeSeq !== undefined) {
     while (end && events[end - 1].seq >= page.beforeSeq) {
       end--;
+    }
+  }
+  // When `agent_notice` events will be stripped for a legacy caller, skip any
+  // trailing run of notices at the slice boundary (e.g. a stripped autonomous
+  // opener directly preceding the first visible event of the newer page) so
+  // `beforeSeq` pagination never returns an empty page while older turns exist.
+  if (options?.excludeNotices) {
+    while (end && events[end - 1].type === "agent_notice") {
+      end--;
+    }
+    if (!end) {
+      return [];
     }
   }
   // A truncated log may still contain the saved message under a new sequence.
@@ -105,7 +130,7 @@ export function transcriptWindow(
     if (event.type === "turn_status" && event.sessionEnded) {
       newerTurn = undefined;
     }
-    if (event.type !== "user_message") {
+    if (!isTurnOpener(event)) {
       continue;
     }
     // Same-turn steering can produce several user messages. Some drivers

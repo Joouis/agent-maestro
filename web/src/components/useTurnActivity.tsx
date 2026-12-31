@@ -162,8 +162,16 @@ export function useTurnActivity(
       }
     }
     // A result can arrive together with the call (notably Codex shell commands).
-    // Reuse only the trailing tool row, never a range above newer prose.
-    const last = blocks.at(-1);
+    // Reuse only the trailing non-passive tool row, never a range above newer prose.
+    let lastIndex = blocks.length - 1;
+    while (lastIndex >= 0) {
+      const candidate = blocks[lastIndex];
+      if (candidate.kind !== "agent_notice" || candidate.opensTurn) {
+        break;
+      }
+      lastIndex -= 1;
+    }
+    const last = lastIndex >= 0 ? blocks[lastIndex] : undefined;
     if (
       index.current?.active &&
       !liveTool &&
@@ -250,6 +258,9 @@ export function useTurnActivity(
       if (start !== undefined) {
         for (let i = start; i < blocks.length; i++) {
           const next = blocks[i];
+          if (next.kind === "agent_notice" && !next.opensTurn) {
+            continue;
+          }
           if (next.kind === "work_log" && hidden.has(next)) {
             if (summaries?.has(next)) {
               continues = true;
@@ -259,7 +270,9 @@ export function useTurnActivity(
           }
           const seq = next.kind === "work_log" ? next.steps[0].seq : next.seq;
           continues =
-            next.kind !== "user_message" && index.owners.get(seq) === turn;
+            next.kind !== "user_message" &&
+            !(next.kind === "agent_notice" && next.opensTurn) &&
+            index.owners.get(seq) === turn;
           break;
         }
       }

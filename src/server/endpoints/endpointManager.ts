@@ -3,11 +3,13 @@ import * as os from "node:os";
 import type * as vscode from "vscode";
 import { z } from "zod";
 
+import { isTurnOpener } from "../../agents/backgroundTasks";
 import { notificationRequests } from "../../agents/interactionSignals";
 import {
   type AgentId,
   type AgentInfo,
   type CreateSessionResult,
+  type DeleteSessionOptions,
   type DiscoveredDevTunnel,
   type EndpointPublicView,
   type EndpointRemovedEvent,
@@ -20,6 +22,7 @@ import {
   type ForkSessionResult,
   type InteractionReply,
   type PendingInteraction,
+  type PendingInteractionOrigin,
   type PodiumNodeInfo,
   type PodiumSettings,
   type ReplyLookup,
@@ -156,9 +159,11 @@ export type PeerHttpStatus =
 export const SUPPORTED_PODIUM_PROTOCOL_VERSION = 1;
 export const PEER_RESPONDER_FEATURE = "peer_responder";
 export const REMOTE_COPILOT_CONNECTOR_FEATURE = "remote_copilot_connector";
+export const BACKGROUND_TASKS_V1_FEATURE = "background_tasks_v1";
 export const LOCAL_PODIUM_NODE_FEATURES: readonly string[] = [
   PEER_RESPONDER_FEATURE,
   REMOTE_COPILOT_CONNECTOR_FEATURE,
+  BACKGROUND_TASKS_V1_FEATURE,
 ];
 export const PEER_CONNECTION_ID_HEADER = "X-AM-Peer-Connection-Id";
 export const PEER_RESPONDER_HEADER = "X-AM-Peer-Responder";
@@ -409,10 +414,28 @@ function rewriteLocalSessionId(
   return makeFederatedSessionId(endpointId, rawSessionId);
 }
 
+function rewriteInteractionOrigin(
+  endpointId: string,
+  origin: PendingInteractionOrigin | undefined,
+): PendingInteractionOrigin | undefined {
+  if (!origin) {
+    return undefined;
+  }
+  const { childSessionId, ...rest } = origin;
+  if (childSessionId === undefined) {
+    return rest;
+  }
+  const rewrittenChildId = rewriteLocalSessionId(endpointId, childSessionId);
+  return rewrittenChildId
+    ? { ...rest, childSessionId: rewrittenChildId }
+    : rest;
+}
+
 /**
  * Single normative session normalizer for all inbound remote `UnifiedSession`
  * payloads. Enforces 1-hop anti-loop (rejects `ep:` IDs), rewrites `id`,
- * `forkedFrom`, and `pendingInteractions[*].sessionId`, and overwrites
+ * `forkedFrom`, and `pendingInteractions[*].sessionId` (plus
+ * `pendingInteractions[*].origin.childSessionId`), and overwrites
  * `endpointId`/`endpointName` with the local hub's authoritative values.
  */
 export function federateSession(
@@ -459,9 +482,14 @@ export function federateSession(
       if (!rewrittenSessionId) {
         continue;
       }
+      const rewrittenOrigin = rewriteInteractionOrigin(
+        endpoint.id,
+        interaction.origin,
+      );
       pendingInteractions.push({
         ...interaction,
         sessionId: rewrittenSessionId,
+        ...(rewrittenOrigin !== undefined ? { origin: rewrittenOrigin } : {}),
       });
     }
   }
@@ -3851,7 +3879,7 @@ export class EndpointManager {
   private async requestPeerJsonWithStatus<T>(
     state: EndpointRuntimeState,
     input: {
-      path: string;
+      path: string | ((features: readonly string[] | undefined) => string);
       method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
       body?: unknown;
       schema: z.ZodType<T>;
@@ -3897,12 +3925,15 @@ export class EndpointManager {
       );
     }
 
+    const resolvedPath =
+      typeof input.path === "function" ? input.path(features) : input.path;
+
     let res;
     try {
       res = await safePeerJsonRequest(
         {
           baseUrl: normalized.baseUrl,
-          path: input.path,
+          path: resolvedPath,
           method: input.method ?? "GET",
           headers: this.buildPeerHeaders(apiKey, ticket),
           body: input.body,
@@ -4036,7 +4067,7 @@ export class EndpointManager {
   private async requestPeerJson<T>(
     state: EndpointRuntimeState,
     input: {
-      path: string;
+      path: string | ((features: readonly string[] | undefined) => string);
       method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
       body?: unknown;
       schema: z.ZodType<T>;
@@ -4081,7 +4112,10 @@ export class EndpointManager {
     const checkingOutage = state.status === "unreachable";
     const promise = (async () => {
       const rawSessions = await this.requestPeerJson(state, {
-        path: "/api/v1/sessions?scope=local&limit=100",
+        path: (features) =>
+          features?.includes(BACKGROUND_TASKS_V1_FEATURE)
+            ? "/api/v1/sessions?scope=local&limit=100&includeSubagentInteractions=1"
+            : "/api/v1/sessions?scope=local&limit=100",
         method: "GET",
         schema: z.array(UnifiedSessionSchema),
         maxBodyBytes: SESSIONS_LIST_MAX_BYTES,
@@ -5492,17 +5526,31 @@ export class EndpointManager {
     endpointId: string,
     remoteSessionId: string,
     requestExternal = false,
+    options?: { includeSubagentInteractions?: boolean },
   ): Promise<UnifiedSession> {
     const state = this.requireEnabledEndpoint(endpointId);
     const external = requestExternal && state.record.hasApiKey;
+    const includeSubagentInteractions = Boolean(
+      options?.includeSubagentInteractions,
+    );
     let raw: UnifiedSession;
     try {
       raw = await this.requestPeerJson(state, {
         requireAdmin: external,
-        path:
-          "/api/v1/sessions/" +
-          encodeURIComponent(remoteSessionId) +
-          (external ? "?externalReply=1" : ""),
+        path: (features) => {
+          const params = new URLSearchParams();
+          if (external) {
+            params.set("externalReply", "1");
+          }
+          if (
+            includeSubagentInteractions &&
+            features?.includes(BACKGROUND_TASKS_V1_FEATURE)
+          ) {
+            params.set("includeSubagentInteractions", "1");
+          }
+          const query = params.size ? `?${params.toString()}` : "";
+          return `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}${query}`;
+        },
         method: "GET",
         schema: UnifiedSessionSchema,
       });
@@ -5512,7 +5560,12 @@ export class EndpointManager {
         e instanceof EndpointOperationError &&
         e.code === "federation_admin_key_required"
       ) {
-        return this.proxyGetSession(endpointId, remoteSessionId, false);
+        return this.proxyGetSession(
+          endpointId,
+          remoteSessionId,
+          false,
+          options,
+        );
       }
       throw e;
     }
@@ -5527,6 +5580,17 @@ export class EndpointManager {
         "Remote endpoint returned an invalid session identifier",
       );
     }
+    if (
+      !includeSubagentInteractions &&
+      session.pendingInteractions?.some((p) => Boolean(p.origin))
+    ) {
+      return {
+        ...session,
+        pendingInteractions: session.pendingInteractions.filter(
+          (p) => !p.origin,
+        ),
+      };
+    }
     return session;
   }
 
@@ -5535,8 +5599,10 @@ export class EndpointManager {
     remoteSessionId: string,
     afterSeq: number,
     page?: TranscriptWindow,
+    options?: { includeNotices?: boolean },
   ): Promise<UnifiedEvent[] | z.infer<typeof TranscriptPageSchema>> {
     const state = this.requireEnabledEndpoint(endpointId);
+    const includeNotices = Boolean(options?.includeNotices);
     const params = new URLSearchParams();
     if (afterSeq > 0) {
       params.set("afterSeq", String(afterSeq));
@@ -5551,10 +5617,19 @@ export class EndpointManager {
         return events.every((event, i) => !i || event.seq > events[i - 1].seq);
       });
     for (;;) {
-      const query = params.size ? "?" + params.toString() : "";
       try {
         const events = await this.requestPeerJson(state, {
-          path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events${query}`,
+          path: (features) => {
+            const reqParams = new URLSearchParams(params);
+            if (
+              includeNotices &&
+              features?.includes(BACKGROUND_TASKS_V1_FEATURE)
+            ) {
+              reqParams.set("includeNotices", "1");
+            }
+            const query = reqParams.size ? "?" + reqParams.toString() : "";
+            return `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events${query}`;
+          },
           method: "GET",
           schema,
           historyPage: !!page,
@@ -5571,17 +5646,27 @@ export class EndpointManager {
           );
         }
         // Older peers may ignore the window and return the entire transcript.
+        // Compute window boundaries BEFORE stripping `agent_notice` so repeated
+        // autonomous wake-ups still bound `turnLimit` for legacy callers, while
+        // skipping trailing suppressed notices before `beforeSeq`.
+        const windowOptions = includeNotices
+          ? undefined
+          : { excludeNotices: true };
         if (Array.isArray(events)) {
-          return transcriptWindow(events, page);
+          const windowed = transcriptWindow(events, page, windowOptions);
+          return includeNotices
+            ? windowed
+            : windowed.filter((e) => e.type !== "agent_notice");
         }
-        const rows = transcriptWindow(events.events, page);
+        const windowed = transcriptWindow(events.events, page, windowOptions);
+        const rows = includeNotices
+          ? windowed
+          : windowed.filter((e) => e.type !== "agent_notice");
         if (!page?.generation) {
           return rows;
         }
-        const prompts = new Map(
-          rows
-            .filter((e) => e.type === "user_message")
-            .map((e) => [e.seq, e.id]),
+        const openers = new Map(
+          rows.filter(isTurnOpener).map((e) => [e.seq, e.id]),
         );
         return {
           ...events,
@@ -5589,7 +5674,7 @@ export class EndpointManager {
           outcomes: events.outcomes.filter(
             (o) =>
               o.generation === events.generation &&
-              prompts.get(o.opener.seq) === o.opener.id,
+              openers.get(o.opener.seq) === o.opener.id,
           ),
         };
       } catch (err) {
@@ -5612,6 +5697,7 @@ export class EndpointManager {
     endpointId: string,
     remoteSessionId: string,
     ownerNodeId: string,
+    options?: DeleteSessionOptions,
   ): Promise<{ deleted: true; sessionId: string; ownerNodeId: string }> {
     const state = this.requireEnabledEndpoint(endpointId);
     const generation = state.generation;
@@ -5622,8 +5708,18 @@ export class EndpointManager {
         "The session owner changed. Refresh the session list.",
       );
     }
+    const queryParams = new URLSearchParams({ ownerNodeId });
     await this.requestPeerJson(state, {
-      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}?ownerNodeId=${encodeURIComponent(ownerNodeId)}`,
+      path: (features) => {
+        const reqParams = new URLSearchParams(queryParams);
+        if (
+          options?.confirmBackgroundStop &&
+          features?.includes(BACKGROUND_TASKS_V1_FEATURE)
+        ) {
+          reqParams.set("confirmBackgroundStop", "1");
+        }
+        return `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}?${reqParams.toString()}`;
+      },
       method: "DELETE",
       schema: DeleteSessionResponseSchema,
       requireAdmin: true,
@@ -5991,6 +6087,7 @@ export class EndpointManager {
     normalized: NormalizedEndpointUrl;
     apiKey: string | undefined;
     ticket?: TunnelTicket;
+    features?: readonly string[];
     federatedId: string;
     streamCtrl: AbortController;
     generation: number;
@@ -6042,6 +6139,7 @@ export class EndpointManager {
       ticket?: TunnelTicket;
       normalized: NormalizedEndpointUrl;
       apiKey: string | undefined;
+      features?: string[];
     };
     try {
       verified = await this.ensureVerifiedPeer(state, {
@@ -6071,6 +6169,7 @@ export class EndpointManager {
       normalized: verified.normalized,
       apiKey: verified.apiKey,
       ticket: verified.ticket,
+      features: verified.features,
       federatedId: makeFederatedSessionId(endpointId, remoteSessionId),
       streamCtrl,
       generation: startGen,
@@ -6143,15 +6242,31 @@ export class EndpointManager {
     afterSeq: number;
     outcomeFrom?: number;
     page?: TranscriptWindow;
+    includeNotices?: boolean;
+    includeSubagentInteractions?: boolean;
     signal: AbortSignal;
     onOpen?: (controls: PeerSseStreamControls) => void;
     emitFrame: (event: string, data: unknown, id?: string | number) => void;
   }): Promise<void> {
     const { prepared, remoteSessionId, afterSeq, signal, onOpen, emitFrame } =
       input;
-    const { state, normalized, apiKey, federatedId, streamCtrl, generation } =
-      prepared;
+    const {
+      state,
+      normalized,
+      apiKey,
+      federatedId,
+      streamCtrl,
+      generation,
+      features,
+    } = prepared;
     const endpointId = state.record.id;
+    const includeNotices = Boolean(input.includeNotices);
+    const includeSubagentInteractions = Boolean(
+      input.includeSubagentInteractions,
+    );
+    const peerSupportsBackgroundTasks = Boolean(
+      features?.includes(BACKGROUND_TASKS_V1_FEATURE),
+    );
 
     const onOuterAbort = () => streamCtrl.abort();
     if (
@@ -6174,6 +6289,12 @@ export class EndpointManager {
     if (input.outcomeFrom) {
       params.set("outcomeFrom", String(input.outcomeFrom));
     }
+    if (includeNotices && peerSupportsBackgroundTasks) {
+      params.set("includeNotices", "1");
+    }
+    if (includeSubagentInteractions && peerSupportsBackgroundTasks) {
+      params.set("includeSubagentInteractions", "1");
+    }
     appendTranscriptWindow(params, input.page);
     const headers = this.buildPeerHeaders(
       apiKey,
@@ -6181,6 +6302,7 @@ export class EndpointManager {
       afterSeq > 0 ? { "Last-Event-ID": String(afterSeq) } : undefined,
     );
 
+    const suppressedNoticeOpeners = new Map<number, string>();
     try {
       await this.openPeerStream(state, prepared.ticket, {
         baseUrl: normalized.baseUrl,
@@ -6199,6 +6321,11 @@ export class EndpointManager {
             federatedId,
             frame,
             emitFrame,
+            {
+              includeNotices,
+              includeSubagentInteractions,
+              suppressedNoticeOpeners,
+            },
           );
         },
       });
@@ -6266,6 +6393,11 @@ export class EndpointManager {
     federatedId: string,
     frame: ParsedSseFrame,
     emitFrame: (event: string, data: unknown, id?: string | number) => void,
+    options?: {
+      includeNotices?: boolean;
+      includeSubagentInteractions?: boolean;
+      suppressedNoticeOpeners?: Map<number, string>;
+    },
   ): void {
     const parsedJson = parseJsonSafe(frame.data);
     if (parsedJson === undefined) {
@@ -6278,12 +6410,21 @@ export class EndpointManager {
         if (!ev.success) {
           return;
         }
+        if (!options?.includeNotices && ev.data.type === "agent_notice") {
+          if (ev.data.opensTurn) {
+            options?.suppressedNoticeOpeners?.set(ev.data.seq, ev.data.id);
+          }
+          return;
+        }
         emitFrame("event", ev.data, ev.data.seq);
         return;
       }
       case "interaction_request": {
         const inter = PendingInteractionSchema.safeParse(parsedJson);
         if (!inter.success) {
+          return;
+        }
+        if (!options?.includeSubagentInteractions && inter.data.origin) {
           return;
         }
         const rewrittenSessionId = rewriteLocalSessionId(
@@ -6293,10 +6434,15 @@ export class EndpointManager {
         if (!rewrittenSessionId) {
           return;
         }
+        const rewrittenOrigin = rewriteInteractionOrigin(
+          endpointId,
+          inter.data.origin,
+        );
         // Omit SSE id so ephemeral interactions never advance Last-Event-ID.
         emitFrame("interaction_request", {
           ...inter.data,
           sessionId: rewrittenSessionId,
+          ...(rewrittenOrigin !== undefined ? { origin: rewrittenOrigin } : {}),
         });
         return;
       }
@@ -6321,6 +6467,13 @@ export class EndpointManager {
       case "turn_outcome": {
         const parsed = TurnOutcomeSchema.safeParse(parsedJson);
         if (parsed.success) {
+          if (
+            !options?.includeNotices &&
+            options?.suppressedNoticeOpeners?.get(parsed.data.opener.seq) ===
+              parsed.data.opener.id
+          ) {
+            return;
+          }
           emitFrame("turn_outcome", parsed.data);
         }
         return;
@@ -6370,6 +6523,7 @@ export class EndpointManager {
         return;
       }
       case "reset": {
+        options?.suppressedNoticeOpeners?.clear();
         emitFrame("reset", { sessionId: federatedId });
         return;
       }
@@ -6524,6 +6678,7 @@ export class EndpointManager {
     let normalized: NormalizedEndpointUrl;
     let apiKey: string | undefined;
     let ticket: TunnelTicket | undefined;
+    let verifiedFeatures: string[] | undefined;
     try {
       const verified = await this.ensureVerifiedPeer(state, {
         forceReverify: true,
@@ -6535,6 +6690,7 @@ export class EndpointManager {
       normalized = verified.normalized;
       apiKey = verified.apiKey;
       ticket = verified.ticket;
+      verifiedFeatures = verified.features;
     } catch (err) {
       if (isStale()) {
         return;
@@ -6575,10 +6731,16 @@ export class EndpointManager {
       [PEER_RESPONDER_HEADER]: initialResponder ? "1" : "0",
     };
 
+    const globalEventsPath = verifiedFeatures?.includes(
+      BACKGROUND_TASKS_V1_FEATURE,
+    )
+      ? "/api/v1/events?scope=local&includeSubagentInteractions=1"
+      : "/api/v1/events?scope=local";
+
     try {
       await this.openPeerStream(state, ticket, {
         baseUrl: normalized.baseUrl,
-        path: "/api/v1/events?scope=local",
+        path: globalEventsPath,
         headers: sseHeaders,
         connectTimeoutMs: this.sseConnectTimeoutMs,
         idleTimeoutMs: this.sseIdleTimeoutMs,

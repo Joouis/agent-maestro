@@ -148,6 +148,8 @@ import {
   type UpdateSessionConfigInput,
   getEndpointIdFromSessionId,
   getSessionEndpointId,
+  hasActiveManagedBackgroundWork,
+  isTurnOpener,
   normalizeSessionTitle,
 } from "./types";
 import { isEndpointOffline } from "./utils/endpointHealth";
@@ -210,6 +212,7 @@ interface ActiveDeleteDialog {
   primaryNodeId: string;
   owner: ResolvedSessionOwner;
   hasUnsentDraft: boolean;
+  backgroundWarningConfirmedByServer?: boolean;
   submitting: boolean;
   error: string | null;
   focusFallbackNextId: string | null;
@@ -2129,8 +2132,9 @@ export function App() {
           if (ev.type === "turn_status" && ev.status === "running") {
             latestTurnId.current = ev.turnId;
             awaitingTurnPrompt.current = true;
-          } else if (ev.type === "user_message") {
+          } else if (isTurnOpener(ev)) {
             if (
+              ev.type === "user_message" &&
               optimisticUserMessageRef.current?.sessionId === selectedSessionId
             ) {
               // A removal may arrive before React paints the recorded prompt.
@@ -2856,11 +2860,12 @@ export function App() {
         }
       }
 
+      const foregroundPending = pending.filter((p) => !p.origin);
       if (
         prev !== undefined &&
         prev.status === "running" &&
         incoming.status === "idle" &&
-        pending.length === 0
+        foregroundPending.length === 0
       ) {
         const now = Date.now();
         if (recordCooldown(`${incoming.id}:turn_complete`, now)) {
@@ -3774,98 +3779,166 @@ export function App() {
     }
   }, [dialogOwnerStillMatches, handleForkSession, resolveOwnerForSession]);
 
-  const handleConfirmDeleteDialog = useCallback(async () => {
-    const dialog = deleteDialogRef.current;
-    if (!dialog || dialog.submitting || !dialog.owner.ownerNodeId) return;
-    const liveOwner = resolveOwnerForSession(dialog.session.id);
-    if (
-      !liveOwner.ready ||
-      liveOwner.ownerNodeId !== dialog.owner.ownerNodeId ||
-      (liveOwner.isRemote && !liveOwner.hasApiKey)
-    ) {
-      return;
-    }
-    const targetId = dialog.session.id;
-    const startAuthResetVersion = authResetVersionRef.current;
-    const requestSeq = ++deleteRequestSeqRef.current;
-    const capturedOwnerNodeId = dialog.owner.ownerNodeId;
-
-    const ownersStillMatch = () =>
-      dialogOwnerStillMatches(dialog.primaryNodeId, dialog.owner, {
-        requireApiKey: true,
-      });
-
-    const submittingDialog: ActiveDeleteDialog = {
-      ...dialog,
-      submitting: true,
-      error: null,
-    };
-    setDeleteDialog((prev) => (prev === dialog ? submittingDialog : prev));
-    try {
-      await deleteSession(targetId, capturedOwnerNodeId);
+  const handleConfirmDeleteDialog = useCallback(
+    async (warningVisibleOnConfirm: boolean) => {
+      const dialog = deleteDialogRef.current;
+      if (!dialog || dialog.submitting || !dialog.owner.ownerNodeId) return;
+      const liveOwner = resolveOwnerForSession(dialog.session.id);
       if (
-        authResetVersionRef.current !== startAuthResetVersion ||
-        deleteRequestSeqRef.current !== requestSeq
+        !liveOwner.ready ||
+        liveOwner.ownerNodeId !== dialog.owner.ownerNodeId ||
+        (liveOwner.isRemote && !liveOwner.hasApiKey)
       ) {
         return;
       }
-      if (!ownersStillMatch()) {
-        setDeleteDialog((prev) => (prev === submittingDialog ? null : prev));
-        return;
-      }
-      const stillOpen = deleteDialogRef.current === submittingDialog;
-      setDeleteDialog((prev) => (prev === submittingDialog ? null : prev));
-      handleDeadSelectedSession(targetId, undefined, { explicitDelete: true });
-      if (stillOpen) {
-        announceStatus("Session deleted");
-        restoreDesktopFocusAfterDelete(
+      const targetId = dialog.session.id;
+      const liveSession =
+        sessionsRef.current.find((s) => s.id === targetId) ?? dialog.session;
+      const startAuthResetVersion = authResetVersionRef.current;
+      const requestSeq = ++deleteRequestSeqRef.current;
+      const capturedOwnerNodeId = dialog.owner.ownerNodeId;
+
+      const ownersStillMatch = () =>
+        dialogOwnerStillMatches(dialog.primaryNodeId, dialog.owner, {
+          requireApiKey: true,
+        });
+
+      const submittingDialog: ActiveDeleteDialog = {
+        ...dialog,
+        session: liveSession,
+        submitting: true,
+        error: null,
+      };
+      setDeleteDialog((prev) => (prev === dialog ? submittingDialog : prev));
+      try {
+        await deleteSession(
           targetId,
-          dialog.focusFallbackNextId,
-          dialog.focusFallbackPrevId,
+          capturedOwnerNodeId,
+          ...(warningVisibleOnConfirm ? [{ confirmBackgroundStop: true }] : []),
+        );
+        if (
+          authResetVersionRef.current !== startAuthResetVersion ||
+          deleteRequestSeqRef.current !== requestSeq
+        ) {
+          return;
+        }
+        if (!ownersStillMatch()) {
+          setDeleteDialog((prev) => (prev === submittingDialog ? null : prev));
+          return;
+        }
+        const stillOpen = deleteDialogRef.current === submittingDialog;
+        setDeleteDialog((prev) => (prev === submittingDialog ? null : prev));
+        handleDeadSelectedSession(targetId, undefined, {
+          explicitDelete: true,
+        });
+        if (stillOpen) {
+          announceStatus("Session deleted");
+          restoreDesktopFocusAfterDelete(
+            targetId,
+            dialog.focusFallbackNextId,
+            dialog.focusFallbackPrevId,
+          );
+        }
+      } catch (err) {
+        if (
+          authResetVersionRef.current !== startAuthResetVersion ||
+          deleteRequestSeqRef.current !== requestSeq
+        ) {
+          return;
+        }
+        if (!ownersStillMatch()) {
+          setDeleteDialog((prev) => (prev === submittingDialog ? null : prev));
+          return;
+        }
+        // If a matching confirmed `session_removed` (`deleted: true`) SSE or
+        // `bufferedDeletedIds` already closed the dialog and removed the session,
+        // treat as succeeded.
+        if (
+          deleteDialogRef.current !== submittingDialog &&
+          removedSessionReasonsRef.current.get(targetId)?.deleted === true
+        ) {
+          return;
+        }
+        const isBackgroundTasksConflict =
+          err instanceof ApiError &&
+          err.status === 409 &&
+          err.code === "background_tasks_running";
+        if (isAuthOrOriginError(err)) {
+          void checkAuth();
+        } else if (isBackgroundTasksConflict) {
+          const rowBeforeRefresh = readSessionRow(targetId);
+          void fetchSession(targetId)
+            .then((refreshed) => {
+              if (
+                authResetVersionRef.current !== startAuthResetVersion ||
+                deleteRequestSeqRef.current !== requestSeq ||
+                !ownersStillMatch() ||
+                deleteDialogRef.current?.session.id !== targetId ||
+                removedSessionReasonsRef.current.has(refreshed.id) ||
+                readSessionRow(targetId) !== rowBeforeRefresh
+              ) {
+                return;
+              }
+              setSessions((prev) => {
+                const current = prev.find((s) => s.id === refreshed.id);
+                if (!current || current !== rowBeforeRefresh) {
+                  return prev;
+                }
+                return upsertSession(prev, refreshed);
+              });
+              setDeleteDialog((prev) =>
+                prev && prev.session.id === targetId
+                  ? { ...prev, session: refreshed }
+                  : prev,
+              );
+            })
+            .catch(() => {
+              if (
+                authResetVersionRef.current !== startAuthResetVersion ||
+                deleteRequestSeqRef.current !== requestSeq ||
+                !ownersStillMatch()
+              ) {
+                return;
+              }
+              void loadInitialData();
+            });
+        } else if (err instanceof ApiError && err.status === 409) {
+          void loadInitialData();
+        }
+        // First 409 transitions the dialog into the explicit background-work
+        // warning state; if the warning was ALREADY shown when the user
+        // confirmed, surface the server error message rather than swallowing it.
+        const message =
+          isBackgroundTasksConflict && !warningVisibleOnConfirm
+            ? null
+            : err instanceof Error
+              ? err.message
+              : "Failed to delete session";
+        setDeleteDialog((prev) =>
+          prev === submittingDialog
+            ? {
+                ...prev,
+                submitting: false,
+                backgroundWarningConfirmedByServer:
+                  prev.backgroundWarningConfirmedByServer ||
+                  isBackgroundTasksConflict,
+                error: message,
+              }
+            : prev,
         );
       }
-    } catch (err) {
-      if (
-        authResetVersionRef.current !== startAuthResetVersion ||
-        deleteRequestSeqRef.current !== requestSeq
-      ) {
-        return;
-      }
-      if (!ownersStillMatch()) {
-        setDeleteDialog((prev) => (prev === submittingDialog ? null : prev));
-        return;
-      }
-      // If a matching confirmed `session_removed` (`deleted: true`) SSE or
-      // `bufferedDeletedIds` already closed the dialog and removed the session,
-      // treat as succeeded.
-      if (
-        deleteDialogRef.current !== submittingDialog &&
-        removedSessionReasonsRef.current.get(targetId)?.deleted === true
-      ) {
-        return;
-      }
-      if (isAuthOrOriginError(err)) {
-        void checkAuth();
-      } else if (err instanceof ApiError && err.status === 409) {
-        void loadInitialData();
-      }
-      const message =
-        err instanceof Error ? err.message : "Failed to delete session";
-      setDeleteDialog((prev) =>
-        prev === submittingDialog
-          ? { ...prev, submitting: false, error: message }
-          : prev,
-      );
-    }
-  }, [
-    announceStatus,
-    checkAuth,
-    dialogOwnerStillMatches,
-    handleDeadSelectedSession,
-    loadInitialData,
-    resolveOwnerForSession,
-    restoreDesktopFocusAfterDelete,
-  ]);
+    },
+    [
+      announceStatus,
+      checkAuth,
+      dialogOwnerStillMatches,
+      handleDeadSelectedSession,
+      loadInitialData,
+      readSessionRow,
+      resolveOwnerForSession,
+      restoreDesktopFocusAfterDelete,
+    ],
+  );
 
   const handleRenameSession = useCallback(
     async (sessionId: string, title: string) => {
@@ -5120,23 +5193,36 @@ export function App() {
         />
       )}
 
-      {deleteDialog && (
-        <DeleteSessionDialog
-          session={deleteDialog.session}
-          ownerName={deleteDialog.owner.ownerName}
-          hasUnsentDraft={deleteDialog.hasUnsentDraft}
-          submitting={deleteDialog.submitting}
-          hostStatus={getSessionHostStatus(
-            resolveOwnerForSession(deleteDialog.session.id),
-            globalConn,
-          )}
-          error={deleteDialog.error}
-          onCancel={() => setDeleteDialog(null)}
-          onConfirm={() => {
-            void handleConfirmDeleteDialog();
-          }}
-        />
-      )}
+      {deleteDialog &&
+        (() => {
+          const liveDeleteSession =
+            sessions.find((s) => s.id === deleteDialog.session.id) ??
+            deleteDialog.session;
+          const backgroundWarningVisible =
+            Boolean(deleteDialog.backgroundWarningConfirmedByServer) ||
+            hasActiveManagedBackgroundWork(liveDeleteSession);
+          return (
+            <DeleteSessionDialog
+              session={liveDeleteSession}
+              ownerName={deleteDialog.owner.ownerName}
+              hasUnsentDraft={deleteDialog.hasUnsentDraft}
+              backgroundWarningVisible={backgroundWarningVisible}
+              submitting={deleteDialog.submitting}
+              hostStatus={getSessionHostStatus(
+                resolveOwnerForSession(deleteDialog.session.id),
+                globalConn,
+              )}
+              error={deleteDialog.error}
+              onCancel={() => {
+                deleteRequestSeqRef.current += 1;
+                setDeleteDialog(null);
+              }}
+              onConfirm={() => {
+                void handleConfirmDeleteDialog(backgroundWarningVisible);
+              }}
+            />
+          );
+        })()}
 
       <div
         role="status"

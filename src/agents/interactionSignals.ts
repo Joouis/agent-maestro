@@ -123,9 +123,11 @@ export function notificationRequests(
     | "additionalApprovalIds"
     | "status"
   >,
-): Pick<PendingInteraction, "requestId" | "kind">[] {
-  if (session.pendingInteractions?.length) {
-    return session.pendingInteractions;
+): Pick<PendingInteraction, "requestId" | "kind" | "origin">[] {
+  const pending = session.pendingInteractions ?? [];
+  const hasForegroundPending = pending.some((p) => !p.origin);
+  if (hasForegroundPending) {
+    return pending;
   }
   const { observedRequestId: id, status } = session;
   if (
@@ -134,14 +136,16 @@ export function notificationRequests(
     id.length > 512 ||
     (status !== "waiting_question" && status !== "waiting_approval")
   ) {
-    return [];
+    return pending;
   }
   const ids =
     status === "waiting_approval" && session.additionalApprovalIds
       ? [id, ...session.additionalApprovalIds]
       : [id];
-  return ids.map((requestId) => ({
-    requestId: `observed:${status}:${requestId}`,
-    kind: status === "waiting_question" ? "user_input" : "command_approval",
-  }));
+  const observed: Pick<PendingInteraction, "requestId" | "kind" | "origin">[] =
+    ids.map((requestId) => ({
+      requestId: `observed:${status}:${requestId}`,
+      kind: status === "waiting_question" ? "user_input" : "command_approval",
+    }));
+  return pending.length > 0 ? [...pending, ...observed] : observed;
 }

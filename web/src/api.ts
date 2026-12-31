@@ -200,7 +200,10 @@ export function fetchSessions(
   limit = 50,
   options?: { endpointId?: string },
 ): Promise<UnifiedSession[]> {
-  const params = new URLSearchParams({ limit: String(limit) });
+  const params = new URLSearchParams({
+    limit: String(limit),
+    includeSubagentInteractions: "1",
+  });
   if (options?.endpointId && options.endpointId !== "local") {
     params.set("endpointId", options.endpointId);
   }
@@ -375,8 +378,12 @@ export function fetchSession(
   signal?: AbortSignal,
 ): Promise<UnifiedSession> {
   const encodedId = encodeURIComponent(sessionId);
+  const params = new URLSearchParams({ includeSubagentInteractions: "1" });
+  if (external) {
+    params.set("externalReply", "1");
+  }
   return requestJson<UnifiedSession>(
-    `/api/v1/sessions/${encodedId}${external ? "?externalReply=1" : ""}`,
+    `/api/v1/sessions/${encodedId}?${params.toString()}`,
     { signal },
   );
 }
@@ -410,14 +417,14 @@ export function fetchEarlierTurns(
     | UnifiedEvent[]
     | { generation: string; events: UnifiedEvent[]; outcomes: TurnOutcome[] }
   >(
-    `/api/v1/sessions/${encodedId}/events?turnLimit=${EARLIER_TURNS}&beforeSeq=${beforeSeq}` +
+    `/api/v1/sessions/${encodedId}/events?turnLimit=${EARLIER_TURNS}&beforeSeq=${beforeSeq}&includeNotices=1` +
       extra,
     { signal },
   );
 }
 
 export function getGlobalEventsUrl(): string {
-  return "/api/v1/events";
+  return "/api/v1/events?includeSubagentInteractions=1";
 }
 
 export function getSessionEventsStreamUrl(
@@ -431,6 +438,8 @@ export function getSessionEventsStreamUrl(
   const params = new URLSearchParams({
     stream: "1",
     afterSeq: String(afterSeq),
+    includeNotices: "1",
+    includeSubagentInteractions: "1",
   });
   if (afterSeq && outcomeFrom) params.set("outcomeFrom", String(outcomeFrom));
   if (!afterSeq) {
@@ -878,9 +887,13 @@ export function forkSession(
 export function deleteSession(
   sessionId: string,
   ownerNodeId: string,
+  options?: { confirmBackgroundStop?: boolean },
 ): Promise<{ deleted: true; sessionId: string }> {
   const encodedId = encodeURIComponent(sessionId);
   const params = new URLSearchParams({ ownerNodeId });
+  if (options?.confirmBackgroundStop) {
+    params.set("confirmBackgroundStop", "1");
+  }
   return requestTurnAction<{ deleted: true; sessionId: string }>(
     `/api/v1/sessions/${encodedId}?${params.toString()}`,
     undefined,

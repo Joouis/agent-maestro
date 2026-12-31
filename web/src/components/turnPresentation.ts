@@ -1,15 +1,17 @@
 import { codexVisibleProse } from "../../../src/agents/codexVisualization";
-import type {
-  AgentId,
-  PendingInteraction,
-  TurnCompletion,
-  TurnOutcome,
-  UnifiedEvent,
+import {
+  type AgentId,
+  type PendingInteraction,
+  type TurnCompletion,
+  type TurnOutcome,
+  type UnifiedEvent,
+  isPassiveAgentNotice,
+  isTurnOpener,
 } from "../types";
 import type { TranscriptBlock, WorkLogBlock } from "./TranscriptItem";
 import { recordedQuestions } from "./recordedInteractions";
 
-type Opener = Extract<UnifiedEvent, { type: "user_message" }>;
+type Opener = Extract<UnifiedEvent, { type: "user_message" | "agent_notice" }>;
 export interface Turn {
   opener: Opener;
   key: string;
@@ -95,7 +97,10 @@ export function indexTurns(
         else copilotSteps.delete(owner);
       }
     }
-    if (e.type === "user_message") {
+    if (isPassiveAgentNotice(e)) {
+      continue;
+    }
+    if (isTurnOpener(e)) {
       const accepted = id ?? start?.id;
       start = undefined;
       boundary();
@@ -200,7 +205,7 @@ export function indexTurns(
       !id &&
       current?.id &&
       !(e.type === "turn_status" && e.status === "idle") &&
-      e.type !== "user_message"
+      !isTurnOpener(e)
     ) {
       owner = undefined;
       current.uncertain = true;
@@ -319,6 +324,7 @@ export function indexTurns(
     current = latest ?? current;
   }
   for (const p of pending) {
+    if (p.origin) continue;
     const t = p.turnId && native.get(p.turnId);
     if (t) t.waiting = true;
     else

@@ -5,6 +5,7 @@ import { stream } from "hono/streaming";
 import * as os from "os";
 import * as path from "path";
 
+import { isTurnOpener } from "../../agents/backgroundTasks";
 import {
   ClaudeDriver,
   type ClaudeExternalPermissionHookPayload,
@@ -25,6 +26,7 @@ import {
   resolveUnsafeRecentAnchors,
 } from "../../agents/drivers/cwdValidation";
 import { isSafeNativeId } from "../../agents/drivers/pathSafety";
+import { notificationRequests } from "../../agents/interactionSignals";
 import type { SessionHub } from "../../agents/sessionHub";
 import {
   AgentControlError,
@@ -33,6 +35,8 @@ import {
   type SessionDelta,
   type SessionQueueSnapshot,
   type SessionStreamEvent,
+  type UnifiedEvent,
+  type UnifiedSession,
   isValidEndpointId,
   parseFederatedSessionId,
   parseSessionId,
@@ -719,6 +723,7 @@ const listSessionsRoute = createRoute({
       limit: z.coerce.number().int().min(1).max(500).optional(),
       endpointId: z.string().trim().min(1).max(32).optional(),
       scope: z.enum(["local"]).optional(),
+      includeSubagentInteractions: z.literal("1").optional(),
     }),
   },
   responses: {
@@ -946,7 +951,10 @@ const getSessionRoute = createRoute({
   tags: ["Podium"],
   summary: "Get metadata for a single session",
   request: {
-    query: z.object({ externalReply: z.enum(["0", "1"]).optional() }),
+    query: z.object({
+      externalReply: z.enum(["0", "1"]).optional(),
+      includeSubagentInteractions: z.literal("1").optional(),
+    }),
     params: z.object({
       id: z.string().min(1),
     }),
@@ -1119,6 +1127,8 @@ const getSessionEventsRoute = createRoute({
       afterSeq: z.coerce.number().int().min(0).optional(),
       outcomeFrom: z.coerce.number().int().positive().optional(),
       includeOutcomes: z.literal("1").optional(),
+      includeNotices: z.literal("1").optional(),
+      includeSubagentInteractions: z.literal("1").optional(),
       generation: z.string().min(1).max(128).optional(),
       stream: z.string().optional(),
       turnLimit: z.coerce.number().int().min(1).max(50).optional().openapi({
@@ -1163,6 +1173,7 @@ const globalEventsRoute = createRoute({
   request: {
     query: z.object({
       scope: z.enum(["local"]).optional(),
+      includeSubagentInteractions: z.literal("1").optional(),
     }),
   },
   responses: {
@@ -1689,6 +1700,49 @@ const uninstallClaudeHookRoute = createRoute({
   },
 });
 
+function filterSessionSubagentInteractions(
+  session: UnifiedSession,
+  includeSubagentInteractions: boolean,
+): UnifiedSession {
+  if (
+    includeSubagentInteractions ||
+    !session.pendingInteractions?.some((p) => Boolean(p.origin))
+  ) {
+    return session;
+  }
+  return {
+    ...session,
+    pendingInteractions: session.pendingInteractions.filter((p) => !p.origin),
+  };
+}
+
+function filterSessionListSubagentInteractions(
+  sessions: UnifiedSession[],
+  includeSubagentInteractions: boolean,
+): UnifiedSession[] {
+  if (includeSubagentInteractions) {
+    return sessions;
+  }
+  return sessions.map((session) =>
+    filterSessionSubagentInteractions(session, false),
+  );
+}
+
+function filterSessionDeltaSubagentInteractions(
+  delta: SessionDelta,
+  includeSubagentInteractions: boolean,
+): SessionDelta {
+  if (
+    includeSubagentInteractions ||
+    delta.type !== "session_upsert" ||
+    !delta.session
+  ) {
+    return delta;
+  }
+  const filtered = filterSessionSubagentInteractions(delta.session, false);
+  return filtered === delta.session ? delta : { ...delta, session: filtered };
+}
+
 function controlErrorStatus(
   code: AgentControlErrorCode,
 ): 400 | 403 | 404 | 409 | 503 | 504 {
@@ -1703,6 +1757,7 @@ function controlErrorStatus(
       return 403;
     case "idempotency_conflict":
     case "session_busy":
+    case "background_tasks_running":
     case "interaction_not_found":
     case "turn_not_running":
     case "turn_in_progress":
@@ -3017,7 +3072,9 @@ export function registerPodiumRoutes(
   });
 
   app.openapi(listSessionsRoute, async (c) => {
-    const { agentId, limit, endpointId } = c.req.valid("query");
+    const { agentId, limit, endpointId, includeSubagentInteractions } =
+      c.req.valid("query");
+    const allowSubagentInteractions = includeSubagentInteractions === "1";
     try {
       if (endpointId !== undefined) {
         const target = resolveRemoteEndpointParam(c, endpointId);
@@ -3027,10 +3084,22 @@ export function registerPodiumRoutes(
               agentId,
               limit,
             });
-          return c.json(remoteSessions, 200);
+          return c.json(
+            filterSessionListSubagentInteractions(
+              remoteSessions,
+              allowSubagentInteractions,
+            ),
+            200,
+          );
         }
         const localOnly = await resolveHub().listSessions({ agentId, limit });
-        return c.json(localOnly, 200);
+        return c.json(
+          filterSessionListSubagentInteractions(
+            localOnly,
+            allowSubagentInteractions,
+          ),
+          200,
+        );
       }
 
       const effectiveLimit = limit ?? 50;
@@ -3045,7 +3114,13 @@ export function registerPodiumRoutes(
         isPeerScopedRequest(c) ||
         !checkFederationAccess(c)
       ) {
-        return c.json(localSessions, 200);
+        return c.json(
+          filterSessionListSubagentInteractions(
+            localSessions,
+            allowSubagentInteractions,
+          ),
+          200,
+        );
       }
 
       const remoteSessions =
@@ -3054,7 +3129,13 @@ export function registerPodiumRoutes(
           limit: effectiveLimit,
         });
       if (remoteSessions.length === 0) {
-        return c.json(localSessions, 200);
+        return c.json(
+          filterSessionListSubagentInteractions(
+            localSessions,
+            allowSubagentInteractions,
+          ),
+          200,
+        );
       }
       const mergedLimit =
         limit !== undefined
@@ -3063,7 +3144,13 @@ export function registerPodiumRoutes(
       const merged = [...localSessions, ...remoteSessions]
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
         .slice(0, mergedLimit);
-      return c.json(merged, 200);
+      return c.json(
+        filterSessionListSubagentInteractions(
+          merged,
+          allowSubagentInteractions,
+        ),
+        200,
+      );
     } catch (error) {
       const err = toControlErrorResponse(
         error,
@@ -3469,6 +3556,8 @@ export function registerPodiumRoutes(
 
   app.openapi(getSessionRoute, async (c) => {
     const { id } = c.req.valid("param");
+    const { includeSubagentInteractions } = c.req.valid("query");
+    const allowSubagentInteractions = includeSubagentInteractions === "1";
     try {
       const target = resolveSessionTarget(c, id);
       if (target.scope === "remote") {
@@ -3476,8 +3565,15 @@ export function registerPodiumRoutes(
           target.endpointId,
           target.remoteSessionId,
           c.req.query("externalReply") === "1" && canUseExternalReplies(c),
+          { includeSubagentInteractions: allowSubagentInteractions },
         );
-        return c.json(remoteSession, 200);
+        return c.json(
+          filterSessionSubagentInteractions(
+            remoteSession,
+            allowSubagentInteractions,
+          ),
+          200,
+        );
       }
       const session =
         c.req.query("externalReply") === "1" && canUseExternalReplies(c)
@@ -3486,7 +3582,10 @@ export function registerPodiumRoutes(
       if (!session) {
         return c.json({ message: "Session not found" }, 404);
       }
-      return c.json(session, 200);
+      return c.json(
+        filterSessionSubagentInteractions(session, allowSubagentInteractions),
+        200,
+      );
     } catch (error) {
       const err = toControlErrorResponse(
         error,
@@ -3588,13 +3687,13 @@ export function registerPodiumRoutes(
           target.remoteSessionId,
           title,
         );
-        return c.json(updated, 200);
+        return c.json(filterSessionSubagentInteractions(updated, false), 200);
       }
       const updated = await resolveHub().renameSession(
         target.localSessionId,
         title,
       );
-      return c.json(updated, 200);
+      return c.json(filterSessionSubagentInteractions(updated, false), 200);
     } catch (error) {
       const err = toControlErrorResponse(
         error,
@@ -3607,7 +3706,11 @@ export function registerPodiumRoutes(
 
   app.openapi(deleteSessionRoute, async (c) => {
     const { id } = c.req.valid("param");
-    const { ownerNodeId } = c.req.valid("query");
+    const { ownerNodeId, confirmBackgroundStop } = c.req.valid("query");
+    const deleteOptions =
+      confirmBackgroundStop === "1"
+        ? { confirmBackgroundStop: true }
+        : undefined;
     const peerScoped = isPeerScopedRequest(c);
     try {
       const target = resolveSessionTarget(c, id);
@@ -3626,6 +3729,7 @@ export function registerPodiumRoutes(
           target.endpointId,
           target.remoteSessionId,
           ownerNodeId!,
+          deleteOptions,
         );
         try {
           await preferences.setPin(
@@ -3657,7 +3761,7 @@ export function registerPodiumRoutes(
         }
       }
 
-      await resolveHub().deleteSession(target.localSessionId);
+      await resolveHub().deleteSession(target.localSessionId, deleteOptions);
       try {
         await preferences.setPin({ sessionId: target.localSessionId }, false);
       } catch (err) {
@@ -3716,13 +3820,13 @@ export function registerPodiumRoutes(
           target.remoteSessionId,
           patch,
         );
-        return c.json(updated, 200);
+        return c.json(filterSessionSubagentInteractions(updated, false), 200);
       }
       const updated = await resolveHub().updateSessionConfig(
         target.localSessionId,
         patch,
       );
-      return c.json(updated, 200);
+      return c.json(filterSessionSubagentInteractions(updated, false), 200);
     } catch (error) {
       const err = toControlErrorResponse(
         error,
@@ -3735,6 +3839,8 @@ export function registerPodiumRoutes(
 
   app.openapi(globalEventsRoute, (c) => {
     const hub = resolveHub();
+    const { includeSubagentInteractions } = c.req.valid("query");
+    const allowSubagentInteractions = includeSubagentInteractions === "1";
     const isPeer = isPeerHubSubscriber(c);
     const peerScoped = isPeerScopedRequest(c);
     const canFederate =
@@ -3886,7 +3992,11 @@ export function registerPodiumRoutes(
 
         unsubscribeGlobal = hub.subscribeGlobal(
           (delta: SessionDelta) => {
-            enqueue(formatSseFrame(delta.type, delta));
+            const outbound = filterSessionDeltaSubagentInteractions(
+              delta,
+              allowSubagentInteractions,
+            );
+            enqueue(formatSseFrame(outbound.type, outbound));
           },
           { isPeer },
         );
@@ -3928,14 +4038,47 @@ export function registerPodiumRoutes(
                   bufferedRemovedErrors: _remErrors,
                   ...publicSync
                 } = frame.data;
+                const filteredSync = allowSubagentInteractions
+                  ? publicSync
+                  : (() => {
+                      const sessions = filterSessionListSubagentInteractions(
+                        publicSync.sessions,
+                        false,
+                      );
+                      if (!publicSync.liveRequestKeys?.length) {
+                        return { ...publicSync, sessions };
+                      }
+                      const visibleKeys = new Set<string>();
+                      for (const row of sessions) {
+                        for (const req of notificationRequests(row)) {
+                          visibleKeys.add(`${row.id}:${req.requestId}`);
+                        }
+                      }
+                      const liveRequestKeys = publicSync.liveRequestKeys.filter(
+                        (k) => visibleKeys.has(k),
+                      );
+                      return {
+                        ...publicSync,
+                        sessions,
+                        ...(liveRequestKeys.length > 0
+                          ? { liveRequestKeys }
+                          : { liveRequestKeys: undefined }),
+                      };
+                    })();
                 enqueue(
                   formatSseFrame(
                     frame.event,
                     isCachedReplay && !upstreamActive
-                      ? { ...publicSync, stale: true }
-                      : publicSync,
+                      ? { ...filteredSync, stale: true }
+                      : filteredSync,
                   ),
                 );
+              } else if (frame.event === "session_upsert") {
+                const outbound = filterSessionDeltaSubagentInteractions(
+                  frame.data,
+                  allowSubagentInteractions,
+                );
+                enqueue(formatSseFrame(frame.event, outbound));
               } else {
                 enqueue(formatSseFrame(frame.event, frame.data));
               }
@@ -3996,6 +4139,8 @@ export function registerPodiumRoutes(
     const {
       afterSeq: queryAfterSeq,
       includeOutcomes,
+      includeNotices,
+      includeSubagentInteractions,
       generation,
       outcomeFrom,
       stream: streamParam,
@@ -4004,6 +4149,8 @@ export function registerPodiumRoutes(
       includeSeq,
       anchorKey,
     } = c.req.valid("query");
+    const allowNotices = includeNotices === "1";
+    const allowSubagentInteractions = includeSubagentInteractions === "1";
     const accept = c.req.header("accept") ?? "";
     const wantsSse =
       streamParam === "1" ||
@@ -4059,6 +4206,7 @@ export function registerPodiumRoutes(
               target.remoteSessionId,
               afterSeq,
               page,
+              { includeNotices: allowNotices },
             );
           return c.json(remoteEvents, 200);
         } catch (error) {
@@ -4300,6 +4448,8 @@ export function registerPodiumRoutes(
             afterSeq,
             outcomeFrom,
             page: page ?? resetPage,
+            includeNotices: allowNotices,
+            includeSubagentInteractions: allowSubagentInteractions,
             signal: streamAbort.signal,
             onOpen: (controls) => {
               upstreamControls = controls;
@@ -4331,7 +4481,18 @@ export function registerPodiumRoutes(
       if (events === undefined) {
         return c.json({ message: "Session not found" }, 404);
       }
-      const rows = transcriptWindow(events, page);
+      // Compute turn window boundaries BEFORE stripping `agent_notice` so
+      // repeated autonomous wake-ups still bound `turnLimit` for legacy callers,
+      // while skipping trailing suppressed notices before `beforeSeq` so paging
+      // never terminates early with an empty page.
+      const windowed = transcriptWindow(
+        events,
+        page,
+        allowNotices ? undefined : { excludeNotices: true },
+      );
+      const rows = allowNotices
+        ? windowed
+        : windowed.filter((e) => e.type !== "agent_notice");
       if (includeOutcomes) {
         const journal = hub.getTurnJournal?.(localId);
         if (
@@ -4339,8 +4500,8 @@ export function registerPodiumRoutes(
           journal === before &&
           generation === journal.generation
         ) {
-          const openers = new Set(
-            rows.filter((e) => e.type === "user_message").map((e) => e.seq),
+          const openers = new Map(
+            rows.filter(isTurnOpener).map((e) => [e.seq, e.id]),
           );
           return c.json(
             {
@@ -4348,7 +4509,7 @@ export function registerPodiumRoutes(
               events: rows,
               outcomes: journal
                 .snapshot(rows[0]?.seq, rows.at(-1)?.seq)
-                .filter((o) => openers.has(o.opener.seq)),
+                .filter((o) => openers.get(o.opener.seq) === o.opener.id),
             },
             200,
           );
@@ -4621,13 +4782,29 @@ export function registerPodiumRoutes(
         }
       };
 
+      const suppressedNoticeOpeners = new Map<number, string>();
+      const trackNoticeOpener = (ev: UnifiedEvent) => {
+        if (!allowNotices && ev.type === "agent_notice" && ev.opensTurn) {
+          suppressedNoticeOpeners.set(ev.seq, ev.id);
+        }
+      };
+      const isSuppressedOutcome = (outcome: {
+        opener: { seq: number; id: string };
+      }): boolean =>
+        !allowNotices &&
+        suppressedNoticeOpeners.get(outcome.opener.seq) === outcome.opener.id;
+
       const emitStreamEvent = (item: SessionStreamEvent) => {
         if (item.kind === "reset") {
           highestSentSeq = 0;
+          suppressedNoticeOpeners.clear();
           enqueue(formatSseFrame("reset", { sessionId: localId }));
           return;
         }
         if (item.kind === "interaction_request") {
+          if (!allowSubagentInteractions && item.interaction.origin) {
+            return;
+          }
           // Intentionally omit SSE `id:` so ephemeral interactions never advance
           // the JSONL `highestSentSeq` / `Last-Event-ID` cursor.
           enqueue(formatSseFrame("interaction_request", item.interaction));
@@ -4638,6 +4815,9 @@ export function registerPodiumRoutes(
           return;
         }
         if (item.kind === "turn_outcome") {
+          if (isSuppressedOutcome(item.outcome)) {
+            return;
+          }
           enqueue(formatSseFrame("turn_outcome", item.outcome));
           return;
         }
@@ -4649,6 +4829,10 @@ export function registerPodiumRoutes(
           return;
         }
         highestSentSeq = item.event.seq;
+        trackNoticeOpener(item.event);
+        if (!allowNotices && item.event.type === "agent_notice") {
+          return;
+        }
         enqueue(formatSseFrame("event", item.event, item.event.seq));
       };
 
@@ -4804,8 +4988,17 @@ export function registerPodiumRoutes(
 
         // Include the cursor event in the read (replayEvents skips it). A cold
         // driver cannot announce a truncation that happened while disconnected.
-        let initialEvents =
-          (await hub.getEvents(localId, Math.max(0, afterSeq - 1))) ?? [];
+        // For legacy clients (`!allowNotices`) resuming with `afterSeq > 0`, read
+        // full history in a single pass before computing `replaceSnapshot` so we
+        // both preserve exact `sawReset` detection and seed
+        // `suppressedNoticeOpeners` for any earlier autonomous openers.
+        const fullResumeHistory =
+          !allowNotices && afterSeq > 0
+            ? ((await hub.getEvents(localId, 0)) ?? [])
+            : undefined;
+        let initialEvents = fullResumeHistory
+          ? fullResumeHistory.filter((ev) => ev.seq >= afterSeq)
+          : ((await hub.getEvents(localId, Math.max(0, afterSeq - 1))) ?? []);
         const replaceSnapshot =
           sawReset ||
           (afterSeq > 0 && (!initialEvents.length || needsRevisionReplay()));
@@ -4825,10 +5018,16 @@ export function registerPodiumRoutes(
             initialEvents = (await hub.getEvents(localId, 0)) ?? [];
           } while (sawReset && !closed);
         }
+        if (fullResumeHistory && !replaceSnapshot) {
+          for (const ev of fullResumeHistory) {
+            trackNoticeOpener(ev);
+          }
+        }
         for (const ev of initialEvents) {
           if (ev.seq > snapshotHeadSeq) {
             snapshotHeadSeq = ev.seq;
           }
+          trackNoticeOpener(ev);
         }
         // Release buffered history duplicates already covered by `initialEvents`
         // before leaving `snapshotPhase` so genuine live events arriving during
@@ -4845,6 +5044,10 @@ export function registerPodiumRoutes(
             }
             if (ev.seq > highestSentSeq) {
               highestSentSeq = ev.seq;
+              trackNoticeOpener(ev);
+              if (!allowNotices && ev.type === "agent_notice") {
+                continue;
+              }
               if (
                 !(await writeChunkWithBackpressure(
                   formatSseFrame("event", ev, ev.seq),
@@ -4856,17 +5059,25 @@ export function registerPodiumRoutes(
           }
         };
         // Only a reset starts a new window on resume. Normal catch-up is unbounded.
-        const windowEvents = transcriptWindow(
+        // Compute window boundaries BEFORE stripping `agent_notice` so repeated
+        // autonomous wake-ups still bound `turnLimit` for legacy callers.
+        const rawWindowEvents = transcriptWindow(
           initialEvents,
           replaceSnapshot ? resetPage : page,
+          allowNotices ? undefined : { excludeNotices: true },
         );
         const journal = hub.getTurnJournal?.(localId);
         const replayedOutcomes = new Set<string>();
-        await replayEvents(windowEvents);
+        await replayEvents(rawWindowEvents);
         if (journal && !sawReset) {
           const first =
-            replaceSnapshot || !afterSeq ? windowEvents[0]?.seq : outcomeFrom;
+            replaceSnapshot || !afterSeq
+              ? rawWindowEvents[0]?.seq
+              : outcomeFrom;
           for (const outcome of journal.snapshot(first, snapshotHeadSeq)) {
+            if (isSuppressedOutcome(outcome)) {
+              continue;
+            }
             replayedOutcomes.add(JSON.stringify(outcome));
             if (
               closed ||
@@ -4886,6 +5097,9 @@ export function registerPodiumRoutes(
         for (const interaction of initialPending) {
           if (closed) {
             break;
+          }
+          if (!allowSubagentInteractions && interaction.origin) {
+            continue;
           }
           replayedPendingIds.add(interaction.requestId);
           if (
@@ -5026,6 +5240,7 @@ export function registerPodiumRoutes(
             }
             if (buffered.kind === "reset") {
               highestSentSeq = 0;
+              suppressedNoticeOpeners.clear();
               if (
                 !(await writeChunkWithBackpressure(
                   formatSseFrame("reset", { sessionId: localId }),
@@ -5046,9 +5261,15 @@ export function registerPodiumRoutes(
                 }
                 const suppressedThrough = pendingResetHead ?? 0;
                 pendingResetHead = undefined;
-                await replayEvents(
-                  transcriptWindow(postResetEvents, resetPage),
+                for (const ev of postResetEvents) {
+                  trackNoticeOpener(ev);
+                }
+                const rawPostResetWindow = transcriptWindow(
+                  postResetEvents,
+                  resetPage,
+                  allowNotices ? undefined : { excludeNotices: true },
                 );
+                await replayEvents(rawPostResetWindow);
                 // getEvents can capture a snapshot before the driver finishes
                 // publishing it. Recover any append that raced that read.
                 if (
@@ -5065,6 +5286,9 @@ export function registerPodiumRoutes(
                 pruneBufferedEventsUpTo(highestSentSeq);
               }
             } else if (buffered.kind === "interaction_request") {
+              if (!allowSubagentInteractions && buffered.interaction.origin) {
+                continue;
+              }
               if (
                 !(await writeChunkWithBackpressure(
                   formatSseFrame("interaction_request", buffered.interaction),
@@ -5073,7 +5297,10 @@ export function registerPodiumRoutes(
                 break;
               }
             } else if (buffered.kind === "turn_outcome") {
-              if (replayedOutcomes.has(JSON.stringify(buffered.outcome))) {
+              if (
+                isSuppressedOutcome(buffered.outcome) ||
+                replayedOutcomes.has(JSON.stringify(buffered.outcome))
+              ) {
                 continue;
               }
               if (
@@ -5104,6 +5331,10 @@ export function registerPodiumRoutes(
                 continue;
               }
               highestSentSeq = buffered.event.seq;
+              trackNoticeOpener(buffered.event);
+              if (!allowNotices && buffered.event.type === "agent_notice") {
+                continue;
+              }
               if (
                 !(await writeChunkWithBackpressure(
                   formatSseFrame("event", buffered.event, buffered.event.seq),
