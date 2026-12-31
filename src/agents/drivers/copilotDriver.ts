@@ -6404,7 +6404,10 @@ export class CopilotDriver implements AgentDriver {
           }
         }
       }
-      verified = result.mtimeMs > 0 && tail.tailer.offset === result.size;
+      verified =
+        result.mtimeMs > 0 &&
+        !tail.tailer.hasPartialLine &&
+        tail.tailer.offset === result.size;
       if (bgState) {
         bgState.lastObservedSize = result.size;
         if (currentFileId) {
@@ -7053,7 +7056,13 @@ export class CopilotDriver implements AgentDriver {
             );
           }
         }
-        state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
+        // Preserve ownership of `sub-<agentId>` if a newer invocation is now
+        // active for this agent; only bind `toolCallIdByAgentId` when no other
+        // invocation currently owns `resolvedAgentId`.
+        const currentOwner = state.toolCallIdByAgentId.get(resolvedAgentId);
+        if (!currentOwner || currentOwner === toolCallId) {
+          state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
+        }
         if (
           callKey &&
           state.tracker.completeTask(callKey, { kind: "subagent" }).removed
@@ -7094,7 +7103,10 @@ export class CopilotDriver implements AgentDriver {
       let cleanedOrphan = false;
       if (toolCallId) {
         state.completedSubagentCallIds.add(toolCallId);
-        state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
+        const currentOwner = state.toolCallIdByAgentId.get(resolvedAgentId);
+        if (!currentOwner || currentOwner === toolCallId) {
+          state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
+        }
         if (
           callKey &&
           state.tracker.completeTask(callKey, { kind: "subagent" }).removed
@@ -7162,28 +7174,55 @@ export class CopilotDriver implements AgentDriver {
     const resolvedAgentId = agentId ?? asString(data.agentId);
     const keys = new Set<string>();
     let matchedCallId = toolCallId;
-    if (resolvedAgentId) {
+
+    if (toolCallId) {
+      // Deduplicate repeated completions for an already-completed invocation
+      // (e.g. disk `subagent.completed(call1)` already ran, `call2` resumed the
+      // same `agentId`, and a delayed vendor `subagent.completed(call1)` arrives):
+      // never let a stale completion touch the newer invocation's `sub-<agentId>`.
+      const alreadyCompleted = state.completedSubagentCallIds.has(toolCallId);
+      state.completedSubagentCallIds.add(toolCallId);
+      keys.add(`sub-call-${toolCallId}`);
+      const mappedKey = state.subagentKeyByToolCallId.get(toolCallId);
+      const canonicalAgentId =
+        resolvedAgentId ??
+        (mappedKey?.startsWith("sub-") && !mappedKey.startsWith("sub-call-")
+          ? mappedKey.slice("sub-".length)
+          : undefined);
+      const currentOwner = canonicalAgentId
+        ? state.toolCallIdByAgentId.get(canonicalAgentId)
+        : undefined;
+      if (
+        !alreadyCompleted &&
+        canonicalAgentId &&
+        (!currentOwner || currentOwner === toolCallId)
+      ) {
+        keys.add(`sub-${canonicalAgentId}`);
+      } else if (
+        mappedKey &&
+        mappedKey !== `sub-call-${toolCallId}` &&
+        (!canonicalAgentId || !currentOwner || currentOwner === toolCallId)
+      ) {
+        keys.add(mappedKey);
+      }
+      if (canonicalAgentId && currentOwner === toolCallId) {
+        state.toolCallIdByAgentId.delete(canonicalAgentId);
+      }
+    } else if (resolvedAgentId) {
       keys.add(`sub-${resolvedAgentId}`);
       const mappedCall = state.toolCallIdByAgentId.get(resolvedAgentId);
       if (mappedCall) {
-        matchedCallId ??= mappedCall;
+        matchedCallId = mappedCall;
+        state.completedSubagentCallIds.add(mappedCall);
         keys.add(`sub-call-${mappedCall}`);
         const mappedKey = state.subagentKeyByToolCallId.get(mappedCall);
         if (mappedKey) {
           keys.add(mappedKey);
         }
+        state.toolCallIdByAgentId.delete(resolvedAgentId);
       }
     }
-    if (toolCallId) {
-      keys.add(`sub-call-${toolCallId}`);
-      const mappedKey = state.subagentKeyByToolCallId.get(toolCallId);
-      if (mappedKey) {
-        keys.add(mappedKey);
-      }
-    }
-    if (matchedCallId) {
-      state.completedSubagentCallIds.add(matchedCallId);
-    }
+
     let changed = false;
     for (const key of keys) {
       if (state.tracker.completeTask(key, { kind: "subagent" }).removed) {

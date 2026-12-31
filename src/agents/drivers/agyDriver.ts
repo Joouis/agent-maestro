@@ -505,6 +505,8 @@ interface AgyNormalizerState {
   effort?: string;
   /** Highest numeric `step_index` observed in the transcript (used for runtime background-task floors). */
   maxStepIndex?: number;
+  /** Historical subagent conversation IDs observed in the transcript (restored across runtime reloads without marking them active). */
+  knownSubagentIds?: Set<string>;
   lastStepKind?:
     | "user"
     | "planner_tools"
@@ -1162,6 +1164,12 @@ export function normalizeAgyTranscriptLine(
           ? "agy-batch-" + state.batch + "-result-" + stepIndex
           : "agy-result-" + stepIndex);
       const rawContent = typeof entry.content === "string" ? entry.content : "";
+      if (status === "DONE") {
+        const createdChildId = extractAgyCreatedSubagentId(rawContent);
+        if (createdChildId) {
+          (state.knownSubagentIds ??= new Set()).add(createdChildId);
+        }
+      }
       const cleaned = rawContent
         .replace(TRANSCRIPT_TIMESTAMP_HEADER_PATTERN, "")
         .trim();
@@ -6305,10 +6313,16 @@ export class AgyDriver implements AgentDriver {
         sourceChecked &&
         update.stable &&
         !update.incomplete &&
+        !update.reader.hasPartialLine &&
         update.reader.offset === update.fileStat.size;
       if (verified) {
         const bgState = this.backgroundTrackers.get(tail.nativeId);
         if (bgState) {
+          if (tail.normalizer.knownSubagentIds) {
+            for (const childId of tail.normalizer.knownSubagentIds) {
+              bgState.knownSubagentIds.add(childId);
+            }
+          }
           if (
             bgState.baselineUnverified &&
             this.managed.getRuntimeTurnSeq(tail.nativeId) === 0 &&
@@ -6951,6 +6965,42 @@ export class AgyDriver implements AgentDriver {
     }
   }
 
+  private async readHistoricalSubagentIds(
+    nativeId: string,
+  ): Promise<Set<string>> {
+    const known = new Set<string>();
+    const tailIds = this.activeTails.get(nativeId)?.normalizer.knownSubagentIds;
+    if (tailIds) {
+      for (const childId of tailIds) {
+        known.add(childId);
+      }
+    }
+    const subagentsDir = path.join(
+      this.getAgyHome(),
+      "brain",
+      nativeId,
+      ".system_generated",
+      "subagents",
+    );
+    try {
+      const entries = await fsPromises.readdir(subagentsDir, {
+        withFileTypes: true,
+      });
+      for (const entry of entries) {
+        if (!entry.name.endsWith(".json") || entry.isSymbolicLink()) {
+          continue;
+        }
+        const childId = entry.name.slice(0, -".json".length);
+        if (AGY_UUID_PATTERN.test(childId)) {
+          known.add(childId);
+        }
+      }
+    } catch {
+      // No subagents directory or unreadable; rely on transcript-derived IDs.
+    }
+    return known;
+  }
+
   private async initBackgroundRuntimeTracker(
     nativeId: string,
     isNewSession: boolean,
@@ -6975,6 +7025,9 @@ export class AgyDriver implements AgentDriver {
         baselineUnverified = true;
       }
     }
+    const knownSubagentIds = isNewSession
+      ? new Set<string>()
+      : await this.readHistoricalSubagentIds(nativeId);
     this.backgroundTrackers.set(nativeId, {
       tracker: new ManagedBackgroundTaskTracker({
         maxInactivityMs: this.backgroundIdleMaxMs,
@@ -6985,7 +7038,7 @@ export class AgyDriver implements AgentDriver {
       floorStepIndex,
       baselineUnverified,
       observedStepKeys: new Set(),
-      knownSubagentIds: new Set(),
+      knownSubagentIds,
       postNoticeFollowUpPending: false,
       sawCompletionNotice: false,
       pendingShellCancelReconcile: false,

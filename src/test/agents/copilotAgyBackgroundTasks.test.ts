@@ -3518,4 +3518,264 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
       copDriver.dispose();
     }
   });
+
+  test("Antigravity restores historical child IDs across reload and rejects partial JSONL lines as verified; Copilot rejects partial lines and guards resumed subagent against stale completions", async () => {
+    // 1. Antigravity: historical subagent created before runtime reload is NOT
+    //    marked active on reload, but a post-reload `send_message` waking it IS
+    //    tracked for idle deferral, Delete warning, and permission-restart guard.
+    //    Also, an unterminated partial trailing JSONL line fails verification.
+    const agyHome = path.join(
+      tmpDir,
+      "reload-child-home",
+      ".gemini",
+      "antigravity-cli",
+    );
+    const agyId = "33333333-1111-4222-8333-444444444444";
+    const oldChildId = "44444444-1111-4222-8333-444444444444";
+    await seedAgyManagedSession(agyHome, agyId);
+    const agyTranscriptPath = path.join(
+      agyHome,
+      "brain",
+      agyId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    await fs.appendFile(
+      agyTranscriptPath,
+      jsonl(
+        {
+          step_index: 2,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-31T12:00:01Z",
+          content: `Created the following subagent: {"conversationId":"${oldChildId}"}`,
+        },
+        {
+          step_index: 3,
+          source: "SYSTEM",
+          type: "SYSTEM_MESSAGE",
+          status: "DONE",
+          created_at: "2026-12-31T12:00:02Z",
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-31T12:00:02Z sender=${oldChildId} priority=MESSAGE_PRIORITY_HIGH content=Initial work done.\n</SYSTEM_MESSAGE>`,
+        },
+      ),
+    );
+
+    const agyTransport = new ScriptedAcpTransport({ pid: 7298 });
+    const agyDriver = new AgyDriver({
+      getAgyHome: () => agyHome,
+      getHomeDir: () => path.join(tmpDir, "reload-child-home"),
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      probePresenceLockForDelete: async () => "unlocked",
+      runDeleteCommand: async (nativeId) => {
+        await fs.rm(path.join(agyHome, "conversations", `${nativeId}.db`), {
+          force: true,
+        });
+        await fs.rm(path.join(agyHome, "brain", nativeId), {
+          recursive: true,
+          force: true,
+        });
+        return { code: 0, timedOut: false, stderr: "" };
+      },
+      fetchAcpSessionList: async () => [
+        {
+          sessionId: agyId,
+          cwd: workspaceDir,
+          title: "Reloaded historical child + partial line",
+        },
+      ],
+      createTransport: () => agyTransport,
+      idleTimeoutMs: 5_000,
+    });
+    try {
+      // Fresh runtime loads session with historical child already finished.
+      await agyDriver.sendMessage(agyId, { text: "Wake existing child" });
+      assert.strictEqual(
+        (await agyDriver.getSession(agyId))?.activity,
+        undefined,
+      );
+      await fs.appendFile(
+        agyTranscriptPath,
+        jsonl({
+          step_index: 4,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-31T12:00:03Z",
+          tool_calls: [
+            {
+              name: "send_message",
+              args: {
+                Recipient: JSON.stringify(oldChildId),
+                Message: JSON.stringify("Follow up on previous task"),
+              },
+            },
+          ],
+        }),
+      );
+      agyTransport.resolvePrompt("end_turn");
+      await waitFor(() => !agyDriver.hasActiveManagedTurn(agyId));
+
+      assert.strictEqual(
+        (await agyDriver.getSession(agyId))?.activity?.subagentsRunning,
+        1,
+      );
+      await assert.rejects(
+        () =>
+          agyDriver.updateSessionConfig(agyId, {
+            permissionMode: "bypassPermissions",
+          }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "session_busy",
+      );
+      await assert.rejects(
+        () => agyDriver.deleteSession(agyId),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "background_tasks_running",
+      );
+
+      // Complete the resumed child, then append a partial (unterminated) JSONL
+      // line: unconfirmed Delete and permission restart must fail closed because
+      // `hasPartialLine` prevents the poll from verifying.
+      await fs.appendFile(
+        agyTranscriptPath,
+        jsonl({
+          step_index: 5,
+          source: "SYSTEM",
+          type: "SYSTEM_MESSAGE",
+          status: "DONE",
+          created_at: "2026-12-31T12:00:04Z",
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-31T12:00:04Z sender=${oldChildId} priority=MESSAGE_PRIORITY_HIGH content=Follow-up complete.\n</SYSTEM_MESSAGE>`,
+        }) + '{"step_index":6,"type":"GENERIC","status":"RUNNING"',
+      );
+      await assert.rejects(
+        () =>
+          agyDriver.updateSessionConfig(agyId, {
+            permissionMode: "bypassPermissions",
+          }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "session_busy",
+      );
+      await assert.rejects(
+        () => agyDriver.deleteSession(agyId),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "background_tasks_running",
+      );
+      await agyDriver.deleteSession(agyId, { confirmBackgroundStop: true });
+      assert.strictEqual(agyTransport.closed, true);
+    } finally {
+      agyDriver.dispose();
+    }
+
+    // 2. Copilot:
+    //    (a) Disk processes started(call1) -> completed(call1) -> started(call2)
+    //        for the same agentId; a delayed vendor subagent.completed(call1)
+    //        must NOT remove call2's active `sub-<agentId>` task.
+    //    (b) An unterminated partial JSONL line prevents poll verification so
+    //        unconfirmed Delete fails closed with `background_tasks_running`.
+    const copId = "35353535-1111-4222-8333-444444444444";
+    const sharedAgentId = "resumable-agent-03";
+    await seedCopilotSession(tmpDir, copId, workspaceDir);
+    const copEventsPath = path.join(
+      tmpDir,
+      "session-state",
+      copId,
+      "events.jsonl",
+    );
+    const copTransport = new ScriptedAcpTransport({ pid: 5547 });
+    const copDriver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      idleTimeoutMs: 5_000,
+      createTransport: () => copTransport,
+    });
+    try {
+      await copDriver.sendMessage(copId, {
+        text: "Disk completes call1 and starts call2 before delayed vendor call1 completion",
+      });
+      await fs.appendFile(
+        copEventsPath,
+        jsonl(
+          {
+            type: "subagent.started",
+            id: "stale-c1-start",
+            timestamp: "2026-12-31T12:00:01Z",
+            agentId: sharedAgentId,
+            data: { toolCallId: "call-stale-1", agentName: "worker" },
+          },
+          {
+            type: "subagent.completed",
+            id: "stale-c1-end",
+            timestamp: "2026-12-31T12:00:02Z",
+            agentId: sharedAgentId,
+            data: { toolCallId: "call-stale-1" },
+          },
+          {
+            type: "subagent.started",
+            id: "stale-c2-start",
+            timestamp: "2026-12-31T12:00:03Z",
+            agentId: sharedAgentId,
+            data: { toolCallId: "call-stale-2", agentName: "worker" },
+          },
+        ),
+      );
+      copTransport.resolvePrompt("end_turn");
+      await waitFor(() => !copDriver.hasActiveManagedTurn(copId));
+      assert.strictEqual(
+        (await copDriver.getSession(copId))?.activity?.subagentsRunning,
+        1,
+      );
+
+      // Delayed vendor completion for already-finished call1 arrives while call2 is active.
+      copTransport.emit({
+        jsonrpc: "2.0",
+        method: "github.com/copilot/sessionEvent",
+        params: {
+          sessionId: copId,
+          type: "subagent.completed",
+          agentId: sharedAgentId,
+          data: { toolCallId: "call-stale-1" },
+        },
+      });
+      assert.strictEqual(
+        (await copDriver.getSession(copId))?.activity?.subagentsRunning,
+        1,
+      );
+      await assert.rejects(
+        () => copDriver.deleteSession(copId),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "background_tasks_running",
+      );
+
+      // Now complete call2 cleanly, then append a partial JSONL line without '\n':
+      // unconfirmed Delete must STILL fail closed because of `hasPartialLine`.
+      await fs.appendFile(
+        copEventsPath,
+        jsonl({
+          type: "subagent.completed",
+          id: "stale-c2-end",
+          timestamp: "2026-12-31T12:00:04Z",
+          agentId: sharedAgentId,
+          data: { toolCallId: "call-stale-2" },
+        }) + '{"type":"subagent.started","agentId":"unterminated-agent"',
+      );
+      await assert.rejects(
+        () => copDriver.deleteSession(copId),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "background_tasks_running",
+      );
+      await copDriver.deleteSession(copId, { confirmBackgroundStop: true });
+      assert.strictEqual(copTransport.closed, true);
+    } finally {
+      copDriver.dispose();
+    }
+  });
 });
