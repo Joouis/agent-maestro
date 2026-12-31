@@ -13,42 +13,29 @@ import {
   formatEffortDisplay,
   formatPermissionModeDisplay,
 } from "./SessionConfigToolbar";
+import {
+  makeCapabilities,
+  makeReadOnlyCapabilities,
+  makeTestSession,
+} from "./testFixtures";
 
 afterEach(() => {
   cleanup();
 });
 
 function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
-  return {
+  return makeTestSession({
     id: "codex:sess-1",
-    agentId: "codex",
     nativeId: "sess-1",
     title: "Config Test Session",
-    cwd: "/workspace/demo",
-    source: "cli",
-    controlMode: "discovered",
-    status: "idle",
-    capabilities: {
-      discoverSessions: true,
-      liveTail: true,
-      sendMessage: true,
-      steerTurn: true,
-      approveInteraction: true,
-      interruptTurn: true,
-      forkSession: false,
-      renameSession: true,
-      configureSession: true,
-      createSession: true,
-    },
+    capabilities: makeCapabilities({ steerTurn: true }),
     config: {
       model: "gpt-6.2-astra",
       effort: "high",
       permissionMode: "workspace-write",
     },
-    createdAt: "2026-12-10T10:00:00.000Z",
-    updatedAt: "2026-12-10T10:00:00.000Z",
     ...overrides,
-  };
+  });
 }
 
 function makeOptions(
@@ -96,6 +83,22 @@ function makeOptions(
   };
 }
 
+function renderToolbar(
+  overrides: Partial<React.ComponentProps<typeof SessionConfigToolbar>> = {},
+) {
+  const session = overrides.session ?? makeSession();
+  const options =
+    overrides.options !== undefined ? overrides.options : makeOptions();
+  return render(
+    <SessionConfigToolbar
+      session={session}
+      options={options}
+      onUpdateConfig={vi.fn().mockResolvedValue(session)}
+      {...overrides}
+    />,
+  );
+}
+
 describe("SessionConfigToolbar", () => {
   it("renders ghost trigger buttons that open upward popover listboxes and dispatch patches on selection", async () => {
     const session = makeSession();
@@ -103,14 +106,7 @@ describe("SessionConfigToolbar", () => {
     const onUpdateConfig = vi.fn().mockResolvedValue(session);
     const onError = vi.fn();
 
-    render(
-      <SessionConfigToolbar
-        session={session}
-        options={options}
-        onUpdateConfig={onUpdateConfig}
-        onError={onError}
-      />,
-    );
+    renderToolbar({ session, options, onUpdateConfig, onError });
 
     const modelBtn = screen.getByRole("button", { name: "Model" });
     const effortBtn = screen.getByRole("button", { name: "Reasoning effort" });
@@ -159,13 +155,7 @@ describe("SessionConfigToolbar", () => {
     const session = makeSession();
     const onUpdateConfig = vi.fn().mockResolvedValue(session);
 
-    render(
-      <SessionConfigToolbar
-        session={session}
-        options={makeOptions()}
-        onUpdateConfig={onUpdateConfig}
-      />,
-    );
+    renderToolbar({ session, onUpdateConfig });
 
     const modelBtn = screen.getByRole("button", { name: "Model" });
     fireEvent.click(modelBtn);
@@ -192,13 +182,7 @@ describe("SessionConfigToolbar", () => {
       current: session.config,
     });
 
-    render(
-      <SessionConfigToolbar
-        session={session}
-        options={options}
-        onUpdateConfig={vi.fn().mockResolvedValue(session)}
-      />,
-    );
+    renderToolbar({ session, options });
 
     fireEvent.click(screen.getByRole("button", { name: "Reasoning effort" }));
     const effortOptions = screen.getAllByRole("option");
@@ -214,18 +198,7 @@ describe("SessionConfigToolbar", () => {
   it("renders quiet read-only labels when disabled or capabilities.configureSession is false", () => {
     const busySession = makeSession({
       lockState: "busy",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: false,
-        steerTurn: false,
-        approveInteraction: false,
-        interruptTurn: false,
-        forkSession: false,
-        renameSession: false,
-        configureSession: false,
-        createSession: false,
-      },
+      capabilities: makeReadOnlyCapabilities(),
       config: {
         model: "claude-opus-5-5",
         effort: "xhigh",
@@ -233,13 +206,7 @@ describe("SessionConfigToolbar", () => {
       },
     });
 
-    render(
-      <SessionConfigToolbar
-        session={busySession}
-        options={makeOptions()}
-        onUpdateConfig={vi.fn()}
-      />,
-    );
+    renderToolbar({ session: busySession, onUpdateConfig: vi.fn() });
 
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.getByText("claude-opus-5-5")).toBeTruthy();
@@ -260,14 +227,7 @@ describe("SessionConfigToolbar", () => {
         permissionMode: "full-access",
       },
     });
-    render(
-      <SessionConfigToolbar
-        session={session}
-        options={makeOptions()}
-        disabled
-        onUpdateConfig={vi.fn()}
-      />,
-    );
+    renderToolbar({ session, disabled: true, onUpdateConfig: vi.fn() });
     const permission = screen.getByText("Full Access").parentElement!;
     expect(screen.queryByRole("button")).toBeNull();
     expect(permission.className).toBe(
@@ -304,13 +264,7 @@ describe("SessionConfigToolbar", () => {
       editable: { model: true, effort: true, permissionMode: true },
     });
 
-    render(
-      <SessionConfigToolbar
-        session={session}
-        options={options}
-        onUpdateConfig={vi.fn().mockResolvedValue(session)}
-      />,
-    );
+    renderToolbar({ session, options });
 
     expect(screen.getByRole("button", { name: "Model" })).toBeTruthy();
     expect(
@@ -325,14 +279,7 @@ describe("SessionConfigToolbar", () => {
       .fn()
       .mockRejectedValueOnce(new Error("Session is busy"));
 
-    const { rerender } = render(
-      <SessionConfigToolbar
-        session={session}
-        options={makeOptions()}
-        onUpdateConfig={onUpdateConfig}
-        onError={onError}
-      />,
-    );
+    const { rerender } = renderToolbar({ session, onUpdateConfig, onError });
 
     fireEvent.click(screen.getByRole("button", { name: "Reasoning effort" }));
     fireEvent.click(screen.getByRole("option", { name: "Low" }));
@@ -369,21 +316,19 @@ describe("SessionConfigToolbar", () => {
 
   it("capitalizes lowercase effort option labels returned by backend catalogs", () => {
     const onUpdateConfig = vi.fn();
-    render(
-      <SessionConfigToolbar
-        session={makeSession({ config: { model: "auto", effort: "low" } })}
-        options={makeOptions({
-          models: [{ value: "auto", label: "Auto" }],
-          efforts: [
-            { value: "low", label: "low", description: "Minimal reasoning." },
-            { value: "xhigh", label: "xhigh" },
-            { value: "max", label: "max" },
-          ],
-          current: { model: "auto", effort: "low" },
-        })}
-        onUpdateConfig={onUpdateConfig}
-      />,
-    );
+    renderToolbar({
+      session: makeSession({ config: { model: "auto", effort: "low" } }),
+      options: makeOptions({
+        models: [{ value: "auto", label: "Auto" }],
+        efforts: [
+          { value: "low", label: "low", description: "Minimal reasoning." },
+          { value: "xhigh", label: "xhigh" },
+          { value: "max", label: "max" },
+        ],
+        current: { model: "auto", effort: "low" },
+      }),
+      onUpdateConfig,
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Reasoning effort" }));
     const effortItems = screen.getAllByRole("option");
@@ -395,13 +340,7 @@ describe("SessionConfigToolbar", () => {
 
   it("shows Next turn indicator and tooltip context when editable while running", () => {
     const runningSession = makeSession({ status: "running" });
-    const { rerender } = render(
-      <SessionConfigToolbar
-        session={runningSession}
-        options={makeOptions()}
-        onUpdateConfig={vi.fn().mockResolvedValue(runningSession)}
-      />,
-    );
+    const { rerender } = renderToolbar({ session: runningSession });
 
     expect(screen.getByTestId("next-turn-config-label").textContent).toBe(
       "Next turn",

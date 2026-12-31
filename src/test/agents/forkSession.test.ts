@@ -3,161 +3,24 @@ import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
-import { AcpClient, type AcpTransport } from "../../agents/drivers/acpClient";
-import { AgyDriver } from "../../agents/drivers/agyDriver";
-import { ClaudeDriver } from "../../agents/drivers/claudeDriver";
-import {
-  ClaudeStreamClient,
-  type ClaudeStreamTransport,
-} from "../../agents/drivers/claudeStreamClient";
-import {
-  CodexAppServerClient,
-  type CodexRpcTransport,
-} from "../../agents/drivers/codexAppServerClient";
-import { CodexDriver } from "../../agents/drivers/codexDriver";
-import { CopilotDriver } from "../../agents/drivers/copilotDriver";
+import { AcpClient } from "../../agents/drivers/acpClient";
 import { captureDirectoryIdentity } from "../../agents/drivers/cwdValidation";
 import { AgentControlError, type SessionDelta } from "../../agents/types";
-
-class MockCodexTransport implements CodexRpcTransport {
-  sent: Array<Record<string, unknown>> = [];
-  closed = false;
-  closeAndWaitResult = true;
-  closeAndWaitCalls = 0;
-  private lineHandler?: (line: string) => void;
-  private closeHandler?: (reason?: string) => void;
-
-  constructor(
-    private readonly onSend?: (
-      msg: Record<string, unknown>,
-      transport: MockCodexTransport,
-    ) => void,
-  ) {}
-
-  send(line: string): void {
-    const parsed = JSON.parse(line) as Record<string, unknown>;
-    this.sent.push(parsed);
-    this.onSend?.(parsed, this);
-  }
-
-  emit(payload: Record<string, unknown>): void {
-    this.lineHandler?.(JSON.stringify(payload));
-  }
-
-  close(): void {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
-    this.closeHandler?.("closed");
-  }
-
-  async closeAndWait(): Promise<boolean> {
-    this.closeAndWaitCalls += 1;
-    this.close();
-    return this.closeAndWaitResult;
-  }
-
-  onLine(handler: (line: string) => void): void {
-    this.lineHandler = handler;
-  }
-
-  onClose(handler: (reason?: string) => void): void {
-    this.closeHandler = handler;
-  }
-}
-
-class MockClaudeTransport implements ClaudeStreamTransport {
-  sent: Array<Record<string, unknown>> = [];
-  closed = false;
-  private lineHandler?: (line: string) => void;
-  private closeHandler?: (reason?: string) => void;
-
-  constructor(
-    private readonly onSend?: (
-      msg: Record<string, unknown>,
-      transport: MockClaudeTransport,
-    ) => void,
-  ) {}
-
-  send(line: string): void {
-    const parsed = JSON.parse(line) as Record<string, unknown>;
-    this.sent.push(parsed);
-    this.onSend?.(parsed, this);
-  }
-
-  emit(payload: Record<string, unknown>): void {
-    this.lineHandler?.(JSON.stringify(payload));
-  }
-
-  close(): void {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
-    this.closeHandler?.("closed");
-  }
-
-  onLine(handler: (line: string) => void): void {
-    this.lineHandler = handler;
-  }
-
-  onClose(handler: (reason?: string) => void): void {
-    this.closeHandler = handler;
-  }
-}
-
-class MockAcpTransport implements AcpTransport {
-  sent: Array<Record<string, unknown>> = [];
-  closed = false;
-  closeAndWaitResult = true;
-  closeAndWaitCalls = 0;
-  private lineHandler?: (line: string) => void;
-  private closeHandler?: (reason?: string) => void;
-
-  constructor(
-    private readonly onSend?: (
-      msg: Record<string, unknown>,
-      transport: MockAcpTransport,
-    ) => void,
-  ) {}
-
-  send(line: string): void {
-    const parsed = JSON.parse(line) as Record<string, unknown>;
-    this.sent.push(parsed);
-    this.onSend?.(parsed, this);
-  }
-
-  async sendAsync(line: string): Promise<void> {
-    this.send(line);
-  }
-
-  emit(payload: Record<string, unknown>): void {
-    this.lineHandler?.(JSON.stringify(payload));
-  }
-
-  close(): void {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
-    this.closeHandler?.("closed");
-  }
-
-  async closeAndWait(): Promise<boolean> {
-    this.closeAndWaitCalls += 1;
-    this.close();
-    return this.closeAndWaitResult;
-  }
-
-  onLine(handler: (line: string) => void): void {
-    this.lineHandler = handler;
-  }
-
-  onClose(handler: (reason?: string) => void): void {
-    this.closeHandler = handler;
-  }
-}
+import {
+  ScriptedAcpTransport,
+  copilotConfigOptions,
+  makeAgyDriver,
+  makeCopilotDriver,
+} from "./acpTestFixtures";
+import {
+  ScriptedClaudeTransport,
+  makeClaudeDriver,
+} from "./claudeTestFixtures";
+import {
+  ScriptedCodexTransport,
+  codexRpcRoutes,
+  makeCodexDriver,
+} from "./codexTestFixtures";
 
 suite("Session Fork Drivers", () => {
   let tmpDir: string;
@@ -226,50 +89,41 @@ suite("Session Fork Drivers", () => {
       ];
       await fsPromises.writeFile(sourcePath, `${sourceLines.join("\n")}\n`);
 
-      const transports: MockCodexTransport[] = [];
       const deltas: SessionDelta[] = [];
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
+      const { driver, transports } = makeCodexDriver(codexHome, {
         now: () => Date.parse("2026-12-11T10:00:10.000Z"),
-        createAppServerClient: (opts) => {
-          const t = new MockCodexTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-            } else if (msg.method === "config/read") {
-              tr.emit({ id: msg.id, result: { config: {} } });
-            } else if (msg.method === "thread/fork") {
-              // Simulate Codex writing forked rollout with 0 turn_context and trailing task_started.
-              const childLines = [
-                JSON.stringify({
-                  type: "session_meta",
-                  timestamp: "2026-12-11T10:00:10.000Z",
-                  payload: {
-                    id: childId,
-                    cwd: projectDir,
-                    source: "cli",
-                    forked_from_id: sourceId,
-                  },
-                }),
-                sourceLines[2],
-                sourceLines[3],
-              ];
-              void fsPromises
-                .writeFile(childPath, `${childLines.join("\n")}\n`)
-                .then(() => {
-                  tr.emit({
-                    id: msg.id,
-                    result: { thread: { id: childId, path: childPath } },
-                  });
-                });
-            } else if (msg.method === "thread/name/set") {
-              tr.emit({ id: msg.id, result: {} });
-            }
-          });
-          transports.push(t);
-          return new CodexAppServerClient({ ...opts, transport: t });
-        },
+        createTransport: () =>
+          new ScriptedCodexTransport(
+            codexRpcRoutes({
+              "config/read": () => ({ result: { config: {} } }),
+              "thread/fork": async () => {
+                // Simulate Codex writing forked rollout with 0 turn_context and trailing task_started.
+                const childLines = [
+                  JSON.stringify({
+                    type: "session_meta",
+                    timestamp: "2026-12-11T10:00:10.000Z",
+                    payload: {
+                      id: childId,
+                      cwd: projectDir,
+                      source: "cli",
+                      forked_from_id: sourceId,
+                    },
+                  }),
+                  sourceLines[2],
+                  sourceLines[3],
+                ];
+                await fsPromises.writeFile(
+                  childPath,
+                  `${childLines.join("\n")}\n`,
+                );
+                return {
+                  result: { thread: { id: childId, path: childPath } },
+                };
+              },
+              "thread/name/set": () => ({ result: {} }),
+            }),
+            { syncReply: true, notifyOnClose: true },
+          ),
       });
       driver.startWatching(
         (d) => deltas.push(d),
@@ -314,33 +168,27 @@ suite("Session Fork Drivers", () => {
 
         const resumeCalls: Array<Record<string, unknown>> = [];
         const turnCalls: Array<Record<string, unknown>> = [];
-        const restarted = new CodexDriver({
-          getCodexHome: () => codexHome,
-          checkCliAvailable: async () => true,
-          checkDaemonSocket: async () => false,
+        const { driver: restarted } = makeCodexDriver(codexHome, {
           now: () => Date.parse("2026-12-11T10:00:20.000Z"),
-          createAppServerClient: (opts) => {
-            const t = new MockCodexTransport((msg, tr) => {
-              if (msg.method === "initialize") {
-                tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-              } else if (msg.method === "thread/queue/list") {
-                tr.emit({ id: msg.id, result: { data: [] } });
-              } else if (msg.method === "thread/resume") {
-                resumeCalls.push(msg.params as Record<string, unknown>);
-                tr.emit({
-                  id: msg.id,
-                  result: { thread: { id: childId, status: { type: "idle" } } },
-                });
-              } else if (msg.method === "turn/start") {
-                turnCalls.push(msg.params as Record<string, unknown>);
-                tr.emit({
-                  id: msg.id,
-                  result: { turn: { id: "turn-2" } },
-                });
-              }
-            });
-            return new CodexAppServerClient({ ...opts, transport: t });
-          },
+          createTransport: () =>
+            new ScriptedCodexTransport(
+              codexRpcRoutes({
+                "thread/queue/list": () => ({ result: { data: [] } }),
+                "thread/resume": (params) => {
+                  resumeCalls.push(params);
+                  return {
+                    result: {
+                      thread: { id: childId, status: { type: "idle" } },
+                    },
+                  };
+                },
+                "turn/start": (params) => {
+                  turnCalls.push(params);
+                  return { result: { turn: { id: "turn-2" } } };
+                },
+              }),
+              { syncReply: true, notifyOnClose: true },
+            ),
         });
         try {
           const loaded = await restarted.getSession(childId);
@@ -382,19 +230,13 @@ suite("Session Fork Drivers", () => {
         })}\n`,
       );
 
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const t = new MockCodexTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-            } else if (msg.method === "config/read") {
-              tr.emit({ id: msg.id, result: { config: {} } });
-            } else if (msg.method === "thread/fork") {
-              void fsPromises
-                .writeFile(
+      const { driver } = makeCodexDriver(codexHome, {
+        createTransport: () =>
+          new ScriptedCodexTransport(
+            codexRpcRoutes({
+              "config/read": () => ({ result: { config: {} } }),
+              "thread/fork": async () => {
+                await fsPromises.writeFile(
                   childPath,
                   `${JSON.stringify({
                     type: "session_meta",
@@ -405,20 +247,15 @@ suite("Session Fork Drivers", () => {
                       forked_from_id: sourceId,
                     },
                   })}\n`,
-                )
-                .then(() => {
-                  tr.emit({
-                    id: msg.id,
-                    result: { thread: { id: childId, path: childPath } },
-                  });
-                });
-            } else if (msg.method === "thread/name/set") {
-              tr.emit({ id: msg.id, result: {} });
-            }
-          });
-          t.closeAndWaitResult = false;
-          return new CodexAppServerClient({ ...opts, transport: t });
-        },
+                );
+                return {
+                  result: { thread: { id: childId, path: childPath } },
+                };
+              },
+              "thread/name/set": () => ({ result: {} }),
+            }),
+            { syncReply: true, notifyOnClose: true, closeAndWaitResult: false },
+          ),
       });
       try {
         const cwdIdentity = await captureDirectoryIdentity(projectDir);
@@ -517,9 +354,7 @@ suite("Session Fork Drivers", () => {
         `${records.join("\n")}\n{"type":"user","partial":`,
       );
 
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
-        checkCliAvailable: async () => true,
+      const { driver } = makeClaudeDriver(claudeHome, {
         isPidAlive: () => true,
         isTrustedWorkspacePath: async (p) => p === projectDir,
       });
@@ -553,30 +388,23 @@ suite("Session Fork Drivers", () => {
           permissionMode: "plan",
         });
 
-        let spawnedPermissionMode: string | undefined;
-        const restarted = new ClaudeDriver({
-          getClaudeHome: () => claudeHome,
-          checkCliAvailable: async () => true,
+        const { driver: restarted, spawned } = makeClaudeDriver(claudeHome, {
           isPidAlive: () => true,
-          createStreamClient: (opts) => {
-            spawnedPermissionMode = opts.initialPermissionMode;
-            const tr = new MockClaudeTransport((msg, t) => {
-              if (msg.type === "control_request") {
-                const req = msg.request as Record<string, unknown>;
+          createTransport: () =>
+            new ScriptedClaudeTransport({
+              notifyOnClose: true,
+              onControlSend: (req, reqId, t) => {
                 if (req.subtype === "initialize") {
-                  t.emit({
-                    type: "control_response",
-                    response: {
-                      subtype: "success",
-                      request_id: msg.request_id,
-                      response: { current_permission_mode: "plan" },
-                    },
-                  });
+                  t.replyControlSuccess(
+                    reqId,
+                    { current_permission_mode: "plan" },
+                    { sync: true },
+                  );
+                  return true;
                 }
-              }
-            });
-            return new ClaudeStreamClient({ ...opts, transport: tr });
-          },
+                return false;
+              },
+            }),
         });
         try {
           const loaded = await restarted.getSession(forked.nativeId);
@@ -586,7 +414,7 @@ suite("Session Fork Drivers", () => {
           assert.strictEqual(loaded.config?.permissionMode, "plan");
 
           await restarted.sendMessage(forked.nativeId, { text: "Hi plan" });
-          assert.strictEqual(spawnedPermissionMode, "plan");
+          assert.strictEqual(spawned[0]?.opts.initialPermissionMode, "plan");
         } finally {
           restarted.dispose();
         }
@@ -610,9 +438,7 @@ suite("Session Fork Drivers", () => {
         })}\n`,
       );
 
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
-        checkCliAvailable: async () => true,
+      const { driver } = makeClaudeDriver(claudeHome, {
         isTrustedWorkspacePath: async () => false,
       });
       try {
@@ -709,9 +535,7 @@ suite("Session Fork Drivers", () => {
         `${eventsLines.join("\n")}\n`,
       );
 
-      const driver = new CopilotDriver({
-        getCopilotHome: () => copilotHome,
-        checkCliAvailable: async () => true,
+      const { driver } = makeCopilotDriver(copilotHome, {
         isPidAlive: () => true,
       });
       try {
@@ -761,69 +585,37 @@ suite("Session Fork Drivers", () => {
         // Fresh CopilotDriver restart: verify wire-order fail-closed enforcement
         // if a trailing session/update reverts allow_all back to "on".
         const setConfigCalls: Array<Record<string, unknown>> = [];
-        const restarted = new CopilotDriver({
-          getCopilotHome: () => copilotHome,
-          checkCliAvailable: async () => true,
-          isPidAlive: () => false,
+        const { driver: restarted } = makeCopilotDriver(copilotHome, {
           createTransport: () =>
-            new MockAcpTransport((msg, tr) => {
-              if (msg.method === "initialize") {
-                tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-              } else if (msg.method === "session/load") {
-                tr.emit({
-                  id: msg.id,
-                  result: {
-                    configOptions: [
-                      {
-                        id: "allow_all",
-                        currentValue: "on",
-                        options: [
-                          { value: "off", name: "Manual" },
-                          { value: "on", name: "Allow All" },
-                        ],
-                      },
-                    ],
-                  },
-                });
-              } else if (msg.method === "session/set_config_option") {
-                setConfigCalls.push(msg.params as Record<string, unknown>);
-                // Reply with allow_all=off, then immediately emit a reverting update to "on".
-                tr.emit({
-                  id: msg.id,
-                  result: {
-                    configOptions: [
-                      {
-                        id: "allow_all",
-                        currentValue: "off",
-                        options: [
-                          { value: "off", name: "Manual" },
-                          { value: "on", name: "Allow All" },
-                        ],
-                      },
-                    ],
-                  },
-                });
-                tr.emit({
-                  jsonrpc: "2.0",
-                  method: "session/update",
-                  params: {
-                    sessionId: forked.nativeId,
-                    update: {
-                      sessionUpdate: "config_option_update",
-                      configOptions: [
-                        {
-                          id: "allow_all",
-                          currentValue: "on",
-                          options: [
-                            { value: "off", name: "Manual" },
-                            { value: "on", name: "Allow All" },
-                          ],
-                        },
-                      ],
+            new ScriptedAcpTransport({
+              notifyOnClose: true,
+              config: {
+                state: { allow_all: "on" },
+                syncReply: true,
+                build: (s) =>
+                  copilotConfigOptions(s, { permissionCategory: null }),
+                afterSetConfig: (_cid, _val, msg, tr) => {
+                  setConfigCalls.push(msg.params as Record<string, unknown>);
+                  // Reply with allow_all=off, then immediately emit a reverting update to "on".
+                  tr.emit({
+                    id: msg.id,
+                    result: {
+                      configOptions: copilotConfigOptions(
+                        { allow_all: "off" },
+                        { permissionCategory: null },
+                      ),
                     },
-                  },
-                });
-              }
+                  });
+                  tr.emitConfigUpdate(
+                    forked.nativeId,
+                    copilotConfigOptions(
+                      { allow_all: "on" },
+                      { permissionCategory: null },
+                    ),
+                  );
+                  return false;
+                },
+              },
             }),
         });
         try {
@@ -898,69 +690,62 @@ suite("Session Fork Drivers", () => {
         })}\n`,
       );
 
-      let forkTransport: MockAcpTransport | undefined;
-      const driver = new AgyDriver({
-        getAgyHome: () => agyHome,
-        checkCliAvailable: async () => true,
+      const modeOptions = (currentValue: string) => [
+        {
+          id: "mode",
+          currentValue,
+          options: [
+            { value: "default", name: "Default" },
+            { value: "accept-edits", name: "Accept edits" },
+          ],
+        },
+      ];
+      const { driver, transports: forkTransports } = makeAgyDriver(agyHome, {
         isPresenceLocked: async (_lockPath, id) => id === sourceId,
-        createTransport: () => {
-          const tr = new MockAcpTransport((msg, t) => {
-            if (msg.method === "initialize") {
-              t.emit({
-                id: msg.id,
-                result: {
-                  protocolVersion: 1,
-                  agentCapabilities: { sessionCapabilities: { fork: {} } },
-                },
-              });
-            } else if (msg.method === "session/fork") {
-              void Promise.all([
-                fsPromises.mkdir(path.join(agyHome, "brain", childId), {
-                  recursive: true,
-                }),
-                fsPromises.writeFile(
-                  path.join(agyHome, "conversations", `${childId}.db`),
-                  "sqlite-forked",
-                ),
-              ]).then(() => {
+        createTransport: () =>
+          new ScriptedAcpTransport({
+            notifyOnClose: true,
+            onSend: (msg, t) => {
+              if (msg.method === "initialize") {
                 t.emit({
                   id: msg.id,
                   result: {
-                    sessionId: childId,
-                    configOptions: [
-                      {
-                        id: "mode",
-                        currentValue: "accept-edits",
-                        options: [
-                          { value: "default", name: "Default" },
-                          { value: "accept-edits", name: "Accept edits" },
-                        ],
-                      },
-                    ],
+                    protocolVersion: 1,
+                    agentCapabilities: { sessionCapabilities: { fork: {} } },
                   },
                 });
-              });
-            } else if (msg.method === "session/set_config_option") {
-              t.emit({
-                id: msg.id,
-                result: {
-                  configOptions: [
-                    {
-                      id: "mode",
-                      currentValue: "default",
-                      options: [
-                        { value: "default", name: "Default" },
-                        { value: "accept-edits", name: "Accept edits" },
-                      ],
+                return true;
+              }
+              if (msg.method === "session/fork") {
+                void Promise.all([
+                  fsPromises.mkdir(path.join(agyHome, "brain", childId), {
+                    recursive: true,
+                  }),
+                  fsPromises.writeFile(
+                    path.join(agyHome, "conversations", `${childId}.db`),
+                    "sqlite-forked",
+                  ),
+                ]).then(() => {
+                  t.emit({
+                    id: msg.id,
+                    result: {
+                      sessionId: childId,
+                      configOptions: modeOptions("accept-edits"),
                     },
-                  ],
-                },
-              });
-            }
-          });
-          forkTransport = tr;
-          return tr;
-        },
+                  });
+                });
+                return true;
+              }
+              if (msg.method === "session/set_config_option") {
+                t.emit({
+                  id: msg.id,
+                  result: { configOptions: modeOptions("default") },
+                });
+                return true;
+              }
+              return false;
+            },
+          }),
       });
 
       try {
@@ -977,54 +762,29 @@ suite("Session Fork Drivers", () => {
         assert.strictEqual(forked.nativeId, childId);
         assert.strictEqual(forked.forkedFrom, `antigravity:${sourceId}`);
         assert.strictEqual(forked.config?.permissionMode, "default");
-        assert.strictEqual(forkTransport?.closeAndWaitCalls, 1);
+        assert.strictEqual(forkTransports[0]?.closeAndWaitCalls, 1);
 
         // Fresh AgyDriver restart: child fork must appear, subagent without marker must NOT appear.
         const loadSetCalls: Array<Record<string, unknown>> = [];
-        const restarted = new AgyDriver({
-          getAgyHome: () => agyHome,
-          checkCliAvailable: async () => true,
-          isPresenceLocked: async () => false,
+        const { driver: restarted } = makeAgyDriver(agyHome, {
           createTransport: () =>
-            new MockAcpTransport((msg, t) => {
-              if (msg.method === "initialize") {
-                t.emit({ id: msg.id, result: { protocolVersion: 1 } });
-              } else if (msg.method === "session/load") {
-                t.emit({
-                  id: msg.id,
-                  result: {
-                    configOptions: [
-                      {
-                        id: "mode",
-                        currentValue: "accept-edits",
-                        options: [
-                          { value: "default", name: "Default" },
-                          { value: "accept-edits", name: "Accept edits" },
-                        ],
-                      },
-                    ],
-                  },
-                });
-              } else if (msg.method === "session/set_config_option") {
-                loadSetCalls.push(msg.params as Record<string, unknown>);
-                t.emit({
-                  id: msg.id,
-                  result: {
-                    configOptions: [
-                      {
-                        id: "mode",
-                        currentValue: "default",
-                        options: [
-                          { value: "default", name: "Default" },
-                          { value: "accept-edits", name: "Accept edits" },
-                        ],
-                      },
-                    ],
-                  },
-                });
-              } else if (msg.method === "session/prompt") {
-                t.emit({ id: msg.id, result: { stopReason: "end_turn" } });
-              }
+            new ScriptedAcpTransport({
+              notifyOnClose: true,
+              config: {
+                state: { mode: "accept-edits" },
+                syncReply: true,
+                build: (s) => modeOptions(s.mode),
+                afterSetConfig: (_cid, _val, msg) => {
+                  loadSetCalls.push(msg.params as Record<string, unknown>);
+                },
+              },
+              onSend: (msg, t) => {
+                if (msg.method === "session/prompt") {
+                  t.emit({ id: msg.id, result: { stopReason: "end_turn" } });
+                  return true;
+                }
+                return false;
+              },
             }),
         });
         try {
@@ -1051,11 +811,9 @@ suite("Session Fork Drivers", () => {
   suite("AcpClient.loadSession wire-order config updates", () => {
     test("forwards config_option_update during loadingSessionId while suppressing historical message chunks", async () => {
       const receivedUpdates: Array<Record<string, unknown>> = [];
-      let transportRef!: MockAcpTransport;
-      const client = new AcpClient({
-        label: "test",
-        transport: new MockAcpTransport((msg, tr) => {
-          transportRef = tr;
+      const transportRef = new ScriptedAcpTransport({
+        notifyOnClose: true,
+        onSend: (msg, tr) => {
           if (msg.method === "session/load") {
             tr.emit({
               jsonrpc: "2.0",
@@ -1065,20 +823,18 @@ suite("Session Fork Drivers", () => {
                 update: { sessionUpdate: "user_message_chunk", content: "old" },
               },
             });
-            tr.emit({
-              jsonrpc: "2.0",
-              method: "session/update",
-              params: {
-                sessionId: "s1",
-                update: {
-                  sessionUpdate: "config_option_update",
-                  configOptions: [{ id: "mode", currentValue: "default" }],
-                },
-              },
-            });
+            tr.emitConfigUpdate("s1", [
+              { id: "mode", currentValue: "default" },
+            ]);
             tr.emit({ id: msg.id, result: { ok: true } });
+            return true;
           }
-        }),
+          return false;
+        },
+      });
+      const client = new AcpClient({
+        label: "test",
+        transport: transportRef,
         onSessionUpdate: (_sid, update) => {
           receivedUpdates.push(update);
         },
@@ -1166,9 +922,7 @@ suite("Session Fork Drivers", () => {
       ];
       await fsPromises.writeFile(srcPath, `${lines.join("\n")}\n`, "utf8");
 
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
-        checkCliAvailable: async () => true,
+      const { driver } = makeClaudeDriver(claudeHome, {
         isTrustedWorkspacePath: async () => true,
       });
       try {
@@ -1226,9 +980,7 @@ suite("Session Fork Drivers", () => {
           "utf8",
         );
 
-        const fresh = new ClaudeDriver({
-          getClaudeHome: () => claudeHome,
-          checkCliAvailable: async () => true,
+        const { driver: fresh } = makeClaudeDriver(claudeHome, {
           isTrustedWorkspacePath: async () => true,
         });
         try {
@@ -1318,23 +1070,15 @@ suite("Session Fork Drivers", () => {
       );
 
       const recordedForkParams: Array<Record<string, unknown>> = [];
-      const driver = new CodexDriver({
-        getCodexHome: () => codexHome,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) =>
-          new CodexAppServerClient({
-            ...opts,
-            transport: new MockCodexTransport((msg, tr) => {
-              if (msg.method === "initialize") {
-                tr.emit({ id: msg.id, result: { userAgent: "codex/test" } });
-              } else if (msg.method === "config/read") {
-                tr.emit({
-                  id: msg.id,
-                  result: { config: { sandbox_mode: "read-only" } },
-                });
-              } else if (msg.method === "thread/fork") {
-                recordedForkParams.push(msg.params as Record<string, unknown>);
+      const { driver } = makeCodexDriver(codexHome, {
+        createTransport: () =>
+          new ScriptedCodexTransport(
+            codexRpcRoutes({
+              "config/read": () => ({
+                result: { config: { sandbox_mode: "read-only" } },
+              }),
+              "thread/fork": async (params) => {
+                recordedForkParams.push(params);
                 // Write >70 KiB valid line-1 session_meta to verify bounded reader handles >64 KiB headers.
                 const bigMeta = JSON.stringify({
                   timestamp: "2026-12-11T10:05:00.000Z",
@@ -1346,19 +1090,15 @@ suite("Session Fork Drivers", () => {
                     padding: "x".repeat(72 * 1024),
                   },
                 });
-                void fsPromises
-                  .writeFile(childRollout, `${bigMeta}\n`)
-                  .then(() => {
-                    tr.emit({
-                      id: msg.id,
-                      result: { thread: { id: childId, path: childRollout } },
-                    });
-                  });
-              } else if (msg.method === "thread/name/set") {
-                tr.emit({ id: msg.id, result: {} });
-              }
+                await fsPromises.writeFile(childRollout, `${bigMeta}\n`);
+                return {
+                  result: { thread: { id: childId, path: childRollout } },
+                };
+              },
+              "thread/name/set": () => ({ result: {} }),
             }),
-          }),
+            { syncReply: true, notifyOnClose: true },
+          ),
       });
 
       try {
@@ -1427,15 +1167,8 @@ suite("Session Fork Drivers", () => {
         })}\n`,
       );
 
-      let spawned = false;
-      const driver = new AgyDriver({
-        getAgyHome: () => agyHome,
-        checkCliAvailable: async () => true,
-        isPresenceLocked: async () => false,
-        createTransport: () => {
-          spawned = true;
-          return new MockAcpTransport(() => undefined);
-        },
+      const { driver, transports } = makeAgyDriver(agyHome, {
+        createTransport: () => new ScriptedAcpTransport(),
       });
       try {
         await assert.rejects(
@@ -1447,7 +1180,7 @@ suite("Session Fork Drivers", () => {
           },
         );
         assert.strictEqual(
-          spawned,
+          transports.length > 0,
           false,
           "ACP child must not spawn on cwd mismatch",
         );
@@ -1462,9 +1195,7 @@ suite("Session Fork Drivers", () => {
       }
       const symlinkHome = path.join(tmpDir, "symlink-to-cross-os");
       await fsPromises.symlink("/mnt/c/Users/fake/.copilot", symlinkHome);
-      const driver = new CopilotDriver({
-        getCopilotHome: () => symlinkHome,
-        checkCliAvailable: async () => true,
+      const { driver } = makeCopilotDriver(symlinkHome, {
         platform: "linux",
       });
       try {
@@ -1510,14 +1241,8 @@ suite("Session Fork Drivers", () => {
         ].join("\n") + "\n",
       );
 
-      let spawned = false;
-      const driver = new CopilotDriver({
-        getCopilotHome: () => copilotHome,
-        checkCliAvailable: async () => true,
-        createTransport: () => {
-          spawned = true;
-          return new MockAcpTransport(() => undefined);
-        },
+      const { driver, transports } = makeCopilotDriver(copilotHome, {
+        createTransport: () => new ScriptedAcpTransport(),
       });
       try {
         const snap = await driver.getSession(childId);
@@ -1534,7 +1259,11 @@ suite("Session Fork Drivers", () => {
             return true;
           },
         );
-        assert.strictEqual(spawned, false, "Must not spawn ACP client");
+        assert.strictEqual(
+          transports.length > 0,
+          false,
+          "Must not spawn ACP client",
+        );
       } finally {
         driver.dispose();
       }
@@ -1598,9 +1327,7 @@ suite("Session Fork Drivers", () => {
         ].join("\n") + "\n",
       );
 
-      const driver = new ClaudeDriver({
-        getClaudeHome: () => claudeHome,
-        checkCliAvailable: async () => true,
+      const { driver } = makeClaudeDriver(claudeHome, {
         isTrustedWorkspacePath: async () => true,
       });
       try {
@@ -1630,9 +1357,7 @@ suite("Session Fork Drivers", () => {
         );
 
         // Fresh driver must still see pre-turn fork guard active (`permissionMode: "default"`).
-        const driver2 = new ClaudeDriver({
-          getClaudeHome: () => claudeHome,
-          checkCliAvailable: async () => true,
+        const { driver: driver2 } = makeClaudeDriver(claudeHome, {
           isTrustedWorkspacePath: async () => true,
         });
         try {
@@ -1672,19 +1397,13 @@ suite("Session Fork Drivers", () => {
         })}\n`,
       );
 
-      const driver = new CodexDriver({
-        getCodexHome: () => aliasCodexHome,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const t = new MockCodexTransport((msg, tr) => {
-            if (msg.method === "initialize") {
-              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
-            } else if (msg.method === "config/read") {
-              tr.emit({ id: msg.id, result: { config: {} } });
-            } else if (msg.method === "thread/fork") {
-              void fsPromises
-                .writeFile(
+      const { driver } = makeCodexDriver(aliasCodexHome, {
+        createTransport: () =>
+          new ScriptedCodexTransport(
+            codexRpcRoutes({
+              "config/read": () => ({ result: { config: {} } }),
+              "thread/fork": async () => {
+                await fsPromises.writeFile(
                   childPath,
                   `${JSON.stringify({
                     type: "session_meta",
@@ -1696,19 +1415,15 @@ suite("Session Fork Drivers", () => {
                       forked_from_id: srcId,
                     },
                   })}\n`,
-                )
-                .then(() => {
-                  tr.emit({
-                    id: msg.id,
-                    result: { thread: { id: childId, path: childPath } },
-                  });
-                });
-            } else if (msg.method === "thread/name/set") {
-              tr.emit({ id: msg.id, result: {} });
-            }
-          });
-          return new CodexAppServerClient({ ...opts, transport: t });
-        },
+                );
+                return {
+                  result: { thread: { id: childId, path: childPath } },
+                };
+              },
+              "thread/name/set": () => ({ result: {} }),
+            }),
+            { syncReply: true, notifyOnClose: true },
+          ),
       });
       try {
         const cwdIdentity = await captureDirectoryIdentity(projectDir);

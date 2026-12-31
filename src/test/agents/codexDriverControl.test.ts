@@ -9,173 +9,26 @@ import {
   codexQuestionReply,
 } from "../../agents/codexQuestionReply";
 import {
-  CodexAppServerClient,
-  type CodexAppServerClientOptions,
-  type CodexRpcTransport,
-} from "../../agents/drivers/codexAppServerClient";
-import {
-  CodexDriver,
   normalizeCodexPermissionMode,
   parseCodexSessionIndex,
 } from "../../agents/drivers/codexDriver";
-import { captureDirectoryIdentity } from "../../agents/drivers/cwdValidation";
-import { serializeCwdIdentity } from "../../agents/drivers/pathSafety";
 import {
   AgentControlError,
   type SessionDelta,
   type SessionQueueSnapshot,
   type SessionStreamEvent,
 } from "../../agents/types";
-
-interface RpcCallRecord {
-  method: string;
-  params: unknown;
-}
-
-type RpcResponse =
-  { result?: unknown; error?: { code: number; message: string } } | undefined;
-
-type RpcHandler = (
-  method: string,
-  params: unknown,
-  transport: ScriptedTransport,
-) => RpcResponse | Promise<RpcResponse>;
-
-class ScriptedTransport implements CodexRpcTransport {
-  readonly calls: RpcCallRecord[] = [];
-  readonly serverResponses: Array<{
-    id: string | number;
-    result?: unknown;
-    error?: { code: number; message: string };
-  }> = [];
-  closed = false;
-
-  private lineHandler?: (line: string) => void;
-  private closeHandler?: (reason?: string) => void;
-  private readonly handler: RpcHandler;
-
-  constructor(handler: RpcHandler) {
-    this.handler = handler;
-  }
-
-  send(line: string): void {
-    if (this.closed) {
-      throw new Error("transport closed");
-    }
-    const msg = JSON.parse(line) as Record<string, unknown>;
-    if (typeof msg.method === "string") {
-      this.calls.push({ method: msg.method, params: msg.params });
-      if (msg.id !== undefined) {
-        const response =
-          msg.method === "initialize"
-            ? { result: { userAgent: "codex/0.172.0" } }
-            : this.handler(msg.method, msg.params, this);
-        const emit = (resolved: RpcResponse) => {
-          if (resolved && !this.closed) {
-            this.lineHandler?.(JSON.stringify({ id: msg.id, ...resolved }));
-          }
-        };
-        if (response instanceof Promise) {
-          void response.then(emit);
-        } else if (response) {
-          queueMicrotask(() => emit(response));
-        }
-      }
-      return;
-    }
-
-    // Response from client to a server-initiated request.
-    if (typeof msg.id === "number" || typeof msg.id === "string") {
-      this.serverResponses.push({
-        id: msg.id,
-        ...(msg.result !== undefined ? { result: msg.result } : {}),
-        ...(msg.error !== undefined
-          ? { error: msg.error as { code: number; message: string } }
-          : {}),
-      });
-    }
-  }
-
-  close(): void {
-    this.closed = true;
-  }
-
-  onLine(handler: (line: string) => void): void {
-    this.lineHandler = handler;
-  }
-
-  onClose(handler: (reason?: string) => void): void {
-    this.closeHandler = handler;
-  }
-
-  emitNotification(method: string, params?: unknown): void {
-    this.lineHandler?.(JSON.stringify({ method, params }));
-  }
-
-  emitServerRequest(
-    id: string | number,
-    method: string,
-    params?: unknown,
-  ): void {
-    this.lineHandler?.(JSON.stringify({ id, method, params }));
-  }
-
-  simulateCrash(reason = "child exited"): void {
-    this.closed = true;
-    this.closeHandler?.(reason);
-  }
-}
-
-async function writeRollout(
-  codexHome: string,
-  nativeId: string,
-  title = "Demo thread",
-): Promise<string> {
-  const filePath = path.join(
-    codexHome,
-    "sessions",
-    "2026",
-    "12",
-    "09",
-    `rollout-2026-12-09T12-00-00-${nativeId}.jsonl`,
-  );
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const records = [
-    {
-      timestamp: "2026-12-09T12:00:00.000Z",
-      type: "session_meta",
-      payload: {
-        id: nativeId,
-        timestamp: "2026-12-09T12:00:00.000Z",
-        cwd: "/workspace/demo",
-        source: "cli",
-      },
-    },
-    {
-      timestamp: "2026-12-09T12:00:01.000Z",
-      type: "event_msg",
-      payload: {
-        type: "item_completed",
-        item: {
-          type: "UserMessage",
-          id: "u1",
-          content: [{ type: "text", text: title }],
-        },
-      },
-    },
-    {
-      timestamp: "2026-12-09T12:00:02.000Z",
-      type: "event_msg",
-      payload: { type: "task_complete" },
-    },
-  ];
-  await fs.writeFile(
-    filePath,
-    `${records.map((r) => JSON.stringify(r)).join("\n")}\n`,
-    "utf8",
-  );
-  return filePath;
-}
+import { isControlError, sleep } from "./acpTestFixtures";
+import {
+  type CodexRpcCallRecord,
+  EMPTY_QUEUE_LIST,
+  IDLE_THREAD_RESUME,
+  ScriptedCodexTransport,
+  appendCodexTurnContext,
+  makeCodexDriver,
+  seedCodexForkSession,
+  writeCodexRollout,
+} from "./codexTestFixtures";
 
 suite("CodexDriver Interactive Control Test Suite", () => {
   let tmpDir: string;
@@ -190,7 +43,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("managed async answers bind to the latest question, turn and original titles", async () => {
     const id = "00000000-0000-4000-8000-000000000112";
-    const file = await writeRollout(tmpDir, id);
+    const file = await writeCodexRollout(tmpDir, id);
     const record = (payload: object) =>
       fs.appendFile(
         file,
@@ -209,26 +62,15 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         },
       });
     let steers = 0;
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) =>
-        new CodexAppServerClient({
-          ...opts,
-          transport: new ScriptedTransport((method) => {
-            if (method === "thread/resume") {
-              return { result: { thread: { status: { type: "idle" } } } };
-            }
-            if (method === "turn/start") {
-              return { result: { turn: { id: "turn" } } };
-            }
-            if (method === "turn/steer") {
-              steers++;
-            }
-            return { result: {} };
-          }),
-        }),
+    const { driver } = makeCodexDriver(tmpDir, {
+      routes: {
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "turn/start": () => ({ result: { turn: { id: "turn" } } }),
+        "turn/steer": () => {
+          steers++;
+          return { result: {} };
+        },
+      },
     });
     try {
       await driver.listSessions();
@@ -270,7 +112,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("answers an unanswered async question after its turn finishes idle via turn/start without resuming stale questions", async () => {
     const id = "00000000-0000-4000-8000-000000000113";
-    const file = await writeRollout(tmpDir, id);
+    const file = await writeCodexRollout(tmpDir, id);
     const record = (payload: object) =>
       fs.appendFile(
         file,
@@ -301,28 +143,15 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     });
     await record({ type: "task_complete", turn_id: "t1" });
 
-    let spawns = 0;
     const startedTexts: string[] = [];
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        spawns++;
-        return new CodexAppServerClient({
-          ...opts,
-          transport: new ScriptedTransport((method, params) => {
-            if (method === "thread/resume") {
-              return { result: { thread: { status: { type: "idle" } } } };
-            }
-            if (method === "turn/start") {
-              const rec = params as { input?: { text?: string }[] };
-              startedTexts.push(rec?.input?.[0]?.text ?? "");
-              return { result: { turn: { id: "t2" } } };
-            }
-            return { result: {} };
-          }),
-        });
+    const { driver, transports } = makeCodexDriver(tmpDir, {
+      routes: {
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "turn/start": (params) => {
+          const rec = params as { input?: { text?: string }[] };
+          startedTexts.push(rec?.input?.[0]?.text ?? "");
+          return { result: { turn: { id: "t2" } } };
+        },
       },
     });
 
@@ -343,7 +172,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         }),
         /question/,
       );
-      assert.strictEqual(spawns, 0);
+      assert.strictEqual(transports.length, 0);
 
       // Stale / mismatched question reply must fail before spawning app-server.
       await assert.rejects(
@@ -353,7 +182,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         }),
         /question/,
       );
-      assert.strictEqual(spawns, 0);
+      assert.strictEqual(transports.length, 0);
 
       // Post-completion non-metadata response_item makes the turn ineligible until a clean completion.
       await fs.appendFile(
@@ -377,12 +206,12 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         }),
         /question/,
       );
-      assert.strictEqual(spawns, 0);
+      assert.strictEqual(transports.length, 0);
 
       // Clean turn with mixed non-string function_call_output BEFORE task_complete succeeds,
       // and concurrent second submission is rejected before dispatching a duplicate turn/start.
       const cleanId = "00000000-0000-4000-8000-000000000114";
-      const cleanFile = await writeRollout(tmpDir, cleanId);
+      const cleanFile = await writeCodexRollout(tmpDir, cleanId);
       const recordClean = (payload: object, type = "event_msg") =>
         fs.appendFile(cleanFile, JSON.stringify({ type, payload }) + "\n");
       await recordClean({ type: "task_started", turn_id: "t1" });
@@ -440,12 +269,12 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         rejected[0].reason instanceof AgentControlError &&
           rejected[0].reason.code === "session_busy",
       );
-      assert.strictEqual(spawns, 1);
+      assert.strictEqual(transports.length, 1);
       assert.deepStrictEqual(startedTexts, [combined]);
 
       // Aborted trailing turn with async question must be rejected without spawning app-server.
       const abortedId = "00000000-0000-4000-8000-000000000115";
-      const abortedFile = await writeRollout(tmpDir, abortedId);
+      const abortedFile = await writeCodexRollout(tmpDir, abortedId);
       const recordAborted = (payload: object) =>
         fs.appendFile(
           abortedFile,
@@ -472,11 +301,11 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         }),
         /question/,
       );
-      assert.strictEqual(spawns, 1);
+      assert.strictEqual(transports.length, 1);
 
       // Failed trailing task_complete (even with non-message payload.error) must be rejected.
       const failedId = "00000000-0000-4000-8000-000000000116";
-      const failedFile = await writeRollout(tmpDir, failedId);
+      const failedFile = await writeCodexRollout(tmpDir, failedId);
       const recordFailed = (payload: object) =>
         fs.appendFile(
           failedFile,
@@ -507,11 +336,11 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         }),
         /question/,
       );
-      assert.strictEqual(spawns, 1);
+      assert.strictEqual(transports.length, 1);
 
       // An ordinary send already in flight blocks a competing question reply.
       const raceId = "00000000-0000-4000-8000-000000000117";
-      const raceFile = await writeRollout(tmpDir, raceId);
+      const raceFile = await writeCodexRollout(tmpDir, raceId);
       const recordRace = (payload: object) =>
         fs.appendFile(
           raceFile,
@@ -548,7 +377,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       // A large (>512 KiB) tool output between two async question calls in the
       // same turn must not drop the earlier question from disk verification.
       const largeId = "00000000-0000-4000-8000-000000000118";
-      const largeFile = await writeRollout(tmpDir, largeId);
+      const largeFile = await writeCodexRollout(tmpDir, largeId);
       const recordLarge = (type: string, payload: object) =>
         fs.appendFile(largeFile, JSON.stringify({ type, payload }) + "\n");
       await recordLarge("event_msg", {
@@ -616,30 +445,13 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("viewing sessions never spawns app-server; first write uses managed mode with excludeTurns and no policy override", async () => {
     const threadId = "00000000-0000-4000-8000-000000000101";
-    await writeRollout(tmpDir, threadId, "Lazy spawn test");
+    await writeCodexRollout(tmpDir, threadId, "Lazy spawn test");
 
-    const spawned: Array<{
-      mode: "daemon" | "managed";
-      transport: ScriptedTransport;
-    }> = [];
-
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver, spawned } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts: CodexAppServerClientOptions) => {
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/resume") {
-            return { result: { thread: { status: { type: "idle" } } } };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_1" } } };
-          }
-          return { result: {} };
-        });
-        spawned.push({ mode: opts.mode, transport });
-        return new CodexAppServerClient({ ...opts, transport });
+      routes: {
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "turn/start": () => ({ result: { turn: { id: "turn_1" } } }),
       },
     });
 
@@ -692,48 +504,25 @@ suite("CodexDriver Interactive Control Test Suite", () => {
   test("daemon attached mode is ONLY used when thread is already in thread/loaded/list, and backfills activeTurnId", async () => {
     const loadedId = "00000000-0000-4000-8000-000000000201";
     const unloadedId = "00000000-0000-4000-8000-000000000202";
-    await writeRollout(tmpDir, loadedId, "Loaded in daemon");
-    await writeRollout(tmpDir, unloadedId, "Idle on disk");
+    await writeCodexRollout(tmpDir, loadedId, "Loaded in daemon");
+    await writeCodexRollout(tmpDir, unloadedId, "Idle on disk");
 
-    const spawned: Array<{
-      mode: "daemon" | "managed";
-      transport: ScriptedTransport;
-    }> = [];
-
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver, spawned } = makeCodexDriver(tmpDir, {
       checkDaemonSocket: async () => true,
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          if (method === "thread/loaded/list") {
-            return { result: { data: [loadedId] } };
-          }
-          if (method === "thread/resume") {
-            const p = params as { threadId: string };
-            if (p.threadId === loadedId) {
-              return { result: { thread: { status: { type: "active" } } } };
-            }
-            return { result: { thread: { status: { type: "idle" } } } };
-          }
-          if (method === "thread/turns/list") {
-            return {
-              result: {
-                data: [{ id: "turn_in_flight", status: "inProgress" }],
-              },
-            };
-          }
-          if (method === "turn/steer") {
-            return { result: { turnId: "turn_in_flight" } };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_new" } } };
-          }
-          return { result: {} };
-        });
-        spawned.push({ mode: opts.mode, transport });
-        return new CodexAppServerClient({ ...opts, transport });
+      routes: {
+        "thread/loaded/list": () => ({ result: { data: [loadedId] } }),
+        "thread/resume": (p) =>
+          p.threadId === loadedId
+            ? { result: { thread: { status: { type: "active" } } } }
+            : IDLE_THREAD_RESUME,
+        "thread/turns/list": () => ({
+          result: {
+            data: [{ id: "turn_in_flight", status: "inProgress" }],
+          },
+        }),
+        "turn/steer": () => ({ result: { turnId: "turn_in_flight" } }),
+        "turn/start": () => ({ result: { turn: { id: "turn_new" } } }),
       },
     });
 
@@ -779,46 +568,33 @@ suite("CodexDriver Interactive Control Test Suite", () => {
   test("retries thread/resume without excludeTurns ONLY on -32602, never on active-writer lock", async () => {
     const legacyId = "00000000-0000-4000-8000-000000000301";
     const busyId = "00000000-0000-4000-8000-000000000302";
-    await writeRollout(tmpDir, legacyId, "Legacy CLI");
-    await writeRollout(tmpDir, busyId, "Busy thread");
+    await writeCodexRollout(tmpDir, legacyId, "Legacy CLI");
+    await writeCodexRollout(tmpDir, busyId, "Busy thread");
 
-    const transports: ScriptedTransport[] = [];
     let busyLocked = true;
-
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver, transports } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          if (method === "thread/resume") {
-            const p = params as { threadId: string; excludeTurns?: boolean };
-            if (p.threadId === legacyId && p.excludeTurns) {
-              return {
-                error: {
-                  code: -32602,
-                  message: "unknown field `excludeTurns`",
-                },
-              };
-            }
-            if (p.threadId === busyId && busyLocked) {
-              return {
-                error: {
-                  code: -32600,
-                  message: `thread ${busyId} already has an active writer`,
-                },
-              };
-            }
-            return { result: { thread: { status: { type: "idle" } } } };
+      routes: {
+        "thread/resume": (p) => {
+          if (p.threadId === legacyId && p.excludeTurns) {
+            return {
+              error: {
+                code: -32602,
+                message: "unknown field `excludeTurns`",
+              },
+            };
           }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_ok" } } };
+          if (p.threadId === busyId && busyLocked) {
+            return {
+              error: {
+                code: -32600,
+                message: `thread ${busyId} already has an active writer`,
+              },
+            };
           }
-          return { result: {} };
-        });
-        transports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+          return IDLE_THREAD_RESUME;
+        },
+        "turn/start": () => ({ result: { turn: { id: "turn_ok" } } }),
       },
     });
 
@@ -845,8 +621,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
       await assert.rejects(
         driver.sendMessage(busyId, { text: "Try write" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
 
       const busyResumes = transports[1].calls.filter(
@@ -874,41 +649,25 @@ suite("CodexDriver Interactive Control Test Suite", () => {
   test("handles steer fallback, turn/interrupt, approval cards (with cached file paths), user input, unsupported requests, and stopWatching isolation", async () => {
     const threadA = "00000000-0000-4000-8000-000000000401";
     const threadB = "00000000-0000-4000-8000-000000000402";
-    await writeRollout(tmpDir, threadA, "Thread A");
-    await writeRollout(tmpDir, threadB, "Thread B");
+    await writeCodexRollout(tmpDir, threadA, "Thread A");
+    await writeCodexRollout(tmpDir, threadB, "Thread B");
 
-    const transportsByThread: ScriptedTransport[] = [];
     let failSteerOnce = true;
-
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver, transports: transportsByThread } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/resume") {
-            return { result: { thread: { status: { type: "idle" } } } };
+      routes: {
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "turn/start": () => ({ result: { turn: { id: "turn_a1" } } }),
+        "turn/steer": () => {
+          if (failSteerOnce) {
+            failSteerOnce = false;
+            return {
+              error: { code: -32600, message: "no active turn to steer" },
+            };
           }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_a1" } } };
-          }
-          if (method === "turn/steer") {
-            if (failSteerOnce) {
-              failSteerOnce = false;
-              return {
-                error: { code: -32600, message: "no active turn to steer" },
-              };
-            }
-            return { result: { turnId: "turn_a1" } };
-          }
-          if (method === "turn/interrupt") {
-            return { result: {} };
-          }
-          return { result: {} };
-        });
-        transportsByThread.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+          return { result: { turnId: "turn_a1" } };
+        },
+        "turn/interrupt": () => ({ result: {} }),
       },
     });
 
@@ -1100,26 +859,13 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("releases managed child process after idle timeout (including systemError) and allows subsequent re-acquire", async () => {
     const threadId = "00000000-0000-4000-8000-000000000501";
-    await writeRollout(tmpDir, threadId, "Idle release");
+    await writeCodexRollout(tmpDir, threadId, "Idle release");
 
-    const transports: ScriptedTransport[] = [];
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver, transports } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 25,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/resume") {
-            return { result: { thread: { status: { type: "idle" } } } };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_idle" } } };
-          }
-          return { result: {} };
-        });
-        transports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+      routes: {
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "turn/start": () => ({ result: { turn: { id: "turn_idle" } } }),
       },
     });
 
@@ -1133,7 +879,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         turn: { id: "turn_idle" },
       });
 
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      await sleep(60);
       assert.strictEqual(
         transports[0].closed,
         true,
@@ -1153,7 +899,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         threadId,
         status: { type: "systemError" },
       });
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      await sleep(60);
       assert.strictEqual(
         transports[1].closed,
         true,
@@ -1166,29 +912,14 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("deduplicates concurrent sendMessage calls so only one managed app-server spawns", async () => {
     const threadId = "00000000-0000-4000-8000-000000000601";
-    await writeRollout(tmpDir, threadId, "Concurrent send");
+    await writeCodexRollout(tmpDir, threadId, "Concurrent send");
 
-    let spawnCount = 0;
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver, transports } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        spawnCount++;
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/resume") {
-            return { result: { thread: { status: { type: "idle" } } } };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_c1" } } };
-          }
-          if (method === "turn/steer") {
-            return { result: { turnId: "turn_c1" } };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+      routes: {
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "turn/start": () => ({ result: { turn: { id: "turn_c1" } } }),
+        "turn/steer": () => ({ result: { turnId: "turn_c1" } }),
       },
     });
 
@@ -1198,7 +929,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         driver.sendMessage(threadId, { text: "Accidental double click" }),
       ]);
       assert.strictEqual(
-        spawnCount,
+        transports.length,
         1,
         "concurrent sendMessage must share a single in-flight runtime acquisition",
       );
@@ -1215,16 +946,13 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("interruptTurn attaches on demand to an already-running shared daemon thread", async () => {
     const threadId = "00000000-0000-4000-8000-000000000701";
-    await writeRollout(tmpDir, threadId, "Running in TUI daemon");
+    await writeCodexRollout(tmpDir, threadId, "Running in TUI daemon");
 
-    let daemonTransport: ScriptedTransport | undefined;
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver, transports } = makeCodexDriver(tmpDir, {
       checkDaemonSocket: async () => true,
-      createAppServerClient: (opts) => {
+      createTransport: (_idx, opts) => {
         assert.strictEqual(opts.mode, "daemon");
-        daemonTransport = new ScriptedTransport((method) => {
+        return new ScriptedCodexTransport((method) => {
           if (method === "thread/loaded/list") {
             return { result: { data: [threadId] } };
           }
@@ -1243,16 +971,12 @@ suite("CodexDriver Interactive Control Test Suite", () => {
           }
           return { result: {} };
         });
-        return new CodexAppServerClient({
-          ...opts,
-          transport: daemonTransport,
-        });
       },
     });
 
     try {
       await driver.interruptTurn(threadId);
-      const interruptCall = daemonTransport?.calls.find(
+      const interruptCall = transports[0]?.calls.find(
         (c) => c.method === "turn/interrupt",
       );
       assert.deepStrictEqual(interruptCall?.params, {
@@ -1266,29 +990,17 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("preserves pending interactions across JSONL truncation reset", async () => {
     const threadId = "00000000-0000-4000-8000-000000000801";
-    const rolloutPath = await writeRollout(
+    const rolloutPath = await writeCodexRollout(
       tmpDir,
       threadId,
       "Reset resilience",
     );
 
-    let transportRef: ScriptedTransport | undefined;
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver, transports } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        transportRef = new ScriptedTransport((method) => {
-          if (method === "thread/resume") {
-            return { result: { thread: { status: { type: "idle" } } } };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_r1" } } };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport: transportRef });
+      routes: {
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "turn/start": () => ({ result: { turn: { id: "turn_r1" } } }),
       },
     });
 
@@ -1305,7 +1017,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     try {
       await driver.getEvents(threadId, 0);
       await driver.sendMessage(threadId, { text: "Trigger approval" });
-      transportRef?.emitServerRequest(
+      transports[0]?.emitServerRequest(
         42,
         "item/commandExecution/requestApproval",
         {
@@ -1326,11 +1038,11 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         })}\n`,
         "utf8",
       );
-      transportRef?.emitNotification("item/completed", {
+      transports[0]?.emitNotification("item/completed", {
         threadId,
         turnId: "turn_r1",
       });
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await sleep(40);
 
       assert.ok(
         streamEvents.some((e) => e.kind === "reset"),
@@ -1348,17 +1060,12 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("closes in-flight managed child cleanly when dispose() runs mid-connect", async () => {
     const threadId = "00000000-0000-4000-8000-000000000901";
-    await writeRollout(tmpDir, threadId, "Dispose race");
+    await writeCodexRollout(tmpDir, threadId, "Dispose race");
 
-    let transportRef: ScriptedTransport | undefined;
     let releaseResume: (() => void) | undefined;
-
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method) => {
+    const { driver, transports } = makeCodexDriver(tmpDir, {
+      createTransport: () => {
+        const transport = new ScriptedCodexTransport((method) => {
           if (method === "thread/resume") {
             return undefined;
           }
@@ -1372,21 +1079,14 @@ suite("CodexDriver Interactive Control Test Suite", () => {
             const rpcId = msg.id;
             releaseResume = () => {
               transport.emitNotification("noop");
-              (
-                transport as unknown as {
-                  lineHandler?: (l: string) => void;
-                }
-              ).lineHandler?.(
-                JSON.stringify({
-                  id: rpcId,
-                  result: { thread: { status: { type: "idle" } } },
-                }),
-              );
+              transport.emitRaw({
+                id: rpcId,
+                result: { thread: { status: { type: "idle" } } },
+              });
             };
           }
         };
-        transportRef = transport;
-        return new CodexAppServerClient({ ...opts, transport });
+        return transport;
       },
     });
 
@@ -1394,20 +1094,16 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
     // Wait until thread/resume is in-flight, then dispose before it resolves.
     for (let i = 0; i < 20 && !releaseResume; i++) {
-      await new Promise((r) => setTimeout(r, 5));
+      await sleep(5);
     }
     assert.ok(releaseResume, "expected thread/resume to be in flight");
 
     driver.dispose();
     releaseResume();
 
-    await assert.rejects(
-      sendPromise,
-      (err: unknown) =>
-        err instanceof AgentControlError && err.code === "runtime_unavailable",
-    );
+    await assert.rejects(sendPromise, isControlError("runtime_unavailable"));
     assert.strictEqual(
-      transportRef?.closed,
+      transports[0]?.closed,
       true,
       "in-flight managed child must be closed after dispose()",
     );
@@ -1415,29 +1111,18 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("respondInteraction handles { kind: 'cancel' } for approval and rejects it with 400 unsupported for user_input", async () => {
     const threadId = "00000000-0000-4000-8000-000000000902";
-    await writeRollout(tmpDir, threadId, "Cancel reply semantics");
+    await writeCodexRollout(tmpDir, threadId, "Cancel reply semantics");
 
-    let transportRef: ScriptedTransport | undefined;
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        transportRef = new ScriptedTransport((method) => {
-          if (method === "thread/resume") {
-            return { result: { thread: { status: { type: "idle" } } } };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_c1" } } };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport: transportRef });
+    const { driver, transports } = makeCodexDriver(tmpDir, {
+      routes: {
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "turn/start": () => ({ result: { turn: { id: "turn_c1" } } }),
       },
     });
 
     try {
       await driver.sendMessage(threadId, { text: "Trigger both requests" });
+      const transportRef = transports[0];
       assert.ok(transportRef);
 
       transportRef.emitServerRequest(
@@ -1468,8 +1153,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         driver.respondInteraction(threadId, questionPending.requestId, {
           kind: "cancel",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
     } finally {
       driver.dispose();
@@ -1478,7 +1162,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("reads custom titles from session_index.jsonl, renames via thread/name/set (ephemeral and reused), and handles thread/name/updated", async () => {
     const threadId = "00000000-0000-4000-8000-000000000950";
-    await writeRollout(tmpDir, threadId, "Original first prompt");
+    await writeCodexRollout(tmpDir, threadId, "Original first prompt");
 
     // Pre-existing session_index.jsonl with multiple entries: latest wins.
     const indexPath = path.join(tmpDir, "session_index.jsonl");
@@ -1499,37 +1183,24 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       "utf8",
     );
 
-    const spawnedTransports: ScriptedTransport[] = [];
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver, transports: spawnedTransports } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          if (method === "thread/name/set") {
-            const name = (params as { name?: string })?.name ?? "";
-            fsSync.appendFileSync(
-              indexPath,
-              `${JSON.stringify({
-                id: threadId,
-                thread_name: name,
-                updated_at: "2026-12-09T10:10:00Z",
-              })}\n`,
-              "utf8",
-            );
-            return { result: {} };
-          }
-          if (method === "thread/resume") {
-            return { result: { thread: { status: { type: "idle" } } } };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_ren_1" } } };
-          }
+      routes: {
+        "thread/name/set": (params) => {
+          const name = (params.name as string | undefined) ?? "";
+          fsSync.appendFileSync(
+            indexPath,
+            `${JSON.stringify({
+              id: threadId,
+              thread_name: name,
+              updated_at: "2026-12-09T10:10:00Z",
+            })}\n`,
+            "utf8",
+          );
           return { result: {} };
-        });
-        spawnedTransports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+        },
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "turn/start": () => ({ result: { turn: { id: "turn_ren_1" } } }),
       },
     });
 
@@ -1589,7 +1260,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         threadId,
         threadName: "Renamed Externally",
       });
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       assert.strictEqual(
         (await driver.getSession(threadId))?.title,
         "Renamed Externally",
@@ -1601,7 +1272,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("rejects Codex renameSession when CLI is unavailable, maps active-writer error to 409 session_busy and recovers on retry, reuses daemon client, and parses session_index edge cases", async () => {
     const threadId = "00000000-0000-4000-8000-000000000951";
-    await writeRollout(tmpDir, threadId, "No CLI test");
+    await writeCodexRollout(tmpDir, threadId, "No CLI test");
 
     // Unit-check parseCodexSessionIndex (malformed lines, CRLF, latest wins, empty clears).
     const parsed = parseCodexSessionIndex(
@@ -1617,8 +1288,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     assert.strictEqual(parsed.has("t2"), false);
 
     // 1. CLI unavailable -> renameSession capability false and throws runtime_unavailable.
-    const noCliDriver = new CodexDriver({
-      getCodexHome: () => tmpDir,
+    const { driver: noCliDriver } = makeCodexDriver(tmpDir, {
       checkCliAvailable: async () => false,
     });
     try {
@@ -1626,9 +1296,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       assert.strictEqual(sess?.capabilities.renameSession, false);
       await assert.rejects(
         noCliDriver.renameSession(threadId, "Blocked"),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
     } finally {
       noCliDriver.dispose();
@@ -1636,35 +1304,27 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
     // 2. Active writer RPC error marks session busy (409), and retrying after release succeeds & clears busy lock.
     let rejectAsBusy = true;
-    const daemonModes: string[] = [];
-    const daemonDriver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => true,
-      createAppServerClient: (opts) => {
-        daemonModes.push(opts.mode);
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/name/set") {
-            if (rejectAsBusy) {
-              return {
-                error: {
-                  code: -32600,
-                  message: "Thread already has an active writer",
-                },
-              };
-            }
-            return { result: {} };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+    const { driver: daemonDriver, spawned: daemonSpawned } = makeCodexDriver(
+      tmpDir,
+      {
+        checkDaemonSocket: async () => true,
+        routes: {
+          "thread/name/set": () =>
+            rejectAsBusy
+              ? {
+                  error: {
+                    code: -32600,
+                    message: "Thread already has an active writer",
+                  },
+                }
+              : { result: {} },
+        },
       },
-    });
+    );
     try {
       await assert.rejects(
         daemonDriver.renameSession(threadId, "While Busy"),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       const busySnap = await daemonDriver.getSession(threadId);
       assert.strictEqual(busySnap?.lockState, "busy");
@@ -1679,7 +1339,10 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       assert.strictEqual(recovered.title, "Recovered Via Daemon");
       assert.strictEqual(recovered.lockState, undefined);
       assert.strictEqual(recovered.capabilities.renameSession, true);
-      assert.deepStrictEqual(daemonModes, ["daemon"]);
+      assert.deepStrictEqual(
+        daemonSpawned.map((s) => s.mode),
+        ["daemon"],
+      );
     } finally {
       daemonDriver.dispose();
     }
@@ -1687,14 +1350,11 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("broadcasts external session_index.jsonl renames even if listSessions ran before watcher fired", async () => {
     const threadId = "00000000-0000-4000-8000-000000000952";
-    await writeRollout(tmpDir, threadId, "Initial prompt");
+    await writeCodexRollout(tmpDir, threadId, "Initial prompt");
     const indexPath = path.join(tmpDir, "session_index.jsonl");
 
     const upserts: Array<{ id: string; title: string }> = [];
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver } = makeCodexDriver(tmpDir, {
       watchDebounceMs: 25,
       fallbackPollMs: 40,
     });
@@ -1728,7 +1388,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         !upserts.some((u) => u.title === "External CLI Rename") &&
         Date.now() < deadline
       ) {
-        await new Promise((r) => setTimeout(r, 20));
+        await sleep(20);
       }
       assert.ok(
         upserts.some((u) => u.title === "External CLI Rename"),
@@ -1742,8 +1402,12 @@ suite("CodexDriver Interactive Control Test Suite", () => {
   test("preserves live transcript events on mid-turn rename, isolates per-thread overrides, suppresses initial index baseline replay, and blocks ephemeral spawn after dispose", async () => {
     const threadA = "00000000-0000-4000-8000-000000000961";
     const threadB = "00000000-0000-4000-8000-000000000962";
-    const rolloutA = await writeRollout(tmpDir, threadA, "Thread A prompt");
-    await writeRollout(tmpDir, threadB, "Thread B prompt");
+    const rolloutA = await writeCodexRollout(
+      tmpDir,
+      threadA,
+      "Thread A prompt",
+    );
+    await writeCodexRollout(tmpDir, threadB, "Thread B prompt");
     const indexPath = path.join(tmpDir, "session_index.jsonl");
     await fs.writeFile(
       indexPath,
@@ -1767,26 +1431,13 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       [];
 
     // Mock RPC succeeds WITHOUT immediately writing session_index.jsonl (simulates async flush).
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver } = makeCodexDriver(tmpDir, {
       watchDebounceMs: 20,
       fallbackPollMs: 40,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/name/set") {
-            return { result: {} };
-          }
-          if (method === "thread/resume") {
-            return { result: { thread: { status: { type: "idle" } } } };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_mid_1" } } };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+      routes: {
+        "thread/name/set": () => ({ result: {} }),
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "turn/start": () => ({ result: { turn: { id: "turn_mid_1" } } }),
       },
     });
 
@@ -1810,7 +1461,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     try {
       // Wait past one fallback poll cycle: initial historical entries in session_index.jsonl
       // must NOT be replayed as session_upsert broadcasts.
-      await new Promise((r) => setTimeout(r, 90));
+      await sleep(90);
       assert.strictEqual(
         upserts.filter((u) => u.title === "Historical A").length,
         0,
@@ -1857,7 +1508,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         ) &&
         Date.now() < eventDeadline
       ) {
-        await new Promise((r) => setTimeout(r, 20));
+        await sleep(20);
       }
       assert.ok(
         liveEvents.some(
@@ -1899,7 +1550,6 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     }
 
     // Disposing while checkDaemonSocket is pending must prevent spawning an ephemeral app-server.
-    let spawnCount = 0;
     let enteredDaemonCheck!: () => void;
     const daemonCheckEntered = new Promise<void>((resolve) => {
       enteredDaemonCheck = resolve;
@@ -1908,58 +1558,31 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     const daemonCheckGate = new Promise<boolean>((resolve) => {
       releaseDaemonCheck = () => resolve(false);
     });
-    const disposeDriver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: () => {
-        enteredDaemonCheck();
-        return daemonCheckGate;
-      },
-      createAppServerClient: (opts) => {
-        spawnCount += 1;
-        return new CodexAppServerClient({
-          ...opts,
-          transport: new ScriptedTransport(() => ({ result: {} })),
-        });
-      },
-    });
+    const { driver: disposeDriver, transports: disposeTransports } =
+      makeCodexDriver(tmpDir, {
+        checkDaemonSocket: () => {
+          enteredDaemonCheck();
+          return daemonCheckGate;
+        },
+        handler: () => ({ result: {} }),
+      });
     const pendingRename = disposeDriver.renameSession(threadB, "After Dispose");
     await daemonCheckEntered;
     disposeDriver.dispose();
     releaseDaemonCheck();
-    await assert.rejects(
-      pendingRename,
-      (err: unknown) =>
-        err instanceof AgentControlError && err.code === "runtime_unavailable",
-    );
-    assert.strictEqual(spawnCount, 0);
+    await assert.rejects(pendingRename, isControlError("runtime_unavailable"));
+    assert.strictEqual(disposeTransports.length, 0);
   });
 
   test("extracts rollout turn_context config, discovers model/list + config/read catalog, and queues updateSessionConfig overrides onto turn/start", async () => {
     const threadId = "00000000-0000-4000-8000-000000000970";
-    const rolloutPath = path.join(
-      tmpDir,
-      "sessions",
-      "2026",
-      "12",
-      "11",
-      `rollout-2026-12-11T10-00-00-${threadId}.jsonl`,
-    );
-    await fs.mkdir(path.dirname(rolloutPath), { recursive: true });
-    await fs.writeFile(
-      rolloutPath,
-      [
-        JSON.stringify({
-          timestamp: "2026-12-11T10:00:00.000Z",
-          type: "session_meta",
-          payload: {
-            id: threadId,
-            timestamp: "2026-12-11T10:00:00.000Z",
-            cwd: "/workspace/demo",
-            source: "cli",
-          },
-        }),
-        JSON.stringify({
+    await writeCodexRollout(tmpDir, threadId, {
+      title: "Config test",
+      dateParts: ["2026", "12", "11"],
+      timestampPrefix: "2026-12-11T10-00-00",
+      includeTurn: false,
+      extraRecords: [
+        {
           timestamp: "2026-12-11T10:00:01.000Z",
           type: "turn_context",
           payload: {
@@ -1968,8 +1591,8 @@ suite("CodexDriver Interactive Control Test Suite", () => {
             approval_policy: "on-request",
             sandbox_policy: { type: "workspace-write" },
           },
-        }),
-        JSON.stringify({
+        },
+        {
           timestamp: "2026-12-11T10:00:02.000Z",
           type: "event_msg",
           payload: {
@@ -1980,15 +1603,14 @@ suite("CodexDriver Interactive Control Test Suite", () => {
               content: [{ type: "text", text: "Config test" }],
             },
           },
-        }),
-        JSON.stringify({
+        },
+        {
           timestamp: "2026-12-11T10:00:03.000Z",
           type: "event_msg",
           payload: { type: "task_complete" },
-        }),
-      ].join("\n") + "\n",
-      "utf8",
-    );
+        },
+      ],
+    });
 
     assert.strictEqual(
       normalizeCodexPermissionMode("on-request", { type: "readOnly" }),
@@ -1999,68 +1621,51 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       "full-access",
     );
 
-    const transports: ScriptedTransport[] = [];
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method) => {
-          if (method === "model/list") {
-            return {
-              result: {
-                data: [
-                  {
-                    id: "gpt-6.2-astra",
-                    model: "gpt-6.2-astra",
-                    displayName: "GPT-6.2 Astra",
-                    defaultReasoningEffort: "high",
-                    supportedReasoningEfforts: [
-                      { reasoningEffort: "low" },
-                      { reasoningEffort: "medium" },
-                      { reasoningEffort: "high" },
-                      { reasoningEffort: "xhigh" },
-                    ],
-                  },
-                  {
-                    id: "hidden-model",
-                    model: "hidden-model",
-                    hidden: true,
-                  },
+    const { driver, transports } = makeCodexDriver(tmpDir, {
+      routes: {
+        "model/list": () => ({
+          result: {
+            data: [
+              {
+                id: "gpt-6.2-astra",
+                model: "gpt-6.2-astra",
+                displayName: "GPT-6.2 Astra",
+                defaultReasoningEffort: "high",
+                supportedReasoningEfforts: [
+                  { reasoningEffort: "low" },
+                  { reasoningEffort: "medium" },
+                  { reasoningEffort: "high" },
+                  { reasoningEffort: "xhigh" },
                 ],
               },
-            };
-          }
-          if (method === "config/read") {
-            return {
-              result: {
-                config: {
-                  model: "gpt-6.2-astra",
-                  model_reasoning_effort: "high",
-                  approval_policy: "on-request",
-                  sandbox_mode: "workspace-write",
-                },
+              {
+                id: "hidden-model",
+                model: "hidden-model",
+                hidden: true,
               },
-            };
-          }
-          if (method === "thread/resume") {
-            return {
-              result: {
-                model: "gpt-6.2-astra",
-                reasoningEffort: "medium",
-                approvalPolicy: "on-request",
-                sandbox: { type: "workspaceWrite" },
-                thread: { status: { type: "idle" } },
-              },
-            };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_cfg_1" } } };
-          }
-          return { result: {} };
-        });
-        transports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+            ],
+          },
+        }),
+        "config/read": () => ({
+          result: {
+            config: {
+              model: "gpt-6.2-astra",
+              model_reasoning_effort: "high",
+              approval_policy: "on-request",
+              sandbox_mode: "workspace-write",
+            },
+          },
+        }),
+        "thread/resume": () => ({
+          result: {
+            model: "gpt-6.2-astra",
+            reasoningEffort: "medium",
+            approvalPolicy: "on-request",
+            sandbox: { type: "workspaceWrite" },
+            thread: { status: { type: "idle" } },
+          },
+        }),
+        "turn/start": () => ({ result: { turn: { id: "turn_cfg_1" } } }),
       },
     });
 
@@ -2100,8 +1705,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       // Invalid permission mode rejects with 400 unsupported.
       await assert.rejects(
         driver.updateSessionConfig(threadId, { permissionMode: "bogus" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
 
       // Valid update updates snapshot immediately and forwards overrides on next turn/start.
@@ -2152,7 +1756,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver paginates model/list via nextCursor, preserves empty supportedEfforts, validates effort, and clears runtime snapshot on release", async () => {
     const threadId = "00000000-0000-4000-8000-000000000971";
-    await writeRollout(tmpDir, threadId, "Pagination and lifecycle");
+    await writeCodexRollout(tmpDir, threadId, "Pagination and lifecycle");
 
     assert.strictEqual(
       normalizeCodexPermissionMode("never", undefined),
@@ -2161,67 +1765,54 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     );
 
     const modelListCursors: Array<string | undefined> = [];
-    const transports: ScriptedTransport[] = [];
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver, transports } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 25,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          if (method === "model/list") {
-            const p = params as { cursor?: string } | undefined;
-            modelListCursors.push(p?.cursor);
-            if (!p?.cursor) {
-              return {
-                result: {
-                  data: [
-                    {
-                      id: "gpt-no-effort",
-                      model: "gpt-no-effort",
-                      displayName: "GPT No Effort",
-                      supportedReasoningEfforts: [],
-                    },
-                  ],
-                  nextCursor: "page-2",
-                },
-              };
-            }
+      routes: {
+        "model/list": (params) => {
+          const cursor = params.cursor as string | undefined;
+          modelListCursors.push(cursor);
+          if (!cursor) {
             return {
               result: {
                 data: [
                   {
-                    id: "gpt-page-2",
-                    model: "gpt-page-2",
-                    displayName: "GPT Page 2",
-                    supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+                    id: "gpt-no-effort",
+                    model: "gpt-no-effort",
+                    displayName: "GPT No Effort",
+                    supportedReasoningEfforts: [],
                   },
                 ],
-                nextCursor: null,
+                nextCursor: "page-2",
               },
             };
           }
-          if (method === "config/read") {
-            return { result: { config: { model: "gpt-no-effort" } } };
-          }
-          if (method === "thread/resume") {
-            return {
-              result: {
-                model: "gpt-page-2",
-                reasoningEffort: "high",
-                approvalPolicy: "never",
-                sandbox: { type: "dangerFullAccess" },
-                thread: { status: { type: "idle" } },
-              },
-            };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_pg_1" } } };
-          }
-          return { result: {} };
-        });
-        transports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+          return {
+            result: {
+              data: [
+                {
+                  id: "gpt-page-2",
+                  model: "gpt-page-2",
+                  displayName: "GPT Page 2",
+                  supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+                },
+              ],
+              nextCursor: null,
+            },
+          };
+        },
+        "config/read": () => ({
+          result: { config: { model: "gpt-no-effort" } },
+        }),
+        "thread/resume": () => ({
+          result: {
+            model: "gpt-page-2",
+            reasoningEffort: "high",
+            approvalPolicy: "never",
+            sandbox: { type: "dangerFullAccess" },
+            thread: { status: { type: "idle" } },
+          },
+        }),
+        "turn/start": () => ({ result: { turn: { id: "turn_pg_1" } } }),
       },
     });
 
@@ -2242,8 +1833,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       // Invalid effort value rejected with 400 unsupported.
       await assert.rejects(
         driver.updateSessionConfig(threadId, { effort: "bogus-tier" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
 
       // Runtime snapshot surfaces during managed session and is NOT overwritten by initial historical tail read.
@@ -2258,7 +1848,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         threadId,
         turn: { id: "turn_pg_1" },
       });
-      await new Promise((r) => setTimeout(r, 60));
+      await sleep(60);
       assert.strictEqual(
         (await driver.getSession(threadId))?.config?.permissionMode,
         undefined,
@@ -2267,36 +1857,18 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
       // Discovered running rollout (no runtime attached yet) exposes configureSession: false and rejects PATCH with 409.
       const runningThreadId = "00000000-0000-4000-8000-000000000972";
-      const runningPath = path.join(
-        tmpDir,
-        "sessions",
-        "2026",
-        "12",
-        "11",
-        `rollout-2026-12-11T11-00-00-${runningThreadId}.jsonl`,
-      );
-      await fs.mkdir(path.dirname(runningPath), { recursive: true });
-      await fs.writeFile(
-        runningPath,
-        [
-          JSON.stringify({
-            timestamp: new Date().toISOString(),
-            type: "session_meta",
-            payload: {
-              id: runningThreadId,
-              timestamp: new Date().toISOString(),
-              cwd: "/workspace/demo",
-              source: "cli",
-            },
-          }),
-          JSON.stringify({
+      await writeCodexRollout(tmpDir, runningThreadId, {
+        dateParts: ["2026", "12", "11"],
+        timestampPrefix: "2026-12-11T11-00-00",
+        includeTurn: false,
+        extraRecords: [
+          {
             timestamp: new Date().toISOString(),
             type: "event_msg",
             payload: { type: "task_started" },
-          }),
-        ].join("\n") + "\n",
-        "utf8",
-      );
+          },
+        ],
+      });
       const discoveredRunning = await driver.getSession(runningThreadId);
       assert.strictEqual(discoveredRunning?.status, "running");
       assert.strictEqual(
@@ -2305,8 +1877,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       );
       await assert.rejects(
         driver.updateSessionConfig(runningThreadId, { effort: "low" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
     } finally {
       driver.dispose();
@@ -2315,7 +1886,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver native queue CRUD, reorder, pagination, 900 KiB display truncation, non-text editability, debounced thread/queue/changed, and cold-send guard", async () => {
     const threadId = "00000000-0000-4000-8000-000000000981";
-    await writeRollout(tmpDir, threadId, "Codex native queue thread");
+    await writeCodexRollout(tmpDir, threadId, "Codex native queue thread");
 
     let queueItems: Array<{
       id: string;
@@ -2352,183 +1923,161 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       },
     ];
 
-    const transports: ScriptedTransport[] = [];
-    const queueSnapshots: Array<
-      import("../../agents/types").SessionQueueSnapshot
-    > = [];
+    const queueSnapshots: SessionQueueSnapshot[] = [];
     const listCalls: Array<{ cursor?: string; limit?: number }> = [];
     let forceLargePage = false;
 
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          const p = (params ?? {}) as Record<string, unknown>;
-          if (method === "thread/queue/list") {
-            const cursor = p.cursor as string | undefined;
-            const limit = p.limit as number | undefined;
-            listCalls.push({ cursor, limit });
-            if (forceLargePage) {
-              const huge = "x".repeat(520 * 1024);
-              return {
-                result: {
-                  data: [
-                    {
-                      id: "big-1",
-                      input: [{ type: "text", text: huge }],
-                      createdAt: "2026-12-11T10:00:00.000Z",
-                      updatedAt: "2026-12-11T10:00:00.000Z",
-                    },
-                    {
-                      id: "big-2",
-                      input: [{ type: "text", text: huge }],
-                      createdAt: "2026-12-11T10:00:01.000Z",
-                      updatedAt: "2026-12-11T10:00:01.000Z",
-                    },
-                  ],
-                  nextCursor: null,
-                },
-              };
-            }
-            if (limit === 1) {
-              return {
-                result: {
-                  data: queueItems.slice(0, 1),
-                  nextCursor: queueItems.length > 1 ? "p2" : null,
-                },
-              };
-            }
-            if (!cursor && queueItems.length > 2) {
-              return {
-                result: {
-                  data: queueItems.slice(0, 2),
-                  nextCursor: "page-2",
-                },
-              };
-            }
-            if (cursor === "page-2") {
-              return {
-                result: {
-                  data: queueItems.slice(2),
-                  nextCursor: null,
-                },
-              };
-            }
-            return { result: { data: queueItems, nextCursor: null } };
-          }
-          if (method === "thread/queue/update") {
-            assert.strictEqual(
-              typeof p.queuedSubmissionId,
-              "string",
-              "thread/queue/update must send queuedSubmissionId",
-            );
-            assert.strictEqual(p.id, undefined);
-            const id = String(p.queuedSubmissionId);
-            const input = p.input as Array<Record<string, unknown>>;
-            assert.ok(
-              Array.isArray(input) &&
-                input[0]?.type === "text" &&
-                Array.isArray(input[0]?.text_elements),
-              "thread/queue/update input must include text_elements array",
-            );
-            const idx = queueItems.findIndex((item) => item.id === id);
-            if (idx < 0) {
-              return {
-                error: { code: -32602, message: "queued message not found" },
-              };
-            }
-            queueItems[idx] = {
-              ...queueItems[idx],
-              input,
-              updatedAt: "2026-12-11T10:01:00.000Z",
-            };
-            return { result: { queuedSubmission: queueItems[idx] } };
-          }
-          if (method === "thread/queue/reorder") {
-            assert.ok(
-              Array.isArray(p.queuedSubmissionIds),
-              "thread/queue/reorder must send queuedSubmissionIds",
-            );
-            assert.strictEqual(p.ids, undefined);
-            const ids = p.queuedSubmissionIds as string[];
-            const byId = new Map(queueItems.map((i) => [i.id, i]));
-            queueItems = ids
-              .map((id) => byId.get(id))
-              .filter((v): v is (typeof queueItems)[number] => Boolean(v));
-            return { result: {} };
-          }
-          if (method === "thread/queue/delete") {
-            assert.strictEqual(
-              typeof p.queuedSubmissionId,
-              "string",
-              "thread/queue/delete must send queuedSubmissionId",
-            );
-            assert.strictEqual(p.id, undefined);
-            const id = String(p.queuedSubmissionId);
-            const existed = queueItems.some((item) => item.id === id);
-            queueItems = queueItems.filter((item) => item.id !== id);
-            return { result: { deleted: existed } };
-          }
-          if (method === "thread/queue/add") {
-            assert.strictEqual(
-              typeof p.clientUserMessageId,
-              "string",
-              "thread/queue/add must send clientUserMessageId",
-            );
-            const input = p.input as Array<Record<string, unknown>>;
-            assert.ok(
-              Array.isArray(input) &&
-                input[0]?.type === "text" &&
-                Array.isArray(input[0]?.text_elements),
-              "thread/queue/add input must include text_elements array",
-            );
-            const added = {
-              id: `q-added-${queueItems.length + 1}`,
-              clientUserMessageId: String(p.clientUserMessageId),
-              input,
-              createdAt: "2026-12-11T10:02:00.000Z",
-              updatedAt: "2026-12-11T10:02:00.000Z",
-            };
-            queueItems.push(added);
-            return { result: { queuedSubmission: added } };
-          }
-          if (method === "thread/resume") {
-            return { result: { thread: { status: { type: "idle" } } } };
-          }
-          if (method === "thread/queue/start") {
-            // Simulate cold-load race where `thread/resume` already started the head item.
-            return {
-              error: {
-                code: -32000,
-                message: "thread already has an active or pending turn",
-              },
-            };
-          }
-          if (method === "thread/turns/list") {
+    const { driver, transports } = makeCodexDriver(tmpDir, {
+      routes: {
+        "thread/queue/list": (p) => {
+          const cursor = p.cursor as string | undefined;
+          const limit = p.limit as number | undefined;
+          listCalls.push({ cursor, limit });
+          if (forceLargePage) {
+            const huge = "x".repeat(520 * 1024);
             return {
               result: {
-                data: [{ id: "turn_auto_1", status: "inProgress" }],
+                data: [
+                  {
+                    id: "big-1",
+                    input: [{ type: "text", text: huge }],
+                    createdAt: "2026-12-11T10:00:00.000Z",
+                    updatedAt: "2026-12-11T10:00:00.000Z",
+                  },
+                  {
+                    id: "big-2",
+                    input: [{ type: "text", text: huge }],
+                    createdAt: "2026-12-11T10:00:01.000Z",
+                    updatedAt: "2026-12-11T10:00:01.000Z",
+                  },
+                ],
+                nextCursor: null,
               },
             };
           }
-          if (method === "thread/read") {
+          if (limit === 1) {
             return {
               result: {
-                thread: {
-                  turns: [{ id: "turn_auto_1", status: "inProgress" }],
-                },
+                data: queueItems.slice(0, 1),
+                nextCursor: queueItems.length > 1 ? "p2" : null,
               },
             };
           }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_normal_1" } } };
+          if (!cursor && queueItems.length > 2) {
+            return {
+              result: {
+                data: queueItems.slice(0, 2),
+                nextCursor: "page-2",
+              },
+            };
           }
+          if (cursor === "page-2") {
+            return {
+              result: {
+                data: queueItems.slice(2),
+                nextCursor: null,
+              },
+            };
+          }
+          return { result: { data: queueItems, nextCursor: null } };
+        },
+        "thread/queue/update": (p) => {
+          assert.strictEqual(
+            typeof p.queuedSubmissionId,
+            "string",
+            "thread/queue/update must send queuedSubmissionId",
+          );
+          assert.strictEqual(p.id, undefined);
+          const id = String(p.queuedSubmissionId);
+          const input = p.input as Array<Record<string, unknown>>;
+          assert.ok(
+            Array.isArray(input) &&
+              input[0]?.type === "text" &&
+              Array.isArray(input[0]?.text_elements),
+            "thread/queue/update input must include text_elements array",
+          );
+          const idx = queueItems.findIndex((item) => item.id === id);
+          if (idx < 0) {
+            return {
+              error: { code: -32602, message: "queued message not found" },
+            };
+          }
+          queueItems[idx] = {
+            ...queueItems[idx],
+            input,
+            updatedAt: "2026-12-11T10:01:00.000Z",
+          };
+          return { result: { queuedSubmission: queueItems[idx] } };
+        },
+        "thread/queue/reorder": (p) => {
+          assert.ok(
+            Array.isArray(p.queuedSubmissionIds),
+            "thread/queue/reorder must send queuedSubmissionIds",
+          );
+          assert.strictEqual(p.ids, undefined);
+          const ids = p.queuedSubmissionIds as string[];
+          const byId = new Map(queueItems.map((i) => [i.id, i]));
+          queueItems = ids
+            .map((id) => byId.get(id))
+            .filter((v): v is (typeof queueItems)[number] => Boolean(v));
           return { result: {} };
-        });
-        transports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+        },
+        "thread/queue/delete": (p) => {
+          assert.strictEqual(
+            typeof p.queuedSubmissionId,
+            "string",
+            "thread/queue/delete must send queuedSubmissionId",
+          );
+          assert.strictEqual(p.id, undefined);
+          const id = String(p.queuedSubmissionId);
+          const existed = queueItems.some((item) => item.id === id);
+          queueItems = queueItems.filter((item) => item.id !== id);
+          return { result: { deleted: existed } };
+        },
+        "thread/queue/add": (p) => {
+          assert.strictEqual(
+            typeof p.clientUserMessageId,
+            "string",
+            "thread/queue/add must send clientUserMessageId",
+          );
+          const input = p.input as Array<Record<string, unknown>>;
+          assert.ok(
+            Array.isArray(input) &&
+              input[0]?.type === "text" &&
+              Array.isArray(input[0]?.text_elements),
+            "thread/queue/add input must include text_elements array",
+          );
+          const added = {
+            id: `q-added-${queueItems.length + 1}`,
+            clientUserMessageId: String(p.clientUserMessageId),
+            input,
+            createdAt: "2026-12-11T10:02:00.000Z",
+            updatedAt: "2026-12-11T10:02:00.000Z",
+          };
+          queueItems.push(added);
+          return { result: { queuedSubmission: added } };
+        },
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "thread/queue/start": () => ({
+          // Simulate cold-load race where `thread/resume` already started the head item.
+          error: {
+            code: -32000,
+            message: "thread already has an active or pending turn",
+          },
+        }),
+        "thread/turns/list": () => ({
+          result: {
+            data: [{ id: "turn_auto_1", status: "inProgress" }],
+          },
+        }),
+        "thread/read": () => ({
+          result: {
+            thread: {
+              turns: [{ id: "turn_auto_1", status: "inProgress" }],
+            },
+          },
+        }),
+        "turn/start": () => ({ result: { turn: { id: "turn_normal_1" } } }),
       },
     });
     driver.setOnQueueStateChanged((_nativeId, snap) => {
@@ -2561,8 +2110,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       const snapsBeforeColdConflict = queueSnapshots.length;
       await assert.rejects(
         driver.sendMessage(threadId, { text: "Sneak past queue" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "queue_conflict",
+        isControlError("queue_conflict"),
       );
       assert.ok(
         queueSnapshots.length > snapsBeforeColdConflict &&
@@ -2572,8 +2120,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       // Enqueue while cold also rejects with queue_conflict.
       await assert.rejects(
         driver.enqueueSessionMessage(threadId, { text: "Cold enqueue" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "queue_conflict",
+        isControlError("queue_conflict"),
       );
 
       // 3. Edit plain text succeeds; edit non-editable item rejects with queue_conflict.
@@ -2585,8 +2132,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       assert.strictEqual(edited.item.text, "Edited first");
       await assert.rejects(
         driver.updateSessionQueueItem(threadId, "q2", "Overwrite mention"),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "queue_conflict",
+        isControlError("queue_conflict"),
       );
 
       // 4. Reorder and delete work on cold queue.
@@ -2608,9 +2154,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       // Deleting an already-gone item (`{ deleted: false }`) must return 404 queue_item_not_found.
       await assert.rejects(
         driver.deleteSessionQueueItem(threadId, "q2"),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "queue_item_not_found",
+        isControlError("queue_item_not_found"),
       );
 
       // 5. Per-item 65,536-char cap AND 900 KiB display budget truncate oversized items and mark them editable: false.
@@ -2653,10 +2197,10 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         queueSnapshots.length < snapCountBeforeNotif + 1 &&
         Date.now() < notifDeadline
       ) {
-        await new Promise((r) => setTimeout(r, 20));
+        await sleep(20);
       }
       // Give one extra debounce window to confirm burst did not fire twice.
-      await new Promise((r) => setTimeout(r, 80));
+      await sleep(80);
       assert.strictEqual(
         queueSnapshots.length,
         snapCountBeforeNotif + 1,
@@ -2684,31 +2228,18 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver emits refreshed queue_state (canEnqueue: true) when a viewed cold thread starts a managed turn", async () => {
     const threadId = "00000000-0000-4000-8000-000000000989";
-    await writeRollout(
+    await writeCodexRollout(
       tmpDir,
       threadId,
       "Codex viewed cold-to-running queue refresh",
     );
 
     const queueSnapshots: SessionQueueSnapshot[] = [];
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/queue/list") {
-            return { result: { data: [], nextCursor: null } };
-          }
-          if (method === "thread/resume") {
-            return { result: { thread: { status: { type: "idle" } } } };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_live_1" } } };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+    const { driver } = makeCodexDriver(tmpDir, {
+      routes: {
+        "thread/queue/list": () => EMPTY_QUEUE_LIST,
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "turn/start": () => ({ result: { turn: { id: "turn_live_1" } } }),
       },
     });
     driver.setOnQueueStateChanged((_nativeId, snapshot) => {
@@ -2727,7 +2258,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         !queueSnapshots.some((snap) => snap.canEnqueue === true) &&
         Date.now() < deadline
       ) {
-        await new Promise((r) => setTimeout(r, 20));
+        await sleep(20);
       }
       const latest = queueSnapshots.at(-1);
       assert.ok(
@@ -2743,101 +2274,98 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver scenarios 2, 3, 4 & older CLI: thread/settings/update strict enforcement before queue/start & queue/add, failed upgrade rollback, and -32601 unsupported latch", async () => {
     const threadId = "00000000-0000-4000-8000-000000000982";
-    await writeRollout(tmpDir, threadId, "Codex permission queue scenarios");
+    await writeCodexRollout(
+      tmpDir,
+      threadId,
+      "Codex permission queue scenarios",
+    );
 
     let settingsUpdateMode: "ok" | "fail-error" | "unsupported" = "ok";
     let queueRpcUnsupported = false;
     const daemonLoaded = true;
-    const calls: RpcCallRecord[] = [];
-    const transports: ScriptedTransport[] = [];
+    const calls: CodexRpcCallRecord[] = [];
 
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver, transports } = makeCodexDriver(tmpDir, {
       checkDaemonSocket: async () => daemonLoaded,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          calls.push({ method, params });
-          if (method === "thread/loaded/list") {
-            return { result: { data: [threadId] } };
-          }
-          if (method === "thread/read") {
-            return {
-              result: {
-                thread: {
-                  id: threadId,
-                  status: { type: "idle" },
-                  turns: [],
-                },
+      handler: (method, params) => {
+        calls.push({ method, params });
+        if (method === "thread/loaded/list") {
+          return { result: { data: [threadId] } };
+        }
+        if (method === "thread/read") {
+          return {
+            result: {
+              thread: {
+                id: threadId,
+                status: { type: "idle" },
+                turns: [],
               },
-            };
+            },
+          };
+        }
+        if (method === "thread/resume") {
+          return {
+            result: {
+              model: "gpt-6.2-astra",
+              reasoningEffort: "medium",
+              approvalPolicy: "never",
+              sandbox: { type: "dangerFullAccess" },
+              thread: { status: { type: "idle" } },
+            },
+          };
+        }
+        if (method === "thread/settings/update") {
+          if (settingsUpdateMode === "fail-error") {
+            return { error: { code: -32000, message: "policy rejected" } };
           }
-          if (method === "thread/resume") {
-            return {
-              result: {
-                model: "gpt-6.2-astra",
-                reasoningEffort: "medium",
-                approvalPolicy: "never",
-                sandbox: { type: "dangerFullAccess" },
-                thread: { status: { type: "idle" } },
-              },
-            };
-          }
-          if (method === "thread/settings/update") {
-            if (settingsUpdateMode === "fail-error") {
-              return { error: { code: -32000, message: "policy rejected" } };
-            }
-            if (settingsUpdateMode === "unsupported") {
-              return { error: { code: -32601, message: "Method not found" } };
-            }
-            return { result: {} };
-          }
-          if (method.startsWith("thread/queue/")) {
-            if (queueRpcUnsupported) {
-              return { error: { code: -32601, message: "Method not found" } };
-            }
-            if (method === "thread/queue/list") {
-              return {
-                result: {
-                  data: [
-                    {
-                      id: "dq1",
-                      input: [{ type: "text", text: "Queued daemon task" }],
-                      createdAt: "2026-12-11T10:00:00.000Z",
-                      updatedAt: "2026-12-11T10:00:00.000Z",
-                    },
-                  ],
-                  nextCursor: null,
-                },
-              };
-            }
-            if (method === "thread/queue/add") {
-              return {
-                result: {
-                  queuedSubmission: {
-                    id: "dq2",
-                    clientUserMessageId: (
-                      params as { clientUserMessageId?: string }
-                    ).clientUserMessageId,
-                    input: (params as { input: unknown[] }).input,
-                    createdAt: "2026-12-11T10:00:01.000Z",
-                    updatedAt: "2026-12-11T10:00:01.000Z",
-                  },
-                },
-              };
-            }
-            if (method === "thread/queue/start") {
-              return { result: { turn: { id: "turn_started_from_queue" } } };
-            }
-            return { result: {} };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_after_rollback" } } };
+          if (settingsUpdateMode === "unsupported") {
+            return { error: { code: -32601, message: "Method not found" } };
           }
           return { result: {} };
-        });
-        transports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+        }
+        if (method.startsWith("thread/queue/")) {
+          if (queueRpcUnsupported) {
+            return { error: { code: -32601, message: "Method not found" } };
+          }
+          if (method === "thread/queue/list") {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "dq1",
+                    input: [{ type: "text", text: "Queued daemon task" }],
+                    createdAt: "2026-12-11T10:00:00.000Z",
+                    updatedAt: "2026-12-11T10:00:00.000Z",
+                  },
+                ],
+                nextCursor: null,
+              },
+            };
+          }
+          if (method === "thread/queue/add") {
+            return {
+              result: {
+                queuedSubmission: {
+                  id: "dq2",
+                  clientUserMessageId: (
+                    params as { clientUserMessageId?: string }
+                  ).clientUserMessageId,
+                  input: (params as { input: unknown[] }).input,
+                  createdAt: "2026-12-11T10:00:01.000Z",
+                  updatedAt: "2026-12-11T10:00:01.000Z",
+                },
+              },
+            };
+          }
+          if (method === "thread/queue/start") {
+            return { result: { turn: { id: "turn_started_from_queue" } } };
+          }
+          return { result: {} };
+        }
+        if (method === "turn/start") {
+          return { result: { turn: { id: "turn_after_rollback" } } };
+        }
+        return { result: {} };
       },
     });
 
@@ -2851,7 +2379,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       settingsUpdateMode = "fail-error";
       await assert.rejects(
         driver.resumeSessionQueue(threadId),
-        (err: unknown) => err instanceof AgentControlError,
+        isControlError(),
       );
       assert.strictEqual(
         calls.some((c) => c.method === "thread/queue/start"),
@@ -2865,7 +2393,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         driver.enqueueSessionMessage(threadId, {
           text: "Would wake idle thread",
         }),
-        (err: unknown) => err instanceof AgentControlError,
+        isControlError(),
       );
       assert.strictEqual(
         calls.some((c) => c.method === "thread/queue/add"),
@@ -2892,7 +2420,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         driver.updateSessionConfig(threadId, {
           permissionMode: "full-access",
         }),
-        (err: unknown) => err instanceof AgentControlError,
+        isControlError(),
       );
       settingsUpdateMode = "ok";
       const callsBeforeResume = calls.length;
@@ -2934,7 +2462,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver Round 1 fixes: enqueue idempotency reconciliation, post-add list fallback, idle loaded non-interrupted pause state, concurrent config race, ensureThreadRuntime isolation, and rejected pre-turn fork sidecar rollback", async () => {
     const threadId = "00000000-0000-4000-8000-000000000983";
-    await writeRollout(tmpDir, threadId, "Codex R1 regression thread");
+    await writeCodexRollout(tmpDir, threadId, "Codex R1 regression thread");
 
     // 1. Reconcile duplicate clientRequestId against queue/list & turns/list,
     //    reject mismatched text with idempotency_conflict, and tolerate post-add list failure.
@@ -2947,80 +2475,75 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     let slowConfigActive = false;
     const callOrder: string[] = [];
 
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver } = makeCodexDriver(tmpDir, {
       checkDaemonSocket: async () => true,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          const p = (params ?? {}) as Record<string, unknown>;
-          callOrder.push(method);
-          if (method === "thread/loaded/list") {
-            return { result: { data: [threadId] } };
-          }
-          if (method === "thread/read") {
-            return {
-              result: {
-                thread: {
-                  id: threadId,
-                  status: { type: "idle" },
-                  turns: [],
-                },
+      handler: (method, params) => {
+        const p = (params ?? {}) as Record<string, unknown>;
+        callOrder.push(method);
+        if (method === "thread/loaded/list") {
+          return { result: { data: [threadId] } };
+        }
+        if (method === "thread/read") {
+          return {
+            result: {
+              thread: {
+                id: threadId,
+                status: { type: "idle" },
+                turns: [],
               },
-            };
-          }
-          if (method === "thread/resume") {
-            return {
-              result: {
-                model: "gpt-6.2-astra",
-                reasoningEffort: "medium",
-                approvalPolicy: "never",
-                sandbox: { type: "dangerFullAccess" },
-                thread: { status: { type: "idle" } },
-              },
-            };
-          }
-          if (method === "thread/settings/update") {
-            if (slowConfigActive) {
-              slowConfigActive = false;
-              return new Promise((resolve) => {
-                releaseSlowConfig = () => resolve({ result: {} });
-              });
-            }
-            return { result: {} };
-          }
-          if (method === "thread/queue/list") {
-            if (failNextListAfterAdd) {
-              failNextListAfterAdd = false;
-              return {
-                error: { code: -32000, message: "transient list failure" },
-              };
-            }
-            return { result: { data: queueList, nextCursor: null } };
-          }
-          if (method === "thread/queue/add") {
-            addCalls += 1;
-            if (armFailAfterAdd) {
-              armFailAfterAdd = false;
-              failNextListAfterAdd = true;
-            }
-            const added = {
-              id: `sub-${addCalls}`,
-              clientUserMessageId: String(p.clientUserMessageId),
-              input: p.input,
-            };
-            queueList.push(added);
-            return { result: { queuedSubmission: added } };
-          }
-          if (method === "thread/turns/list") {
-            return { result: { data: recentTurns } };
-          }
-          if (method === "thread/queue/start") {
-            return { result: { turn: { id: "turn_started_1" } } };
+            },
+          };
+        }
+        if (method === "thread/resume") {
+          return {
+            result: {
+              model: "gpt-6.2-astra",
+              reasoningEffort: "medium",
+              approvalPolicy: "never",
+              sandbox: { type: "dangerFullAccess" },
+              thread: { status: { type: "idle" } },
+            },
+          };
+        }
+        if (method === "thread/settings/update") {
+          if (slowConfigActive) {
+            slowConfigActive = false;
+            return new Promise((resolve) => {
+              releaseSlowConfig = () => resolve({ result: {} });
+            });
           }
           return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+        }
+        if (method === "thread/queue/list") {
+          if (failNextListAfterAdd) {
+            failNextListAfterAdd = false;
+            return {
+              error: { code: -32000, message: "transient list failure" },
+            };
+          }
+          return { result: { data: queueList, nextCursor: null } };
+        }
+        if (method === "thread/queue/add") {
+          addCalls += 1;
+          if (armFailAfterAdd) {
+            armFailAfterAdd = false;
+            failNextListAfterAdd = true;
+          }
+          const added = {
+            id: `sub-${addCalls}`,
+            clientUserMessageId: String(p.clientUserMessageId),
+            input: p.input,
+          };
+          queueList.push(added);
+          return { result: { queuedSubmission: added } };
+        }
+        if (method === "thread/turns/list") {
+          return { result: { data: recentTurns } };
+        }
+        if (method === "thread/queue/start") {
+          return { result: { turn: { id: "turn_started_1" } } };
+        }
+        return { result: {} };
       },
     });
 
@@ -3057,9 +2580,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
           text: "Different text",
           clientRequestId: "cid-11111111",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "idempotency_conflict",
+        isControlError("idempotency_conflict"),
       );
 
       // If Codex already drained the queued item into a turn, retry reconciles via `thread/turns/list`.
@@ -3094,7 +2615,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         permissionMode: "read-only",
       });
       // Let config reach `thread/settings/update`.
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
       let enqueueResolved = false;
       const enqPromise = driver
         .enqueueSessionMessage(threadId, { text: "Wait for downgrade" })
@@ -3102,7 +2623,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
           enqueueResolved = true;
           return res;
         });
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
       assert.strictEqual(
         enqueueResolved,
         false,
@@ -3117,81 +2638,37 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
     // 2. Rejected pre-turn fork permission upgrade must restore the disk sidecar (verified by fresh driver).
     const forkId = "00000000-0000-4000-8000-000000000984";
-    const forkWorkspace = path.join(tmpDir, "fork-workspace");
-    await fs.mkdir(forkWorkspace, { recursive: true });
-    const forkWorkspaceReal = await fs.realpath(forkWorkspace);
-    const forkWorkspaceStat = await fs.lstat(forkWorkspaceReal, {
-      bigint: true,
+    const { sidecarPath } = await seedCodexForkSession(tmpDir, forkId, {
+      workspaceDir: path.join(tmpDir, "fork-workspace"),
+      forkedFromId: threadId,
+      safePermissionMode: "read-only",
+      explicitPermissionMode: "read-only",
+      baseSize: 0,
+      includeTurn: false,
+      dateParts: ["2026", "12", "11"],
+      timestampPrefix: "2026-12-11T10-00-00",
+      createdAt: "2026-12-11T10:00:00.000Z",
     });
-    const sessionsDayDir = path.join(tmpDir, "sessions", "2026", "12", "11");
-    await fs.mkdir(sessionsDayDir, { recursive: true });
-    await fs.writeFile(
-      path.join(sessionsDayDir, `rollout-2026-12-11T10-00-00-${forkId}.jsonl`),
-      JSON.stringify({
-        timestamp: "2026-12-11T10:00:00.000Z",
-        type: "session_meta",
-        payload: {
-          id: forkId,
-          timestamp: "2026-12-11T10:00:00.000Z",
-          cwd: forkWorkspaceReal,
-          source: "cli",
-          forked_from_id: threadId,
-        },
-      }) + "\n",
-      "utf8",
-    );
-    const sidecarDir = path.join(tmpDir, ".podium-forks");
-    await fs.mkdir(sidecarDir, { recursive: true });
-    const sidecarPath = path.join(sidecarDir, `${forkId}.json`);
-    await fs.writeFile(
-      sidecarPath,
-      JSON.stringify({
-        safePermissionMode: "read-only",
-        explicitPermissionMode: "read-only",
-        baseSize: 0,
-        forkedFrom: `codex:${threadId}`,
-        canonicalCwd: forkWorkspaceReal,
-        cwdIdentity: {
-          canonicalPath: forkWorkspaceReal,
-          dev: forkWorkspaceStat.dev.toString(),
-          ino: forkWorkspaceStat.ino.toString(),
-        },
-        createdAt: "2026-12-11T10:00:00.000Z",
-      }),
-      "utf8",
-    );
 
-    const forkTransports: ScriptedTransport[] = [];
-    const forkDriver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/queue/list") {
-            return { result: { data: [], nextCursor: null } };
-          }
-          if (method === "thread/resume") {
-            return {
-              result: {
-                approvalPolicy: "on-request",
-                sandbox: { type: "readOnly" },
-                thread: { status: { type: "idle" } },
-              },
-            };
-          }
-          if (method === "thread/settings/update") {
-            return { error: { code: -32000, message: "upgrade rejected" } };
-          }
-          if (method === "thread/queue/start") {
-            return { result: {} };
-          }
-          return { result: {} };
-        });
-        forkTransports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+    const { driver: forkDriver, transports: forkTransports } = makeCodexDriver(
+      tmpDir,
+      {
+        routes: {
+          "thread/queue/list": () => EMPTY_QUEUE_LIST,
+          "thread/resume": () => ({
+            result: {
+              approvalPolicy: "on-request",
+              sandbox: { type: "readOnly" },
+              thread: { status: { type: "idle" } },
+            },
+          }),
+          "thread/settings/update": () => ({
+            error: { code: -32000, message: "upgrade rejected" },
+          }),
+          "thread/queue/start": () => ({ result: {} }),
+        },
       },
-    });
+    );
     try {
       // Load the fork runtime via resumeSessionQueue (empty queue -> idle loaded runtime).
       await forkDriver.resumeSessionQueue(forkId);
@@ -3200,7 +2677,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         forkDriver.updateSessionConfig(forkId, {
           permissionMode: "full-access",
         }),
-        (err: unknown) => err instanceof AgentControlError,
+        isControlError(),
       );
       // Disk sidecar must still contain "read-only", NOT the rejected "full-access"!
       const diskSidecar = JSON.parse(
@@ -3218,49 +2695,35 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     // 3. Guarded cold sendMessage (skipColdQueueCheck: false) must NOT coalesce onto
     //    an unguarded resumeSessionQueue (skipColdQueueCheck: true) runtime acquisition.
     const isoId = "00000000-0000-4000-8000-000000000985";
-    await writeRollout(tmpDir, isoId, "Coalesce isolation thread");
+    await writeCodexRollout(tmpDir, isoId, "Coalesce isolation thread");
     let releaseResume!: () => void;
     let resumeStartedResolve!: () => void;
     const resumeStarted = new Promise<void>((r) => {
       resumeStartedResolve = r;
     });
-    const isoDriver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/queue/list") {
-            return {
-              result: {
-                data: [
-                  {
-                    id: "iso-q1",
-                    input: [{ type: "text", text: "Persisted queued item" }],
-                  },
-                ],
-                nextCursor: null,
+    const { driver: isoDriver } = makeCodexDriver(tmpDir, {
+      routes: {
+        "thread/queue/list": () => ({
+          result: {
+            data: [
+              {
+                id: "iso-q1",
+                input: [{ type: "text", text: "Persisted queued item" }],
               },
-            };
-          }
-          if (method === "thread/resume") {
-            resumeStartedResolve();
-            return new Promise((resolve) => {
-              releaseResume = () =>
-                resolve({
-                  result: { thread: { status: { type: "idle" } } },
-                });
-            });
-          }
-          if (method === "thread/queue/start") {
-            return { result: { turn: { id: "turn_iso_1" } } };
-          }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_iso_send" } } };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+            ],
+            nextCursor: null,
+          },
+        }),
+        "thread/resume": () => {
+          resumeStartedResolve();
+          return new Promise((resolve) => {
+            releaseResume = () => resolve(IDLE_THREAD_RESUME);
+          });
+        },
+        "thread/queue/start": () => ({
+          result: { turn: { id: "turn_iso_1" } },
+        }),
+        "turn/start": () => ({ result: { turn: { id: "turn_iso_send" } } }),
       },
     });
     try {
@@ -3273,11 +2736,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         text: "Concurrent cold send",
         mode: "start",
       });
-      await assert.rejects(
-        sendP,
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "queue_conflict",
-      );
+      await assert.rejects(sendP, isControlError("queue_conflict"));
       releaseResume();
       await resumeP;
     } finally {
@@ -3290,12 +2749,11 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     //    `checkCliAvailable()` resolves, so an immediately started `enqueueSessionMessage`
     //    (whose own CLI check resolves immediately) still waits for the permission downgrade!
     const syncId = "00000000-0000-4000-8000-000000000986";
-    await writeRollout(tmpDir, syncId, "Sync config registration thread");
+    await writeCodexRollout(tmpDir, syncId, "Sync config registration thread");
     let holdNextCliCheck = false;
     let releaseCliCheck: (() => void) | undefined;
     const rpcOrder: string[] = [];
-    const syncDriver = new CodexDriver({
-      getCodexHome: () => tmpDir,
+    const { driver: syncDriver } = makeCodexDriver(tmpDir, {
       checkCliAvailable: async () => {
         if (holdNextCliCheck) {
           holdNextCliCheck = false;
@@ -3305,46 +2763,36 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         }
         return true;
       },
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          rpcOrder.push(method);
-          if (method === "thread/queue/list") {
-            return { result: { data: [], nextCursor: null } };
-          }
-          if (method === "thread/resume") {
-            return {
-              result: {
-                approvalPolicy: "never",
-                sandbox: { type: "dangerFullAccess" },
-                thread: { status: { type: "idle" } },
+      handler: (method, params) => {
+        rpcOrder.push(method);
+        if (method === "thread/queue/list") {
+          return EMPTY_QUEUE_LIST;
+        }
+        if (method === "thread/resume") {
+          return {
+            result: {
+              approvalPolicy: "never",
+              sandbox: { type: "dangerFullAccess" },
+              thread: { status: { type: "idle" } },
+            },
+          };
+        }
+        if (method === "thread/queue/add") {
+          const p = params as {
+            input?: Array<{ text?: string }>;
+            clientUserMessageId?: string;
+          };
+          return {
+            result: {
+              queuedSubmission: {
+                id: "sub-sync-1",
+                clientUserMessageId: p.clientUserMessageId,
+                input: p.input ?? [],
               },
-            };
-          }
-          if (method === "thread/settings/update") {
-            return { result: {} };
-          }
-          if (method === "thread/queue/add") {
-            const p = params as {
-              input?: Array<{ text?: string }>;
-              clientUserMessageId?: string;
-            };
-            return {
-              result: {
-                queuedSubmission: {
-                  id: "sub-sync-1",
-                  clientUserMessageId: p.clientUserMessageId,
-                  input: p.input ?? [],
-                },
-              },
-            };
-          }
-          if (method === "thread/queue/start") {
-            return { result: {} };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+            },
+          };
+        }
+        return { result: {} };
       },
     });
     try {
@@ -3368,7 +2816,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
           enqDone = true;
           return res;
         });
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
       assert.strictEqual(
         enqDone,
         false,
@@ -3392,86 +2840,41 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     //    (b) If `persistForkSidecar` fails after `thread/settings/update` succeeds, the diverged
     //        idle runtime is closed/evicted so subsequent turns reload strictly from disk.
     const forkId = "00000000-0000-4000-8000-000000000987";
-    const forkWorkspace = path.join(tmpDir, "fork-r2-ws");
-    await fs.mkdir(forkWorkspace, { recursive: true });
-    const forkWsReal = await fs.realpath(forkWorkspace);
-    const forkWsStat = await fs.lstat(forkWsReal, { bigint: true });
-    const sessionsDayDir = path.join(tmpDir, "sessions", "2026", "12", "11");
-    await fs.mkdir(sessionsDayDir, { recursive: true });
-    await fs.writeFile(
-      path.join(sessionsDayDir, `rollout-2026-12-11T10-05-00-${forkId}.jsonl`),
-      JSON.stringify({
-        timestamp: "2026-12-11T10:05:00.000Z",
-        type: "session_meta",
-        payload: {
-          id: forkId,
-          timestamp: "2026-12-11T10:05:00.000Z",
-          cwd: forkWsReal,
-          source: "cli",
-          forked_from_id: syncId,
-        },
-      }) + "\n",
-      "utf8",
-    );
-    const sidecarDir = path.join(tmpDir, ".podium-forks");
-    await fs.mkdir(sidecarDir, { recursive: true });
-    const sidecarPath = path.join(sidecarDir, `${forkId}.json`);
-    await fs.writeFile(
-      sidecarPath,
-      JSON.stringify({
-        safePermissionMode: "read-only",
-        explicitPermissionMode: "read-only",
-        baseSize: 0,
-        forkedFrom: `codex:${syncId}`,
-        canonicalCwd: forkWsReal,
-        cwdIdentity: {
-          canonicalPath: forkWsReal,
-          dev: forkWsStat.dev.toString(),
-          ino: forkWsStat.ino.toString(),
-        },
-        createdAt: "2026-12-11T10:05:00.000Z",
-      }),
-      "utf8",
-    );
+    const { sidecarPath } = await seedCodexForkSession(tmpDir, forkId, {
+      workspaceDir: path.join(tmpDir, "fork-r2-ws"),
+      forkedFromId: syncId,
+      safePermissionMode: "read-only",
+      explicitPermissionMode: "read-only",
+      baseSize: 0,
+      includeTurn: false,
+      dateParts: ["2026", "12", "11"],
+      timestampPrefix: "2026-12-11T10-05-00",
+      createdAt: "2026-12-11T10:05:00.000Z",
+    });
 
     let settingsReject = true;
     let sidecarModeDuringRpc: string | undefined;
-    const forkTransports: ScriptedTransport[] = [];
-    const forkDriver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport(async (method) => {
-          if (method === "thread/queue/list") {
-            return { result: { data: [], nextCursor: null } };
-          }
-          if (method === "thread/resume") {
-            return {
-              result: {
-                approvalPolicy: "on-request",
-                sandbox: { type: "readOnly" },
-                thread: { status: { type: "idle" } },
-              },
-            };
-          }
-          if (method === "thread/settings/update") {
-            const onDisk = JSON.parse(
-              await fs.readFile(sidecarPath, "utf8"),
-            ) as { explicitPermissionMode?: string };
-            sidecarModeDuringRpc = onDisk.explicitPermissionMode;
-            if (settingsReject) {
-              return { error: { code: -32000, message: "denied" } };
-            }
-            return { result: {} };
-          }
-          if (method === "thread/queue/start") {
-            return { result: {} };
+    const { driver: forkDriver } = makeCodexDriver(tmpDir, {
+      routes: {
+        "thread/queue/list": () => EMPTY_QUEUE_LIST,
+        "thread/resume": () => ({
+          result: {
+            approvalPolicy: "on-request",
+            sandbox: { type: "readOnly" },
+            thread: { status: { type: "idle" } },
+          },
+        }),
+        "thread/settings/update": async () => {
+          const onDisk = JSON.parse(await fs.readFile(sidecarPath, "utf8")) as {
+            explicitPermissionMode?: string;
+          };
+          sidecarModeDuringRpc = onDisk.explicitPermissionMode;
+          if (settingsReject) {
+            return { error: { code: -32000, message: "denied" } };
           }
           return { result: {} };
-        });
-        forkTransports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+        },
+        "thread/queue/start": () => ({ result: {} }),
       },
     });
     try {
@@ -3481,7 +2884,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         forkDriver.updateSessionConfig(forkId, {
           permissionMode: "full-access",
         }),
-        (err: unknown) => err instanceof AgentControlError,
+        isControlError(),
       );
       assert.strictEqual(sidecarModeDuringRpc, "read-only");
 
@@ -3499,9 +2902,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         forkDriver.updateSessionConfig(forkId, {
           permissionMode: "full-access",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
       assert.strictEqual(
         (
@@ -3518,7 +2919,11 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     //    (both head-consumed -> success AND head-deleted -> 409 queue_conflict) +
     //    fail-closed `reconcileCodexEnqueueClientRequestId` on `thread/turns/list` timeout.
     const errId = "00000000-0000-4000-8000-000000000988";
-    await writeRollout(tmpDir, errId, "Codex v0.180.0 error mapping thread");
+    await writeCodexRollout(
+      tmpDir,
+      errId,
+      "Codex v0.180.0 error mapping thread",
+    );
     let preListItems: Array<Record<string, unknown>> = [
       {
         id: "head-1",
@@ -3531,84 +2936,71 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     let turnsListBehavior: "consumed" | "empty" | "timeout" = "consumed";
     let addCallCount = 0;
 
-    const errDriver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/queue/list") {
-            return { result: { data: preListItems, nextCursor: null } };
-          }
-          if (method === "thread/resume") {
-            // Simulate cold `thread/resume` consuming the sole queued item before `thread/queue/start`.
-            preListItems = [];
-            return { result: { thread: { status: { type: "idle" } } } };
-          }
-          if (method === "thread/queue/start") {
+    const { driver: errDriver } = makeCodexDriver(tmpDir, {
+      routes: {
+        "thread/queue/list": () => ({
+          result: { data: preListItems, nextCursor: null },
+        }),
+        "thread/resume": () => {
+          // Simulate cold `thread/resume` consuming the sole queued item before `thread/queue/start`.
+          preListItems = [];
+          return IDLE_THREAD_RESUME;
+        },
+        "thread/queue/start": () => ({
+          error: { code: -32000, message: "queue is empty" },
+        }),
+        "thread/turns/list": () => {
+          if (turnsListBehavior === "timeout") {
             return {
-              error: { code: -32000, message: "queue is empty" },
+              error: { code: -32001, message: "request timed out" },
             };
           }
-          if (method === "thread/turns/list") {
-            if (turnsListBehavior === "timeout") {
-              return {
-                error: { code: -32001, message: "request timed out" },
-              };
-            }
-            if (turnsListBehavior === "empty") {
-              return { result: { data: [] } };
-            }
-            return {
-              result: {
-                data: [
-                  {
-                    id: "turn_head_ran",
-                    status: "completed",
-                    items: [
-                      {
-                        type: "userMessage",
-                        id: "um-head-1",
-                        clientId: "cid-head-1",
-                        content: [{ type: "text", text: "Sole queued prompt" }],
-                      },
-                    ],
-                  },
-                ],
-              },
-            };
+          if (turnsListBehavior === "empty") {
+            return { result: { data: [] } };
           }
-          if (method === "thread/queue/update") {
-            return {
-              error: {
-                code: -32000,
-                message: "queued submission not found: q-missing",
-              },
-            };
-          }
-          if (method === "thread/queue/reorder") {
-            return {
-              error: {
-                code: -32000,
-                message:
-                  "queue reorder must include every queued submission exactly once",
-              },
-            };
-          }
-          if (method === "thread/queue/add") {
-            addCallCount += 1;
-            return {
-              result: {
-                queuedSubmission: {
-                  id: `sub-${addCallCount}`,
-                  input: [{ type: "text", text: "Should not run" }],
+          return {
+            result: {
+              data: [
+                {
+                  id: "turn_head_ran",
+                  status: "completed",
+                  items: [
+                    {
+                      type: "userMessage",
+                      id: "um-head-1",
+                      clientId: "cid-head-1",
+                      content: [{ type: "text", text: "Sole queued prompt" }],
+                    },
+                  ],
                 },
+              ],
+            },
+          };
+        },
+        "thread/queue/update": () => ({
+          error: {
+            code: -32000,
+            message: "queued submission not found: q-missing",
+          },
+        }),
+        "thread/queue/reorder": () => ({
+          error: {
+            code: -32000,
+            message:
+              "queue reorder must include every queued submission exactly once",
+          },
+        }),
+        "thread/queue/add": () => {
+          addCallCount += 1;
+          return {
+            result: {
+              queuedSubmission: {
+                id: `sub-${addCallCount}`,
+                input: [{ type: "text", text: "Should not run" }],
               },
-            };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+            },
+          };
+        },
       },
     });
     try {
@@ -3619,16 +3011,13 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       // (b) Exact v0.180.0 `thread/queue/update` missing-item error -> 404 queue_item_not_found.
       await assert.rejects(
         errDriver.updateSessionQueueItem(errId, "q-missing", "edited"),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "queue_item_not_found",
+        isControlError("queue_item_not_found"),
       );
 
       // (c) Exact v0.180.0 `thread/queue/reorder` mismatch error -> 409 queue_conflict.
       await assert.rejects(
         errDriver.reorderSessionQueue(errId, ["stale-id"]),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "queue_conflict",
+        isControlError("queue_conflict"),
       );
 
       // (d) Transient `thread/turns/list` timeout during retry reconciliation ->
@@ -3656,7 +3045,11 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     // (e) Cold resume where head was concurrently DELETED (not in recent turns) ->
     //     must NOT claim success; must throw 409 queue_conflict!
     const clearedId = "00000000-0000-4000-8000-000000000989";
-    await writeRollout(tmpDir, clearedId, "Codex concurrently cleared thread");
+    await writeCodexRollout(
+      tmpDir,
+      clearedId,
+      "Codex concurrently cleared thread",
+    );
     let clearedList: Array<Record<string, unknown>> = [
       {
         id: "del-head-1",
@@ -3664,35 +3057,25 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         input: [{ type: "text", text: "Deleted elsewhere" }],
       },
     ];
-    const clearedDriver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/queue/list") {
-            return { result: { data: clearedList, nextCursor: null } };
-          }
-          if (method === "thread/resume") {
-            clearedList = [];
-            return { result: { thread: { status: { type: "idle" } } } };
-          }
-          if (method === "thread/queue/start") {
-            return { error: { code: -32000, message: "queue is empty" } };
-          }
-          if (method === "thread/turns/list") {
-            return { result: { data: [] } };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+    const { driver: clearedDriver } = makeCodexDriver(tmpDir, {
+      routes: {
+        "thread/queue/list": () => ({
+          result: { data: clearedList, nextCursor: null },
+        }),
+        "thread/resume": () => {
+          clearedList = [];
+          return IDLE_THREAD_RESUME;
+        },
+        "thread/queue/start": () => ({
+          error: { code: -32000, message: "queue is empty" },
+        }),
+        "thread/turns/list": () => ({ result: { data: [] } }),
       },
     });
     try {
       await assert.rejects(
         clearedDriver.resumeSessionQueue(clearedId),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "queue_conflict",
+        isControlError("queue_conflict"),
       );
     } finally {
       clearedDriver.dispose();
@@ -3705,7 +3088,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     //        so the first settling cannot clear `inFlightQueueStarts` early.
     //     3. Ambiguous timeout on `thread/settings/update` evicts the idle managed runtime + snapshot.
     const r3Id = "00000000-0000-4000-8000-000000000990";
-    await writeRollout(tmpDir, r3Id, "Codex R3 hardening thread");
+    await writeCodexRollout(tmpDir, r3Id, "Codex R3 hardening thread");
     let r3List: Array<Record<string, unknown>> = [
       {
         id: "r3-head",
@@ -3719,69 +3102,59 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     const startRpcStarted = new Promise<void>((r) => {
       startRpcStartedResolve = r;
     });
-    const r3Driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/queue/list") {
-            return { result: { data: r3List, nextCursor: null } };
+    const { driver: r3Driver } = makeCodexDriver(tmpDir, {
+      routes: {
+        "thread/queue/list": () => ({
+          result: { data: r3List, nextCursor: null },
+        }),
+        "thread/resume": () => {
+          r3List = [];
+          return {
+            result: {
+              approvalPolicy: "on-request",
+              sandbox: { type: "readOnly" },
+              thread: { status: { type: "idle" } },
+            },
+          };
+        },
+        "thread/queue/start": () => {
+          if (holdStartRpc) {
+            startRpcStartedResolve();
+            return new Promise((resolve) => {
+              releaseStartRpc = () =>
+                resolve({ result: { turn: { id: "turn_r3_ok" } } });
+            });
           }
-          if (method === "thread/resume") {
-            r3List = [];
-            return {
-              result: {
-                approvalPolicy: "on-request",
-                sandbox: { type: "readOnly" },
-                thread: { status: { type: "idle" } },
-              },
-            };
-          }
-          if (method === "thread/queue/start") {
-            if (holdStartRpc) {
-              startRpcStartedResolve();
-              return new Promise((resolve) => {
-                releaseStartRpc = () =>
-                  resolve({ result: { turn: { id: "turn_r3_ok" } } });
-              });
-            }
-            return { error: { code: -32000, message: "queue is empty" } };
-          }
-          if (method === "thread/turns/list") {
-            return {
-              result: {
-                data: [
+          return { error: { code: -32000, message: "queue is empty" } };
+        },
+        "thread/turns/list": () => ({
+          result: {
+            data: [
+              {
+                id: "turn_old_continue",
+                status: "completed",
+                items: [
                   {
-                    id: "turn_old_continue",
-                    status: "completed",
-                    items: [
-                      {
-                        type: "userMessage",
-                        id: "um-old",
-                        clientId: "cid-old-different",
-                        content: [{ type: "text", text: "continue" }],
-                      },
-                    ],
+                    type: "userMessage",
+                    id: "um-old",
+                    clientId: "cid-old-different",
+                    content: [{ type: "text", text: "continue" }],
                   },
                 ],
               },
-            };
-          }
-          if (method === "thread/settings/update") {
-            return { error: { code: -32001, message: "request timed out" } };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+            ],
+          },
+        }),
+        "thread/settings/update": () => ({
+          error: { code: -32001, message: "request timed out" },
+        }),
       },
     });
     try {
       // Mismatched clientId with identical text "continue" must reject with 409 queue_conflict!
       await assert.rejects(
         r3Driver.resumeSessionQueue(r3Id),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "queue_conflict",
+        isControlError("queue_conflict"),
       );
 
       // Ambiguous `thread/settings/update` timeout evicts the managed runtime + cached config snapshot!
@@ -3793,7 +3166,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       );
       await assert.rejects(
         r3Driver.updateSessionConfig(r3Id, { permissionMode: "full-access" }),
-        (err: unknown) => err instanceof AgentControlError,
+        isControlError(),
       );
       assert.strictEqual(
         (
@@ -3809,8 +3182,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       await startRpcStarted;
       await assert.rejects(
         r3Driver.resumeSessionQueue(r3Id),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "queue_conflict",
+        isControlError("queue_conflict"),
       );
       releaseStartRpc?.();
       await firstStart;
@@ -3824,32 +3196,19 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       path.join(os.tmpdir(), "am-codex-queue-copilot-"),
     );
     try {
-      const sessionsDayDir = path.join(tmpDir, "sessions", "2026", "12", "29");
-      await fs.mkdir(sessionsDayDir, { recursive: true });
+      const sidecarDir = path.join(tmpDir, ".podium-forks");
+      await fs.mkdir(sidecarDir, { recursive: true });
 
       // 1. Malformed pre-turn fork sidecar MUST fail closed on enqueueSessionMessage
       //    instead of attaching to the shared daemon!
       const badForkId = "00000000-0000-4000-8000-000000000991";
-      await fs.writeFile(
-        path.join(
-          sessionsDayDir,
-          `rollout-2026-12-29T10-00-00-${badForkId}.jsonl`,
-        ),
-        JSON.stringify({
-          timestamp: "2026-12-29T10:00:00.000Z",
-          type: "session_meta",
-          payload: {
-            id: badForkId,
-            timestamp: "2026-12-29T10:00:00.000Z",
-            cwd: tmpDir,
-            source: "cli",
-            forked_from_id: "00000000-0000-4000-8000-000000000990",
-          },
-        }) + "\n",
-        "utf8",
-      );
-      const sidecarDir = path.join(tmpDir, ".podium-forks");
-      await fs.mkdir(sidecarDir, { recursive: true });
+      await writeCodexRollout(tmpDir, badForkId, {
+        cwd: tmpDir,
+        forkedFromId: "00000000-0000-4000-8000-000000000990",
+        dateParts: ["2026", "12", "29"],
+        timestampPrefix: "2026-12-29T10-00-00",
+        includeTurn: false,
+      });
       await fs.writeFile(
         path.join(sidecarDir, `${badForkId}.json`),
         "{ malformed json",
@@ -3857,28 +3216,22 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       );
 
       let daemonRequests = 0;
-      const badForkDriver = new CodexDriver({
-        getCodexHome: () => tmpDir,
-        checkCliAvailable: async () => true,
+      const { driver: badForkDriver } = makeCodexDriver(tmpDir, {
         checkDaemonSocket: async () => true,
-        createAppServerClient: (opts) => {
-          const transport = new ScriptedTransport(() => {
+        createTransport: (_idx, opts) =>
+          new ScriptedCodexTransport(() => {
             if (opts.mode === "daemon") {
               daemonRequests += 1;
             }
             return { result: {} };
-          });
-          return new CodexAppServerClient({ ...opts, transport });
-        },
+          }),
       });
       try {
         await assert.rejects(
           badForkDriver.enqueueSessionMessage(badForkId, {
             text: "Must not attach to daemon with corrupt sidecar",
           }),
-          (err: unknown) =>
-            err instanceof AgentControlError &&
-            err.code === "workspace_forbidden",
+          isControlError("workspace_forbidden"),
         );
         assert.strictEqual(
           daemonRequests,
@@ -3893,20 +3246,12 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       //    are serialized per thread so a slower read never overwrites a newer
       //    mutation with an obsolete item list at a higher revision.
       const serId = "00000000-0000-4000-8000-000000000992";
-      await fs.writeFile(
-        path.join(sessionsDayDir, `rollout-2026-12-29T10-05-00-${serId}.jsonl`),
-        JSON.stringify({
-          timestamp: "2026-12-29T10:05:00.000Z",
-          type: "session_meta",
-          payload: {
-            id: serId,
-            timestamp: "2026-12-29T10:05:00.000Z",
-            cwd: tmpDir,
-            source: "cli",
-          },
-        }) + "\n",
-        "utf8",
-      );
+      await writeCodexRollout(tmpDir, serId, {
+        cwd: tmpDir,
+        dateParts: ["2026", "12", "29"],
+        timestampPrefix: "2026-12-29T10-05-00",
+        includeTurn: false,
+      });
 
       let queuedItems = [
         {
@@ -3924,31 +3269,24 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       });
 
       const emittedSnapshots: Array<{ revision: number; ids: string[] }> = [];
-      const serDriver = new CodexDriver({
-        getCodexHome: () => tmpDir,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const transport = new ScriptedTransport(async (method, params) => {
-            if (method === "thread/queue/list") {
-              listCallCount += 1;
-              if (listCallCount === 1) {
-                markFirstListStarted();
-                await new Promise<void>((resolve) => {
-                  releaseFirstList = resolve;
-                });
-              }
-              return { result: { data: queuedItems.map((i) => ({ ...i })) } };
+      const { driver: serDriver } = makeCodexDriver(tmpDir, {
+        routes: {
+          "thread/queue/list": async () => {
+            listCallCount += 1;
+            if (listCallCount === 1) {
+              markFirstListStarted();
+              await new Promise<void>((resolve) => {
+                releaseFirstList = resolve;
+              });
             }
-            if (method === "thread/queue/delete") {
-              const id = (params as { queuedSubmissionId?: string })
-                ?.queuedSubmissionId;
-              queuedItems = queuedItems.filter((i) => i.id !== id);
-              return { result: { deleted: true } };
-            }
-            return { result: {} };
-          });
-          return new CodexAppServerClient({ ...opts, transport });
+            return { result: { data: queuedItems.map((i) => ({ ...i })) } };
+          },
+          "thread/queue/delete": (params) => {
+            const id = (params as { queuedSubmissionId?: string })
+              ?.queuedSubmissionId;
+            queuedItems = queuedItems.filter((i) => i.id !== id);
+            return { result: { deleted: true } };
+          },
         },
       });
       serDriver.setOnQueueStateChanged((nativeId, snapshot) => {
@@ -3965,7 +3303,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         // Start delete while the read is still blocked on thread/queue/list.
         const deleteP = serDriver.deleteSessionQueueItem(serId, "cx-ser-1");
         // Yield a tick to verify delete waits behind the serialized read chain.
-        await new Promise((r) => setTimeout(r, 15));
+        await sleep(15);
         assert.strictEqual(
           queuedItems.length,
           1,
@@ -3995,20 +3333,12 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       //    concurrent resumeSessionQueue holding `queueChains` while waiting on
       //    `pendingRuntimes` (lock-order inversion regression test).
       const dlId = "00000000-0000-4000-8000-000000000993";
-      await fs.writeFile(
-        path.join(sessionsDayDir, `rollout-2026-12-29T10-10-00-${dlId}.jsonl`),
-        JSON.stringify({
-          timestamp: "2026-12-29T10:10:00.000Z",
-          type: "session_meta",
-          payload: {
-            id: dlId,
-            timestamp: "2026-12-29T10:10:00.000Z",
-            cwd: tmpDir,
-            source: "cli",
-          },
-        }) + "\n",
-        "utf8",
-      );
+      await writeCodexRollout(tmpDir, dlId, {
+        cwd: tmpDir,
+        dateParts: ["2026", "12", "29"],
+        timestampPrefix: "2026-12-29T10-10-00",
+        includeTurn: false,
+      });
 
       let releaseGuardList: (() => void) | undefined;
       let markGuardListStarted!: () => void;
@@ -4026,40 +3356,31 @@ suite("CodexDriver Interactive Control Test Suite", () => {
           updatedAt: "2026-12-29T10:10:01.000Z",
         },
       ];
-      const dlDriver = new CodexDriver({
-        getCodexHome: () => tmpDir,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const transport = new ScriptedTransport(async (method) => {
-            if (method === "thread/queue/list") {
-              dlListCount += 1;
-              if (dlListCount === 1) {
-                markGuardListStarted();
-                await new Promise<void>((resolve) => {
-                  releaseGuardList = resolve;
-                });
-              }
-              return { result: { data: dlItems.map((i) => ({ ...i })) } };
+      const { driver: dlDriver } = makeCodexDriver(tmpDir, {
+        routes: {
+          "thread/queue/list": async () => {
+            dlListCount += 1;
+            if (dlListCount === 1) {
+              markGuardListStarted();
+              await new Promise<void>((resolve) => {
+                releaseGuardList = resolve;
+              });
             }
-            if (method === "thread/resume") {
-              return {
-                result: {
-                  thread: {
-                    id: dlId,
-                    status: { type: "idle" },
-                    turns: [],
-                  },
-                },
-              };
-            }
-            if (method === "thread/queue/start") {
-              dlStartedCount += 1;
-              return { result: { started: true } };
-            }
-            return { result: {} };
-          });
-          return new CodexAppServerClient({ ...opts, transport });
+            return { result: { data: dlItems.map((i) => ({ ...i })) } };
+          },
+          "thread/resume": () => ({
+            result: {
+              thread: {
+                id: dlId,
+                status: { type: "idle" },
+                turns: [],
+              },
+            },
+          }),
+          "thread/queue/start": () => {
+            dlStartedCount += 1;
+            return { result: { started: true } };
+          },
         },
       });
       dlDriver.setOnQueueStateChanged((nativeId, snapshot) => {
@@ -4078,7 +3399,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         // Start resumeSessionQueue while cold send holds `pendingRuntimes`.
         const resumeP = dlDriver.resumeSessionQueue(dlId);
         // Yield so resumeSessionQueue enters `serializeQueueOp` and awaits `pendingRuntimes`.
-        await new Promise((r) => setTimeout(r, 15));
+        await sleep(15);
         releaseGuardList?.();
 
         let timer: NodeJS.Timeout | undefined;
@@ -4103,8 +3424,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
         assert.strictEqual(sendOutcome.status, "rejected");
         assert.ok(
-          sendOutcome.reason instanceof AgentControlError &&
-            sendOutcome.reason.code === "queue_conflict",
+          isControlError("queue_conflict")(sendOutcome.reason),
           `expected 409 queue_conflict, got: ${String(sendOutcome.reason)}`,
         );
         assert.strictEqual(
@@ -4125,23 +3445,12 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       //    for `queueChains` MUST complete (applying `thread/settings/update`)
       //    before `enqueueSessionMessage` reserves admission and sends `thread/queue/add`.
       const raceId = "00000000-0000-4000-8000-000000000994";
-      await fs.writeFile(
-        path.join(
-          sessionsDayDir,
-          `rollout-2026-12-29T10-15-00-${raceId}.jsonl`,
-        ),
-        JSON.stringify({
-          timestamp: "2026-12-29T10:15:00.000Z",
-          type: "session_meta",
-          payload: {
-            id: raceId,
-            timestamp: "2026-12-29T10:15:00.000Z",
-            cwd: tmpDir,
-            source: "cli",
-          },
-        }) + "\n",
-        "utf8",
-      );
+      await writeCodexRollout(tmpDir, raceId, {
+        cwd: tmpDir,
+        dateParts: ["2026", "12", "29"],
+        timestampPrefix: "2026-12-29T10-15-00",
+        includeTurn: false,
+      });
 
       let holdBlockerList = false;
       let releaseBlockerList: (() => void) | undefined;
@@ -4157,63 +3466,57 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       });
       const raceRpcs: string[] = [];
 
-      const raceDriver = new CodexDriver({
-        getCodexHome: () => tmpDir,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const transport = new ScriptedTransport(async (method, params) => {
-            raceRpcs.push(method);
-            if (method === "thread/resume") {
-              return {
-                result: {
-                  approvalPolicy: "never",
-                  sandbox: { type: "dangerFullAccess" },
-                  thread: { id: raceId, status: { type: "idle" }, turns: [] },
-                },
-              };
+      const { driver: raceDriver } = makeCodexDriver(tmpDir, {
+        handler: async (method, params) => {
+          raceRpcs.push(method);
+          if (method === "thread/resume") {
+            return {
+              result: {
+                approvalPolicy: "never",
+                sandbox: { type: "dangerFullAccess" },
+                thread: { id: raceId, status: { type: "idle" }, turns: [] },
+              },
+            };
+          }
+          if (method === "thread/queue/start") {
+            return { result: { started: true } };
+          }
+          if (method === "thread/queue/list") {
+            if (holdBlockerList) {
+              holdBlockerList = false;
+              markBlockerListStarted();
+              await new Promise<void>((resolve) => {
+                releaseBlockerList = resolve;
+              });
             }
-            if (method === "thread/queue/start") {
-              return { result: { started: true } };
-            }
-            if (method === "thread/queue/list") {
-              if (holdBlockerList) {
-                holdBlockerList = false;
-                markBlockerListStarted();
-                await new Promise<void>((resolve) => {
-                  releaseBlockerList = resolve;
-                });
-              }
-              return { result: { data: [], nextCursor: null } };
-            }
-            if (method === "thread/settings/update") {
-              if (holdSettingsRpc) {
-                holdSettingsRpc = false;
-                markSettingsRpcStarted();
-                await new Promise<void>((resolve) => {
-                  releaseSettingsRpc = resolve;
-                });
-              }
-              return { result: {} };
-            }
-            if (method === "thread/queue/add") {
-              const p = params as {
-                input?: Array<{ text?: string }>;
-                clientUserMessageId?: string;
-              };
-              return {
-                result: {
-                  queuedSubmission: {
-                    id: "cx-race-1",
-                    clientUserMessageId: p.clientUserMessageId,
-                    input: p.input ?? [],
-                  },
-                },
-              };
+            return EMPTY_QUEUE_LIST;
+          }
+          if (method === "thread/settings/update") {
+            if (holdSettingsRpc) {
+              holdSettingsRpc = false;
+              markSettingsRpcStarted();
+              await new Promise<void>((resolve) => {
+                releaseSettingsRpc = resolve;
+              });
             }
             return { result: {} };
-          });
-          return new CodexAppServerClient({ ...opts, transport });
+          }
+          if (method === "thread/queue/add") {
+            const p = params as {
+              input?: Array<{ text?: string }>;
+              clientUserMessageId?: string;
+            };
+            return {
+              result: {
+                queuedSubmission: {
+                  id: "cx-race-1",
+                  clientUserMessageId: p.clientUserMessageId,
+                  input: p.input ?? [],
+                },
+              },
+            };
+          }
+          return { result: {} };
         },
       });
       try {
@@ -4230,7 +3533,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
           text: "Must wait for downgrade started while queued",
         });
         // Yield so enqueue passes its outer `awaitPendingConfigUpdates` and parks on `queueChains`.
-        await new Promise((r) => setTimeout(r, 15));
+        await sleep(15);
 
         // Now start a permission downgrade while enqueue is parked on `queueChains`
         // (and hold `thread/settings/update` so it is actively suspended when the blocker releases).
@@ -4243,7 +3546,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         // Release the queue-chain blocker while `thread/settings/update` is still in flight.
         releaseBlockerList?.();
         await blockerReadP;
-        await new Promise((r) => setTimeout(r, 15));
+        await sleep(15);
         assert.strictEqual(
           raceRpcs.includes("thread/queue/add"),
           false,
@@ -4267,71 +3570,47 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       //    flight so the client is not closed mid-admission, and must restore
       //    idle release in `finally` if still idle afterward.
       const idleId = "00000000-0000-4000-8000-000000000995";
-      await fs.writeFile(
-        path.join(
-          sessionsDayDir,
-          `rollout-2026-12-29T10-20-00-${idleId}.jsonl`,
-        ),
-        JSON.stringify({
-          timestamp: "2026-12-29T10:20:00.000Z",
-          type: "session_meta",
-          payload: {
-            id: idleId,
-            timestamp: "2026-12-29T10:20:00.000Z",
-            cwd: tmpDir,
-            source: "cli",
-          },
-        }) + "\n",
-        "utf8",
-      );
+      await writeCodexRollout(tmpDir, idleId, {
+        cwd: tmpDir,
+        dateParts: ["2026", "12", "29"],
+        timestampPrefix: "2026-12-29T10-20-00",
+        includeTurn: false,
+      });
 
       let idleAddCount = 0;
-      const idleDriver = new CodexDriver({
-        getCodexHome: () => tmpDir,
+      const { driver: idleDriver } = makeCodexDriver(tmpDir, {
         managedIdleTimeoutMs: 40,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const transport = new ScriptedTransport(async (method, params) => {
-            if (method === "thread/resume") {
-              return {
-                result: {
-                  approvalPolicy: "never",
-                  sandbox: { type: "dangerFullAccess" },
-                  thread: { id: idleId, status: { type: "idle" }, turns: [] },
+        routes: {
+          "thread/resume": () => ({
+            result: {
+              approvalPolicy: "never",
+              sandbox: { type: "dangerFullAccess" },
+              thread: { id: idleId, status: { type: "idle" }, turns: [] },
+            },
+          }),
+          "thread/queue/start": () => ({ result: { started: true } }),
+          "thread/queue/list": async () => {
+            // Exceed `managedIdleTimeoutMs` (40ms) during retry reconciliation!
+            await sleep(70);
+            return EMPTY_QUEUE_LIST;
+          },
+          "thread/turns/list": () => ({ result: { data: [] } }),
+          "thread/queue/add": (params) => {
+            idleAddCount += 1;
+            const p = params as {
+              input?: Array<{ text?: string }>;
+              clientUserMessageId?: string;
+            };
+            return {
+              result: {
+                queuedSubmission: {
+                  id: "cx-idle-1",
+                  clientUserMessageId: p.clientUserMessageId,
+                  input: p.input ?? [],
                 },
-              };
-            }
-            if (method === "thread/queue/start") {
-              return { result: { started: true } };
-            }
-            if (method === "thread/queue/list") {
-              // Exceed `managedIdleTimeoutMs` (40ms) during retry reconciliation!
-              await new Promise((r) => setTimeout(r, 70));
-              return { result: { data: [], nextCursor: null } };
-            }
-            if (method === "thread/turns/list") {
-              return { result: { data: [] } };
-            }
-            if (method === "thread/queue/add") {
-              idleAddCount += 1;
-              const p = params as {
-                input?: Array<{ text?: string }>;
-                clientUserMessageId?: string;
-              };
-              return {
-                result: {
-                  queuedSubmission: {
-                    id: "cx-idle-1",
-                    clientUserMessageId: p.clientUserMessageId,
-                    input: p.input ?? [],
-                  },
-                },
-              };
-            }
-            return { result: {} };
-          });
-          return new CodexAppServerClient({ ...opts, transport });
+              },
+            };
+          },
         },
       });
       try {
@@ -4352,7 +3631,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
           idleDriver as unknown as { runtimes: Map<string, unknown> }
         ).runtimes;
         assert.strictEqual(runtimeMap.has(idleId), true);
-        await new Promise((r) => setTimeout(r, 80));
+        await sleep(80);
         assert.strictEqual(
           runtimeMap.has(idleId),
           false,
@@ -4367,62 +3646,40 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       //    `thread/settings/update` (so a slow settings RPC cannot let the idle
       //    timer close the client mid-flight) and restore idle release afterward.
       const cfgIdleId = "00000000-0000-4000-8000-000000000996";
-      await fs.writeFile(
-        path.join(
-          sessionsDayDir,
-          `rollout-2026-12-29T10-25-00-${cfgIdleId}.jsonl`,
-        ),
-        JSON.stringify({
-          timestamp: "2026-12-29T10:25:00.000Z",
-          type: "session_meta",
-          payload: {
-            id: cfgIdleId,
-            timestamp: "2026-12-29T10:25:00.000Z",
-            cwd: tmpDir,
-            source: "cli",
-          },
-        }) + "\n",
-        "utf8",
-      );
+      await writeCodexRollout(tmpDir, cfgIdleId, {
+        cwd: tmpDir,
+        dateParts: ["2026", "12", "29"],
+        timestampPrefix: "2026-12-29T10-25-00",
+        includeTurn: false,
+      });
 
       let cfgSettingsCalls = 0;
       let cfgQueueStartCalls = 0;
-      const cfgIdleDriver = new CodexDriver({
-        getCodexHome: () => tmpDir,
+      const { driver: cfgIdleDriver } = makeCodexDriver(tmpDir, {
         managedIdleTimeoutMs: 40,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const transport = new ScriptedTransport(async (method) => {
-            if (method === "thread/resume") {
-              return {
-                result: {
-                  approvalPolicy: "on-request",
-                  sandbox: { type: "workspaceWrite" },
-                  thread: {
-                    id: cfgIdleId,
-                    status: { type: "idle" },
-                    turns: [],
-                  },
-                },
-              };
-            }
-            if (method === "thread/settings/update") {
-              cfgSettingsCalls += 1;
-              // Exceed `managedIdleTimeoutMs` (40ms) while settings RPC is in flight.
-              await new Promise((r) => setTimeout(r, 70));
-              return { result: {} };
-            }
-            if (method === "thread/queue/start") {
-              cfgQueueStartCalls += 1;
-              return { result: { started: true } };
-            }
-            if (method === "thread/queue/list") {
-              return { result: { data: [], nextCursor: null } };
-            }
+        routes: {
+          "thread/resume": () => ({
+            result: {
+              approvalPolicy: "on-request",
+              sandbox: { type: "workspaceWrite" },
+              thread: {
+                id: cfgIdleId,
+                status: { type: "idle" },
+                turns: [],
+              },
+            },
+          }),
+          "thread/settings/update": async () => {
+            cfgSettingsCalls += 1;
+            // Exceed `managedIdleTimeoutMs` (40ms) while settings RPC is in flight.
+            await sleep(70);
             return { result: {} };
-          });
-          return new CodexAppServerClient({ ...opts, transport });
+          },
+          "thread/queue/start": () => {
+            cfgQueueStartCalls += 1;
+            return { result: { started: true } };
+          },
+          "thread/queue/list": () => EMPTY_QUEUE_LIST,
         },
       });
       try {
@@ -4460,7 +3717,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
         // Once idle again, the restored idle-release timer releases the runtime.
         assert.strictEqual(cfgRuntimes.has(cfgIdleId), true);
-        await new Promise((r) => setTimeout(r, 80));
+        await sleep(80);
         assert.strictEqual(
           cfgRuntimes.has(cfgIdleId),
           false,
@@ -4473,7 +3730,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
           effort: "medium",
         });
         assert.strictEqual(cfgRuntimes.has(cfgIdleId), true);
-        await new Promise((r) => setTimeout(r, 80));
+        await sleep(80);
         assert.strictEqual(
           cfgRuntimes.has(cfgIdleId),
           false,
@@ -4487,25 +3744,13 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       //    or `resumeSessionQueue` must reload & strictly validate the fork sidecar fresh
       //    from disk before deciding whether `thread/settings/update` is needed.
       const reloadForkId = "00000000-0000-4000-8000-000000000997";
-      const reloadForkPath = path.join(
-        sessionsDayDir,
-        `rollout-2026-12-29T10-30-00-${reloadForkId}.jsonl`,
-      );
-      await fs.writeFile(
-        reloadForkPath,
-        JSON.stringify({
-          timestamp: "2026-12-29T10:30:00.000Z",
-          type: "session_meta",
-          payload: {
-            id: reloadForkId,
-            timestamp: "2026-12-29T10:30:00.000Z",
-            cwd: tmpDir,
-            source: "cli",
-            forked_from_id: "00000000-0000-4000-8000-000000000990",
-          },
-        }) + "\n",
-        "utf8",
-      );
+      const reloadForkPath = await writeCodexRollout(tmpDir, reloadForkId, {
+        cwd: tmpDir,
+        forkedFromId: "00000000-0000-4000-8000-000000000990",
+        dateParts: ["2026", "12", "29"],
+        timestampPrefix: "2026-12-29T10-30-00",
+        includeTurn: false,
+      });
       const canonicalTmpDir = await fs.realpath(tmpDir);
       const tmpDirStat = await fs.stat(canonicalTmpDir);
       const reloadSidecarPath = path.join(sidecarDir, `${reloadForkId}.json`);
@@ -4527,53 +3772,40 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       await fs.writeFile(reloadSidecarPath, makeSidecar("full-access"), "utf8");
 
       const settingsUpdates: Array<Record<string, unknown>> = [];
-      const reloadForkDriver = new CodexDriver({
-        getCodexHome: () => tmpDir,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
-        createAppServerClient: (opts) => {
-          const transport = new ScriptedTransport((method, params) => {
-            if (method === "thread/resume") {
-              return {
-                result: {
-                  approvalPolicy: "never",
-                  sandbox: { type: "dangerFullAccess" },
-                  thread: {
-                    id: reloadForkId,
-                    status: { type: "idle" },
-                    turns: [],
-                  },
-                },
-              };
-            }
-            if (method === "thread/settings/update") {
-              settingsUpdates.push((params ?? {}) as Record<string, unknown>);
-              return { result: {} };
-            }
-            if (method === "thread/queue/start") {
-              return { result: { started: true } };
-            }
-            if (method === "thread/queue/list") {
-              return { result: { data: [], nextCursor: null } };
-            }
-            if (method === "thread/queue/add") {
-              const p = params as {
-                input?: Array<{ text?: string }>;
-                clientUserMessageId?: string;
-              };
-              return {
-                result: {
-                  queuedSubmission: {
-                    id: "cx-reload-1",
-                    clientUserMessageId: p.clientUserMessageId,
-                    input: p.input ?? [],
-                  },
-                },
-              };
-            }
+      const { driver: reloadForkDriver } = makeCodexDriver(tmpDir, {
+        routes: {
+          "thread/resume": () => ({
+            result: {
+              approvalPolicy: "never",
+              sandbox: { type: "dangerFullAccess" },
+              thread: {
+                id: reloadForkId,
+                status: { type: "idle" },
+                turns: [],
+              },
+            },
+          }),
+          "thread/settings/update": (params) => {
+            settingsUpdates.push(params);
             return { result: {} };
-          });
-          return new CodexAppServerClient({ ...opts, transport });
+          },
+          "thread/queue/start": () => ({ result: { started: true } }),
+          "thread/queue/list": () => EMPTY_QUEUE_LIST,
+          "thread/queue/add": (params) => {
+            const p = params as {
+              input?: Array<{ text?: string }>;
+              clientUserMessageId?: string;
+            };
+            return {
+              result: {
+                queuedSubmission: {
+                  id: "cx-reload-1",
+                  clientUserMessageId: p.clientUserMessageId,
+                  input: p.input ?? [],
+                },
+              },
+            };
+          },
         },
       });
       try {
@@ -4598,9 +3830,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         await fs.writeFile(reloadSidecarPath, "{ corrupt", "utf8");
         await assert.rejects(
           reloadForkDriver.resumeSessionQueue(reloadForkId),
-          (err: unknown) =>
-            err instanceof AgentControlError &&
-            err.code === "workspace_forbidden",
+          isControlError("workspace_forbidden"),
         );
       } finally {
         reloadForkDriver.dispose();
@@ -4612,7 +3842,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver mid-turn updateSessionConfig pushes thread/settings/update strictly, protects running runtime on error, resists Turn 1 turn_context clobber, and rejects pending interactions", async () => {
     const threadId = "00000000-0000-4000-8000-0000000009a1";
-    const rolloutPath = await writeRollout(
+    const rolloutPath = await writeCodexRollout(
       tmpDir,
       threadId,
       "Mid-turn config thread",
@@ -4620,44 +3850,31 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
     let settingsBehavior: "ok" | "unsupported" | "timeout" = "ok";
     const settingsCalls: Array<Record<string, unknown>> = [];
-    const transports: ScriptedTransport[] = [];
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver, transports } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          if (method === "thread/resume") {
+      routes: {
+        "thread/resume": () => ({
+          result: {
+            model: "gpt-6.2-astra",
+            reasoningEffort: "high",
+            approvalPolicy: "on-request",
+            sandbox: { type: "workspaceWrite" },
+            thread: { status: { type: "idle" } },
+          },
+        }),
+        "turn/start": () => ({ result: { turn: { id: "turn_mt_1" } } }),
+        "thread/settings/update": (params) => {
+          settingsCalls.push(params);
+          if (settingsBehavior === "unsupported") {
+            return { error: { code: -32601, message: "Method not found" } };
+          }
+          if (settingsBehavior === "timeout") {
             return {
-              result: {
-                model: "gpt-6.2-astra",
-                reasoningEffort: "high",
-                approvalPolicy: "on-request",
-                sandbox: { type: "workspaceWrite" },
-                thread: { status: { type: "idle" } },
-              },
+              error: { code: -32000, message: "Timed out waiting for reply" },
             };
           }
-          if (method === "turn/start") {
-            return { result: { turn: { id: "turn_mt_1" } } };
-          }
-          if (method === "thread/settings/update") {
-            settingsCalls.push((params as Record<string, unknown>) ?? {});
-            if (settingsBehavior === "unsupported") {
-              return { error: { code: -32601, message: "Method not found" } };
-            }
-            if (settingsBehavior === "timeout") {
-              return {
-                error: { code: -32000, message: "Timed out waiting for reply" },
-              };
-            }
-            return { result: {} };
-          }
           return { result: {} };
-        });
-        transports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+        },
       },
     });
 
@@ -4691,20 +3908,12 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       });
 
       // 2. Active turn's older `turn_context` written to rollout must NOT revert the mid-turn update.
-      await fs.appendFile(
-        rolloutPath,
-        `${JSON.stringify({
-          timestamp: new Date().toISOString(),
-          type: "turn_context",
-          payload: {
-            model: "gpt-6.2-astra",
-            effort: "high",
-            approval_policy: "on-request",
-            sandbox_policy: { type: "workspaceWrite" },
-          },
-        })}\n`,
-        "utf8",
-      );
+      await appendCodexTurnContext(rolloutPath, {
+        model: "gpt-6.2-astra",
+        effort: "high",
+        approval_policy: "on-request",
+        sandbox_policy: { type: "workspaceWrite" },
+      });
       await driver.getEvents(threadId, 0);
       assert.deepStrictEqual((await driver.getSession(threadId))?.config, {
         model: "gpt-6-mini",
@@ -4732,8 +3941,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       settingsBehavior = "unsupported";
       await assert.rejects(
         driver.updateSessionConfig(threadId, { effort: "xhigh" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         (await driver.getSession(threadId))?.config?.effort,
@@ -4746,7 +3954,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       settingsBehavior = "timeout";
       await assert.rejects(
         driver.updateSessionConfig(threadId, { effort: "low" }),
-        (err: unknown) => err instanceof AgentControlError,
+        isControlError(),
       );
       assert.strictEqual(activeTransport.closed, false);
       assert.strictEqual(
@@ -4775,20 +3983,12 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         threadId,
         turn: { id: "turn_mt_2" },
       });
-      await fs.appendFile(
-        rolloutPath,
-        `${JSON.stringify({
-          timestamp: new Date().toISOString(),
-          type: "turn_context",
-          payload: {
-            model: "gpt-6.2-astra",
-            effort: "medium",
-            approval_policy: "never",
-            sandbox_policy: { type: "dangerFullAccess" },
-          },
-        })}\n`,
-        "utf8",
-      );
+      await appendCodexTurnContext(rolloutPath, {
+        model: "gpt-6.2-astra",
+        effort: "medium",
+        approval_policy: "never",
+        sandbox_policy: { type: "dangerFullAccess" },
+      });
       await driver.getEvents(threadId, 0);
       assert.deepStrictEqual((await driver.getSession(threadId))?.config, {
         model: "gpt-6-mini",
@@ -4812,8 +4012,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       assert.strictEqual(waitingSnap?.capabilities.configureSession, false);
       await assert.rejects(
         driver.updateSessionConfig(threadId, { effort: "high" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
       await driver.respondInteraction(
         threadId,
@@ -4823,34 +4022,23 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
       // 8. Fileless newly created session supports mid-turn updateSessionConfig during Turn 1.
       const createdId = "00000000-0000-4000-8000-0000000009a2";
-      const filelessDriver = new CodexDriver({
-        getCodexHome: () => tmpDir,
-        checkCliAvailable: async () => true,
-        checkDaemonSocket: async () => false,
+      const { driver: filelessDriver } = makeCodexDriver(tmpDir, {
         managedIdleTimeoutMs: 60_000,
-        createAppServerClient: (opts) => {
-          const transport = new ScriptedTransport((method, params) => {
-            if (method === "thread/start") {
-              return {
-                result: {
-                  thread: { id: createdId },
-                  model: "gpt-6.2-astra",
-                  reasoningEffort: "high",
-                  approvalPolicy: "on-request",
-                  sandbox: { type: "workspaceWrite" },
-                },
-              };
-            }
-            if (method === "turn/start") {
-              return { result: { turn: { id: "turn_new_1" } } };
-            }
-            if (method === "thread/settings/update") {
-              settingsCalls.push((params as Record<string, unknown>) ?? {});
-              return { result: {} };
-            }
+        routes: {
+          "thread/start": () => ({
+            result: {
+              thread: { id: createdId },
+              model: "gpt-6.2-astra",
+              reasoningEffort: "high",
+              approvalPolicy: "on-request",
+              sandbox: { type: "workspaceWrite" },
+            },
+          }),
+          "turn/start": () => ({ result: { turn: { id: "turn_new_1" } } }),
+          "thread/settings/update": (params) => {
+            settingsCalls.push(params);
             return { result: {} };
-          });
-          return new CodexAppServerClient({ ...opts, transport });
+          },
         },
       });
       try {
@@ -4873,68 +4061,45 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver preserves unpersisted mid-turn settings across idle release and blocks running attached daemon threads", async () => {
     const threadId = "00000000-0000-4000-8000-0000000009a3";
-    const rolloutPath = await writeRollout(
+    const rolloutPath = await writeCodexRollout(
       tmpDir,
       threadId,
       "Idle release carry thread",
     );
-    await fs.appendFile(
-      rolloutPath,
-      `${JSON.stringify({
-        timestamp: new Date().toISOString(),
-        type: "turn_context",
-        payload: {
-          model: "gpt-6.2-astra",
-          effort: "high",
-          approval_policy: "never",
-          sandbox_policy: { type: "dangerFullAccess" },
-        },
-      })}\n`,
-      "utf8",
-    );
+    await appendCodexTurnContext(rolloutPath, {
+      model: "gpt-6.2-astra",
+      effort: "high",
+      approval_policy: "never",
+      sandbox_policy: { type: "dangerFullAccess" },
+    });
 
     const resumeCalls: Array<Record<string, unknown>> = [];
     const turnStartCalls: Array<Record<string, unknown>> = [];
-    const transports: ScriptedTransport[] = [];
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver, transports } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 25,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          const p = (params as Record<string, unknown>) ?? {};
-          if (method === "thread/resume") {
-            resumeCalls.push(p);
-            return {
-              result: {
-                thread: { id: threadId },
-                model: (p.model as string) ?? "gpt-6.2-astra",
-                reasoningEffort: (p.effort as string) ?? "high",
-                approvalPolicy: (p.approvalPolicy as string) ?? "never",
-                sandbox:
-                  p.sandbox === "read-only"
-                    ? { type: "readOnly" }
-                    : { type: "dangerFullAccess" },
-              },
-            };
-          }
-          if (method === "thread/queue/list") {
-            return { result: { data: [], nextCursor: null } };
-          }
-          if (method === "turn/start") {
-            turnStartCalls.push(p);
-            return {
-              result: { turn: { id: `turn_carry_${turnStartCalls.length}` } },
-            };
-          }
-          if (method === "thread/settings/update") {
-            return { result: {} };
-          }
-          return { result: {} };
-        });
-        transports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+      routes: {
+        "thread/resume": (p) => {
+          resumeCalls.push(p);
+          return {
+            result: {
+              thread: { id: threadId },
+              model: (p.model as string) ?? "gpt-6.2-astra",
+              reasoningEffort: (p.effort as string) ?? "high",
+              approvalPolicy: (p.approvalPolicy as string) ?? "never",
+              sandbox:
+                p.sandbox === "read-only"
+                  ? { type: "readOnly" }
+                  : { type: "dangerFullAccess" },
+            },
+          };
+        },
+        "thread/queue/list": () => EMPTY_QUEUE_LIST,
+        "turn/start": (p) => {
+          turnStartCalls.push(p);
+          return {
+            result: { turn: { id: `turn_carry_${turnStartCalls.length}` } },
+          };
+        },
       },
     });
 
@@ -4951,7 +4116,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         turn: { id: "turn_carry_1", status: "completed" },
       });
       for (let i = 0; i < 60 && !transports[0].closed; i++) {
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
       }
       assert.strictEqual(transports[0].closed, true);
 
@@ -4976,37 +4141,25 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
     // Running daemon-attached thread must NOT allow mid-turn config mutation.
     const attachedId = "00000000-0000-4000-8000-0000000009a4";
-    await writeRollout(tmpDir, attachedId, "Attached daemon thread");
-    const attachedDriver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    await writeCodexRollout(tmpDir, attachedId, "Attached daemon thread");
+    const { driver: attachedDriver } = makeCodexDriver(tmpDir, {
       checkDaemonSocket: async () => true,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method) => {
-          if (method === "thread/loaded/list") {
-            return { result: { data: [attachedId] } };
-          }
-          if (method === "thread/resume") {
-            return {
-              result: {
-                thread: {
-                  id: attachedId,
-                  status: { type: "active" },
-                  turns: [{ id: "turn_ext_1", status: "inProgress" }],
-                },
-                model: "gpt-6.2-astra",
-                reasoningEffort: "high",
-                approvalPolicy: "on-request",
-                sandbox: { type: "workspaceWrite" },
-              },
-            };
-          }
-          if (method === "turn/steer") {
-            return { result: { turnId: "turn_ext_1" } };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+      routes: {
+        "thread/loaded/list": () => ({ result: { data: [attachedId] } }),
+        "thread/resume": () => ({
+          result: {
+            thread: {
+              id: attachedId,
+              status: { type: "active" },
+              turns: [{ id: "turn_ext_1", status: "inProgress" }],
+            },
+            model: "gpt-6.2-astra",
+            reasoningEffort: "high",
+            approvalPolicy: "on-request",
+            sandbox: { type: "workspaceWrite" },
+          },
+        }),
+        "turn/steer": () => ({ result: { turnId: "turn_ext_1" } }),
       },
     });
     try {
@@ -5017,8 +4170,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       assert.strictEqual(snap?.capabilities.configureSession, false);
       await assert.rejects(
         attachedDriver.updateSessionConfig(attachedId, { effort: "low" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
     } finally {
       attachedDriver.dispose();
@@ -5027,75 +4179,53 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver re-emits configureSession=true after sendMessage and idle release, scopes uncertain settings per field, and preserves unpersisted settings across unexpected child crash", async () => {
     const threadId = "00000000-0000-4000-8000-0000000009a5";
-    const rolloutPath = await writeRollout(
+    const rolloutPath = await writeCodexRollout(
       tmpDir,
       threadId,
       "Per-field uncertain & emit recovery thread",
     );
-    await fs.appendFile(
-      rolloutPath,
-      `${JSON.stringify({
-        timestamp: new Date().toISOString(),
-        type: "turn_context",
-        payload: {
-          model: "gpt-6.2-astra",
-          effort: "high",
-          approval_policy: "untrusted",
-          sandbox_policy: { type: "workspaceWrite" },
-        },
-      })}\n`,
-      "utf8",
-    );
+    await appendCodexTurnContext(rolloutPath, {
+      model: "gpt-6.2-astra",
+      effort: "high",
+      approval_policy: "untrusted",
+      sandbox_policy: { type: "workspaceWrite" },
+    });
 
-    const deltas: Array<import("../../agents/types").SessionDelta> = [];
+    const deltas: SessionDelta[] = [];
     const settingsUpdateParams: Array<Record<string, unknown>> = [];
     const turnStartParams: Array<Record<string, unknown>> = [];
-    const transports: ScriptedTransport[] = [];
     let failEffortTimeoutOnce = false;
 
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver, transports } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 25,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          const p = (params as Record<string, unknown>) ?? {};
-          if (method === "thread/resume") {
-            return {
-              result: {
-                thread: { id: threadId },
-                model: (p.model as string) ?? "gpt-6.2-astra",
-                reasoningEffort: (p.effort as string) ?? "high",
-                approvalPolicy: (p.approvalPolicy as string) ?? "untrusted",
-                sandbox:
-                  p.sandbox === "read-only"
-                    ? { type: "readOnly" }
-                    : { type: "workspaceWrite" },
-              },
-            };
-          }
-          if (method === "thread/queue/list") {
-            return { result: { data: [], nextCursor: null } };
-          }
-          if (method === "turn/start") {
-            turnStartParams.push(p);
-            return {
-              result: { turn: { id: `turn_scope_${turnStartParams.length}` } },
-            };
-          }
-          if (method === "thread/settings/update") {
-            settingsUpdateParams.push(p);
-            if (failEffortTimeoutOnce && p.effort !== undefined) {
-              failEffortTimeoutOnce = false;
-              return { error: { code: -32000, message: "request timed out" } };
-            }
-            return { result: {} };
+      routes: {
+        "thread/resume": (p) => ({
+          result: {
+            thread: { id: threadId },
+            model: (p.model as string) ?? "gpt-6.2-astra",
+            reasoningEffort: (p.effort as string) ?? "high",
+            approvalPolicy: (p.approvalPolicy as string) ?? "untrusted",
+            sandbox:
+              p.sandbox === "read-only"
+                ? { type: "readOnly" }
+                : { type: "workspaceWrite" },
+          },
+        }),
+        "thread/queue/list": () => EMPTY_QUEUE_LIST,
+        "turn/start": (p) => {
+          turnStartParams.push(p);
+          return {
+            result: { turn: { id: `turn_scope_${turnStartParams.length}` } },
+          };
+        },
+        "thread/settings/update": (p) => {
+          settingsUpdateParams.push(p);
+          if (failEffortTimeoutOnce && p.effort !== undefined) {
+            failEffortTimeoutOnce = false;
+            return { error: { code: -32000, message: "request timed out" } };
           }
           return { result: {} };
-        });
-        transports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+        },
       },
     });
     driver.startWatching(
@@ -5108,7 +4238,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       deltas.length = 0;
       await driver.sendMessage(threadId, { text: "Turn 1" });
       // Allow releaseAdmission's async emitSessionUpdateForThread to flush.
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       const upsertsAfterSend = deltas.filter(
         (d) => d.type === "session_upsert" && d.session?.nativeId === threadId,
       );
@@ -5142,10 +4272,10 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         turn: { id: "turn_scope_1", status: "completed" },
       });
       for (let i = 0; i < 60 && !transports[0].closed; i++) {
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
       }
       assert.strictEqual(transports[0].closed, true);
-      await new Promise((r) => setTimeout(r, 40));
+      await sleep(40);
       const upsertsAfterIdle = deltas.filter(
         (d) => d.type === "session_upsert" && d.session?.nativeId === threadId,
       );
@@ -5164,7 +4294,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       });
       // Simulate unexpected transport crash while Turn 2 is running.
       transports[1].simulateCrash("unexpected crash");
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       assert.strictEqual(
         (await driver.getSession(threadId))?.config?.permissionMode,
         "read-only",
@@ -5181,28 +4311,19 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver preserves untrusted approvalPolicy across permission timeout, preserves prior downgrade across second-edit crash/idle-eviction, blocks mid-turn pre-turn fork permission upgrade, and retains cold Start next unpersistedSettings", async () => {
     const threadId = "00000000-0000-4000-8000-0000000009a6";
-    const rolloutPath = await writeRollout(
+    const rolloutPath = await writeCodexRollout(
       tmpDir,
       threadId,
       "R3 Codex safety regressions",
     );
-    await fs.appendFile(
-      rolloutPath,
-      `${JSON.stringify({
-        timestamp: new Date().toISOString(),
-        type: "turn_context",
-        payload: {
-          model: "gpt-6.2-astra",
-          effort: "high",
-          approval_policy: "untrusted",
-          sandbox_policy: { type: "workspaceWrite" },
-        },
-      })}\n`,
-      "utf8",
-    );
+    await appendCodexTurnContext(rolloutPath, {
+      model: "gpt-6.2-astra",
+      effort: "high",
+      approval_policy: "untrusted",
+      sandbox_policy: { type: "workspaceWrite" },
+    });
 
     const turnStartParams: Array<Record<string, unknown>> = [];
-    const transports: ScriptedTransport[] = [];
     let permTimeoutOnce = false;
     let crashOnNextEffort = false;
     let failOnNextIdleEffort = false;
@@ -5212,70 +4333,59 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       input: Array<{ type: string; text: string }>;
     }> = [];
 
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver, transports } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          const p = (params as Record<string, unknown>) ?? {};
-          if (method === "thread/resume") {
-            return {
-              result: {
-                thread: { id: threadId },
-                model: (p.model as string) ?? "gpt-6.2-astra",
-                reasoningEffort:
-                  ((p.config as Record<string, unknown>)
-                    ?.model_reasoning_effort as string) ?? "high",
-                approvalPolicy: (p.approvalPolicy as string) ?? "untrusted",
-                sandbox:
-                  p.sandbox === "read-only"
-                    ? { type: "readOnly" }
-                    : { type: "workspaceWrite" },
-              },
-            };
-          }
-          if (method === "thread/queue/list") {
-            return { result: { data: queuedItems, nextCursor: null } };
-          }
-          if (method === "thread/queue/start") {
-            if (failQueueStartOnce) {
-              failQueueStartOnce = false;
-              return { error: { code: -32000, message: "queue start failed" } };
-            }
-            return { result: {} };
-          }
-          if (method === "turn/start") {
-            turnStartParams.push(p);
-            return {
-              result: { turn: { id: `turn_r3_${turnStartParams.length}` } },
-            };
-          }
-          if (method === "thread/settings/update") {
-            if (permTimeoutOnce && p.sandboxPolicy !== undefined) {
-              permTimeoutOnce = false;
-              return { error: { code: -32000, message: "request timed out" } };
-            }
-            if (crashOnNextEffort && p.effort !== undefined) {
-              crashOnNextEffort = false;
-              queueMicrotask(() =>
-                transport.simulateCrash("crash during effort update"),
-              );
-              return {
-                error: { code: -32098, message: "transport closed" },
-              };
-            }
-            if (failOnNextIdleEffort && p.effort !== undefined) {
-              failOnNextIdleEffort = false;
-              return { error: { code: -32000, message: "rpc error" } };
-            }
-            return { result: {} };
+      routes: {
+        "thread/resume": (p) => ({
+          result: {
+            thread: { id: threadId },
+            model: (p.model as string) ?? "gpt-6.2-astra",
+            reasoningEffort:
+              ((p.config as Record<string, unknown>)
+                ?.model_reasoning_effort as string) ?? "high",
+            approvalPolicy: (p.approvalPolicy as string) ?? "untrusted",
+            sandbox:
+              p.sandbox === "read-only"
+                ? { type: "readOnly" }
+                : { type: "workspaceWrite" },
+          },
+        }),
+        "thread/queue/list": () => ({
+          result: { data: queuedItems, nextCursor: null },
+        }),
+        "thread/queue/start": () => {
+          if (failQueueStartOnce) {
+            failQueueStartOnce = false;
+            return { error: { code: -32000, message: "queue start failed" } };
           }
           return { result: {} };
-        });
-        transports.push(transport);
-        return new CodexAppServerClient({ ...opts, transport });
+        },
+        "turn/start": (p) => {
+          turnStartParams.push(p);
+          return {
+            result: { turn: { id: `turn_r3_${turnStartParams.length}` } },
+          };
+        },
+        "thread/settings/update": (p, transport) => {
+          if (permTimeoutOnce && p.sandboxPolicy !== undefined) {
+            permTimeoutOnce = false;
+            return { error: { code: -32000, message: "request timed out" } };
+          }
+          if (crashOnNextEffort && p.effort !== undefined) {
+            crashOnNextEffort = false;
+            queueMicrotask(() =>
+              transport.simulateCrash("crash during effort update"),
+            );
+            return {
+              error: { code: -32098, message: "transport closed" },
+            };
+          }
+          if (failOnNextIdleEffort && p.effort !== undefined) {
+            failOnNextIdleEffort = false;
+            return { error: { code: -32000, message: "rpc error" } };
+          }
+          return { result: {} };
+        },
       },
     });
 
@@ -5342,7 +4452,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       failQueueStartOnce = true;
       await assert.rejects(driver.resumeSessionQueue(threadId));
       transports[2].simulateCrash("crash after failed queue start");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(
         (await driver.getSession(threadId))?.config?.permissionMode,
         "read-only",
@@ -5352,40 +4462,16 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       // 5. Mid-turn permission upgrade on a pre-turn fork must be rejected with
       //    `turn_in_progress` before touching `thread/settings/update`.
       const forkId = "00000000-0000-4000-8000-0000000009a7";
-      const forkWorkspaceDir = await fs.realpath(
-        await fs.mkdtemp(path.join(tmpDir, "fork-ws-")),
-      );
-      const forkRollout = await writeRollout(
-        tmpDir,
-        forkId,
-        "Pre-turn fork mid-turn guard",
-      );
-      const rolloutText = (await fs.readFile(forkRollout, "utf8")).replace(
-        '"cwd":"/workspace/demo"',
-        `"cwd":${JSON.stringify(forkWorkspaceDir)}`,
-      );
-      await fs.writeFile(forkRollout, rolloutText, "utf8");
-      const sidecarDir = path.join(tmpDir, ".podium-forks");
-      await fs.mkdir(sidecarDir, { recursive: true });
-      const cwdIdentity = await captureDirectoryIdentity(forkWorkspaceDir);
-      await fs.writeFile(
-        path.join(sidecarDir, `${forkId}.json`),
-        JSON.stringify({
-          safePermissionMode: "read-only",
-          baseSize: (await fs.stat(forkRollout)).size,
-          forkedFrom: `codex:${threadId}`,
-          canonicalCwd: forkWorkspaceDir,
-          cwdIdentity: serializeCwdIdentity(cwdIdentity),
-          createdAt: new Date().toISOString(),
-        }),
-        "utf8",
-      );
+      await seedCodexForkSession(tmpDir, forkId, {
+        title: "Pre-turn fork mid-turn guard",
+        safePermissionMode: "read-only",
+        forkedFrom: `codex:${threadId}`,
+      });
       queuedItems = [];
       await driver.sendMessage(forkId, { text: "Fork Turn 1" });
       await assert.rejects(
         driver.updateSessionConfig(forkId, { permissionMode: "full-access" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
     } finally {
       driver.dispose();
@@ -5394,188 +4480,145 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver R4 regressions: preserves untrusted on dangerFullAccess timeout, retains confirmedApprovalPolicy on failed fork rollback, tracks partial resume confirmation, and preserves mixed model+effort on fork sidecar failure", async () => {
     const fullUntrustedId = "00000000-0000-4000-8000-0000000009a8";
-    const fullRollout = await writeRollout(
+    const fullRollout = await writeCodexRollout(
       tmpDir,
       fullUntrustedId,
       "Full access + untrusted approval",
     );
-    await fs.appendFile(
-      fullRollout,
-      `${JSON.stringify({
-        timestamp: new Date().toISOString(),
-        type: "turn_context",
-        payload: {
-          model: "gpt-6.2-astra",
-          effort: "high",
-          approval_policy: "untrusted",
-          sandbox_policy: { type: "dangerFullAccess" },
-        },
-      })}\n`,
-      "utf8",
-    );
+    await appendCodexTurnContext(fullRollout, {
+      model: "gpt-6.2-astra",
+      effort: "high",
+      approval_policy: "untrusted",
+      sandbox_policy: { type: "dangerFullAccess" },
+    });
 
     const partialId = "00000000-0000-4000-8000-0000000009a9";
-    const partialRollout = await writeRollout(
+    const partialRollout = await writeCodexRollout(
       tmpDir,
       partialId,
       "Partial resume confirmation",
     );
-    await fs.appendFile(
-      partialRollout,
-      `${JSON.stringify({
-        timestamp: new Date().toISOString(),
-        type: "turn_context",
-        payload: {
-          model: "gpt-6.2-astra",
-          effort: "high",
-          approval_policy: "on-request",
-          sandbox_policy: { type: "workspaceWrite" },
-        },
-      })}\n`,
-      "utf8",
-    );
+    await appendCodexTurnContext(partialRollout, {
+      model: "gpt-6.2-astra",
+      effort: "high",
+      approval_policy: "on-request",
+      sandbox_policy: { type: "workspaceWrite" },
+    });
 
     const forkId = "00000000-0000-4000-8000-0000000009aa";
-    const forkWs = await fs.realpath(
-      await fs.mkdtemp(path.join(tmpDir, "fork-r4-ws-")),
-    );
-    const forkRollout = await writeRollout(tmpDir, forkId, "R4 fork rollback");
-    const forkRolloutText = (await fs.readFile(forkRollout, "utf8")).replace(
-      '"cwd":"/workspace/demo"',
-      `"cwd":${JSON.stringify(forkWs)}`,
-    );
-    await fs.writeFile(forkRollout, forkRolloutText, "utf8");
-    const sidecarDir = path.join(tmpDir, ".podium-forks");
-    await fs.mkdir(sidecarDir, { recursive: true });
-    const forkCwdIdentity = await captureDirectoryIdentity(forkWs);
-    await fs.writeFile(
-      path.join(sidecarDir, `${forkId}.json`),
-      JSON.stringify({
-        safePermissionMode: "read-only",
-        explicitPermissionMode: "workspace-write",
-        baseSize: (await fs.stat(forkRollout)).size,
-        forkedFrom: `codex:${partialId}`,
-        canonicalCwd: forkWs,
-        cwdIdentity: serializeCwdIdentity(forkCwdIdentity),
-        createdAt: new Date().toISOString(),
-      }),
-      "utf8",
-    );
+    await seedCodexForkSession(tmpDir, forkId, {
+      title: "R4 fork rollback",
+      safePermissionMode: "read-only",
+      explicitPermissionMode: "workspace-write",
+      forkedFrom: `codex:${partialId}`,
+    });
 
     const turnStartCalls: Array<Record<string, unknown>> = [];
     const settingsCalls: Array<Record<string, unknown>> = [];
-    const resumedTransports = new Map<string, ScriptedTransport[]>();
+    const resumedTransports = new Map<string, ScriptedCodexTransport[]>();
     const partialResumeCalls: Array<Record<string, unknown>> = [];
     let timeoutPermOnce = false;
     let failRollbackOnce = false;
     let failQueueStartOnce = false;
     let partialAutoStartRunning = false;
 
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          const p = (params as Record<string, unknown>) ?? {};
-          if (method === "thread/resume") {
-            if (typeof p.threadId === "string") {
-              const list = resumedTransports.get(p.threadId) ?? [];
-              list.push(transport);
-              resumedTransports.set(p.threadId, list);
-            }
-            if (p.threadId === fullUntrustedId) {
-              return {
-                result: {
-                  thread: { id: fullUntrustedId },
-                  model: "gpt-6.2-astra",
-                  reasoningEffort: "high",
-                  approvalPolicy: "untrusted",
-                  sandbox: { type: "dangerFullAccess" },
-                },
-              };
-            }
-            if (p.threadId === partialId) {
-              partialResumeCalls.push(p);
-              // Confirm `read-only` sandbox, but omit requested `low` effort.
-              return {
-                result: {
-                  thread: {
-                    id: partialId,
-                    ...(partialAutoStartRunning
-                      ? { status: { type: "active" } }
-                      : { status: { type: "idle" } }),
-                  },
-                  model: "gpt-6.2-astra",
-                  reasoningEffort: "high",
-                  approvalPolicy: (p.approvalPolicy as string) ?? "on-request",
-                  sandbox:
-                    p.sandbox === "read-only"
-                      ? { type: "readOnly" }
-                      : { type: "workspaceWrite" },
-                },
-              };
-            }
+      routes: {
+        "thread/resume": (p, transport) => {
+          if (typeof p.threadId === "string") {
+            const list = resumedTransports.get(p.threadId) ?? [];
+            list.push(transport);
+            resumedTransports.set(p.threadId, list);
+          }
+          if (p.threadId === fullUntrustedId) {
             return {
               result: {
-                thread: { id: forkId },
+                thread: { id: fullUntrustedId },
                 model: "gpt-6.2-astra",
                 reasoningEffort: "high",
                 approvalPolicy: "untrusted",
-                sandbox: { type: "workspaceWrite" },
+                sandbox: { type: "dangerFullAccess" },
               },
             };
           }
-          if (method === "thread/queue/list") {
-            if (p.threadId === partialId) {
-              return {
-                result: {
-                  data: [
-                    {
-                      id: "q-partial-1",
-                      input: [{ type: "text", text: "Queued partial" }],
-                    },
-                  ],
-                  nextCursor: null,
-                },
-              };
-            }
-            return { result: { data: [], nextCursor: null } };
-          }
-          if (method === "thread/queue/start") {
-            if (failQueueStartOnce) {
-              failQueueStartOnce = false;
-              return { error: { code: -32000, message: "queue start failed" } };
-            }
-            return { result: {} };
-          }
-          if (method === "turn/start") {
-            turnStartCalls.push(p);
+          if (p.threadId === partialId) {
+            partialResumeCalls.push(p);
+            // Confirm `read-only` sandbox, but omit requested `low` effort.
             return {
-              result: { turn: { id: `turn_r4_${turnStartCalls.length}` } },
+              result: {
+                thread: {
+                  id: partialId,
+                  ...(partialAutoStartRunning
+                    ? { status: { type: "active" } }
+                    : { status: { type: "idle" } }),
+                },
+                model: "gpt-6.2-astra",
+                reasoningEffort: "high",
+                approvalPolicy: (p.approvalPolicy as string) ?? "on-request",
+                sandbox:
+                  p.sandbox === "read-only"
+                    ? { type: "readOnly" }
+                    : { type: "workspaceWrite" },
+              },
             };
           }
-          if (method === "thread/settings/update") {
-            settingsCalls.push(p);
-            if (timeoutPermOnce && p.sandboxPolicy !== undefined) {
-              timeoutPermOnce = false;
-              return { error: { code: -32000, message: "request timed out" } };
-            }
-            if (
-              failRollbackOnce &&
-              p.threadId === forkId &&
-              (p.sandboxPolicy as { type?: string } | undefined)?.type ===
-                "workspaceWrite"
-            ) {
-              failRollbackOnce = false;
-              return { error: { code: -32000, message: "rollback failed" } };
-            }
-            return { result: {} };
+          return {
+            result: {
+              thread: { id: forkId },
+              model: "gpt-6.2-astra",
+              reasoningEffort: "high",
+              approvalPolicy: "untrusted",
+              sandbox: { type: "workspaceWrite" },
+            },
+          };
+        },
+        "thread/queue/list": (p) => {
+          if (p.threadId === partialId) {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "q-partial-1",
+                    input: [{ type: "text", text: "Queued partial" }],
+                  },
+                ],
+                nextCursor: null,
+              },
+            };
+          }
+          return EMPTY_QUEUE_LIST;
+        },
+        "thread/queue/start": () => {
+          if (failQueueStartOnce) {
+            failQueueStartOnce = false;
+            return { error: { code: -32000, message: "queue start failed" } };
           }
           return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+        },
+        "turn/start": (p) => {
+          turnStartCalls.push(p);
+          return {
+            result: { turn: { id: `turn_r4_${turnStartCalls.length}` } },
+          };
+        },
+        "thread/settings/update": (p) => {
+          settingsCalls.push(p);
+          if (timeoutPermOnce && p.sandboxPolicy !== undefined) {
+            timeoutPermOnce = false;
+            return { error: { code: -32000, message: "request timed out" } };
+          }
+          if (
+            failRollbackOnce &&
+            p.threadId === forkId &&
+            (p.sandboxPolicy as { type?: string } | undefined)?.type ===
+              "workspaceWrite"
+          ) {
+            failRollbackOnce = false;
+            return { error: { code: -32000, message: "rollback failed" } };
+          }
+          return { result: {} };
+        },
       },
     });
 
@@ -5622,7 +4665,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         "expected managed thread/resume transport for partialId",
       );
       managedPartialTransport.simulateCrash("exit after partial resume");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(
         (driver as unknown as { runtimes: Map<string, unknown> }).runtimes.has(
           partialId,
@@ -5674,7 +4717,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       resumedTransports
         .get(partialId)?.[1]
         ?.simulateCrash("close before auto-start test");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       await driver.updateSessionConfig(partialId, {
         permissionMode: "read-only",
         effort: "low",
@@ -5683,8 +4726,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       const settingsBeforeAutoStart = settingsCalls.length;
       await assert.rejects(
         driver.resumeSessionQueue(partialId),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
         "cold Start next must fail closed when thread/resume auto-starts before confirming all overrides",
       );
       partialAutoStartRunning = false;
@@ -5743,9 +4785,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
           model: "gpt-5.4",
           permissionMode: "read-only",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
       const forkSnap = await driver.getSession(forkId);
       assert.strictEqual(
@@ -5813,44 +4853,20 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver R6 regressions: safe pre-turn fork excludes inherited approvalPolicy='never', and cold Start next reconciles activeTurnId for Stop and preserves 409 queue_conflict on deleted head", async () => {
     const forkNeverId = "00000000-0000-4000-8000-0000000009b1";
-    const forkNeverWs = await fs.realpath(
-      await fs.mkdtemp(path.join(tmpDir, "fork-never-ws-")),
-    );
-    const forkNeverRollout = await writeRollout(
-      tmpDir,
-      forkNeverId,
-      "R6 fork never exclusion",
-    );
-    const forkNeverText = (await fs.readFile(forkNeverRollout, "utf8")).replace(
-      '"cwd":"/workspace/demo"',
-      `"cwd":${JSON.stringify(forkNeverWs)}`,
-    );
-    await fs.writeFile(forkNeverRollout, forkNeverText, "utf8");
-    const sidecarDir = path.join(tmpDir, ".podium-forks");
-    await fs.mkdir(sidecarDir, { recursive: true });
-    const forkNeverIdentity = await captureDirectoryIdentity(forkNeverWs);
-    await fs.writeFile(
-      path.join(sidecarDir, `${forkNeverId}.json`),
-      JSON.stringify({
-        safePermissionMode: "read-only",
-        explicitPermissionMode: "workspace-write",
-        baseSize: (await fs.stat(forkNeverRollout)).size,
-        forkedFrom: "codex:00000000-0000-4000-8000-000000000999",
-        canonicalCwd: forkNeverWs,
-        cwdIdentity: serializeCwdIdentity(forkNeverIdentity),
-        createdAt: new Date().toISOString(),
-      }),
-      "utf8",
-    );
+    await seedCodexForkSession(tmpDir, forkNeverId, {
+      title: "R6 fork never exclusion",
+      safePermissionMode: "read-only",
+      explicitPermissionMode: "workspace-write",
+    });
 
     const autoActiveId = "00000000-0000-4000-8000-0000000009b2";
-    await writeRollout(
+    await writeCodexRollout(
       tmpDir,
       autoActiveId,
       "R6 cold auto-start already active",
     );
     const deletedHeadId = "00000000-0000-4000-8000-0000000009b3";
-    await writeRollout(tmpDir, deletedHeadId, "R6 cold deleted head");
+    await writeCodexRollout(tmpDir, deletedHeadId, "R6 cold deleted head");
 
     const turnStartCalls: Array<Record<string, unknown>> = [];
     const interruptCalls: Array<Record<string, unknown>> = [];
@@ -5862,125 +4878,116 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       },
     ];
 
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          const p = (params as Record<string, unknown>) ?? {};
-          if (method === "thread/resume") {
-            if (p.threadId === forkNeverId) {
-              // Simulate a CLI that returns matching workspaceWrite sandbox
-              // while retaining inherited approvalPolicy: "never".
-              return {
-                result: {
-                  thread: { id: forkNeverId },
-                  model: "gpt-6.2-astra",
-                  reasoningEffort: "high",
-                  approvalPolicy: "never",
-                  sandbox: { type: "workspaceWrite" },
-                },
-              };
-            }
-            if (p.threadId === autoActiveId) {
-              // Reports idle on resume, leaves requested `effort: "low"`
-              // unconfirmed, and then rejects `thread/queue/start` as already active.
-              return {
-                result: {
-                  thread: { id: autoActiveId, status: { type: "idle" } },
-                  model: "gpt-6.2-astra",
-                  reasoningEffort: "high",
-                  approvalPolicy: "on-request",
-                  sandbox: { type: "readOnly" },
-                },
-              };
-            }
-            if (p.threadId === deletedHeadId) {
-              deletedQueueItems = [];
-              return {
-                result: {
-                  thread: { id: deletedHeadId, status: { type: "idle" } },
-                  model: "gpt-6.2-astra",
-                  reasoningEffort: "high",
-                  approvalPolicy: "on-request",
-                  sandbox: { type: "readOnly" },
-                },
-              };
-            }
+      routes: {
+        "thread/resume": (p) => {
+          if (p.threadId === forkNeverId) {
+            // Simulate a CLI that returns matching workspaceWrite sandbox
+            // while retaining inherited approvalPolicy: "never".
+            return {
+              result: {
+                thread: { id: forkNeverId },
+                model: "gpt-6.2-astra",
+                reasoningEffort: "high",
+                approvalPolicy: "never",
+                sandbox: { type: "workspaceWrite" },
+              },
+            };
           }
-          if (method === "thread/queue/list") {
-            if (p.threadId === autoActiveId) {
-              return {
-                result: {
-                  data: [
-                    {
-                      id: "auto-q-1",
-                      clientUserMessageId: "cid-auto-q-1",
-                      input: [{ type: "text", text: "Auto-started head" }],
-                    },
-                  ],
-                  nextCursor: null,
-                },
-              };
-            }
-            if (p.threadId === deletedHeadId) {
-              return {
-                result: { data: deletedQueueItems, nextCursor: null },
-              };
-            }
-            return { result: { data: [], nextCursor: null } };
+          if (p.threadId === autoActiveId) {
+            // Reports idle on resume, leaves requested `effort: "low"`
+            // unconfirmed, and then rejects `thread/queue/start` as already active.
+            return {
+              result: {
+                thread: { id: autoActiveId, status: { type: "idle" } },
+                model: "gpt-6.2-astra",
+                reasoningEffort: "high",
+                approvalPolicy: "on-request",
+                sandbox: { type: "readOnly" },
+              },
+            };
           }
-          if (method === "thread/queue/start") {
-            if (p.threadId === autoActiveId) {
-              return {
-                error: {
-                  code: -32000,
-                  message: "thread already has an active or pending turn",
-                },
-              };
-            }
-            if (p.threadId === deletedHeadId) {
-              return { error: { code: -32000, message: "queue is empty" } };
-            }
-            return { result: {} };
-          }
-          if (method === "thread/turns/list") {
-            if (p.threadId === autoActiveId) {
-              return {
-                result: {
-                  data: [
-                    {
-                      id: "turn_auto_active_1",
-                      status: "inProgress",
-                      items: [
-                        {
-                          type: "userMessage",
-                          clientId: "cid-auto-q-1",
-                          content: [
-                            { type: "text", text: "Auto-started head" },
-                          ],
-                        },
-                      ],
-                    },
-                  ],
-                },
-              };
-            }
-            return { result: { data: [] } };
-          }
-          if (method === "turn/interrupt") {
-            interruptCalls.push(p);
-            return { result: {} };
-          }
-          if (method === "turn/start") {
-            turnStartCalls.push(p);
-            return { result: { turn: { id: "turn_fork_never_1" } } };
+          if (p.threadId === deletedHeadId) {
+            deletedQueueItems = [];
+            return {
+              result: {
+                thread: { id: deletedHeadId, status: { type: "idle" } },
+                model: "gpt-6.2-astra",
+                reasoningEffort: "high",
+                approvalPolicy: "on-request",
+                sandbox: { type: "readOnly" },
+              },
+            };
           }
           return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+        },
+        "thread/queue/list": (p) => {
+          if (p.threadId === autoActiveId) {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "auto-q-1",
+                    clientUserMessageId: "cid-auto-q-1",
+                    input: [{ type: "text", text: "Auto-started head" }],
+                  },
+                ],
+                nextCursor: null,
+              },
+            };
+          }
+          if (p.threadId === deletedHeadId) {
+            return {
+              result: { data: deletedQueueItems, nextCursor: null },
+            };
+          }
+          return EMPTY_QUEUE_LIST;
+        },
+        "thread/queue/start": (p) => {
+          if (p.threadId === autoActiveId) {
+            return {
+              error: {
+                code: -32000,
+                message: "thread already has an active or pending turn",
+              },
+            };
+          }
+          if (p.threadId === deletedHeadId) {
+            return { error: { code: -32000, message: "queue is empty" } };
+          }
+          return { result: {} };
+        },
+        "thread/turns/list": (p) => {
+          if (p.threadId === autoActiveId) {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "turn_auto_active_1",
+                    status: "inProgress",
+                    items: [
+                      {
+                        type: "userMessage",
+                        clientId: "cid-auto-q-1",
+                        content: [{ type: "text", text: "Auto-started head" }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            };
+          }
+          return { result: { data: [] } };
+        },
+        "turn/interrupt": (p) => {
+          interruptCalls.push(p);
+          return { result: {} };
+        },
+        "turn/start": (p) => {
+          turnStartCalls.push(p);
+          return { result: { turn: { id: "turn_fork_never_1" } } };
+        },
       },
     });
 
@@ -6005,8 +5012,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       await driver.updateSessionConfig(autoActiveId, { effort: "low" });
       await assert.rejects(
         driver.resumeSessionQueue(autoActiveId),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       await driver.interruptTurn(autoActiveId);
       assert.strictEqual(
@@ -6024,8 +5030,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       await driver.updateSessionConfig(deletedHeadId, { effort: "low" });
       await assert.rejects(
         driver.resumeSessionQueue(deletedHeadId),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "queue_conflict",
+        isControlError("queue_conflict"),
         "concurrently deleted head must surface 409 queue_conflict even when resume left overrides unconfirmed",
       );
     } finally {
@@ -6035,37 +5040,13 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver R7 regressions: Start next enforces approvalPolicy='on-request' on safe fork despite matching workspaceWrite + 'never', and reconciles activeTurnId for Stop when settings update fails after cold auto-start", async () => {
     const forkStartNextId = "00000000-0000-4000-8000-0000000009c1";
-    const forkWs = await fs.realpath(
-      await fs.mkdtemp(path.join(tmpDir, "fork-r7-ws-")),
-    );
-    const forkRollout = await writeRollout(
-      tmpDir,
-      forkStartNextId,
-      "R7 fork Start next never exclusion",
-    );
-    const forkText = (await fs.readFile(forkRollout, "utf8")).replace(
-      '"cwd":"/workspace/demo"',
-      `"cwd":${JSON.stringify(forkWs)}`,
-    );
-    await fs.writeFile(forkRollout, forkText, "utf8");
-    const sidecarDir = path.join(tmpDir, ".podium-forks");
-    await fs.mkdir(sidecarDir, { recursive: true });
-    const forkIdentity = await captureDirectoryIdentity(forkWs);
-    await fs.writeFile(
-      path.join(sidecarDir, `${forkStartNextId}.json`),
-      JSON.stringify({
-        safePermissionMode: "workspace-write",
-        baseSize: (await fs.stat(forkRollout)).size,
-        forkedFrom: "codex:00000000-0000-4000-8000-000000000999",
-        canonicalCwd: forkWs,
-        cwdIdentity: serializeCwdIdentity(forkIdentity),
-        createdAt: new Date().toISOString(),
-      }),
-      "utf8",
-    );
+    await seedCodexForkSession(tmpDir, forkStartNextId, {
+      title: "R7 fork Start next never exclusion",
+      safePermissionMode: "workspace-write",
+    });
 
     const failedSettingsId = "00000000-0000-4000-8000-0000000009c2";
-    await writeRollout(
+    await writeCodexRollout(
       tmpDir,
       failedSettingsId,
       "R7 cold auto-start failed settings update",
@@ -6075,119 +5056,110 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     const queueStarts: Array<Record<string, unknown>> = [];
     const interruptCalls: Array<Record<string, unknown>> = [];
 
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          const p = (params as Record<string, unknown>) ?? {};
-          if (method === "thread/resume") {
-            if (p.threadId === forkStartNextId) {
-              // Matching sandbox (`workspaceWrite`) but inherited `approvalPolicy: "never"`.
-              return {
-                result: {
-                  thread: { id: forkStartNextId, status: { type: "idle" } },
-                  model: "gpt-6.2-astra",
-                  reasoningEffort: "high",
-                  approvalPolicy: "never",
-                  sandbox: { type: "workspaceWrite" },
-                },
-              };
-            }
-            if (p.threadId === failedSettingsId) {
-              // Reports idle on resume while leaving `effort: "low"` unconfirmed;
-              // meanwhile the queued head actually auto-started on the CLI side.
-              return {
-                result: {
-                  thread: { id: failedSettingsId, status: { type: "idle" } },
-                  model: "gpt-6.2-astra",
-                  reasoningEffort: "high",
-                  approvalPolicy: "on-request",
-                  sandbox: { type: "readOnly" },
-                },
-              };
-            }
+      routes: {
+        "thread/resume": (p) => {
+          if (p.threadId === forkStartNextId) {
+            // Matching sandbox (`workspaceWrite`) but inherited `approvalPolicy: "never"`.
+            return {
+              result: {
+                thread: { id: forkStartNextId, status: { type: "idle" } },
+                model: "gpt-6.2-astra",
+                reasoningEffort: "high",
+                approvalPolicy: "never",
+                sandbox: { type: "workspaceWrite" },
+              },
+            };
           }
-          if (method === "thread/settings/update") {
-            settingsUpdates.push(p);
-            if (p.threadId === failedSettingsId) {
-              return {
-                error: {
-                  code: -32602,
-                  message: "invalid effort value for current session",
-                },
-              };
-            }
-            return { result: {} };
-          }
-          if (method === "thread/queue/list") {
-            if (p.threadId === forkStartNextId) {
-              return {
-                result: {
-                  data: [
-                    {
-                      id: "fork-q-1",
-                      clientUserMessageId: "cid-fork-q-1",
-                      input: [{ type: "text", text: "Fork queued Turn 1" }],
-                    },
-                  ],
-                  nextCursor: null,
-                },
-              };
-            }
-            if (p.threadId === failedSettingsId) {
-              return {
-                result: {
-                  data: [
-                    {
-                      id: "fail-q-1",
-                      clientUserMessageId: "cid-fail-q-1",
-                      input: [{ type: "text", text: "Auto-started head" }],
-                    },
-                  ],
-                  nextCursor: null,
-                },
-              };
-            }
-            return { result: { data: [], nextCursor: null } };
-          }
-          if (method === "thread/queue/start") {
-            queueStarts.push(p);
-            return { result: { turn: { id: "turn_fork_queue_1" } } };
-          }
-          if (method === "thread/turns/list") {
-            if (p.threadId === failedSettingsId) {
-              return {
-                result: {
-                  data: [
-                    {
-                      id: "turn_failed_settings_active_1",
-                      status: "inProgress",
-                      items: [
-                        {
-                          type: "userMessage",
-                          clientId: "cid-fail-q-1",
-                          content: [
-                            { type: "text", text: "Auto-started head" },
-                          ],
-                        },
-                      ],
-                    },
-                  ],
-                },
-              };
-            }
-            return { result: { data: [] } };
-          }
-          if (method === "turn/interrupt") {
-            interruptCalls.push(p);
-            return { result: {} };
+          if (p.threadId === failedSettingsId) {
+            // Reports idle on resume while leaving `effort: "low"` unconfirmed;
+            // meanwhile the queued head actually auto-started on the CLI side.
+            return {
+              result: {
+                thread: { id: failedSettingsId, status: { type: "idle" } },
+                model: "gpt-6.2-astra",
+                reasoningEffort: "high",
+                approvalPolicy: "on-request",
+                sandbox: { type: "readOnly" },
+              },
+            };
           }
           return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+        },
+        "thread/settings/update": (p) => {
+          settingsUpdates.push(p);
+          if (p.threadId === failedSettingsId) {
+            return {
+              error: {
+                code: -32602,
+                message: "invalid effort value for current session",
+              },
+            };
+          }
+          return { result: {} };
+        },
+        "thread/queue/list": (p) => {
+          if (p.threadId === forkStartNextId) {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "fork-q-1",
+                    clientUserMessageId: "cid-fork-q-1",
+                    input: [{ type: "text", text: "Fork queued Turn 1" }],
+                  },
+                ],
+                nextCursor: null,
+              },
+            };
+          }
+          if (p.threadId === failedSettingsId) {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "fail-q-1",
+                    clientUserMessageId: "cid-fail-q-1",
+                    input: [{ type: "text", text: "Auto-started head" }],
+                  },
+                ],
+                nextCursor: null,
+              },
+            };
+          }
+          return EMPTY_QUEUE_LIST;
+        },
+        "thread/queue/start": (p) => {
+          queueStarts.push(p);
+          return { result: { turn: { id: "turn_fork_queue_1" } } };
+        },
+        "thread/turns/list": (p) => {
+          if (p.threadId === failedSettingsId) {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "turn_failed_settings_active_1",
+                    status: "inProgress",
+                    items: [
+                      {
+                        type: "userMessage",
+                        clientId: "cid-fail-q-1",
+                        content: [{ type: "text", text: "Auto-started head" }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            };
+          }
+          return { result: { data: [] } };
+        },
+        "turn/interrupt": (p) => {
+          interruptCalls.push(p);
+          return { result: {} };
+        },
       },
     });
 
@@ -6248,81 +5220,45 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver R8 regression (RC-69): explicit cold permissionMode='workspace-write' edit on safe pre-turn fork still overrides inherited approvalPolicy='never' before Start next", async () => {
     const forkId = "00000000-0000-4000-8000-0000000009c8";
-    const forkWs = await fs.realpath(
-      await fs.mkdtemp(path.join(tmpDir, "fork-r8-ws-")),
-    );
-    const forkRollout = await writeRollout(
-      tmpDir,
-      forkId,
-      "R8 safe fork explicit cold permission edit",
-    );
-    const forkText = (await fs.readFile(forkRollout, "utf8")).replace(
-      '"cwd":"/workspace/demo"',
-      `"cwd":${JSON.stringify(forkWs)}`,
-    );
-    await fs.writeFile(forkRollout, forkText, "utf8");
-    const sidecarDir = path.join(tmpDir, ".podium-forks");
-    await fs.mkdir(sidecarDir, { recursive: true });
-    const forkIdentity = await captureDirectoryIdentity(forkWs);
-    await fs.writeFile(
-      path.join(sidecarDir, `${forkId}.json`),
-      JSON.stringify({
-        safePermissionMode: "workspace-write",
-        baseSize: (await fs.stat(forkRollout)).size,
-        forkedFrom: "codex:00000000-0000-4000-8000-000000000999",
-        canonicalCwd: forkWs,
-        cwdIdentity: serializeCwdIdentity(forkIdentity),
-        createdAt: new Date().toISOString(),
-      }),
-      "utf8",
-    );
+    await seedCodexForkSession(tmpDir, forkId, {
+      title: "R8 safe fork explicit cold permission edit",
+      safePermissionMode: "workspace-write",
+    });
 
     const settingsUpdates: Array<Record<string, unknown>> = [];
     const queueStarts: Array<Record<string, unknown>> = [];
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          const p = (params as Record<string, unknown>) ?? {};
-          if (method === "thread/resume") {
-            return {
-              result: {
-                thread: { id: forkId, status: { type: "idle" } },
-                model: "gpt-6.2-astra",
-                reasoningEffort: "high",
-                approvalPolicy: "never",
-                sandbox: { type: "workspaceWrite" },
-              },
-            };
-          }
-          if (method === "thread/settings/update") {
-            settingsUpdates.push(p);
-            return { result: {} };
-          }
-          if (method === "thread/queue/list") {
-            return {
-              result: {
-                data: [
-                  {
-                    id: "fork-r8-q-1",
-                    clientUserMessageId: "cid-fork-r8-q-1",
-                    input: [{ type: "text", text: "Queued after cold PATCH" }],
-                  },
-                ],
-                nextCursor: null,
-              },
-            };
-          }
-          if (method === "thread/queue/start") {
-            queueStarts.push(p);
-            return { result: { turn: { id: "turn_fork_r8_1" } } };
-          }
+      routes: {
+        "thread/resume": () => ({
+          result: {
+            thread: { id: forkId, status: { type: "idle" } },
+            model: "gpt-6.2-astra",
+            reasoningEffort: "high",
+            approvalPolicy: "never",
+            sandbox: { type: "workspaceWrite" },
+          },
+        }),
+        "thread/settings/update": (p) => {
+          settingsUpdates.push(p);
           return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+        },
+        "thread/queue/list": () => ({
+          result: {
+            data: [
+              {
+                id: "fork-r8-q-1",
+                clientUserMessageId: "cid-fork-r8-q-1",
+                input: [{ type: "text", text: "Queued after cold PATCH" }],
+              },
+            ],
+            nextCursor: null,
+          },
+        }),
+        "thread/queue/start": (p) => {
+          queueStarts.push(p);
+          return { result: { turn: { id: "turn_fork_r8_1" } } };
+        },
       },
     });
 
@@ -6364,25 +5300,17 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     //    `permissionMode` already matches `currentConfig.permissionMode` must NOT
     //    trigger `forkDisallowsNever` or overwrite `approvalPolicy: "never"`.
     const normalId = "00000000-0000-4000-8000-0000000009c9";
-    const normalRollout = await writeRollout(
+    const normalRollout = await writeCodexRollout(
       tmpDir,
       normalId,
       "R9 ordinary non-fork thread",
     );
-    await fs.appendFile(
-      normalRollout,
-      `${JSON.stringify({
-        timestamp: new Date().toISOString(),
-        type: "turn_context",
-        payload: {
-          model: "gpt-6.2-astra",
-          effort: "high",
-          approval_policy: "never",
-          sandbox_policy: { type: "workspaceWrite" },
-        },
-      })}\n`,
-      "utf8",
-    );
+    await appendCodexTurnContext(normalRollout, {
+      model: "gpt-6.2-astra",
+      effort: "high",
+      approval_policy: "never",
+      sandbox_policy: { type: "workspaceWrite" },
+    });
 
     // 2. Sidecar-only safe pre-turn fork (no rollout `turn_context`):
     //    First `resumeSessionQueue` (`Start next`) times out on
@@ -6390,105 +5318,69 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     //    in `uncertainSettingsFields`). Second `resumeSessionQueue` retry MUST
     //    still force `approvalPolicy: "on-request"` (NOT preserve `"never"`).
     const forkRetryId = "00000000-0000-4000-8000-0000000009ca";
-    const forkWs = await fs.realpath(
-      await fs.mkdtemp(path.join(tmpDir, "fork-r9-ws-")),
-    );
-    const forkRollout = await writeRollout(
-      tmpDir,
-      forkRetryId,
-      "R9 sidecar-only safe fork timeout retry",
-    );
-    const forkText = (await fs.readFile(forkRollout, "utf8")).replace(
-      '"cwd":"/workspace/demo"',
-      `"cwd":${JSON.stringify(forkWs)}`,
-    );
-    await fs.writeFile(forkRollout, forkText, "utf8");
-    const sidecarDir = path.join(tmpDir, ".podium-forks");
-    await fs.mkdir(sidecarDir, { recursive: true });
-    const forkIdentity = await captureDirectoryIdentity(forkWs);
-    await fs.writeFile(
-      path.join(sidecarDir, `${forkRetryId}.json`),
-      JSON.stringify({
-        safePermissionMode: "workspace-write",
-        baseSize: (await fs.stat(forkRollout)).size,
-        forkedFrom: "codex:00000000-0000-4000-8000-000000000999",
-        canonicalCwd: forkWs,
-        cwdIdentity: serializeCwdIdentity(forkIdentity),
-        createdAt: new Date().toISOString(),
-      }),
-      "utf8",
-    );
+    await seedCodexForkSession(tmpDir, forkRetryId, {
+      title: "R9 sidecar-only safe fork timeout retry",
+      safePermissionMode: "workspace-write",
+    });
 
     const settingsUpdates: Array<Record<string, unknown>> = [];
     let failForkUpdateOnce = true;
 
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          const p = (params as Record<string, unknown>) ?? {};
-          if (method === "thread/resume") {
-            const tid = p.threadId as string;
-            return {
-              result: {
-                thread: {
-                  id: tid,
-                  status: {
-                    type: tid === forkRetryId ? "active" : "idle",
-                  },
+      routes: {
+        "thread/resume": (p) => {
+          const tid = p.threadId as string;
+          return {
+            result: {
+              thread: {
+                id: tid,
+                status: {
+                  type: tid === forkRetryId ? "active" : "idle",
                 },
-                model: "gpt-6.2-astra",
-                reasoningEffort: "high",
-                approvalPolicy: "never",
-                sandbox: { type: "workspaceWrite" },
               },
-            };
-          }
-          if (method === "thread/turns/list") {
-            return {
-              result: {
-                data: [
-                  {
-                    id: "turn_fork_r9_active",
-                    status: "inProgress",
-                    input: [{ type: "text", text: "Existing active turn" }],
-                  },
-                ],
-                nextCursor: null,
+              model: "gpt-6.2-astra",
+              reasoningEffort: "high",
+              approvalPolicy: "never",
+              sandbox: { type: "workspaceWrite" },
+            },
+          };
+        },
+        "thread/turns/list": () => ({
+          result: {
+            data: [
+              {
+                id: "turn_fork_r9_active",
+                status: "inProgress",
+                input: [{ type: "text", text: "Existing active turn" }],
               },
-            };
-          }
-          if (method === "thread/queue/list") {
-            return {
-              result: {
-                data: [
-                  {
-                    id: "r9-q-1",
-                    clientUserMessageId: "cid-r9-q-1",
-                    input: [{ type: "text", text: "Queued message" }],
-                  },
-                ],
-                nextCursor: null,
+            ],
+            nextCursor: null,
+          },
+        }),
+        "thread/queue/list": () => ({
+          result: {
+            data: [
+              {
+                id: "r9-q-1",
+                clientUserMessageId: "cid-r9-q-1",
+                input: [{ type: "text", text: "Queued message" }],
               },
-            };
-          }
-          if (method === "thread/settings/update") {
-            settingsUpdates.push(p);
-            if (p.threadId === forkRetryId && failForkUpdateOnce) {
-              failForkUpdateOnce = false;
-              return { error: { code: -32000, message: "request timed out" } };
-            }
-            return { result: {} };
-          }
-          if (method === "thread/queue/start") {
-            return { result: { turn: { id: "turn_r9_started" } } };
+            ],
+            nextCursor: null,
+          },
+        }),
+        "thread/settings/update": (p) => {
+          settingsUpdates.push(p);
+          if (p.threadId === forkRetryId && failForkUpdateOnce) {
+            failForkUpdateOnce = false;
+            return { error: { code: -32000, message: "request timed out" } };
           }
           return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+        },
+        "thread/queue/start": () => ({
+          result: { turn: { id: "turn_r9_started" } },
+        }),
       },
     });
 
@@ -6513,7 +5405,7 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       // retry must STILL send `approvalPolicy: "on-request"`.
       await assert.rejects(
         driver.resumeSessionQueue(forkRetryId),
-        (err: unknown) => err instanceof AgentControlError,
+        isControlError(),
       );
       await driver.resumeSessionQueue(forkRetryId);
       const forkUpdates = settingsUpdates.filter(
@@ -6537,103 +5429,62 @@ suite("CodexDriver Interactive Control Test Suite", () => {
 
   test("CodexDriver R10 regression (RC-80): manual Send on a sidecar-only safe fork after an ambiguous settings timeout still forces approvalPolicy='on-request' instead of preserving inherited 'never'", async () => {
     const forkId = "00000000-0000-4000-8000-0000000009cb";
-    const forkWs = await fs.realpath(
-      await fs.mkdtemp(path.join(tmpDir, "fork-r10-ws-")),
-    );
-    const forkRollout = await writeRollout(
-      tmpDir,
-      forkId,
-      "R10 safe fork manual Send after settings timeout",
-    );
-    const forkText = (await fs.readFile(forkRollout, "utf8")).replace(
-      '"cwd":"/workspace/demo"',
-      `"cwd":${JSON.stringify(forkWs)}`,
-    );
-    await fs.writeFile(forkRollout, forkText, "utf8");
-    const sidecarDir = path.join(tmpDir, ".podium-forks");
-    await fs.mkdir(sidecarDir, { recursive: true });
-    const forkIdentity = await captureDirectoryIdentity(forkWs);
-    await fs.writeFile(
-      path.join(sidecarDir, `${forkId}.json`),
-      JSON.stringify({
-        safePermissionMode: "workspace-write",
-        baseSize: (await fs.stat(forkRollout)).size,
-        forkedFrom: "codex:00000000-0000-4000-8000-000000000999",
-        canonicalCwd: forkWs,
-        cwdIdentity: serializeCwdIdentity(forkIdentity),
-        createdAt: new Date().toISOString(),
-      }),
-      "utf8",
-    );
+    await seedCodexForkSession(tmpDir, forkId, {
+      title: "R10 safe fork manual Send after settings timeout",
+      safePermissionMode: "workspace-write",
+    });
 
     let turnStartParams: Record<string, unknown> | undefined;
-    const driver = new CodexDriver({
-      getCodexHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      checkDaemonSocket: async () => false,
+    const { driver } = makeCodexDriver(tmpDir, {
       managedIdleTimeoutMs: 60_000,
-      createAppServerClient: (opts) => {
-        const transport = new ScriptedTransport((method, params) => {
-          const p = (params as Record<string, unknown>) ?? {};
-          if (method === "thread/resume") {
-            return {
-              result: {
-                thread: { id: forkId, status: { type: "active" } },
-                model: "gpt-6.2-astra",
-                reasoningEffort: "high",
-                approvalPolicy: "never",
-                sandbox: { type: "workspaceWrite" },
+      routes: {
+        "thread/resume": () => ({
+          result: {
+            thread: { id: forkId, status: { type: "active" } },
+            model: "gpt-6.2-astra",
+            reasoningEffort: "high",
+            approvalPolicy: "never",
+            sandbox: { type: "workspaceWrite" },
+          },
+        }),
+        "thread/turns/list": () => ({
+          result: {
+            data: [
+              {
+                id: "turn_fork_r10_active",
+                status: "inProgress",
+                input: [{ type: "text", text: "Existing active turn" }],
               },
-            };
-          }
-          if (method === "thread/turns/list") {
-            return {
-              result: {
-                data: [
-                  {
-                    id: "turn_fork_r10_active",
-                    status: "inProgress",
-                    input: [{ type: "text", text: "Existing active turn" }],
-                  },
-                ],
-                nextCursor: null,
+            ],
+            nextCursor: null,
+          },
+        }),
+        "thread/queue/list": () => ({
+          result: {
+            data: [
+              {
+                id: "r10-q-1",
+                clientUserMessageId: "cid-r10-q-1",
+                input: [{ type: "text", text: "Queued message" }],
               },
-            };
-          }
-          if (method === "thread/queue/list") {
-            return {
-              result: {
-                data: [
-                  {
-                    id: "r10-q-1",
-                    clientUserMessageId: "cid-r10-q-1",
-                    input: [{ type: "text", text: "Queued message" }],
-                  },
-                ],
-                nextCursor: null,
-              },
-            };
-          }
-          if (method === "thread/settings/update") {
-            return { error: { code: -32000, message: "request timed out" } };
-          }
-          if (method === "turn/start") {
-            turnStartParams = p;
-            return { result: { turn: { id: "turn_r10_manual" } } };
-          }
-          return { result: {} };
-        });
-        return new CodexAppServerClient({ ...opts, transport });
+            ],
+            nextCursor: null,
+          },
+        }),
+        "thread/settings/update": () => ({
+          error: { code: -32000, message: "request timed out" },
+        }),
+        "turn/start": (p) => {
+          turnStartParams = p;
+          return { result: { turn: { id: "turn_r10_manual" } } };
+        },
       },
     });
 
     try {
       // 1. First `resumeSessionQueue` times out on `thread/settings/update`
       //    while the thread is active, marking `permissionMode` uncertain.
-      await assert.rejects(
-        driver.resumeSessionQueue(forkId),
-        (err: unknown) => err instanceof AgentControlError,
-      );
+      await assert.rejects(driver.resumeSessionQueue(forkId), isControlError());
 
       // 2. Simulate the active turn finishing without writing rollout
       //    `turn_context` so the fork sidecar remains authoritative, then

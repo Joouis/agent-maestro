@@ -13,6 +13,12 @@ import { ApiError } from "../api";
 import type { PodiumSettings, UnifiedSession } from "../types";
 import { Composer } from "./Composer";
 import { ReplyDrafts } from "./replyDrafts";
+import {
+  makeCapabilities,
+  makePodiumSettings,
+  makeReadOnlyCapabilities,
+  makeTestSession,
+} from "./testFixtures";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -20,50 +26,22 @@ afterEach(() => {
 });
 
 function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
-  return {
+  return makeTestSession({
     id: "claude:sess-1",
     agentId: "claude",
     nativeId: "sess-1",
     title: "Test Session",
     cwd: "/workspace/repo",
-    source: "cli",
     controlMode: "managed",
-    status: "idle",
-    capabilities: {
-      discoverSessions: true,
-      liveTail: true,
-      sendMessage: true,
-      steerTurn: false,
-      approveInteraction: true,
-      interruptTurn: true,
-      forkSession: false,
-      renameSession: true,
-      configureSession: true,
-      createSession: true,
-    },
-    createdAt: "2026-12-10T10:00:00.000Z",
-    updatedAt: "2026-12-10T10:00:00.000Z",
     ...overrides,
-  };
+  });
 }
 
 function makeSettings(
   hookState: PodiumSettings["claudeHook"]["state"] = "not_installed",
   awayMode = false,
 ): PodiumSettings {
-  return {
-    serverInstanceId: "srv-1",
-    version: 1,
-    awayMode,
-    awayModeEffective: awayMode,
-    activeClients: 1,
-    claudeHook: {
-      installed: hookState === "installed",
-      state: hookState,
-      settingsPath: "/home/user/.claude/settings.json",
-      expectedUrl: "http://127.0.0.1:23333/api/v1/hooks/claude/permission",
-    },
-  };
+  return makePodiumSettings(hookState, awayMode);
 }
 
 type ComposerProps = Parameters<typeof Composer>[0];
@@ -177,18 +155,7 @@ describe("Composer", () => {
         agentId,
         lockState: "busy",
         lockReason: `Initial ${agentId} lock`,
-        capabilities: {
-          discoverSessions: true,
-          liveTail: true,
-          sendMessage: false,
-          steerTurn: false,
-          approveInteraction: false,
-          interruptTurn: false,
-          forkSession: false,
-          renameSession: true,
-          configureSession: false,
-          createSession: false,
-        },
+        capabilities: makeReadOnlyCapabilities({ renameSession: true }),
       });
       const freshStillBusy = makeSession({
         ...busySession,
@@ -240,18 +207,7 @@ describe("Composer", () => {
       agentId: "codex",
       lockState: "busy",
       lockReason: "Open in another Codex window",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: false,
-        steerTurn: false,
-        approveInteraction: false,
-        interruptTurn: false,
-        forkSession: false,
-        renameSession: true,
-        configureSession: false,
-        createSession: false,
-      },
+      capabilities: makeReadOnlyCapabilities({ renameSession: true }),
     });
 
     const onRefreshSession = vi.fn().mockResolvedValue(busyCodex);
@@ -373,18 +329,10 @@ describe("Composer", () => {
     const runningSession = makeSession({
       agentId: "antigravity",
       status: "running",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: true,
-        steerTurn: false,
-        approveInteraction: true,
-        interruptTurn: true,
-        forkSession: false,
-        renameSession: true,
+      capabilities: makeCapabilities({
         configureSession: false,
         createSession: false,
-      },
+      }),
     });
 
     renderComposer(runningSession);
@@ -693,18 +641,7 @@ describe("Composer", () => {
         id: "claude:unmount",
         agentId: "claude",
         lockState: "busy",
-        capabilities: {
-          discoverSessions: true,
-          liveTail: true,
-          sendMessage: false,
-          steerTurn: false,
-          approveInteraction: false,
-          interruptTurn: false,
-          forkSession: false,
-          renameSession: true,
-          configureSession: false,
-          createSession: false,
-        },
+        capabilities: makeReadOnlyCapabilities({ renameSession: true }),
       });
       const unlockedSession = makeSession({
         ...busySession,
@@ -893,19 +830,10 @@ describe("Composer", () => {
       id: "claude:run-queue-guard",
       agentId: "claude",
       status: "running",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: true,
+      capabilities: makeCapabilities({
         queueMessage: true,
-        steerTurn: false,
-        approveInteraction: true,
-        interruptTurn: true,
-        forkSession: false,
         renameSession: false,
-        configureSession: true,
-        createSession: true,
-      },
+      }),
       config: {
         model: "gpt-6.2-astra",
         effort: "high",
@@ -943,18 +871,7 @@ describe("Composer", () => {
       agentId: "codex",
       lockState: "busy",
       lockReason: "Open in another Codex window — live watch only",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: false,
-        steerTurn: false,
-        approveInteraction: false,
-        interruptTurn: false,
-        forkSession: true,
-        renameSession: false,
-        configureSession: false,
-        createSession: false,
-      },
+      capabilities: makeReadOnlyCapabilities({ forkSession: true }),
     });
 
     const replyDrafts = new ReplyDrafts();
@@ -1028,18 +945,7 @@ describe("Composer", () => {
       agentId: "antigravity",
       lockState: "busy",
       lockReason: "Open in another Antigravity window — live watch only",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: false,
-        steerTurn: false,
-        approveInteraction: false,
-        interruptTurn: false,
-        forkSession: true,
-        renameSession: false,
-        configureSession: false,
-        createSession: false,
-      },
+      capabilities: makeReadOnlyCapabilities({ forkSession: true }),
     });
 
     renderComposer(busyAgy);
