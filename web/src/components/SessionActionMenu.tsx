@@ -1196,13 +1196,13 @@ export function DeleteSessionDialog({
     };
   }, []);
 
-  // When a live update flips the dialog into background-work warning mode, the
-  // destructive button remounts under a new key to prevent click carry-over.
-  // If keyboard focus was on that removed button (and fell out to body), return
-  // focus safely to Cancel.
+  // When a live update toggles background-work warning mode in either
+  // direction, the destructive button remounts under a new key to prevent click
+  // carry-over. If keyboard focus was on that removed button (and fell out to
+  // body), return focus safely to Cancel.
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
-    if (!dialog || !backgroundWarningVisible) return;
+    if (!dialog) return;
     if (!dialog.contains(document.activeElement)) {
       cancelButtonRef.current?.focus({ preventScroll: true });
     }

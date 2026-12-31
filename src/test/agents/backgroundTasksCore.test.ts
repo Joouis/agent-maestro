@@ -374,8 +374,16 @@ suite("Phase 0b shared background-task core", () => {
           type: "turn_status",
           status: "idle",
         },
+        // Autonomous turn emits turn_status: running immediately before its notice opener.
         {
           seq: 5,
+          ts: TS,
+          turnId: "copilot-interaction:2",
+          type: "turn_status",
+          status: "running",
+        },
+        {
+          seq: 6,
           ts: TS,
           turnId: "copilot-interaction:2",
           type: "agent_notice",
@@ -387,7 +395,7 @@ suite("Phase 0b shared background-task core", () => {
           opensTurn: true,
         },
         {
-          seq: 6,
+          seq: 7,
           ts: TS,
           turnId: "copilot-interaction:2",
           type: "assistant_text",
@@ -399,7 +407,7 @@ suite("Phase 0b shared background-task core", () => {
 
       assert.equal(isPassiveAgentNotice(events[1]), true);
       assert.equal(isTurnOpener(events[1]), false);
-      assert.equal(isTurnOpener(events[4]), true);
+      assert.equal(isTurnOpener(events[5]), true);
 
       journal.message("a1");
       journal.finish("completed");

@@ -813,5 +813,20 @@ describe("Phase 0b shared UI contracts", () => {
     expect(document.activeElement).toBe(
       screen.getByRole("button", { name: "Cancel" }),
     );
+
+    // Focusing "Stop tasks and delete" and then having the last background task
+    // finish (true -> false) also remounts the button and restores focus to Cancel.
+    upgradedConfirm.focus();
+    expect(document.activeElement).toBe(upgradedConfirm);
+    rerender(
+      <DeleteSessionDialog {...baseProps} backgroundWarningVisible={false} />,
+    );
+    const downgradedConfirm = screen.getByRole("button", {
+      name: "Delete permanently",
+    });
+    expect(downgradedConfirm).not.toBe(upgradedConfirm);
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Cancel" }),
+    );
   });
 });

@@ -254,6 +254,20 @@ export class TurnJournal {
       }
       if (isTurnOpener(candidate)) {
         batchEnd = i;
+        // Mirror `transcriptWindow`: if the autonomous turn emitted its
+        // `turn_status: running` record immediately before its opener notice,
+        // exclude that start record from the preceding human batch.
+        const previous = rawBatch[i - 1];
+        if (
+          i - 1 > firstUserIdx &&
+          previous?.type === "turn_status" &&
+          previous.status === "running" &&
+          (!previous.turnId ||
+            !candidate.turnId ||
+            previous.turnId === candidate.turnId)
+        ) {
+          batchEnd = i - 1;
+        }
         break;
       }
     }
