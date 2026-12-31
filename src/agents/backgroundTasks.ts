@@ -119,6 +119,7 @@ export class ManagedBackgroundTaskTracker {
       return metadataChanged;
     }
     this.touchActivity(ts);
+    this.completedTaskIds.delete(input.id);
     this.tasks.set(input.id, {
       id: input.id,
       kind: input.kind,
@@ -131,24 +132,48 @@ export class ManagedBackgroundTaskTracker {
   }
 
   /**
-   * Mark a tracked task finished. Returns `{ removed, becameEmpty }` so callers
-   * can restart the full 60s idle timer when the last background task finishes.
+   * Mark a tracked task finished. When `options.kind` is `"subagent"`, also
+   * reconciles disk-only `pendingBackgroundAgentCount` fallback evidence even
+   * if the subagent was never individually upserted, deduplicating duplicate
+   * terminal frames (e.g. `task_updated` followed by `task_notification`) via
+   * `completedTaskIds`.
    */
-  completeTask(id: string): { removed: boolean; becameEmpty: boolean } {
+  completeTask(
+    id: string,
+    options?: { kind?: ManagedBackgroundTaskKind },
+  ): { removed: boolean; becameEmpty: boolean } {
     const existing = this.tasks.get(id);
-    if (!existing) {
-      return { removed: false, becameEmpty: false };
+    if (existing) {
+      this.tasks.delete(id);
+      this.completedTaskIds.add(id);
+      if (
+        existing.kind === "subagent" &&
+        this.pendingBackgroundAgentCount > 0
+      ) {
+        this.pendingBackgroundAgentCount -= 1;
+      }
+      this.touchActivity();
+      return {
+        removed: true,
+        becameEmpty:
+          this.tasks.size === 0 && this.pendingBackgroundAgentCount === 0,
+      };
     }
-    this.tasks.delete(id);
-    if (existing.kind === "subagent" && this.pendingBackgroundAgentCount > 0) {
+    if (
+      options?.kind === "subagent" &&
+      this.pendingBackgroundAgentCount > 0 &&
+      !this.completedTaskIds.has(id)
+    ) {
+      this.completedTaskIds.add(id);
       this.pendingBackgroundAgentCount -= 1;
+      this.touchActivity();
+      return {
+        removed: true,
+        becameEmpty:
+          this.tasks.size === 0 && this.pendingBackgroundAgentCount === 0,
+      };
     }
-    this.touchActivity();
-    return {
-      removed: true,
-      becameEmpty:
-        this.tasks.size === 0 && this.pendingBackgroundAgentCount === 0,
-    };
+    return { removed: false, becameEmpty: false };
   }
 
   /**
@@ -220,6 +245,7 @@ export class ManagedBackgroundTaskTracker {
           changed = true;
         }
       } else {
+        this.completedTaskIds.delete(entry.id);
         this.tasks.set(entry.id, {
           id: entry.id,
           kind: entry.kind,
@@ -246,6 +272,8 @@ export class ManagedBackgroundTaskTracker {
 
   /** Optional pending background agent count reported by live runtime disk records (e.g. Claude `turn_duration.pendingBackgroundAgentCount`). */
   private pendingBackgroundAgentCount = 0;
+  /** Terminal task IDs already reconciled against this tracker (deduplicates paired `task_updated` + `task_notification` frames for count-only subagents). */
+  private readonly completedTaskIds = new Set<string>();
 
   /** Update runtime-reported pending background agent count (non-negative integer). */
   setPendingBackgroundAgentCount(count: number): {
@@ -324,6 +352,7 @@ export class ManagedBackgroundTaskTracker {
       this.autonomousTurnActive ||
       this.pendingBackgroundAgentCount > 0;
     this.tasks.clear();
+    this.completedTaskIds.clear();
     this.autonomousTurnActive = false;
     this.pendingBackgroundAgentCount = 0;
     return had;

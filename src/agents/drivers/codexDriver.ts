@@ -4047,77 +4047,99 @@ export class CodexDriver implements AgentDriver {
 
     const entries: Array<{ id: string; kind: "shell"; label?: string }> = [];
     const seenIds = new Set<string>();
-    let cursor: string | undefined;
+    const threadIdsToPoll = [
+      runtime.nativeId,
+      ...Array.from(runtime.childThreads.keys()),
+    ];
 
-    for (let page = 0; page < CODEX_BG_TERMINALS_MAX_PAGES; page++) {
-      let res: unknown;
-      try {
-        res = await runtime.client.request("thread/backgroundTerminals/list", {
-          threadId: runtime.nativeId,
-          limit: CODEX_BG_TERMINALS_PAGE_LIMIT,
-          ...(cursor ? { cursor } : {}),
-        });
-      } catch (error) {
-        if (isBgTerminalsUnsupportedError(error)) {
-          runtime.bgTerminalsUnsupported = true;
-          runtime.bgPollErrorCount = 0;
-          const reconciled = runtime.backgroundTasks.reconcileTasks(
-            [],
-            CODEX_SHELL_SCOPE,
+    for (const targetThreadId of threadIdsToPoll) {
+      let cursor: string | undefined;
+
+      for (let page = 0; page < CODEX_BG_TERMINALS_MAX_PAGES; page++) {
+        let res: unknown;
+        try {
+          res = await runtime.client.request(
+            "thread/backgroundTerminals/list",
+            {
+              threadId: targetThreadId,
+              limit: CODEX_BG_TERMINALS_PAGE_LIMIT,
+              ...(cursor ? { cursor } : {}),
+            },
           );
-          if (reconciled.changed) {
-            this.scheduleActivitySessionEmit(runtime);
+        } catch (error) {
+          if (isBgTerminalsUnsupportedError(error)) {
+            runtime.bgTerminalsUnsupported = true;
+            runtime.bgPollErrorCount = 0;
+            const reconciled = runtime.backgroundTasks.reconcileTasks(
+              [],
+              CODEX_SHELL_SCOPE,
+            );
+            if (reconciled.changed) {
+              this.scheduleActivitySessionEmit(runtime);
+            }
+            return {
+              status: "unsupported",
+              changed: reconciled.changed,
+              becameEmpty: reconciled.becameEmpty,
+            };
           }
-          return {
-            status: "unsupported",
-            changed: reconciled.changed,
-            becameEmpty: reconciled.becameEmpty,
-          };
-        }
-        logger.debug(
-          `Codex thread/backgroundTerminals/list failed for ${runtime.nativeId}:`,
-          error,
-        );
-        return { status: "error", changed: false, becameEmpty: false };
-      }
-
-      if (this.disposed || this.runtimes.get(runtime.nativeId) !== runtime) {
-        return { status: "error", changed: false, becameEmpty: false };
-      }
-
-      const rec = asRecord(res);
-      if (!rec || !Array.isArray(rec.data)) {
-        logger.debug(
-          `Codex thread/backgroundTerminals/list returned malformed response for ${runtime.nativeId}`,
-        );
-        return { status: "error", changed: false, becameEmpty: false };
-      }
-      for (const raw of rec.data) {
-        const item = asRecord(raw);
-        const id = asString(item?.itemId) ?? asString(item?.processId);
-        if (!item || !id) {
+          // A finished child thread that is already unloaded/not found has no
+          // live background terminals; skip it rather than failing the poll.
+          if (
+            targetThreadId !== runtime.nativeId &&
+            isCodexThreadNotFoundError(error, targetThreadId)
+          ) {
+            break;
+          }
           logger.debug(
-            `Codex thread/backgroundTerminals/list returned malformed terminal entry for ${runtime.nativeId}`,
+            `Codex thread/backgroundTerminals/list failed for ${targetThreadId} (parent ${runtime.nativeId}):`,
+            error,
           );
           return { status: "error", changed: false, becameEmpty: false };
         }
-        if (seenIds.has(id)) {
-          continue;
-        }
-        seenIds.add(id);
-        const cmd = formatShellCommand(item.command);
-        entries.push({
-          id,
-          kind: "shell",
-          ...(cmd ? { label: truncateSummary(cmd, 80) } : {}),
-        });
-      }
 
-      const nextCursor = asString(rec.nextCursor);
-      if (!nextCursor || nextCursor === cursor) {
-        break;
+        if (this.disposed || this.runtimes.get(runtime.nativeId) !== runtime) {
+          return { status: "error", changed: false, becameEmpty: false };
+        }
+
+        const rec = asRecord(res);
+        if (!rec || !Array.isArray(rec.data)) {
+          logger.debug(
+            `Codex thread/backgroundTerminals/list returned malformed response for ${targetThreadId} (parent ${runtime.nativeId})`,
+          );
+          return { status: "error", changed: false, becameEmpty: false };
+        }
+        for (const raw of rec.data) {
+          const item = asRecord(raw);
+          const rawId = asString(item?.itemId) ?? asString(item?.processId);
+          if (!item || !rawId) {
+            logger.debug(
+              `Codex thread/backgroundTerminals/list returned malformed terminal entry for ${targetThreadId} (parent ${runtime.nativeId})`,
+            );
+            return { status: "error", changed: false, becameEmpty: false };
+          }
+          const qualifiedId =
+            targetThreadId === runtime.nativeId
+              ? rawId
+              : `${targetThreadId}:${rawId}`;
+          if (seenIds.has(qualifiedId)) {
+            continue;
+          }
+          seenIds.add(qualifiedId);
+          const cmd = formatShellCommand(item.command);
+          entries.push({
+            id: qualifiedId,
+            kind: "shell",
+            ...(cmd ? { label: truncateSummary(cmd, 80) } : {}),
+          });
+        }
+
+        const nextCursor = asString(rec.nextCursor);
+        if (!nextCursor || nextCursor === cursor) {
+          break;
+        }
+        cursor = nextCursor;
       }
-      cursor = nextCursor;
     }
 
     runtime.bgPollErrorCount = 0;
@@ -8009,17 +8031,25 @@ export class CodexDriver implements AgentDriver {
             "Codex session state changed during deletion; retry shortly",
           );
         }
-        await currentRuntime.client
-          .request("thread/backgroundTerminals/clean", { threadId: nativeId })
-          .catch(() => undefined);
-        // Recheck state and runtime identity after awaiting `clean` so a
-        // foreground turn or approval arriving mid-RPC is never torn down or orphaned.
-        this.assertCanDeleteThreadState(nativeId, false);
-        if (this.runtimes.get(nativeId) !== currentRuntime) {
-          throw new AgentControlError(
-            "session_busy",
-            "Codex session state changed during deletion; retry shortly",
-          );
+        const cleanThreadIds = [
+          nativeId,
+          ...Array.from(currentRuntime.childThreads.keys()),
+        ];
+        for (const cleanTargetId of cleanThreadIds) {
+          await currentRuntime.client
+            .request("thread/backgroundTerminals/clean", {
+              threadId: cleanTargetId,
+            })
+            .catch(() => undefined);
+          // Recheck state and runtime identity after each awaited `clean` so a
+          // foreground turn or approval arriving mid-RPC is never torn down or orphaned.
+          this.assertCanDeleteThreadState(nativeId, false);
+          if (this.runtimes.get(nativeId) !== currentRuntime) {
+            throw new AgentControlError(
+              "session_busy",
+              "Codex session state changed during deletion; retry shortly",
+            );
+          }
         }
       }
 

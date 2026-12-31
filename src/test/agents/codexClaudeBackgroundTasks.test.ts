@@ -3,6 +3,7 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
+import { ManagedBackgroundTaskTracker } from "../../agents/backgroundTasks";
 import { ClaudeTranscriptNormalizer } from "../../agents/drivers/claudeDriver";
 import { CodexRolloutNormalizer } from "../../agents/drivers/codexDriver";
 import { SessionQueueManager } from "../../agents/sessionQueue";
@@ -448,12 +449,21 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
                   turn: { id: CODEX_BACKGROUND_TASK_FIXTURES.parentTurnId },
                 },
               }),
-              "thread/backgroundTerminals/list": () => ({
-                result:
-                  CODEX_BACKGROUND_TASK_FIXTURES.backgroundTerminalsListAfterTerminate,
-              }),
-              "thread/backgroundTerminals/clean": () => {
-                cleanCalls += 1;
+              "thread/backgroundTerminals/list": (params) => {
+                const tid = (params as { threadId?: string })?.threadId;
+                if (tid && tid !== parentId) {
+                  return { result: { data: [], nextCursor: null } };
+                }
+                return {
+                  result:
+                    CODEX_BACKGROUND_TASK_FIXTURES.backgroundTerminalsListAfterTerminate,
+                };
+              },
+              "thread/backgroundTerminals/clean": (params) => {
+                const tid = (params as { threadId?: string })?.threadId;
+                if (!tid || tid === parentId) {
+                  cleanCalls += 1;
+                }
                 return { error: { code: -32601, message: "unsupported" } };
               },
               "thread/delete": () => {
@@ -571,7 +581,8 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
                 result: { turn: { id: "turn-fg-1" } },
               }),
               "thread/queue/list": () => EMPTY_QUEUE_LIST,
-              "thread/backgroundTerminals/list": async () => {
+              "thread/backgroundTerminals/list": async (params) => {
+                const tid = (params as { threadId?: string })?.threadId;
                 if (bgMode === "error") {
                   return {
                     error: { code: -32000, message: "transient error" },
@@ -581,12 +592,17 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
                   return { result: { unexpected: true } };
                 }
                 if (bgMode === "slow_empty") {
-                  await new Promise<void>((resolve) => {
-                    releaseSlowPoll = resolve;
-                  });
+                  if (!tid || tid === parentId) {
+                    await new Promise<void>((resolve) => {
+                      releaseSlowPoll = resolve;
+                    });
+                  }
                   return { result: { data: [], nextCursor: null } };
                 }
                 if (bgMode === "empty") {
+                  return { result: { data: [], nextCursor: null } };
+                }
+                if (tid && tid !== parentId) {
                   return { result: { data: [], nextCursor: null } };
                 }
                 return {
@@ -745,6 +761,7 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
                 agentPath: "/root/camel",
               },
             });
+            bgMode = "empty";
             releaseSlowPoll!();
             await sleep(20);
             assert.strictEqual(
@@ -2133,6 +2150,246 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
                 sessionId: sid,
               }) + "\n",
               "utf8",
+            );
+            await sleep(90);
+            assert.strictEqual(transport.closed, true);
+          } finally {
+            driver.dispose();
+          }
+        });
+      });
+
+      test("tracks Codex child-thread background terminals after child turn finishes, reconciles Claude count-only subagent completions (deduplicated), and defers Claude idle release across transient transcript refresh errors", async () => {
+        // 1. Codex child-thread background terminal outliving child turn.
+        await withTempDir(async (codexHome) => {
+          const parentId = "019d9200-0000-7000-8000-000000000101";
+          const childId = "019d9200-0000-7000-8000-000000000102";
+          await writeCodexRollout(codexHome, parentId, {
+            title: "Parent with child shell",
+          });
+          let childHasShell = true;
+          const cleanedThreads: string[] = [];
+          const { driver, transports } = makeCodexDriver(codexHome, {
+            managedIdleTimeoutMs: 40,
+            routes: {
+              "thread/queue/list": () => EMPTY_QUEUE_LIST,
+              "thread/backgroundTerminals/list": (params) => {
+                const tid = (params as { threadId?: string })?.threadId;
+                if (tid === childId && childHasShell) {
+                  return {
+                    result: {
+                      data: [
+                        {
+                          itemId: "call_shared_id",
+                          processId: "proc_child_1",
+                          command: "pnpm dev",
+                        },
+                      ],
+                      nextCursor: null,
+                    },
+                  };
+                }
+                return { result: { data: [], nextCursor: null } };
+              },
+              "thread/backgroundTerminals/clean": (params) => {
+                const tid = (params as { threadId?: string })?.threadId;
+                if (tid) {
+                  cleanedThreads.push(tid);
+                }
+                if (tid === childId) {
+                  childHasShell = false;
+                }
+                return { result: {} };
+              },
+              "thread/delete": () => ({ result: {} }),
+            },
+          });
+
+          try {
+            await driver.sendMessage(parentId, { text: "Spawn child" });
+            const t = transports[0];
+            t.emitNotification("turn/started", {
+              threadId: childId,
+              turn: { id: "child-t-1" },
+            });
+            // Child finishes its turn, leaving its own background shell running; parent also finishes.
+            t.emitNotification("turn/completed", {
+              threadId: childId,
+              turn: { id: "child-t-1", status: "completed" },
+            });
+            t.emitNotification("turn/completed", {
+              threadId: parentId,
+              turn: { id: "parent-t-1", status: "completed" },
+            });
+            await sleep(90);
+            assert.strictEqual(
+              t.closed,
+              false,
+              "idle release must defer while a finished child thread still has a live background terminal",
+            );
+            assert.strictEqual(
+              (await driver.getSession(parentId))?.activity?.backgroundRunning,
+              1,
+            );
+            await assert.rejects(
+              () => driver.deleteSession(parentId),
+              (err: unknown) =>
+                err instanceof AgentControlError &&
+                err.code === "background_tasks_running",
+            );
+            await driver.deleteSession(parentId, {
+              confirmBackgroundStop: true,
+            });
+            assert.ok(
+              cleanedThreads.includes(parentId) &&
+                cleanedThreads.includes(childId),
+              "confirmed delete must clean background terminals on both parent and retained child threads",
+            );
+            assert.strictEqual(t.closed, true);
+          } finally {
+            driver.dispose();
+          }
+        });
+
+        // 2. Claude count-only subagent completion deduplication (task_updated + task_notification)
+        //    and shell completions NOT decrementing pendingBackgroundAgentCount.
+        const tracker = new ManagedBackgroundTaskTracker({ now: () => 1000 });
+        tracker.setPendingBackgroundAgentCount(2);
+        // Shell completion must NOT touch pendingBackgroundAgentCount.
+        assert.deepStrictEqual(
+          tracker.completeTask("b12345678", { kind: "shell" }),
+          { removed: false, becameEmpty: false },
+        );
+        assert.strictEqual(tracker.pendingAgentCount, 2);
+        // First subagent finishes with paired task_updated + task_notification -> decrements ONCE.
+        assert.deepStrictEqual(
+          tracker.completeTask("a11111111", { kind: "subagent" }),
+          { removed: true, becameEmpty: false },
+        );
+        assert.strictEqual(tracker.pendingAgentCount, 1);
+        assert.deepStrictEqual(
+          tracker.completeTask("a11111111", { kind: "subagent" }),
+          { removed: false, becameEmpty: false },
+        );
+        assert.strictEqual(tracker.pendingAgentCount, 1);
+        // Second subagent completes -> clears count and signals becameEmpty.
+        assert.deepStrictEqual(
+          tracker.completeTask("a22222222", { kind: "subagent" }),
+          { removed: true, becameEmpty: true },
+        );
+        assert.strictEqual(tracker.pendingAgentCount, 0);
+        assert.strictEqual(tracker.hasActiveWork(), false);
+
+        // 3. Claude idle release defers across transient transcript refresh failure when file exists,
+        //    then discovers disk pendingBackgroundAgentCount once readable again (and releases after bounded errors if unreadable).
+        await withTempDir(async (claudeHome) => {
+          const sid = "55555555-6666-4777-8888-999999999999";
+          const cwd = path.join(claudeHome, "workspace");
+          await fs.mkdir(cwd, { recursive: true });
+          const jsonlPath = await writeClaudeSession(claudeHome, sid, {
+            cwd,
+            title: "Claude idle refresh failure deferral",
+          });
+
+          const { driver, transports } = makeClaudeDriver(claudeHome, {
+            managedIdleTimeoutMs: 45,
+            backgroundIdleMaxMs: 10_000,
+            createTransport: (idx) =>
+              new ScriptedClaudeTransport({
+                pid: 9850 + idx,
+                initializePid: 9860 + idx,
+              }),
+          });
+
+          try {
+            await driver.sendMessage(sid, { text: "Run task" });
+            const transport = transports[0];
+            const u1 = String(
+              transport.sent.find((m) => m.type === "user")?.uuid ?? "",
+            );
+            // Hold the first idle tick's refresh failing via a gate so the test is deterministic
+            // regardless of event-loop timing under extension-host load.
+            const origPoll = (
+              driver as unknown as {
+                triggerImmediateTailPoll: (id: string) => Promise<boolean>;
+              }
+            ).triggerImmediateTailPoll.bind(driver);
+            let failPolls = true;
+            let failedIdleCalls = 0;
+            (
+              driver as unknown as {
+                triggerImmediateTailPoll: (id: string) => Promise<boolean>;
+              }
+            ).triggerImmediateTailPoll = async (id: string) => {
+              if (failPolls) {
+                failedIdleCalls += 1;
+                return false;
+              }
+              return origPoll(id);
+            };
+
+            transport.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              stop_reason: "end_turn",
+              terminal_reason: "completed",
+              user_message_uuid: u1,
+              origin: { kind: "human" },
+            });
+            // Wait until the first idle tick has run (post-result poll + 2 idle attempts = 3 calls).
+            const deadline = Date.now() + 1000;
+            while (failedIdleCalls < 3 && Date.now() < deadline) {
+              await sleep(10);
+            }
+            assert.ok(
+              failedIdleCalls >= 3,
+              "expected post-result poll plus first idle-tick attempts to fail",
+            );
+            assert.strictEqual(
+              transport.closed,
+              false,
+              "first failed transcript refresh must defer idle release rather than closing immediately",
+            );
+            // Append disk pendingBackgroundAgentCount: 1 and re-enable poll before the next tick succeeds.
+            await fs.appendFile(
+              jsonlPath,
+              JSON.stringify({
+                type: "system",
+                subtype: "turn_duration",
+                durationMs: 400,
+                pendingBackgroundAgentCount: 1,
+                timestamp: "2026-12-31T11:13:50.000Z",
+                sessionId: sid,
+              }) + "\n",
+              "utf8",
+            );
+            failPolls = false;
+            await sleep(75);
+            assert.strictEqual(transport.closed, false);
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity?.subagentsRunning,
+              1,
+            );
+            // Terminal task_updated + task_notification for count-only subagent clears activity cleanly -> releases on next idle tick!
+            transport.emit({
+              type: "system",
+              subtype: "task_updated",
+              task_id: "a9999999999999999",
+              patch: { status: "completed" },
+              session_id: sid,
+            });
+            transport.emit({
+              type: "system",
+              subtype: "task_notification",
+              task_id: "a9999999999999999",
+              status: "completed",
+              summary: "Subagent finished",
+              session_id: sid,
+            });
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity,
+              undefined,
             );
             await sleep(90);
             assert.strictEqual(transport.closed, true);

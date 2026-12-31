@@ -168,6 +168,7 @@ const ATTACHED_CLAUDE_CAPABILITIES: AgentCapabilities = {
 
 const CLAUDE_DELETE_CLOSE_TIMEOUT_MS = 5_000;
 const CLAUDE_ACTIVITY_COALESCE_MS = 500;
+const CLAUDE_IDLE_TAIL_MAX_ERRORS = 3;
 const CLAUDE_TASK_NOTIFICATION_TAG_PATTERN = /^<task-notification\b/i;
 
 const CLAUDE_CONFIG_CATALOG_TTL_MS = 60_000;
@@ -481,6 +482,8 @@ interface ClaudeRuntimeState {
   turnEpoch: number;
   /** Turn epoch of the most recent authoritative `system/background_tasks_changed` snapshot. */
   authoritativeBgSnapshotTurnEpoch?: number;
+  /** Consecutive idle-release transcript refresh failures (bounded retry before releasing an unverified runtime). */
+  idleTailErrorCount?: number;
   activityEmitTimer?: NodeJS.Timeout;
   lastEmittedActivity?: SessionActivitySummary;
 }
@@ -965,6 +968,30 @@ function isClaudeTerminalTaskStatus(status: string | undefined): boolean {
     default:
       return false;
   }
+}
+
+function inferClaudeTaskKindFromFrame(
+  taskId: string,
+  message: Record<string, unknown>,
+): "shell" | "subagent" | undefined {
+  const taskType = (
+    asString(message.task_type) ?? asString(asRecord(message.patch)?.task_type)
+  )
+    ?.trim()
+    .toLowerCase();
+  if (taskType === "local_agent" || taskType === "subagent") {
+    return "subagent";
+  }
+  if (taskType === "local_bash" || taskType === "shell") {
+    return "shell";
+  }
+  if (/^a[0-9a-z]+$/i.test(taskId)) {
+    return "subagent";
+  }
+  if (/^b[0-9a-z]+$/i.test(taskId)) {
+    return "shell";
+  }
+  return undefined;
 }
 
 async function defaultProbeClaudeTaskLog(
@@ -2723,8 +2750,12 @@ export class ClaudeDriver implements AgentDriver {
           const patchStatus = asString(asRecord(message.patch)?.status);
           if (id && isClaudeTerminalTaskStatus(patchStatus)) {
             runtime.hadPriorTurnOrTaskEvent = true;
+            const kind = inferClaudeTaskKindFromFrame(id, message);
             const { removed, becameEmpty } =
-              runtime.backgroundTasks.completeTask(id);
+              runtime.backgroundTasks.completeTask(
+                id,
+                kind ? { kind } : undefined,
+              );
             if (
               becameEmpty &&
               runtime.status !== "running" &&
@@ -2741,8 +2772,12 @@ export class ClaudeDriver implements AgentDriver {
           const id = asString(message.task_id)?.trim();
           runtime.hadPriorTurnOrTaskEvent = true;
           if (id) {
+            const kind = inferClaudeTaskKindFromFrame(id, message);
             const { removed, becameEmpty } =
-              runtime.backgroundTasks.completeTask(id);
+              runtime.backgroundTasks.completeTask(
+                id,
+                kind ? { kind } : undefined,
+              );
             if (
               becameEmpty &&
               runtime.status !== "running" &&
@@ -8969,15 +9004,35 @@ export class ClaudeDriver implements AgentDriver {
       runtime.idleReleaseInFlight = true;
       let owners: Map<string, ExternalOwnerInfo> = new Map();
       let ceilingExceeded = false;
+      let tailUnverified = false;
       try {
         // Watcher-independent active refresh BEFORE checking `hasActiveWork()`
         // so browser disconnects never hide newly written `turn_duration`
         // `pendingBackgroundAgentCount`, external owners, or transcript growth.
-        await this.triggerImmediateTailPoll(runtime.nativeId).catch(
-          () => false,
-        );
-        if (runtime.backgroundTasks.hasActiveWork()) {
+        let tailOk = await this.triggerImmediateTailPoll(
+          runtime.nativeId,
+        ).catch(() => false);
+        if (!tailOk && this.runtimes.get(runtime.nativeId) === runtime) {
+          // Retry once immediately in case `stopWatching()` invalidated an in-flight tail.
+          tailOk = await this.triggerImmediateTailPoll(runtime.nativeId).catch(
+            () => false,
+          );
+        }
+        if (tailOk) {
+          runtime.idleTailErrorCount = 0;
+        } else if (
+          this.runtimes.get(runtime.nativeId) === runtime &&
+          (await this.resolveFilePath(runtime.nativeId)) !== undefined
+        ) {
+          tailUnverified = true;
+        } else {
+          // Genuinely fileless session — nothing on disk to verify.
+          runtime.idleTailErrorCount = 0;
+        }
+        if (runtime.backgroundTasks.hasActiveWork() || tailUnverified) {
           owners = await this.scanExternalSessionOwners();
+        }
+        if (runtime.backgroundTasks.hasActiveWork()) {
           ceilingExceeded =
             await runtime.backgroundTasks.isInactivityCeilingExceeded();
         }
@@ -8987,6 +9042,27 @@ export class ClaudeDriver implements AgentDriver {
 
       if (isSupersededOrBlocked()) {
         return;
+      }
+
+      if (tailUnverified && !runtime.backgroundTasks.hasActiveWork()) {
+        // External ownership always wins even when transcript refresh fails.
+        if (!owners.has(runtime.nativeId)) {
+          const nextErrors = (runtime.idleTailErrorCount ?? 0) + 1;
+          runtime.idleTailErrorCount = nextErrors;
+          if (
+            nextErrors < CLAUDE_IDLE_TAIL_MAX_ERRORS &&
+            this.managedIdleTimeoutMs > 0
+          ) {
+            this.scheduleIdleRelease(runtime, false);
+            return;
+          }
+          runtime.idleTailErrorCount = 0;
+          logger.warn(
+            `Claude transcript refresh failed ${nextErrors} consecutive idle ticks for ${runtime.nativeId}; releasing idle managed runtime`,
+          );
+        } else {
+          runtime.idleTailErrorCount = 0;
+        }
       }
 
       if (runtime.backgroundTasks.hasActiveWork()) {
