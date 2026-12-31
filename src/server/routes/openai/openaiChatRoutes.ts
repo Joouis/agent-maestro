@@ -12,7 +12,10 @@ import {
 import { logger } from "../../../utils/logger";
 import { CommonResponseError } from "../../schemas/openai";
 import { handleErrorWithLogging } from "../../utils/errorDiagnostics";
-import { sendLanguageModelRequest } from "../../utils/languageModelRequest";
+import {
+  prepareMessagesForLanguageModel,
+  sendLanguageModelRequest,
+} from "../../utils/languageModelRequest";
 import {
   LanguageModelClientDisconnectedError,
   LanguageModelRequestLifecycle,
@@ -190,7 +193,10 @@ export function registerOpenaiChatRoutes(
       );
 
       // 2. Convert OpenAI messages to VSCode LM format
-      const vsCodeLmMessages = convertOpenAIMessagesToVSCode(messages);
+      const vsCodeLmMessages = prepareMessagesForLanguageModel(
+        client,
+        convertOpenAIMessagesToVSCode(messages),
+      );
       lmChatMessages = vsCodeLmMessages;
 
       // 3. Build VSCode Language Model request options

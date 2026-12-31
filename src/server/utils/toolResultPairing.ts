@@ -11,8 +11,7 @@ import {
 } from "./languageModelThinking";
 
 export type ToolHistoryContent =
-  | vscode.LanguageModelTextPart
-  | vscode.LanguageModelDataPart;
+  vscode.LanguageModelTextPart | vscode.LanguageModelDataPart;
 export type ToolHistoryPart =
   | { kind: "content"; parts: ToolHistoryContent[] }
   | { kind: "reasoning"; part: ThinkingPart }
@@ -144,15 +143,15 @@ export function normalizeToolHistory(messages: readonly ToolHistoryMessage[]): {
         new vscode.LanguageModelTextPart(
           conflict
             ? "[Conflicting tool history: result for " +
-              bounded(part.name) +
-              " (call " +
-              bounded(part.id) +
-              "); pairing is uncertain.]"
+                bounded(part.name) +
+                " (call " +
+                bounded(part.id) +
+                "); pairing is uncertain.]"
             : "[Tool result without a matching tool call: " +
-              bounded(part.id) +
-              "; tool " +
-              bounded(part.name) +
-              "]",
+                bounded(part.id) +
+                "; tool " +
+                bounded(part.name) +
+                "]",
         ),
         ...(part.isError
           ? [new vscode.LanguageModelTextPart("[Tool reported an error]")]
@@ -436,11 +435,19 @@ export function toolHistoryToVSCode(
   let index = 0;
   let previousHadResults = false;
   let previousHadCalls = false;
+  let previousHadChatCompletionsReasoning = false;
   for (const message of messages) {
     const hasCalls =
       message.role === "assistant" &&
       message.parts.some((part) => part.kind === "call");
     const reasoningOnly = isReasoningOnlyAssistantMessage(message);
+    const hasChatCompletionsReasoning =
+      message.role === "assistant" &&
+      message.parts.some(
+        (part) =>
+          part.kind === "reasoning" &&
+          part.part.metadata?.vscode_thinking_origin_api === "chatCompletions",
+      );
     const hasResults =
       message.role === "user" &&
       message.parts.some((part) => part.kind === "result");
@@ -473,9 +480,17 @@ export function toolHistoryToVSCode(
     if (parts.length) {
       // Keep a result turn together when an orphan/conflict becomes text.
       // Otherwise that text-only message can split a surviving call/result pair.
+      // Do not merge a second chatCompletions reasoning carrier onto an already
+      // chatCompletions-signed assistant message: Copilot's serializer keeps
+      // only one reasoning_opaque / reasoning_text pair per message.
+      const canMergeAssistant =
+        !(hasChatCompletionsReasoning && previousHadChatCompletionsReasoning) &&
+        ((hasCalls &&
+          (previousHadCalls || previousHadChatCompletionsReasoning)) ||
+          (reasoningOnly && previousHadCalls));
       if (
-        ((hasResults && previousHadResults) ||
-          ((hasCalls || reasoningOnly) && previousHadCalls)) &&
+        output.length > 0 &&
+        ((hasResults && previousHadResults) || canMergeAssistant) &&
         !message.boundary
       ) {
         const previous = output.at(-1)!;
@@ -487,6 +502,10 @@ export function toolHistoryToVSCode(
             content,
           );
         }
+        previousHadResults = hasResults;
+        previousHadCalls = hasCalls || reasoningOnly || previousHadCalls;
+        previousHadChatCompletionsReasoning =
+          hasChatCompletionsReasoning || previousHadChatCompletionsReasoning;
       } else {
         output.push(
           createModelMessage(
@@ -496,10 +515,18 @@ export function toolHistoryToVSCode(
             parts,
           ),
         );
+        previousHadResults = hasResults && !message.boundary;
+        previousHadCalls = (hasCalls || reasoningOnly) && !message.boundary;
+        previousHadChatCompletionsReasoning =
+          hasChatCompletionsReasoning && !message.boundary;
+      }
+    } else if (message.boundary || message.parts.length === 0) {
+      previousHadResults = false;
+      if (message.boundary || !message.continuesAssistantTurn) {
+        previousHadCalls = false;
+        previousHadChatCompletionsReasoning = false;
       }
     }
-    previousHadResults = hasResults && !message.boundary;
-    previousHadCalls = (hasCalls || reasoningOnly) && !message.boundary;
   }
   const { retainedPairs: _pairs, ...recoveries } = diagnostics;
   // Copilot rejects ordinary content interleaved between parallel tool results.
@@ -604,4 +631,112 @@ export function toolHistoryToVSCode(
     );
   }
   return safeOutput;
+}
+
+/** Gemini pairs function responses positionally after Copilot translates the VS Code messages. */
+export function orderGeminiToolResults(
+  messages: readonly vscode.LanguageModelChatMessage[],
+): vscode.LanguageModelChatMessage[] {
+  const output: vscode.LanguageModelChatMessage[] = [];
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
+    output.push(message);
+    if (message.role !== vscode.LanguageModelChatMessageRole.Assistant) {
+      continue;
+    }
+    const calls = message.content.filter(
+      (part) => part instanceof vscode.LanguageModelToolCallPart,
+    );
+    if (calls.length === 0) {
+      continue;
+    }
+    // Responses may emit commentary and more calls as separate assistant items
+    // before receiving any results. Gemini counts calls in a single model turn.
+    let replyStart = index + 1;
+    while (
+      messages[replyStart]?.role ===
+        vscode.LanguageModelChatMessageRole.Assistant &&
+      messages[replyStart].name === message.name
+    ) {
+      calls.push(
+        ...messages[replyStart].content.filter(
+          (part) => part instanceof vscode.LanguageModelToolCallPart,
+        ),
+      );
+      replyStart++;
+    }
+    const skipAssistantRun = () => {
+      for (let i = index + 1; i < replyStart; i++) {
+        output.push(messages[i]);
+      }
+      index = replyStart - 1;
+    };
+    if (calls.length < 2) {
+      skipAssistantRun();
+      continue;
+    }
+    const first = messages[replyStart];
+    if (!first) {
+      skipAssistantRun();
+      continue;
+    }
+    const results: vscode.LanguageModelToolResultPart[] = [];
+    const context: ModelInputPart[] = [];
+    let end = replyStart;
+    for (; end < messages.length && results.length < calls.length; end++) {
+      const next = messages[end];
+      if (
+        next.role !== vscode.LanguageModelChatMessageRole.User ||
+        next.name !== first.name ||
+        !next.content.some(
+          (part) => part instanceof vscode.LanguageModelToolResultPart,
+        )
+      ) {
+        break;
+      }
+      for (const part of next.content) {
+        if (part instanceof vscode.LanguageModelToolResultPart) {
+          results.push(part);
+        } else {
+          context.push(part);
+        }
+      }
+    }
+    // The shared history normalizer handles missing, duplicate and orphaned IDs.
+    // Only reassemble a complete batch; never infer or synthesize a result.
+    if (results.length !== calls.length) {
+      skipAssistantRun();
+      continue;
+    }
+    const byId = new Map(results.map((result) => [result.callId, result]));
+    const ordered = calls.map((call) => {
+      const result = byId.get(call.callId);
+      byId.delete(call.callId);
+      return result;
+    });
+    if (!ordered.every((part) => part !== undefined)) {
+      skipAssistantRun();
+      continue;
+    }
+    if (
+      replyStart === index + 1 &&
+      end === replyStart + 1 &&
+      ordered.every((part, i) => part === results[i])
+    ) {
+      continue;
+    }
+    if (replyStart > index + 1) {
+      const assistant = createModelMessage(
+        message.role,
+        messages.slice(index, replyStart).flatMap((item) => item.content),
+      );
+      assistant.name = message.name;
+      output[output.length - 1] = assistant;
+    }
+    const reply = createModelMessage(first.role, [...ordered, ...context]);
+    reply.name = first.name;
+    output.push(reply);
+    index = end - 1;
+  }
+  return output;
 }

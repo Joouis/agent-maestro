@@ -32,11 +32,15 @@ import * as vscode from "vscode";
 import { logger } from "../../utils/logger";
 import { mimeForVscodeLm } from "./imageMime";
 import {
+  ChatCompletionsThoughtBuffer,
+  EncryptedThinkingOriginApi,
   ThinkingPart,
   createModelMessage,
   getThinkingRuntime,
   hasEncryptedThinking,
+  isSupportedEncryptedOriginApi,
   isThinkingPart,
+  thinkingPartText,
 } from "./languageModelThinking";
 import { SSE_HEARTBEAT_INTERVAL_MS } from "./sseHeartbeat";
 import {
@@ -103,13 +107,21 @@ export class ResponsesToolSearchError extends Error {
 }
 
 export class ReasoningItems {
-  private readonly seen = new Map<string, string>();
+  private readonly seen = new Map<
+    string,
+    { encrypted: string; thoughtText: string }
+  >();
   constructor(private readonly source: "input" | "provider") {}
 
-  accept(id: string, encrypted: string): boolean {
+  accept(id: string, encrypted: string, thoughtText = ""): boolean {
     const previous = this.seen.get(id);
     if (previous !== undefined) {
-      if (previous !== encrypted) {
+      if (
+        previous.encrypted !== encrypted ||
+        (previous.thoughtText !== "" &&
+          thoughtText !== "" &&
+          previous.thoughtText !== thoughtText)
+      ) {
         logger.warn(
           "Rejecting Responses reasoning: conflicting state for duplicate ID",
         );
@@ -119,33 +131,23 @@ export class ReasoningItems {
         }
         throw new ResponsesReasoningError(message, "invalid_reasoning");
       }
+      if (!previous.thoughtText && thoughtText) {
+        previous.thoughtText = thoughtText;
+      }
       return false;
     }
-    this.seen.set(id, encrypted);
+    this.seen.set(id, { encrypted, thoughtText });
     return true;
   }
 }
 
 const REASONING_STATE_PREFIX = "am_reasoning_v1:";
+const REASONING_STATE_V2_PREFIX = "am_reasoning_v2:";
 
-function decodeReasoningState(item: Record<string, unknown>): {
+function decodeLengthFramedState(state: string): {
   id: string;
   encrypted: string;
-} {
-  const encrypted = item.encrypted_content as string;
-  if (!encrypted.startsWith(REASONING_STATE_PREFIX)) {
-    if (typeof item.id === "string" && item.id) {
-      return { id: item.id, encrypted };
-    }
-    logger.warn(
-      "Rejecting Responses reasoning: provider ID missing from raw state",
-    );
-    throw new ResponsesReasoningError(
-      "Encrypted reasoning without its provider ID must use AM's opaque replay state",
-      "invalid_reasoning",
-    );
-  }
-  const state = encrypted.slice(REASONING_STATE_PREFIX.length);
+} | null {
   const separator = state.indexOf(":");
   const lengthText = state.slice(0, separator);
   const idByteLength = Number(lengthText);
@@ -168,6 +170,51 @@ function decodeReasoningState(item: Record<string, unknown>): {
       return { id, encrypted: payload.slice(id.length) };
     }
   }
+  return null;
+}
+
+function decodeReasoningState(item: Record<string, unknown>): {
+  id: string;
+  encrypted: string;
+  originApi: EncryptedThinkingOriginApi;
+} {
+  const encrypted = item.encrypted_content as string;
+  if (encrypted.startsWith(REASONING_STATE_V2_PREFIX)) {
+    const remainder = encrypted.slice(REASONING_STATE_V2_PREFIX.length);
+    const originSeparator = remainder.indexOf(":");
+    const originApi = remainder.slice(0, originSeparator);
+    if (originSeparator > 0 && isSupportedEncryptedOriginApi(originApi)) {
+      const decoded = decodeLengthFramedState(
+        remainder.slice(originSeparator + 1),
+      );
+      if (decoded) {
+        return { ...decoded, originApi };
+      }
+    }
+    logger.warn("Rejecting Responses reasoning: malformed opaque replay state");
+    throw new ResponsesReasoningError(
+      "Invalid AM reasoning replay state",
+      "invalid_reasoning",
+    );
+  }
+  if (!encrypted.startsWith(REASONING_STATE_PREFIX)) {
+    if (typeof item.id === "string" && item.id) {
+      return { id: item.id, encrypted, originApi: "responses" };
+    }
+    logger.warn(
+      "Rejecting Responses reasoning: provider ID missing from raw state",
+    );
+    throw new ResponsesReasoningError(
+      "Encrypted reasoning without its provider ID must use AM's opaque replay state",
+      "invalid_reasoning",
+    );
+  }
+  const decoded = decodeLengthFramedState(
+    encrypted.slice(REASONING_STATE_PREFIX.length),
+  );
+  if (decoded) {
+    return { ...decoded, originApi: "responses" };
+  }
   logger.warn("Rejecting Responses reasoning: malformed opaque replay state");
   throw new ResponsesReasoningError(
     "Invalid AM reasoning replay state",
@@ -175,9 +222,44 @@ function decodeReasoningState(item: Record<string, unknown>): {
   );
 }
 
+function extractReasoningContentText(content: unknown): string {
+  if (content === undefined || content === null) {
+    return "";
+  }
+  if (!Array.isArray(content)) {
+    logger.warn("Rejecting Responses reasoning: invalid content array");
+    throw new ResponsesReasoningError(
+      "Reasoning content must be an array when provided",
+      "invalid_reasoning",
+    );
+  }
+  let text = "";
+  for (const entry of content) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      logger.warn("Rejecting Responses reasoning: malformed content entry");
+      throw new ResponsesReasoningError(
+        'Reasoning content entries must be objects of type "reasoning_text" with string text',
+        "invalid_reasoning",
+      );
+    }
+    const typed = entry as { type?: unknown; text?: unknown };
+    if (typed.type !== "reasoning_text" || typeof typed.text !== "string") {
+      logger.warn("Rejecting Responses reasoning: malformed content entry");
+      throw new ResponsesReasoningError(
+        'Reasoning content entries must be objects of type "reasoning_text" with string text',
+        "invalid_reasoning",
+      );
+    }
+    text += typed.text;
+  }
+  return text;
+}
+
 export function restoreReasoningPart(
   item: ResponseReasoningItem,
   runtime: ReturnType<typeof getThinkingRuntime>,
+  originApi: EncryptedThinkingOriginApi = "responses",
+  thoughtText = "",
 ): ThinkingPart {
   if (!runtime) {
     logger.warn(
@@ -188,14 +270,17 @@ export function restoreReasoningPart(
       "reasoning_unavailable",
     );
   }
-  const part = new runtime.Thinking("", item.id, {
+  const effectiveText = originApi === "chatCompletions" ? thoughtText : "";
+  const part = new runtime.Thinking(effectiveText, item.id, {
     encrypted_content: item.encrypted_content,
-    vscode_thinking_origin_api: "responses",
+    vscode_thinking_origin_api: originApi,
   });
   if (
     !hasEncryptedThinking(part) ||
     part.id !== item.id ||
-    part.metadata.encrypted_content !== item.encrypted_content
+    thinkingPartText(part) !== effectiveText ||
+    part.metadata.encrypted_content !== item.encrypted_content ||
+    part.metadata.vscode_thinking_origin_api !== originApi
   ) {
     logger.warn(
       "Rejecting Responses reasoning: host cannot preserve encrypted state metadata",
@@ -210,6 +295,7 @@ export function restoreReasoningPart(
 
 export const thinkingToResponseReasoning = (
   part: ThinkingPart,
+  chatCompletionsThoughtText?: string,
 ): (ResponseReasoningItem & { encrypted_content: string }) | undefined => {
   if (!hasEncryptedThinking(part)) {
     return undefined;
@@ -220,15 +306,58 @@ export const thinkingToResponseReasoning = (
     throw new ProviderReasoningError("Invalid provider reasoning ID encoding");
   }
   const encrypted = part.metadata.encrypted_content;
+  const originApi = part.metadata.vscode_thinking_origin_api;
+  const thoughtText =
+    originApi === "chatCompletions"
+      ? (chatCompletionsThoughtText ?? thinkingPartText(part))
+      : "";
+  // Keep Responses-origin envelopes in v1 for backwards compatibility; use v2
+  // with explicit originApi for chatCompletions (e.g. Gemini thoughtSignature).
+  const prefix =
+    originApi === "responses"
+      ? REASONING_STATE_PREFIX
+      : `${REASONING_STATE_V2_PREFIX}${originApi}:`;
   return {
     type: "reasoning",
     id: part.id,
     // Codex can drop item IDs on replay. Length framing preserves the provider's
     // ID without re-encoding the ciphertext or adding server-side storage.
-    encrypted_content:
-      REASONING_STATE_PREFIX + idBytes.length + ":" + part.id + encrypted,
+    encrypted_content: prefix + idBytes.length + ":" + part.id + encrypted,
     summary: [],
+    ...(thoughtText
+      ? { content: [{ type: "reasoning_text" as const, text: thoughtText }] }
+      : {}),
   };
+};
+
+const isToolCallOutputItem = (item: OutputItem): boolean =>
+  item.type === "function_call" ||
+  item.type === "custom_tool_call" ||
+  item.type === "tool_search_call" ||
+  item.type === "web_search_call";
+
+export const assignMessagePhases = (output: OutputItem[]): OutputItem[] => {
+  let lastMessageIndex = -1;
+  let lastToolCallIndex = -1;
+  for (let index = 0; index < output.length; index++) {
+    const item = output[index];
+    if (item.type === "message") {
+      lastMessageIndex = index;
+    } else if (isToolCallOutputItem(item)) {
+      lastToolCallIndex = index;
+    }
+  }
+  for (let index = 0; index < output.length; index++) {
+    const item = output[index];
+    if (item.type !== "message") {
+      continue;
+    }
+    item.phase =
+      index === lastMessageIndex && index > lastToolCallIndex
+        ? "final_answer"
+        : "commentary";
+  }
+  return output;
 };
 
 export const buildResponseOutputFromParts = (
@@ -238,23 +367,42 @@ export const buildResponseOutputFromParts = (
   const output: OutputItem[] = [];
   const reasoning = new ReasoningItems("provider");
   let text = "";
-  const flushText = () => {
-    if (text) {
-      output.push(...buildResponseOutput(text, [], toolMap));
-      text = "";
+  let fallbackWhitespace = "";
+  const chatCompletionsThoughts = new ChatCompletionsThoughtBuffer();
+  const flushText = (dropWhitespaceOnly: boolean) => {
+    if (!text) {
+      return;
     }
+    if (dropWhitespaceOnly && !text.trim()) {
+      if (!fallbackWhitespace) {
+        fallbackWhitespace = text;
+      }
+      text = "";
+      return;
+    }
+    output.push(...buildResponseOutput(text, [], toolMap));
+    text = "";
+    fallbackWhitespace = "";
   };
   for (const part of parts) {
     if (part instanceof vscode.LanguageModelTextPart) {
       text += part.value;
     } else if (isThinkingPart(part)) {
-      flushText();
-      const item = thinkingToResponseReasoning(part);
-      if (item && reasoning.accept(item.id, item.encrypted_content)) {
+      flushText(true);
+      if (!hasEncryptedThinking(part)) {
+        chatCompletionsThoughts.pushUnencrypted(part);
+        continue;
+      }
+      const thoughtText = chatCompletionsThoughts.consumeFor(part);
+      const item = thinkingToResponseReasoning(part, thoughtText);
+      if (
+        item &&
+        reasoning.accept(item.id, item.encrypted_content, thoughtText)
+      ) {
         output.push(item);
       }
     } else {
-      flushText();
+      flushText(true);
       output.push(
         ...buildResponseOutput(
           "",
@@ -264,8 +412,11 @@ export const buildResponseOutputFromParts = (
       );
     }
   }
-  flushText();
-  return output;
+  flushText(output.length > 0);
+  if (output.length === 0 && fallbackWhitespace) {
+    output.push(...buildResponseOutput(fallbackWhitespace, [], toolMap));
+  }
+  return assignMessagePhases(output);
 };
 
 export const writeReasoningOutputItem = async (
@@ -274,27 +425,75 @@ export const writeReasoningOutputItem = async (
   outputIndex: number,
   sequenceNumberRef: { value: number },
 ): Promise<void> => {
-  for (const event of [
-    "response.output_item.added",
-    "response.output_item.done",
-  ]) {
+  const contentParts = item.content ?? [];
+  await writeSSE({
+    event: "response.output_item.added",
+    data: JSON.stringify({
+      type: "response.output_item.added",
+      output_index: outputIndex,
+      item: contentParts.length > 0 ? { ...item, content: [] } : item,
+      sequence_number: sequenceNumberRef.value++,
+    }),
+  });
+  for (const [contentIndex, part] of contentParts.entries()) {
     await writeSSE({
-      event,
+      event: "response.content_part.added",
       data: JSON.stringify({
-        type: event,
+        type: "response.content_part.added",
+        item_id: item.id,
         output_index: outputIndex,
-        item,
+        content_index: contentIndex,
+        part: { type: "reasoning_text", text: "" },
+        sequence_number: sequenceNumberRef.value++,
+      }),
+    });
+    await writeSSE({
+      event: "response.reasoning_text.delta",
+      data: JSON.stringify({
+        type: "response.reasoning_text.delta",
+        item_id: item.id,
+        output_index: outputIndex,
+        content_index: contentIndex,
+        delta: part.text,
+        sequence_number: sequenceNumberRef.value++,
+      }),
+    });
+    await writeSSE({
+      event: "response.reasoning_text.done",
+      data: JSON.stringify({
+        type: "response.reasoning_text.done",
+        item_id: item.id,
+        output_index: outputIndex,
+        content_index: contentIndex,
+        text: part.text,
+        sequence_number: sequenceNumberRef.value++,
+      }),
+    });
+    await writeSSE({
+      event: "response.content_part.done",
+      data: JSON.stringify({
+        type: "response.content_part.done",
+        item_id: item.id,
+        output_index: outputIndex,
+        content_index: contentIndex,
+        part: { type: "reasoning_text", text: part.text },
         sequence_number: sequenceNumberRef.value++,
       }),
     });
   }
+  await writeSSE({
+    event: "response.output_item.done",
+    data: JSON.stringify({
+      type: "response.output_item.done",
+      output_index: outputIndex,
+      item,
+      sequence_number: sequenceNumberRef.value++,
+    }),
+  });
 };
 
 export type OpenAIResponsesStatus =
-  | "completed"
-  | "failed"
-  | "in_progress"
-  | "incomplete";
+  "completed" | "failed" | "in_progress" | "incomplete";
 
 export interface OpenAIResponsesEnvelope {
   background: false;
@@ -531,6 +730,7 @@ export const closeMessageOutputItem = async (
   options: {
     annotations?: ResponseOutputText["annotations"];
     status?: ResponseOutputMessage["status"];
+    phase?: ResponseOutputMessage["phase"];
   } = {},
 ): Promise<OutputItem> => {
   const nextSeq = () =>
@@ -593,6 +793,7 @@ export const closeMessageOutputItem = async (
       },
     ],
     status,
+    ...(options.phase ? { phase: options.phase } : {}),
   };
 
   await writeSSE({
@@ -941,7 +1142,10 @@ export const convertResponsesItemToVSCode = (
         "invalid_reasoning",
       );
     }
-    const { id, encrypted } = decodeReasoningState(typedItem);
+    const { id, encrypted, originApi } = decodeReasoningState(typedItem);
+    const extractedThoughtText = extractReasoningContentText(typedItem.content);
+    const thoughtText =
+      originApi === "chatCompletions" ? extractedThoughtText : "";
     return createModelMessage(vscode.LanguageModelChatMessageRole.Assistant, [
       restoreReasoningPart(
         {
@@ -951,6 +1155,8 @@ export const convertResponsesItemToVSCode = (
           summary: [],
         },
         getThinkingRuntime(),
+        originApi,
+        thoughtText,
       ),
     ]);
   }
@@ -1064,7 +1270,7 @@ export const convertResponsesItemToVSCode = (
     const fco = item as ResponseInputItem.FunctionCallOutput;
     return vscode.LanguageModelChatMessage.User([
       new vscode.LanguageModelToolResultPart(
-        fco.call_id,
+        fco.call_id ?? "",
         convertToolOutputToVSCodeParts(fco.output),
       ),
     ]);
@@ -1256,6 +1462,10 @@ export const convertResponsesInputToVSCode = (
               !reasoning.accept(
                 part.part.id,
                 part.part.metadata.encrypted_content,
+                part.part.metadata.vscode_thinking_origin_api ===
+                  "chatCompletions"
+                  ? thinkingPartText(part.part)
+                  : "",
               )
             ) {
               logger.debug("Skipping Responses reasoning: duplicate ID");
@@ -1275,7 +1485,62 @@ export const convertResponsesInputToVSCode = (
     history.push({ role: "user", parts: [], boundary: true });
   }
   appendInput(input);
-  return toolHistoryToVSCode(history, "Responses");
+  const mergedHistory: ToolHistoryMessage[] = [];
+  for (const message of history) {
+    const isChatCompletionsReasoningOnly =
+      message.role === "assistant" &&
+      message.parts.length > 0 &&
+      message.parts.every(
+        (part) =>
+          part.kind === "reasoning" &&
+          hasEncryptedThinking(part.part) &&
+          part.part.metadata.vscode_thinking_origin_api === "chatCompletions",
+      );
+    // Copilot's chatCompletions stream emits Gemini's thoughtSignature after
+    // visible assistant text (and sometimes after tool calls), so outbound
+    // Responses output orders it as [message, reasoning, ...calls] or
+    // [message, ...calls, reasoning]. Reattach that trailing carrier to its
+    // same-turn preceding assistant message — scanning past any intervening
+    // call-only items — so one model turn stays a single signed assistant
+    // message instead of an unsigned text turn plus a standalone signature.
+    if (isChatCompletionsReasoningOnly) {
+      let scanIndex = mergedHistory.length;
+      let firstCallIndex = -1;
+      while (scanIndex > 0) {
+        const candidate = mergedHistory[scanIndex - 1];
+        if (candidate.role !== "assistant" || candidate.boundary) {
+          break;
+        }
+        if (candidate.parts.length === 0) {
+          scanIndex--;
+          continue;
+        }
+        if (candidate.parts.every((part) => part.kind === "call")) {
+          scanIndex--;
+          firstCallIndex = scanIndex;
+          continue;
+        }
+        break;
+      }
+      const preceding =
+        scanIndex > 0 ? mergedHistory[scanIndex - 1] : undefined;
+      const target =
+        preceding?.role === "assistant" &&
+        !preceding.boundary &&
+        preceding.parts.length > 0 &&
+        !preceding.parts.some((part) => part.kind === "reasoning")
+          ? preceding
+          : firstCallIndex >= 0
+            ? mergedHistory[firstCallIndex]
+            : undefined;
+      if (target) {
+        target.parts.unshift(...message.parts);
+        continue;
+      }
+    }
+    mergedHistory.push(message);
+  }
+  return toolHistoryToVSCode(mergedHistory, "Responses");
 };
 
 export const CUSTOM_TOOL_INPUT_SCHEMA = {

@@ -1,0 +1,6338 @@
+import { execFile, spawn } from "child_process";
+import { randomUUID } from "crypto";
+import * as fs from "fs";
+import * as fsPromises from "fs/promises";
+import * as os from "os";
+import * as path from "path";
+
+import {
+  buildCliSpawnSpec,
+  createCliVersionCache,
+  isCliAvailable,
+  probeCliVersion,
+  terminateChildProcess,
+} from "../../utils/cliSpawn";
+import { logger } from "../../utils/logger";
+import type { AgentDriver, ProbeOptions } from "../driver";
+import { readQuestions } from "../interactionSignals";
+import { JsonlTailer } from "../jsonlTailer";
+import {
+  type TurnJournal,
+  createJournalFactory,
+  createTurnStarter,
+} from "../turnJournal";
+import {
+  type AgentCapabilities,
+  AgentControlError,
+  type AgentInfo,
+  type AssistantMessagePhase,
+  type CreateSessionInput,
+  type CreateSessionResult,
+  type DriverForkSessionInput,
+  type InteractionReply,
+  type PendingInteraction,
+  type SendMessageInput,
+  type SendMessageResult,
+  type SessionConfig,
+  type SessionConfigOption,
+  type SessionConfigOptions,
+  type SessionControlMode,
+  type SessionDelta,
+  type SessionLockState,
+  type SessionStatus,
+  type SessionStreamEvent,
+  type ToolKind,
+  type TurnFinishedEvent,
+  type UnifiedEvent,
+  type UnifiedSession,
+  type UpdateSessionConfigInput,
+  makeSessionId,
+} from "../types";
+import {
+  AcpClient,
+  type AcpClientOptions,
+  AcpRpcError,
+  type AcpSessionSummary,
+  type AcpTransport,
+} from "./acpClient";
+import {
+  IdleSessionConfigs,
+  type ParsedAcpSessionConfigState,
+  applySessionSelection,
+  formatEffortLabel,
+  mergeConfigValues,
+  parseAcpConfigOptionsList,
+  parseAcpLoadConfigState,
+} from "./acpConfigOptions";
+import { AcpManagedSessionController } from "./acpManagedController";
+import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
+import {
+  FORK_SIDECAR_MAX_BYTES,
+  type SerializedCwdIdentity,
+  assertSafeDescendantDir,
+  checkExactCaseEntry,
+  deriveForkTitle,
+  isCrossOsStorageHome,
+  isSafeNativeId,
+  parseSerializedCwdIdentity,
+  readSafeBoundedTextFile,
+  serializeCwdIdentity,
+  writeSafeAtomicTextFile,
+} from "./pathSafety";
+
+const READ_ONLY_AGY_CAPABILITIES: AgentCapabilities = {
+  discoverSessions: true,
+  liveTail: true,
+  sendMessage: false,
+  steerTurn: false,
+  approveInteraction: false,
+  interruptTurn: false,
+  forkSession: false,
+  renameSession: false,
+  configureSession: false,
+  createSession: false,
+  deleteSession: false,
+  queueMessage: false,
+};
+
+const DISCOVERED_AGY_CAPABILITIES: AgentCapabilities = {
+  discoverSessions: true,
+  liveTail: true,
+  sendMessage: true,
+  steerTurn: false,
+  approveInteraction: false,
+  interruptTurn: false,
+  forkSession: false,
+  renameSession: false,
+  configureSession: true,
+  createSession: true,
+  deleteSession: true,
+  queueMessage: true,
+};
+
+const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
+  discoverSessions: true,
+  liveTail: true,
+  sendMessage: true,
+  steerTurn: false,
+  approveInteraction: true,
+  interruptTurn: true,
+  forkSession: false,
+  renameSession: false,
+  configureSession: true,
+  createSession: true,
+  deleteSession: true,
+  queueMessage: true,
+};
+
+const AGY_BYPASS_PERMISSION_MODE = "bypassPermissions";
+
+const AGY_BYPASS_MODE_OPTION: SessionConfigOption = {
+  value: AGY_BYPASS_PERMISSION_MODE,
+  label: "Bypass Permissions",
+  description:
+    "Auto-approve all tool permission requests (--dangerously-skip-permissions).",
+  dangerous: true,
+};
+
+const AGY_FALLBACK_MODES: readonly SessionConfigOption[] = [
+  {
+    value: "default",
+    label: "Default",
+    description: "Ask before edits and commands, per your permission settings.",
+  },
+  {
+    value: "accept-edits",
+    label: "Accept edits",
+    description: "Approve file edits in the workspace without asking.",
+  },
+  {
+    value: "plan",
+    label: "Plan",
+    description: "Plan carefully before executing a task.",
+  },
+  AGY_BYPASS_MODE_OPTION,
+];
+
+const AGY_VALID_MODES = new Set([
+  "default",
+  "accept-edits",
+  "plan",
+  AGY_BYPASS_PERMISSION_MODE,
+]);
+const AGY_ACP_WIRE_MODES = new Set(["default", "accept-edits", "plan"]);
+const AGY_VALID_EFFORTS = new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+const AGY_EFFORT_SUFFIX_PATTERN =
+  /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/i;
+
+export function splitAgyModelAndEffort(rawModel: string): {
+  model: string;
+  effort?: string;
+} {
+  const trimmed = rawModel.trim();
+  const match = AGY_EFFORT_SUFFIX_PATTERN.exec(trimmed);
+  if (!match) {
+    return { model: trimmed };
+  }
+  return { model: match[1], effort: match[2].toLowerCase() };
+}
+
+export function parseAgyModelsCliOutput(stdout: string): {
+  models: SessionConfigOption[];
+  effortsByModel: Map<string, string[]>;
+} {
+  const models: SessionConfigOption[] = [];
+  const labelByModel = new Map<string, string>();
+  const effortsByModel = new Map<string, string[]>();
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    const [idPart, displayPart] = line.split("\t");
+    const rawId = idPart?.trim();
+    if (!rawId) {
+      continue;
+    }
+    const { model, effort } = splitAgyModelAndEffort(rawId);
+    const cleanedLabel = (displayPart?.trim() ?? model).replace(
+      /\s*\((?:None|Minimal|Low|Medium|High|XHigh|Max)\)\s*$/i,
+      "",
+    );
+    if (!labelByModel.has(model)) {
+      labelByModel.set(model, cleanedLabel || model);
+    }
+    if (effort) {
+      const list = effortsByModel.get(model) ?? [];
+      if (!list.includes(effort)) {
+        list.push(effort);
+        effortsByModel.set(model, list);
+      }
+    }
+  }
+
+  for (const [value, label] of labelByModel) {
+    const supportedEfforts = effortsByModel.get(value) ?? [];
+    models.push({
+      value,
+      label,
+      supportedEfforts,
+    });
+  }
+
+  return { models, effortsByModel };
+}
+
+const MAX_HOT_TAILS = 12;
+const DEFAULT_POLL_INTERVAL_MS = 2_000;
+const CLI_CHECK_CACHE_MS = 30_000;
+const LOCK_PROBE_CACHE_MS = 2_000;
+const LOCK_PROBE_TIMEOUT_MS = 1_500;
+const LOCK_PROBE_CONCURRENCY = 6;
+const CONVERSATIONS_LIST_CACHE_MS = 5_000;
+const CONVERSATIONS_LIST_TIMEOUT_MS = 5_000;
+const ACP_LIST_CACHE_MS = 60_000;
+const ACP_LIST_FAILURE_BACKOFF_MS = 60_000;
+const CLI_MODELS_FAILURE_BACKOFF_MS = 30_000;
+const SUMMARY_DB_FAILURE_BACKOFF_MS = 5_000;
+const MAX_TITLE_LENGTH = 140;
+const AGY_FORK_MARKER_FILENAME = ".podium-fork.json";
+
+function agyPermissionRank(mode: string | undefined): number {
+  switch (mode) {
+    case "plan":
+      return 0;
+    case "default":
+      return 1;
+    case "accept-edits":
+      return 2;
+    case "bypassPermissions":
+      return 3;
+    default:
+      return 1;
+  }
+}
+
+function isAgyPermissionDowngrade(
+  nextMode: string,
+  priorMode: string | undefined,
+  safeMode: string | undefined,
+): boolean {
+  const baseline = priorMode ?? safeMode ?? "plan";
+  return agyPermissionRank(nextMode) < agyPermissionRank(baseline);
+}
+const AGY_FORK_CLOSE_TIMEOUT_MS = 2_000;
+const AGY_CLEAN_TIMEOUT_MS = 30_000;
+const AGY_CLEAN_KILL_GRACE_MS = 2_000;
+
+interface AgyForkMarker {
+  forkedFrom: string;
+  title: string;
+  cwd: string;
+  cwdIdentity?: SerializedCwdIdentity;
+  safePermissionMode: string;
+  explicitPermissionMode?: string;
+  createdAt: string;
+}
+
+function parseAgyForkMarker(raw: string): AgyForkMarker | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  const rec = asRecord(parsed);
+  if (!rec) {
+    return undefined;
+  }
+  const forkedFrom = asString(rec.forkedFrom);
+  if (!forkedFrom || !/^antigravity:[A-Za-z0-9._-]+$/.test(forkedFrom)) {
+    return undefined;
+  }
+  const safePermissionMode = asString(rec.safePermissionMode);
+  if (!safePermissionMode || !AGY_ACP_WIRE_MODES.has(safePermissionMode)) {
+    return undefined;
+  }
+  const explicitRaw = asString(rec.explicitPermissionMode);
+  const explicitPermissionMode =
+    explicitRaw && AGY_VALID_MODES.has(explicitRaw) ? explicitRaw : undefined;
+  const title = asString(rec.title) ?? "";
+  const cwd = asString(rec.cwd) ?? "";
+  const rawCreatedAt = asString(rec.createdAt);
+  const createdAt =
+    rawCreatedAt && !Number.isNaN(Date.parse(rawCreatedAt)) ? rawCreatedAt : "";
+  const parsedIdentity = parseSerializedCwdIdentity(
+    rec.cwdIdentity,
+    cwd || undefined,
+  );
+  return {
+    forkedFrom,
+    title,
+    cwd,
+    ...(parsedIdentity
+      ? { cwdIdentity: serializeCwdIdentity(parsedIdentity) }
+      : {}),
+    safePermissionMode,
+    ...(explicitPermissionMode ? { explicitPermissionMode } : {}),
+    createdAt,
+  };
+}
+
+const BUSY_LOCK_REASON = "Open in another Antigravity window — live watch only";
+const CLI_MISSING_REASON =
+  "Antigravity CLI (`agy`) not found on PATH — live watch only";
+const CROSS_OS_MOUNT_WARNING =
+  "Antigravity home is on a cross-OS mount — interactive control disabled (live watch only)";
+const CUSTOM_HOME_WATCH_ONLY_WARNING =
+  "Custom Antigravity home is outside ~/.gemini — interactive control disabled (live watch only)";
+
+const USER_REQUEST_BLOCK_PATTERN =
+  /<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/i;
+const ADDITIONAL_METADATA_PATTERN =
+  /\r?\n?<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>\s*$/i;
+const TRANSCRIPT_TIMESTAMP_HEADER_PATTERN =
+  /^(?:Created At:[^\n]*\r?\n)?(?:Completed At:[^\n]*\r?\n)?/;
+const COMMAND_EXIT_CODE_PATTERN = /^Command exited with code\s+(\d+)\./m;
+const ANNOTATION_TITLE_PATTERN = /^title:\s*"((?:[^"\\]|\\.)*)"/m;
+
+export interface AgyDriverOptions {
+  /** Resolves the Antigravity CLI data dir (defaults to `~/.gemini/antigravity-cli`). */
+  getAgyHome?: () => string;
+  /** Override home directory used to detect default Antigravity home (for tests). */
+  getHomeDir?: () => string;
+  /** Override `agy` binary path/name (default `"agy"`). */
+  agyCommand?: string;
+  /** Override fallback poll interval (ms) while watching. */
+  pollIntervalMs?: number;
+  /** Override idle release timeout (ms) for managed ACP runtimes (default 60s). */
+  idleTimeoutMs?: number;
+  /** Override platform for cross-OS mount tests. */
+  platform?: NodeJS.Platform;
+  /** Injectable CLI availability check for tests. */
+  checkCliAvailable?: () => Promise<boolean>;
+  /** Injectable CLI version check for tests. */
+  getCliVersion?: () => Promise<string | undefined>;
+  /** Injectable external lock check for tests (`true` = locked by external process). */
+  isPresenceLocked?: (lockPath: string, nativeId: string) => Promise<boolean>;
+  /** Injectable ACP `session/list` metadata loader for tests. */
+  fetchAcpSessionList?: () => Promise<AcpSessionSummary[]>;
+  /** Injectable ACP transport factory for unit tests. */
+  createTransport?: (
+    nativeId: string,
+    cwd: string,
+    options?: { bypassPermissions?: boolean },
+  ) => AcpTransport;
+  /** Override `agy conversations clean` timeout (ms) for tests. */
+  deleteTimeoutMs?: number;
+  /** Injectable `agy conversations clean` runner for unit tests. */
+  runDeleteCommand?: (
+    nativeId: string,
+    timeoutMs: number,
+  ) => Promise<{
+    code: number | null;
+    timedOut: boolean;
+    stderr: string;
+    waitForExit?: () => Promise<void>;
+  }>;
+  /** Injectable fail-closed presence lock probe for unit tests. */
+  probePresenceLockForDelete?: (
+    lockPath: string,
+    nativeId: string,
+  ) => Promise<"locked" | "unlocked" | "unknown">;
+  /** Injectable `flock` availability check for tests. */
+  flockAvailable?: boolean;
+  /** Injectable `execFile` runner for tests (used by flock / conversations list). */
+  execFileFn?: (
+    command: string,
+    args: string[],
+    timeoutMs: number,
+  ) => Promise<{ code: number | null; stdout: string; stderr: string }>;
+}
+
+interface AgySharedCatalog {
+  models: SessionConfigOption[];
+  efforts: SessionConfigOption[];
+  permissionModes: SessionConfigOption[];
+}
+
+interface HistoryEntryMeta {
+  workspace?: string;
+  display?: string;
+  timestampMs: number;
+}
+
+interface ConversationSummaryMeta {
+  nonTopLevel: boolean;
+  nestingDepth: number;
+  parentConversationId?: string;
+}
+
+interface ConversationSummariesCache {
+  dbPath: string;
+  fingerprint: string;
+  byId: Map<string, ConversationSummaryMeta>;
+}
+
+interface AgyNormalizerState {
+  unresolved?: number;
+  anonymousResults?: number;
+  overlap?: "waiting" | "batch" | "unverified";
+  nativeOnly?: Map<string, string | null>;
+  batch?: number;
+  hasPrompt?: boolean;
+  finalStep?: number;
+  contentStep?: number;
+  seq: number;
+  visibleEvents?: Set<string>;
+  pendingToolCallIds: Array<{
+    callId: string;
+    name: string;
+    nativeId?: string;
+    question?: boolean;
+  }>;
+  firstUserText?: string;
+  createdAt?: string;
+  model?: string;
+  effort?: string;
+  lastStepKind?:
+    | "user"
+    | "planner_tools"
+    | "planner_final"
+    | "generic_running"
+    | "generic_done"
+    | "error";
+}
+
+function pendingAgyQuestionId(state?: AgyNormalizerState): string | undefined {
+  return state?.lastStepKind === "planner_tools"
+    ? state.pendingToolCallIds.find((call) => call.question)?.callId
+    : undefined;
+}
+
+interface AgyTranscript {
+  filePath: string;
+  stat: fs.Stats;
+  kind: "full" | "compact";
+}
+
+interface AgySessionTail {
+  nativeId: string;
+  tailer: JsonlTailer;
+  fileStat: fs.Stats;
+  rejected: Partial<Record<AgyTranscript["kind"], fs.Stats>>;
+  normalizer: AgyNormalizerState;
+  journal: TurnJournal;
+  events: UnifiedEvent[];
+  lastMtimeMs: number;
+  polling?: Promise<void>;
+  pendingEmitEvents: boolean;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function truncateTitle(text: string): string {
+  const singleLine = text.replace(/\s+/g, " ").trim();
+  if (singleLine.length <= MAX_TITLE_LENGTH) {
+    return singleLine;
+  }
+  return `${singleLine.slice(0, MAX_TITLE_LENGTH - 1)}…`;
+}
+
+/**
+ * Strips `<USER_REQUEST>...</USER_REQUEST>` and trailing `<ADDITIONAL_METADATA>`
+ * tags from Antigravity `USER_INPUT` records while preserving raw text if untagged.
+ */
+export function unwrapAgyUserRequest(raw: string): string {
+  const match = USER_REQUEST_BLOCK_PATTERN.exec(raw);
+  if (match) {
+    return match[1].trim();
+  }
+  return raw.replace(ADDITIONAL_METADATA_PATTERN, "").trim();
+}
+
+/**
+ * Parses `<agyHome>/annotations/<id>.pbtxt` (`title:"..."`).
+ */
+export function parseAgyAnnotationTitle(text: string): string | undefined {
+  const match = ANNOTATION_TITLE_PATTERN.exec(text);
+  if (!match) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(`"${match[1]}"`) as string;
+  } catch {
+    return match[1];
+  }
+}
+
+/**
+ * Unwraps Antigravity transcript tool_calls `args` values where strings are
+ * stored as JSON-encoded strings (e.g. `"\"/path/to/file\""`).
+ */
+function unwrapAgyToolArgs(
+  rawArgs: unknown,
+): Record<string, unknown> | undefined {
+  const rec = asRecord(rawArgs);
+  if (!rec) {
+    return undefined;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(rec)) {
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (
+        (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+        (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (trimmed.startsWith("[") && trimmed.endsWith("]"))
+      ) {
+        try {
+          out[key] = JSON.parse(trimmed);
+          continue;
+        } catch {
+          // Keep original string if not valid JSON.
+        }
+      }
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+export function classifyAgyToolKind(toolName: string): ToolKind {
+  const lower = toolName.toLowerCase();
+  if (
+    lower === "run_command" ||
+    lower === "command_status" ||
+    lower === "send_command_input"
+  ) {
+    return "command";
+  }
+  if (
+    lower === "read_file" ||
+    lower === "view_file" ||
+    lower === "view_file_outline" ||
+    lower === "view_code_item" ||
+    lower === "list_dir"
+  ) {
+    return "file_read";
+  }
+  if (
+    lower === "edit_file" ||
+    lower === "write_file" ||
+    lower === "replace_file_content" ||
+    lower === "multi_replace_file_content"
+  ) {
+    return "file_edit";
+  }
+  if (
+    lower === "grep_search" ||
+    lower === "find_by_name" ||
+    lower === "glob" ||
+    lower === "search_codebase"
+  ) {
+    return "search";
+  }
+  if (
+    lower === "search_web" ||
+    lower === "read_url_content" ||
+    lower === "open_browser_url"
+  ) {
+    return "web";
+  }
+  if (
+    lower === "invoke_subagent" ||
+    lower === "define_subagent" ||
+    lower === "manage_subagents" ||
+    lower === "send_message" ||
+    lower === "run_workflow"
+  ) {
+    return "subagent";
+  }
+  if (lower.startsWith("mcp_")) {
+    return "mcp";
+  }
+  return "other";
+}
+
+function summarizeAgyToolCall(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+): string | undefined {
+  if (!args) {
+    return toolName;
+  }
+  const summary =
+    asString(args.toolSummary) ??
+    asString(args.CommandLine) ??
+    asString(args.Path) ??
+    asString(args.AbsolutePath) ??
+    asString(args.query) ??
+    asString(args.Query) ??
+    asString(args.Url) ??
+    asString(args.Role);
+  return summary ? truncateTitle(summary) : toolName;
+}
+
+// Retire positional matches without discarding an outstanding native ID.
+function retainAgyCallIds(state: AgyNormalizerState): void {
+  for (const { nativeId, callId } of state.pendingToolCallIds) {
+    if (nativeId) {
+      const retained = (state.nativeOnly ??= new Map());
+      retained.set(nativeId, retained.has(nativeId) ? null : callId);
+    }
+  }
+}
+
+function clearAgyCalls(state: AgyNormalizerState): void {
+  if (state.overlap !== "unverified") {
+    const remaining = Math.max(
+      0,
+      state.pendingToolCallIds.length - (state.anonymousResults ?? 0),
+    );
+    state.unresolved = (state.unresolved ?? 0) + remaining;
+    state.overlap = state.unresolved ? "waiting" : undefined;
+  }
+  retainAgyCallIds(state);
+  state.anonymousResults = 0;
+  state.pendingToolCallIds = [];
+}
+
+function createAgyNormalizerState(): AgyNormalizerState {
+  return {
+    seq: 0,
+    pendingToolCallIds: [],
+  };
+}
+
+/**
+ * Normalizes a single line from an Antigravity transcript into zero or
+ * more `UnifiedEvent` records.
+ */
+export function normalizeAgyTranscriptLine(
+  rawLine: string,
+  state: AgyNormalizerState,
+): UnifiedEvent[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawLine);
+  } catch {
+    return [];
+  }
+  const entry = asRecord(parsed);
+  if (!entry) {
+    return [];
+  }
+  const type = asString(entry.type);
+  if (!type) {
+    return [];
+  }
+  const source = asString(entry.source);
+  const status = asString(entry.status);
+  const ts = asString(entry.created_at) ?? new Date().toISOString();
+  const stepIndex =
+    typeof entry.step_index === "number" ? entry.step_index : state.seq + 1;
+
+  if (!state.createdAt) {
+    state.createdAt = ts;
+  }
+
+  type UnifiedEventInput = UnifiedEvent extends infer E
+    ? E extends UnifiedEvent
+      ? Omit<E, "seq">
+      : never
+    : never;
+
+  const out: UnifiedEvent[] = [];
+  const push = (ev: UnifiedEventInput) => {
+    // A planner step can include thinking, a reply and several tool calls.
+    // Text may differ across logs, but switching must preserve each event.
+    const id = ev.type === "tool_call" ? ev.callId : stepIndex;
+    (state.visibleEvents ??= new Set()).add(`${ev.type}:${id}`);
+    state.seq += 1;
+    out.push({ ...ev, seq: state.seq } as UnifiedEvent);
+  };
+
+  switch (type) {
+    case "USER_INPUT": {
+      if (source && source !== "USER_EXPLICIT") {
+        break;
+      }
+      const rawContent = typeof entry.content === "string" ? entry.content : "";
+      const text = unwrapAgyUserRequest(rawContent);
+      if (!text) {
+        break;
+      }
+      if (!state.firstUserText) {
+        state.firstUserText = text;
+      }
+      clearAgyCalls(state);
+      state.hasPrompt = true;
+      state.contentStep = undefined;
+      state.finalStep = undefined;
+      state.lastStepKind = "user";
+      push({
+        ts,
+        type: "user_message",
+        id: `agy-user-${stepIndex}`,
+        text,
+      });
+      break;
+    }
+
+    case "PLANNER_RESPONSE": {
+      state.finalStep = undefined;
+      const rawModel = asString(entry.model);
+      if (rawModel) {
+        const split = splitAgyModelAndEffort(rawModel);
+        state.model = split.model;
+        state.effort = split.effort;
+      }
+      const rawThinking =
+        typeof entry.thinking === "string" ? entry.thinking.trim() : "";
+      const rawContent =
+        typeof entry.content === "string" ? entry.content.trim() : "";
+      const rawTools = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+      if (state.overlap === "unverified" || state.overlap === "batch") {
+        retainAgyCallIds(state);
+        // A missing result makes later positional matches unprovable on this client.
+        if (state.overlap === "batch") {
+          state.overlap =
+            state.unresolved ||
+            state.pendingToolCallIds.length > (state.anonymousResults ?? 0)
+              ? "unverified"
+              : undefined;
+        }
+        state.pendingToolCallIds = [];
+        state.unresolved = undefined;
+        state.anonymousResults = 0;
+      }
+      if (rawTools.length) {
+        state.batch = stepIndex;
+        if (state.overlap === "waiting") {
+          state.overlap = "batch";
+        }
+      }
+
+      if (rawThinking) {
+        push({
+          ts,
+          type: "assistant_thinking",
+          id: `agy-thinking-${stepIndex}`,
+          text: rawThinking,
+        });
+      }
+
+      if (rawContent) {
+        state.contentStep = Number.isSafeInteger(entry.step_index)
+          ? stepIndex
+          : undefined;
+        // Tag `commentary` when tool calls accompany this message; leave
+        // `phase` omitted otherwise so TranscriptItem promotes pre-tool prose
+        // into the Work Log and keeps trailing replies as `assistant_final`.
+        const phase: AssistantMessagePhase | undefined =
+          rawTools.length > 0 ? "commentary" : undefined;
+        push({
+          ts,
+          type: "assistant_text",
+          id: `agy-assistant-${stepIndex}`,
+          text: rawContent,
+          ...(phase ? { phase } : {}),
+        });
+      }
+
+      if (rawTools.length > 0) {
+        state.lastStepKind = "planner_tools";
+        for (let idx = 0; idx < rawTools.length; idx++) {
+          const tc = asRecord(rawTools[idx]);
+          const toolName = asString(tc?.name) ?? "tool";
+          const args = unwrapAgyToolArgs(tc?.args);
+          const callId = `agy-step-${stepIndex}-${idx}`;
+          const kind = classifyAgyToolKind(toolName);
+          const summary = summarizeAgyToolCall(toolName, args);
+          push({
+            ts,
+            type: "tool_call",
+            callId,
+            name: toolName,
+            kind,
+            ...(summary ? { summary } : {}),
+            ...(args !== undefined ? { input: args } : {}),
+            status: "running",
+          });
+          state.pendingToolCallIds.push({
+            callId,
+            name: toolName,
+            nativeId: asString(tc?.id),
+            ...(readQuestions("antigravity", toolName, args)
+              ? { question: true }
+              : {}),
+          });
+        }
+      } else if (rawContent) {
+        state.lastStepKind = "planner_final";
+        if (status === "DONE" && Number.isSafeInteger(entry.step_index)) {
+          state.finalStep = stepIndex;
+        }
+        push({
+          ts,
+          type: "turn_status",
+          status: "idle",
+        });
+      }
+      break;
+    }
+
+    case "GENERIC": {
+      if (source && source !== "MODEL") {
+        break;
+      }
+      // Positional matches are unsafe after cancellation until every candidate
+      // has drained. A native match remains valid even across an overlap.
+      const nativeId = asString(entry.tool_call_id);
+      const index = nativeId
+        ? state.pendingToolCallIds.findIndex((c) => c.nativeId === nativeId)
+        : 0;
+      const retained = nativeId ? state.nativeOnly?.get(nativeId) : undefined;
+      const uncertain = !nativeId && !!state.overlap;
+      let matched: string | undefined;
+      if (nativeId && retained !== undefined) {
+        if (index < 0 && retained !== null) {
+          matched = retained;
+          state.nativeOnly?.delete(nativeId);
+        }
+      } else if (!uncertain && index >= 0) {
+        matched = state.pendingToolCallIds.splice(index, 1)[0]?.callId;
+      }
+      if (
+        (uncertain || (matched && matched === retained)) &&
+        state.overlap !== "unverified"
+      ) {
+        if (state.unresolved) {
+          state.unresolved--;
+          if (!state.unresolved && state.overlap === "waiting") {
+            state.overlap = undefined;
+          }
+        } else if (uncertain) {
+          // Anonymous results do not establish which native IDs are still pending.
+          state.anonymousResults = (state.anonymousResults ?? 0) + 1;
+        }
+      }
+      const callId =
+        matched ??
+        (state.overlap === "unverified"
+          ? "agy-batch-" + state.batch + "-result-" + stepIndex
+          : "agy-result-" + stepIndex);
+      const rawContent = typeof entry.content === "string" ? entry.content : "";
+      const cleaned = rawContent
+        .replace(TRANSCRIPT_TIMESTAMP_HEADER_PATTERN, "")
+        .trim();
+
+      let exitCode: number | undefined;
+      const exitMatch = COMMAND_EXIT_CODE_PATTERN.exec(cleaned);
+      if (exitMatch) {
+        exitCode = Number(exitMatch[1]);
+      }
+
+      const isError =
+        status === "ERROR" ||
+        status === "CANCELED" ||
+        status === "INVALID" ||
+        (exitCode !== undefined && exitCode !== 0);
+
+      state.lastStepKind = state.pendingToolCallIds.some(
+        (call) => call.question,
+      )
+        ? "planner_tools"
+        : status === "RUNNING"
+          ? "generic_running"
+          : "generic_done";
+
+      push({
+        ts,
+        type: "tool_result",
+        callId,
+        output: cleaned,
+        isError,
+        ...(status === "RUNNING"
+          ? { backgrounded: true }
+          : ["DONE", "CANCELED", "ERROR", "INVALID"].includes(status ?? "")
+            ? { backgrounded: false }
+            : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+      });
+      break;
+    }
+
+    case "ERROR_MESSAGE": {
+      const owned = state.hasPrompt && !state.overlap;
+      clearAgyCalls(state);
+      state.lastStepKind = "error";
+      const errText =
+        asString(entry.error) ??
+        (typeof entry.content === "string" ? entry.content.trim() : undefined);
+      push({
+        ts,
+        type: "turn_status",
+        status: "error",
+        ...(owned ? { completion: { outcome: "failed" as const } } : {}),
+        ...(errText ? { error: errText } : {}),
+      });
+      break;
+    }
+
+    case "SYSTEM_MESSAGE":
+    case "CHECKPOINT":
+    default:
+      // Skip internal system/compaction messages.
+      break;
+  }
+
+  return out;
+}
+
+/**
+ * Checks whether an `agyHome` path can be driven by `agy acp --stdio` (either
+ * the default `~/.gemini/antigravity-cli` or a valid two-segment relative path
+ * directly under `os.homedir()` matching `--gemini-dir` + `--app-data-dir`).
+ */
+export function resolveAgyHomeCliFlags(
+  agyHome: string,
+  homeDir: string = os.homedir(),
+): { supported: boolean; extraArgs: string[]; isDefault: boolean } {
+  const resolved = path.resolve(agyHome);
+  const defaultHome = path.resolve(
+    path.join(homeDir, ".gemini", "antigravity-cli"),
+  );
+  if (resolved === defaultHome) {
+    return { supported: true, extraArgs: [], isDefault: true };
+  }
+  const rel = path.relative(path.resolve(homeDir), resolved);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return { supported: false, extraArgs: [], isDefault: false };
+  }
+  const parts = rel.split(path.sep).filter(Boolean);
+  if (parts.length === 2) {
+    return {
+      supported: true,
+      extraArgs: ["--gemini-dir", parts[0], "--app-data-dir", parts[1]],
+      isDefault: false,
+    };
+  }
+  return { supported: false, extraArgs: [], isDefault: false };
+}
+
+function runExecFile(
+  command: string,
+  args: string[],
+  timeoutMs: number,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      command,
+      args,
+      { timeout: timeoutMs, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolve({ code: 0, stdout: String(stdout), stderr: String(stderr) });
+          return;
+        }
+        const rawCode = (err as { code?: unknown }).code;
+        resolve({
+          code: typeof rawCode === "number" ? rawCode : -1,
+          stdout: String(stdout ?? ""),
+          stderr: String(stderr ?? ""),
+        });
+      },
+    );
+  });
+}
+
+function parseAgyConversationsListActiveIds(stdout: string): {
+  active: Set<string>;
+  complete: boolean;
+} {
+  const active = new Set<string>();
+  const nonEmptyLines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (nonEmptyLines.length === 0) {
+    // Empty stdout from `agy conversations list` is not a confirmed empty listing.
+    return { active, complete: false };
+  }
+  let parsedRows = 0;
+  let declaredCount: number | undefined;
+  let explicitEmpty = false;
+  let complete = true;
+  for (const line of nonEmptyLines) {
+    // Format: `<uuid>  <size>  <YYYY-MM-DD HH:MM>  <status>  <title>`
+    const match =
+      /^([A-Za-z0-9._-]{8,})\s+\S+(?:\s+\S+)?\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+(\S+)/.exec(
+        line,
+      );
+    if (match) {
+      const status = match[2].toLowerCase();
+      if (status === "active") {
+        parsedRows += 1;
+        active.add(match[1]);
+      } else if (status === "idle") {
+        parsedRows += 1;
+      } else {
+        complete = false;
+      }
+      continue;
+    }
+    if (/^no conversations(?:\s+found)?\.?$/i.test(line)) {
+      explicitEmpty = true;
+      continue;
+    }
+    const savedMatch = /^saved conversations:\s*(\d+)\b/i.exec(line);
+    if (savedMatch) {
+      const nextCount = Number.parseInt(savedMatch[1], 10);
+      if (declaredCount !== undefined && declaredCount !== nextCount) {
+        complete = false;
+      }
+      declaredCount = nextCount;
+      continue;
+    }
+    if (
+      /^id\s+size\s+modified\s+status\b/i.test(line) ||
+      /^[-=─\s]{3,}$/.test(line)
+    ) {
+      continue;
+    }
+    // Any unrecognized non-empty line marks the listing incomplete (delete fails closed
+    // while ordinary mutations still retain any active IDs we did parse).
+    complete = false;
+  }
+  if (explicitEmpty && (parsedRows > 0 || (declaredCount ?? 0) > 0)) {
+    complete = false;
+  } else if (declaredCount !== undefined) {
+    if (parsedRows !== declaredCount) {
+      complete = false;
+    }
+  } else if (parsedRows === 0 && !explicitEmpty) {
+    // Header-only or separator-only output without an explicit zero-conversation confirmation.
+    complete = false;
+  }
+  return { active, complete };
+}
+
+/**
+ * Antigravity CLI (`agy`) driver for Podium:
+ * - Passive live watch via the full or compact transcript in `<agyHome>/brain/<id>/.system_generated/logs/`
+ * - Plain-text metadata (`annotations/<id>.pbtxt`, `history.jsonl`, optional cached ACP `session/list`)
+ * - Non-blocking presence lock detection (`presence/<id>.lock` via `flock -n` or `agy conversations list`)
+ * - Managed control (prompts, inline ACP approvals, cancel) via `agy acp --stdio`
+ */
+export class AgyDriver implements AgentDriver {
+  readonly id = "antigravity" as const;
+
+  private readonly getAgyHome: () => string;
+  private readonly getHomeDir: () => string;
+  private readonly agyCommand: string;
+  private readonly pollIntervalMs: number;
+  private readonly platform: NodeJS.Platform;
+  private readonly checkCliAvailableFn: () => Promise<boolean>;
+  private readonly getCliVersionCached: (
+    force?: boolean,
+  ) => Promise<string | undefined>;
+  private readonly isPresenceLockedOverride?: (
+    lockPath: string,
+    nativeId: string,
+  ) => Promise<boolean>;
+  private readonly probePresenceLockForDeleteOverride?: (
+    lockPath: string,
+    nativeId: string,
+  ) => Promise<"locked" | "unlocked" | "unknown">;
+  private readonly runDeleteCommandOverride?: (
+    nativeId: string,
+    timeoutMs: number,
+  ) => Promise<{
+    code: number | null;
+    timedOut: boolean;
+    stderr: string;
+    waitForExit?: () => Promise<void>;
+  }>;
+  private readonly execFileFn: (
+    command: string,
+    args: string[],
+    timeoutMs: number,
+  ) => Promise<{ code: number | null; stdout: string; stderr: string }>;
+  private readonly deleteTimeoutMs: number;
+  private readonly deleteGeneration = new Map<string, number>();
+  private readonly closingDeleteHelpers = new Map<string, Set<Promise<void>>>();
+  private readonly fetchAcpSessionListOverride?: () => Promise<
+    AcpSessionSummary[]
+  >;
+  private readonly createTransportFn?: (
+    nativeId: string,
+    cwd: string,
+    options?: { bypassPermissions?: boolean },
+  ) => AcpTransport;
+  private readonly managed: AcpManagedSessionController;
+
+  private readonly activeTails = new Map<string, AgySessionTail>();
+  private readonly viewedNativeIds = new Set<string>();
+  private readonly lastEmittedState = new Map<string, string>();
+  private readonly lockProbeCache = new Map<
+    string,
+    { locked: boolean; checkedAt: number }
+  >();
+  /** Per-session config overrides queued for `session/set_config_option` upon load or applied on live runtimes. */
+  private readonly pendingConfigOverrides = new Map<string, SessionConfig>();
+  /** Pending overrides verified in `beforePrompt` and consumed strictly in `onPromptDispatched` after `startPrompt` writes the frame. */
+  private readonly pendingDispatchConsume = new Map<
+    string,
+    { applied: SessionConfig; clearStaleEffort: boolean }
+  >();
+  /** Permission mode already confirmed on the live runtime (via `afterLoad` or idle PATCH) that must fail closed if a trailing `session/update` reverts it before `startPrompt`. */
+  private readonly confirmedLivePermission = new Map<string, string>();
+  /** Config fields replayed during `afterLoad` and consumed from `pendingConfigOverrides` so `beforePrompt` does not repeat RPCs, retained until `onPromptDispatched` so a pre-dispatch close restores them for retry. */
+  private readonly unconfirmedReplayConfig = new Map<string, SessionConfig>();
+  private readonly idleConfigs = new IdleSessionConfigs();
+  private readonly configChains = new Map<string, Promise<unknown>>();
+  private readonly activeConfigUpdates = new Map<
+    string,
+    Set<Promise<unknown>>
+  >();
+  private readonly sendAdmissions = new Map<string, number>();
+  /** Live ACP configOptions observed per session. */
+  private readonly acpConfigBySession = new Map<
+    string,
+    ParsedAcpSessionConfigState
+  >();
+  /**
+   * Sessions whose live/desired ACP child runs with `--dangerously-skip-permissions`.
+   * Kept in memory per session (never persisted globally across new chats or forks).
+   */
+  private readonly sessionBypassEnabled = new Set<string>();
+  /** Whether the currently open ACP child process for `nativeId` was spawned with `--dangerously-skip-permissions`. */
+  private readonly runtimeBypassFlag = new Map<string, boolean>();
+  private readonly pendingTails = new Map<
+    string,
+    Promise<AgySessionTail | undefined>
+  >();
+  /** Fileless/newly-created sessions tracked until a transcript lands. */
+  private readonly createdSessions = new Map<
+    string,
+    { cwd: string; title: string; createdAt: string; config?: SessionConfig }
+  >();
+  /** Provisional metadata staged during `afterCreate` and promoted ONLY once `startPrompt` succeeds. */
+  private readonly stagedCreatedSessions = new Map<
+    string,
+    { cwd: string; title: string; createdAt: string; config?: SessionConfig }
+  >();
+  /** Bounded cache of created session cwds to avoid unnecessary `session/list` spawns. */
+  private readonly createdCwdBySession = new Map<string, string>();
+  /** Ephemeral ACP clients used for `session/fork`, closed & cleared in `dispose()`. */
+  private readonly forkClients = new Set<AcpClient>();
+  /** Driver-owned terminal runtime error messages surviving ACP runtime close. */
+  private readonly lastErrorBySession = new Map<string, string>();
+  /** Shared option lists discovered from ACP (never leaks per-session `current` into other sessions). */
+  private latestAcpCatalog?: AgySharedCatalog;
+  private cliModelsCache?: {
+    fetchedAt: number;
+    models: SessionConfigOption[];
+  };
+  private cliModelsFailedAt = 0;
+  private cliModelsInFlight?: Promise<SessionConfigOption[]>;
+  private disposed = false;
+
+  private cliAvailableCache?: { value: boolean; checkedAt: number };
+  private flockAvailableCache?: boolean;
+  private historyCache?: {
+    mtimeMs: number;
+    size: number;
+    byId: Map<string, HistoryEntryMeta>;
+  };
+  private summaryDbCache?: ConversationSummariesCache;
+  private summaryDbFailed?: { dbPath: string; failedAt: number };
+  private acpListCache?: {
+    fetchedAt: number;
+    byId: Map<string, AcpSessionSummary>;
+  };
+  private acpListFailedAt = 0;
+  private acpListInFlight?: Promise<Map<string, AcpSessionSummary>>;
+  private activeIdsFallbackCache?: {
+    fetchedAt: number;
+    activeIds: Set<string>;
+  };
+  private activeIdsFallbackInFlight?: Promise<Set<string>>;
+
+  private watching = false;
+  private watchingSince = 0;
+  private onSessionCb?: (delta: SessionDelta) => void;
+  private onEventCb?: (nativeId: string, event: SessionStreamEvent) => void;
+  private dirWatcher?: fs.FSWatcher;
+  private pollTimer?: NodeJS.Timeout;
+  private rescanInFlight?: Promise<void>;
+
+  constructor(options: AgyDriverOptions = {}) {
+    this.getHomeDir = options.getHomeDir ?? os.homedir;
+    this.getAgyHome =
+      options.getAgyHome ??
+      (() => path.join(this.getHomeDir(), ".gemini", "antigravity-cli"));
+    this.agyCommand = options.agyCommand ?? "agy";
+    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.platform = options.platform ?? process.platform;
+    this.checkCliAvailableFn =
+      options.checkCliAvailable ??
+      (() => isCliAvailable(this.agyCommand, this.platform));
+    // Skip spawning `--version` when unit tests stub `checkCliAvailable` without `getCliVersion`.
+    const rawVersionProbe =
+      options.getCliVersion ??
+      (options.checkCliAvailable
+        ? async () => undefined
+        : () => probeCliVersion(this.agyCommand, { platform: this.platform }));
+    this.getCliVersionCached = createCliVersionCache(rawVersionProbe);
+    this.isPresenceLockedOverride = options.isPresenceLocked;
+    this.probePresenceLockForDeleteOverride =
+      options.probePresenceLockForDelete;
+    this.runDeleteCommandOverride = options.runDeleteCommand;
+    this.execFileFn = options.execFileFn ?? runExecFile;
+    this.deleteTimeoutMs = options.deleteTimeoutMs ?? AGY_CLEAN_TIMEOUT_MS;
+    if (options.flockAvailable !== undefined) {
+      this.flockAvailableCache = options.flockAvailable;
+    }
+    this.fetchAcpSessionListOverride = options.fetchAcpSessionList;
+    this.createTransportFn = options.createTransport;
+
+    this.managed = new AcpManagedSessionController({
+      agentId: "antigravity",
+      displayName: "Antigravity",
+      busyLockReason: BUSY_LOCK_REASON,
+      idleTimeoutMs: options.idleTimeoutMs,
+      platform: this.platform,
+      createClient: (nativeId, cwd, callbacks, preSpawnContext) => {
+        const preCtx = asRecord(preSpawnContext);
+        const bypassPermissions = preCtx?.bypassPermissions === true;
+        return this.createAcpClient(nativeId, cwd, callbacks, {
+          bypassPermissions,
+        });
+      },
+      createClientForNew: (cwd, callbacks, requestedConfig) =>
+        this.createAcpClient("__new__", cwd, callbacks, {
+          bypassPermissions:
+            requestedConfig?.permissionMode === AGY_BYPASS_PERMISSION_MODE,
+        }),
+      assertNotExternallyLocked: async (nativeId) => {
+        const locked = await this.checkPresenceLocked(nativeId, true);
+        if (locked) {
+          this.clearElevatedPendingOnExternalLock(nativeId);
+          void this.emitSessionUpdate(nativeId);
+          throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+        }
+      },
+      beforeSpawn: async (nativeId, launchCwd) => {
+        const hasDisk = await this.hasDiskTranscript(nativeId);
+        const forkMarker = await this.readForkMarker(nativeId);
+        let forkEffectiveBaseline: string | undefined;
+        let verifiedCwd: string | undefined;
+        if (!hasDisk && forkMarker) {
+          const parsedIdentity = parseSerializedCwdIdentity(
+            forkMarker.cwdIdentity,
+            forkMarker.cwd || undefined,
+          );
+          if (!parsedIdentity) {
+            throw new AgentControlError(
+              "workspace_forbidden",
+              "Antigravity fork marker is missing a valid authorized workspace identity",
+            );
+          }
+          const verified = await verifyAuthorizedDirectoryIdentity(
+            launchCwd,
+            parsedIdentity,
+            { platform: this.platform },
+          );
+          verifiedCwd = verified.canonicalPath;
+          forkEffectiveBaseline =
+            forkMarker.explicitPermissionMode ?? forkMarker.safePermissionMode;
+        }
+        const idlePerm = this.idleConfigs.get(
+          nativeId,
+          this.getPersistedTailRevision(nativeId),
+        )?.permissionMode;
+        const pendingPerm =
+          this.pendingConfigOverrides.get(nativeId)?.permissionMode;
+        const desiredPermission =
+          !hasDisk && forkMarker
+            ? (pendingPerm ?? idlePerm ?? forkEffectiveBaseline)
+            : (pendingPerm ?? idlePerm);
+        const bypassPermissions =
+          desiredPermission === AGY_BYPASS_PERMISSION_MODE ||
+          (desiredPermission === undefined &&
+            this.sessionBypassEnabled.has(nativeId));
+        return {
+          hasDisk,
+          forkMarker,
+          forkEffectiveBaseline,
+          requiresVerifiedCwd: !hasDisk && Boolean(forkMarker),
+          verifiedCwd,
+          bypassPermissions,
+        };
+      },
+      afterLoad: async (nativeId, info) => {
+        for (const update of info.preReplyUpdates) {
+          this.applyAgyConfigUpdate(nativeId, update, false);
+        }
+
+        const parsed = parseAcpLoadConfigState(info.loadResult, {
+          permissionConfigId: "mode",
+        });
+        this.applyParsedAgyConfigState(nativeId, parsed);
+
+        for (const update of info.postReplyUpdates) {
+          this.applyAgyConfigUpdate(nativeId, update, false);
+        }
+
+        const preCtx = asRecord(info.preSpawnContext);
+        const hasDisk = preCtx?.hasDisk === true;
+        const forkMarker = preCtx?.forkMarker as AgyForkMarker | undefined;
+        const forkEffectiveBaseline =
+          typeof preCtx?.forkEffectiveBaseline === "string"
+            ? preCtx.forkEffectiveBaseline
+            : (forkMarker?.explicitPermissionMode ??
+              forkMarker?.safePermissionMode);
+        const bypassSpawned = preCtx?.bypassPermissions === true;
+        this.runtimeBypassFlag.set(nativeId, bypassSpawned);
+        if (bypassSpawned) {
+          this.sessionBypassEnabled.add(nativeId);
+        } else {
+          this.sessionBypassEnabled.delete(nativeId);
+        }
+
+        // Verify external ownership BEFORE replaying config or writing fork
+        // downgrade markers so an external TUI that took ownership during
+        // `session/load` never mutates fork metadata or drops queued selections.
+        if (await this.checkPresenceLocked(nativeId, true)) {
+          this.clearElevatedPendingOnExternalLock(nativeId);
+          void this.emitSessionUpdate(nativeId);
+          throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+        }
+
+        const queued = this.pendingConfigOverrides.get(nativeId);
+        const restored = this.idleConfigs.get(
+          nativeId,
+          this.getPersistedTailRevision(nativeId),
+        );
+        const pending = applySessionSelection(restored, queued);
+        const requiredPermissionMode =
+          !hasDisk && forkMarker
+            ? (pending?.permissionMode ?? forkEffectiveBaseline)
+            : pending?.permissionMode;
+
+        // `bypassPermissions` is enforced via `--dangerously-skip-permissions`
+        // (not an ACP `mode` wire value).
+        const wirePermissionMode =
+          requiredPermissionMode !== undefined &&
+          AGY_ACP_WIRE_MODES.has(requiredPermissionMode)
+            ? requiredPermissionMode
+            : undefined;
+
+        const patchToApply: UpdateSessionConfigInput = {
+          ...(pending?.model !== undefined ? { model: pending.model } : {}),
+          ...(pending?.effort !== undefined ? { effort: pending.effort } : {}),
+          ...(wirePermissionMode !== undefined
+            ? { permissionMode: wirePermissionMode }
+            : {}),
+        };
+
+        const applied: SessionConfig = {};
+        if (
+          patchToApply.model !== undefined ||
+          patchToApply.effort !== undefined ||
+          patchToApply.permissionMode !== undefined
+        ) {
+          const failureState: { failedField?: keyof SessionConfig } = {};
+          try {
+            await this.applyAgyAcpConfigPatch(
+              nativeId,
+              info.client,
+              patchToApply,
+              applied,
+              failureState,
+            );
+            if (restored) {
+              const current = this.acpConfigBySession.get(nativeId)?.current;
+              if (applied.model && current?.model !== applied.model) {
+                failureState.failedField = "model";
+                throw new AgentControlError(
+                  "unsupported",
+                  "Antigravity could not restore the selected model and effort. Check the settings before sending again.",
+                );
+              }
+              if (applied.effort && current?.effort !== applied.effort) {
+                failureState.failedField = "effort";
+                throw new AgentControlError(
+                  "unsupported",
+                  "Antigravity could not restore the selected model and effort. Check the settings before sending again.",
+                );
+              }
+            }
+          } catch (error) {
+            logger.warn(
+              `[antigravity] Failed to replay queued session config on load for ${nativeId}:`,
+              error,
+            );
+            this.acpConfigBySession.delete(nativeId);
+            this.runtimeBypassFlag.delete(nativeId);
+            // A rejected load must not leave a launch flag behind the restored Plan label.
+            this.sessionBypassEnabled.delete(nativeId);
+            // The failed child is discarded, so keep already-applied and
+            // unattempted fields (especially restrictive permission downgrades
+            // such as `"plan"`) pending for retry, dropping only the failing
+            // field plus any dangerous `bypassPermissions` launch-flag upgrade.
+            if (
+              queued &&
+              this.pendingConfigOverrides.get(nativeId) === queued
+            ) {
+              const toDrop: SessionConfig = {};
+              if (
+                failureState.failedField &&
+                queued[failureState.failedField] !== undefined
+              ) {
+                toDrop[failureState.failedField] =
+                  queued[failureState.failedField];
+              }
+              if (queued.permissionMode === AGY_BYPASS_PERMISSION_MODE) {
+                toDrop.permissionMode = AGY_BYPASS_PERMISSION_MODE;
+              }
+              if (Object.keys(toDrop).length > 0) {
+                this.consumePendingOverrides(nativeId, toDrop);
+              }
+            }
+            this.lastEmittedState.delete(nativeId);
+            void this.emitSessionUpdate(nativeId);
+            if (error instanceof AgentControlError) {
+              throw error;
+            }
+            throw new AgentControlError(
+              "unsupported",
+              error instanceof Error
+                ? `Failed to apply queued Antigravity configuration: ${error.message}`
+                : "Failed to apply queued Antigravity configuration",
+            );
+          }
+        }
+
+        if (requiredPermissionMode === AGY_BYPASS_PERMISSION_MODE) {
+          if (!bypassSpawned) {
+            this.sessionBypassEnabled.delete(nativeId);
+            throw new AgentControlError(
+              "unsupported",
+              "Antigravity runtime was not started with --dangerously-skip-permissions",
+            );
+          }
+        } else if (wirePermissionMode !== undefined) {
+          let effectivePerm =
+            this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+          if (effectivePerm !== wirePermissionMode) {
+            try {
+              await this.applyAgyAcpConfigPatch(nativeId, info.client, {
+                permissionMode: wirePermissionMode,
+              });
+            } catch (error) {
+              throw new AgentControlError(
+                "unsupported",
+                error instanceof Error
+                  ? `Antigravity rejected permission mode "${wirePermissionMode}": ${error.message}`
+                  : `Antigravity rejected permission mode "${wirePermissionMode}"`,
+              );
+            }
+            effectivePerm =
+              this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+            if (effectivePerm !== wirePermissionMode) {
+              throw new AgentControlError(
+                "unsupported",
+                `Antigravity failed to confirm permission mode "${wirePermissionMode}" (effective: ${effectivePerm ?? "unknown"})`,
+              );
+            }
+          }
+          // At send time, persist ONLY strict permission downgrades to
+          // `.podium-fork.json` (never send-time upgrades, so a failed/aborted
+          // send safely falls back to the narrower disk baseline).
+          if (!hasDisk && forkMarker) {
+            if (await this.checkPresenceLocked(nativeId, true)) {
+              this.clearElevatedPendingOnExternalLock(nativeId);
+              void this.emitSessionUpdate(nativeId);
+              throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+            }
+            await this.persistPreTurnForkModeIfNeeded(
+              nativeId,
+              wirePermissionMode,
+              { downgradesOnly: true },
+            );
+          }
+        }
+
+        // Re-verify effective permission mode synchronously after any
+        // post-RPC awaits so a trailing `session/update` revert aborts before
+        // `pendingConfigOverrides` is consumed.
+        if (requiredPermissionMode !== undefined) {
+          if (
+            requiredPermissionMode !== AGY_BYPASS_PERMISSION_MODE &&
+            this.acpConfigBySession.get(nativeId)?.current?.permissionMode !==
+              requiredPermissionMode
+          ) {
+            const postAwaitPerm =
+              this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+            throw new AgentControlError(
+              "unsupported",
+              `Antigravity permission mode reverted to "${postAwaitPerm ?? "unknown"}" before prompt dispatch (expected "${requiredPermissionMode}")`,
+            );
+          }
+          this.confirmedLivePermission.set(nativeId, requiredPermissionMode);
+        }
+        // Consume fields already applied during `afterLoad` so `beforePrompt`
+        // does not repeat acknowledged RPCs on the same child, while retaining
+        // them in `unconfirmedReplayConfig` (and `confirmedLivePermission`)
+        // until `onPromptDispatched` so a pre-dispatch close restores them.
+        if (queued && this.pendingConfigOverrides.get(nativeId) === queued) {
+          const toConsume: SessionConfig = { ...applied };
+          if (requiredPermissionMode === AGY_BYPASS_PERMISSION_MODE) {
+            toConsume.permissionMode = AGY_BYPASS_PERMISSION_MODE;
+          }
+          if (Object.keys(toConsume).length > 0) {
+            this.unconfirmedReplayConfig.set(nativeId, { ...toConsume });
+            this.consumePendingOverrides(nativeId, toConsume, {
+              clearStaleEffort:
+                applied.model !== undefined && queued.effort === undefined,
+            });
+          }
+        }
+      },
+      afterCreate: async (nativeId, info) => {
+        // Apply notifications received BEFORE `session/new` reply first, then
+        // apply `newResult`, then replay notifications received AFTER the reply
+        // so wire receive order is strictly preserved.
+        for (const update of info.preReplyUpdates) {
+          this.applyAgyConfigUpdate(nativeId, update, false);
+        }
+
+        const parsed = parseAcpLoadConfigState(info.newResult, {
+          permissionConfigId: "mode",
+        });
+        this.applyParsedAgyConfigState(nativeId, parsed);
+
+        for (const update of info.postReplyUpdates) {
+          this.applyAgyConfigUpdate(nativeId, update, false);
+        }
+
+        const targetPermission =
+          info.requestedConfig?.permissionMode ?? "default";
+        const wantsBypass = targetPermission === AGY_BYPASS_PERMISSION_MODE;
+        this.runtimeBypassFlag.set(nativeId, wantsBypass);
+        if (wantsBypass) {
+          this.sessionBypassEnabled.add(nativeId);
+        } else {
+          this.sessionBypassEnabled.delete(nativeId);
+        }
+        // Apply model first so `this.acpConfigBySession` reflects the selected
+        // model's supported `thought_level` options before deciding effort.
+        const currentAfterInit = this.acpConfigBySession.get(nativeId)?.current;
+        if (
+          info.requestedConfig?.model &&
+          currentAfterInit?.model !== info.requestedConfig.model
+        ) {
+          try {
+            await this.applyAgyAcpConfigPatch(nativeId, info.client, {
+              model: info.requestedConfig.model,
+            });
+          } catch (error) {
+            throw new AgentControlError(
+              "unsupported",
+              error instanceof Error
+                ? `Failed to apply Antigravity model configuration: ${error.message}`
+                : "Failed to apply Antigravity model configuration",
+            );
+          }
+        }
+
+        // Only apply thought_level when explicitly requested AND advertised as
+        // supported by the active model's current configOptions.
+        const stateAfterModel = this.acpConfigBySession.get(nativeId);
+        const currentAfterModel = stateAfterModel?.current;
+        const availableEfforts = stateAfterModel?.efforts ?? [];
+        const remainingPatch: UpdateSessionConfigInput = {};
+        if (
+          info.requestedConfig?.effort &&
+          currentAfterModel?.effort !== info.requestedConfig.effort &&
+          availableEfforts.some((e) => e.value === info.requestedConfig?.effort)
+        ) {
+          remainingPatch.effort = info.requestedConfig.effort;
+        }
+        if (
+          !wantsBypass &&
+          currentAfterModel?.permissionMode !== targetPermission
+        ) {
+          remainingPatch.permissionMode = targetPermission;
+        }
+
+        if (
+          remainingPatch.effort !== undefined ||
+          remainingPatch.permissionMode !== undefined
+        ) {
+          try {
+            await this.applyAgyAcpConfigPatch(
+              nativeId,
+              info.client,
+              remainingPatch,
+            );
+          } catch (error) {
+            throw new AgentControlError(
+              "unsupported",
+              error instanceof Error
+                ? `Failed to apply Antigravity session configuration: ${error.message}`
+                : "Failed to apply Antigravity session configuration",
+            );
+          }
+        }
+
+        // Verify effective permission mode immediately before `startPrompt`
+        // dispatch (fail closed if missing/undefined OR reverted by a trailing
+        // notification during config setup). Bypass mode is enforced via CLI flag.
+        if (!wantsBypass) {
+          let effectivePerm =
+            this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+          if (effectivePerm !== targetPermission) {
+            try {
+              await this.applyAgyAcpConfigPatch(nativeId, info.client, {
+                permissionMode: targetPermission,
+              });
+            } catch (error) {
+              throw new AgentControlError(
+                "unsupported",
+                error instanceof Error
+                  ? `Antigravity rejected permission mode "${targetPermission}": ${error.message}`
+                  : `Antigravity rejected permission mode "${targetPermission}"`,
+              );
+            }
+            effectivePerm =
+              this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+            if (effectivePerm !== targetPermission) {
+              throw new AgentControlError(
+                "unsupported",
+                `Antigravity failed to confirm permission mode "${targetPermission}" (effective: ${effectivePerm ?? "unknown"})`,
+              );
+            }
+          }
+        }
+
+        const effectiveConfig = mergeConfigValues(
+          {
+            ...(info.requestedConfig?.model
+              ? { model: info.requestedConfig.model }
+              : {}),
+            ...(remainingPatch.effort ? { effort: remainingPatch.effort } : {}),
+            permissionMode: targetPermission,
+          },
+          mergeConfigValues(
+            this.acpConfigBySession.get(nativeId)?.current,
+            wantsBypass
+              ? { permissionMode: AGY_BYPASS_PERMISSION_MODE }
+              : undefined,
+          ),
+        );
+        this.lastErrorBySession.delete(nativeId);
+        this.stagedCreatedSessions.set(nativeId, {
+          cwd: info.cwd,
+          title:
+            truncateTitle(info.text) ||
+            `Antigravity session ${nativeId.slice(0, 8)}`,
+          createdAt: new Date().toISOString(),
+          ...(effectiveConfig ? { config: effectiveConfig } : {}),
+        });
+      },
+      onCreateCommitted: (nativeId) => {
+        const staged = this.stagedCreatedSessions.get(nativeId);
+        if (staged) {
+          this.stagedCreatedSessions.delete(nativeId);
+          this.createdSessions.set(nativeId, staged);
+          this.recordCreatedCwd(nativeId, staged.cwd);
+        }
+      },
+      onConfigUpdate: (nativeId, update) => {
+        this.applyAgyConfigUpdate(nativeId, update, true);
+      },
+      beginTurn: createTurnStarter(
+        this.activeTails,
+        (nativeId) => this.getTurnJournal(nativeId),
+        this.newJournal,
+      ),
+      beforePrompt: async (nativeId, client) => {
+        this.pendingDispatchConsume.delete(nativeId);
+        const pending = this.pendingConfigOverrides.get(nativeId);
+        const idlePerm = this.idleConfigs.get(
+          nativeId,
+          this.getPersistedTailRevision(nativeId),
+        )?.permissionMode;
+        const hasDisk = await this.hasDiskTranscript(nativeId);
+        const forkMarker = !hasDisk
+          ? await this.readForkMarker(nativeId)
+          : undefined;
+        const forkRequiredPerm = forkMarker
+          ? (forkMarker.explicitPermissionMode ?? forkMarker.safePermissionMode)
+          : undefined;
+        const confirmedPerm = this.confirmedLivePermission.get(nativeId);
+        const preRequestPerm =
+          confirmedPerm ??
+          this.acpConfigBySession.get(nativeId)?.current?.permissionMode ??
+          idlePerm;
+        const expectedPerm =
+          pending?.permissionMode ??
+          confirmedPerm ??
+          idlePerm ??
+          forkRequiredPerm;
+
+        const applied: SessionConfig = {};
+        const failureState: { failedField?: keyof SessionConfig } = {};
+        let preserveAllPending = false;
+        let skipConsumePerm = false;
+        let abortedForExternalLock = false;
+        try {
+          if (pending) {
+            const wirePermissionMode =
+              pending.permissionMode !== undefined &&
+              AGY_ACP_WIRE_MODES.has(pending.permissionMode)
+                ? pending.permissionMode
+                : undefined;
+            const liveCurrent = this.acpConfigBySession.get(nativeId)?.current;
+            const diffPatch: UpdateSessionConfigInput = {};
+            if (
+              pending.model !== undefined &&
+              liveCurrent?.model !== pending.model
+            ) {
+              diffPatch.model = pending.model;
+            }
+            if (
+              pending.effort !== undefined &&
+              (diffPatch.model !== undefined ||
+                liveCurrent?.effort !== pending.effort)
+            ) {
+              diffPatch.effort = pending.effort;
+            }
+            if (
+              wirePermissionMode !== undefined &&
+              wirePermissionMode !== confirmedPerm &&
+              liveCurrent?.permissionMode !== wirePermissionMode
+            ) {
+              diffPatch.permissionMode = wirePermissionMode;
+            }
+            if (
+              diffPatch.model !== undefined ||
+              diffPatch.effort !== undefined ||
+              diffPatch.permissionMode !== undefined
+            ) {
+              await this.applyAgyAcpConfigPatch(
+                nativeId,
+                client,
+                diffPatch,
+                applied,
+                failureState,
+              );
+            }
+            if (pending.permissionMode === AGY_BYPASS_PERMISSION_MODE) {
+              if (this.runtimeBypassFlag.get(nativeId) !== true) {
+                failureState.failedField = "permissionMode";
+                throw new AgentControlError(
+                  "unsupported",
+                  "Antigravity runtime was not started with --dangerously-skip-permissions",
+                );
+              }
+              this.sessionBypassEnabled.add(nativeId);
+              applied.permissionMode = AGY_BYPASS_PERMISSION_MODE;
+            } else if (wirePermissionMode !== undefined) {
+              const effectivePerm =
+                this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+              if (effectivePerm !== wirePermissionMode) {
+                skipConsumePerm = true;
+                this.confirmedLivePermission.delete(nativeId);
+                throw new AgentControlError(
+                  "unsupported",
+                  `Antigravity failed to confirm permission mode "${wirePermissionMode}" (effective: ${effectivePerm ?? "unknown"})`,
+                );
+              }
+              // At send time, persist ONLY strict permission downgrades on
+              // pre-turn forks (never upgrades, avoiding rollback complexity).
+              if (forkMarker) {
+                try {
+                  await this.persistPreTurnForkModeIfNeeded(
+                    nativeId,
+                    wirePermissionMode,
+                    { downgradesOnly: true },
+                  );
+                } catch (persistErr) {
+                  preserveAllPending = true;
+                  client.close();
+                  throw persistErr;
+                }
+              }
+              this.sessionBypassEnabled.delete(nativeId);
+            }
+          }
+
+          // End `beforePrompt` with one external-lock probe, followed by one
+          // synchronous check that the effective permission mode still matches.
+          if (await this.checkPresenceLocked(nativeId, true)) {
+            preserveAllPending = true;
+            abortedForExternalLock = true;
+            this.clearElevatedPendingOnExternalLock(nativeId);
+            throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+          }
+
+          if (expectedPerm === AGY_BYPASS_PERMISSION_MODE) {
+            if (this.runtimeBypassFlag.get(nativeId) !== true) {
+              skipConsumePerm = true;
+              this.confirmedLivePermission.delete(nativeId);
+              throw new AgentControlError(
+                "unsupported",
+                "Antigravity runtime lost --dangerously-skip-permissions before prompt dispatch",
+              );
+            }
+          } else if (expectedPerm !== undefined) {
+            const finalPerm =
+              this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+            if (finalPerm !== expectedPerm) {
+              skipConsumePerm = true;
+              this.confirmedLivePermission.delete(nativeId);
+              if (pending?.permissionMode === undefined) {
+                const nextPending = applySessionSelection(
+                  this.pendingConfigOverrides.get(nativeId),
+                  { permissionMode: expectedPerm },
+                );
+                if (nextPending) {
+                  this.pendingConfigOverrides.set(nativeId, nextPending);
+                }
+              }
+              throw new AgentControlError(
+                "unsupported",
+                `Antigravity permission mode reverted to "${finalPerm ?? "unknown"}" before prompt dispatch (expected "${expectedPerm}")`,
+              );
+            }
+          }
+
+          if (pending) {
+            this.pendingDispatchConsume.set(nativeId, {
+              applied: { ...pending },
+              clearStaleEffort:
+                pending.model !== undefined && pending.effort === undefined,
+            });
+          }
+        } catch (error) {
+          logger.warn(
+            `[antigravity] Failed to apply deferred session config before prompt for ${nativeId}:`,
+            error,
+          );
+          // If a `permissionMode` RPC timed out (ambiguous outcome: the child
+          // may already have switched to a broader mode), close the child so a
+          // subsequent retry reloads with a clean explicit baseline.
+          const ambiguousPermTimeout =
+            failureState.failedField === "permissionMode" &&
+            error instanceof AcpRpcError &&
+            error.timedOut === true;
+          // If the child closed partway through `beforePrompt` (including on a
+          // timed-out `permissionMode` RPC), preserve acknowledged fields in
+          // `pendingConfigOverrides` so a retry reloads with the full selection.
+          const runtimeClosed =
+            client.isClosed || !this.managed.hasRuntime(nativeId);
+          if (ambiguousPermTimeout || runtimeClosed) {
+            delete applied.model;
+            delete applied.effort;
+            delete applied.permissionMode;
+            if (ambiguousPermTimeout) {
+              if (preRequestPerm === "plan") {
+                // Preserve the last confirmed Plan mode across replacement
+                // `session/load` in case the server defaults broader (e.g.
+                // `"default"`), since `client.close()` bypasses `prepareIdleRelease`.
+                this.confirmedLivePermission.set(nativeId, "plan");
+              }
+              client.close();
+            }
+            if (
+              runtimeClosed &&
+              !ambiguousPermTimeout &&
+              !(error instanceof AgentControlError) &&
+              !(error instanceof AcpRpcError && typeof error.code === "number")
+            ) {
+              failureState.failedField = undefined;
+            }
+          }
+          if (pending && !preserveAllPending) {
+            const toConsume: SessionConfig = { ...applied };
+            if (skipConsumePerm) {
+              delete toConsume.permissionMode;
+            }
+            if (
+              failureState.failedField &&
+              pending[failureState.failedField] !== undefined
+            ) {
+              toConsume[failureState.failedField] =
+                pending[failureState.failedField];
+            }
+            if (Object.keys(toConsume).length > 0) {
+              this.consumePendingOverrides(nativeId, toConsume, {
+                clearStaleEffort:
+                  applied.model !== undefined && pending.effort === undefined,
+              });
+            }
+          }
+          if (
+            ambiguousPermTimeout &&
+            preRequestPerm === "plan" &&
+            this.pendingConfigOverrides.get(nativeId)?.permissionMode ===
+              undefined
+          ) {
+            const restored = applySessionSelection(
+              this.pendingConfigOverrides.get(nativeId),
+              { permissionMode: "plan" },
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
+            }
+          }
+          if (!abortedForExternalLock) {
+            const remainingPerm =
+              this.pendingConfigOverrides.get(nativeId)?.permissionMode;
+            if (remainingPerm !== undefined) {
+              if (remainingPerm === AGY_BYPASS_PERMISSION_MODE) {
+                this.sessionBypassEnabled.add(nativeId);
+              } else {
+                this.sessionBypassEnabled.delete(nativeId);
+              }
+            } else if (this.runtimeBypassFlag.get(nativeId) === true) {
+              this.sessionBypassEnabled.add(nativeId);
+            } else {
+              this.sessionBypassEnabled.delete(nativeId);
+            }
+          }
+          this.lastEmittedState.delete(nativeId);
+          void this.emitSessionUpdate(nativeId);
+          if (error instanceof AgentControlError) {
+            throw error;
+          }
+          throw new AgentControlError(
+            "unsupported",
+            error instanceof Error
+              ? `Failed to apply deferred Antigravity configuration: ${error.message}`
+              : "Failed to apply deferred Antigravity configuration",
+          );
+        }
+      },
+      onTurnStart: (nativeId) => {
+        this.lastErrorBySession.delete(nativeId);
+        this.lockProbeCache.delete(nativeId);
+      },
+      onTurnEnded: (nativeId) => {
+        this.lockProbeCache.delete(nativeId);
+      },
+      onPromptDispatched: (nativeId) => {
+        const toConsume = this.pendingDispatchConsume.get(nativeId);
+        this.pendingDispatchConsume.delete(nativeId);
+        this.confirmedLivePermission.delete(nativeId);
+        this.unconfirmedReplayConfig.delete(nativeId);
+        if (toConsume) {
+          this.consumePendingOverrides(nativeId, toConsume.applied, {
+            clearStaleEffort: toConsume.clearStaleEffort,
+          });
+        }
+        this.idleConfigs.forget(nativeId);
+      },
+      // Closing the idle ACP process cancels ask_question while the user is reading it.
+      shouldDeferIdleRelease: (nativeId) =>
+        this.viewedNativeIds.has(nativeId) && this.hasPendingQuestion(nativeId),
+      prepareIdleRelease: (nativeId) => {
+        const revision = this.getPersistedTailRevision(nativeId);
+        return () => {
+          const current = this.acpConfigBySession.get(nativeId)?.current;
+          const savedIdlePerm = this.idleConfigs.get(
+            nativeId,
+            revision,
+          )?.permissionMode;
+          const outstandingPerm =
+            this.pendingConfigOverrides.get(nativeId)?.permissionMode ??
+            this.confirmedLivePermission.get(nativeId) ??
+            (savedIdlePerm === "plan" ? "plan" : undefined);
+          const effective =
+            outstandingPerm === "plan"
+              ? mergeConfigValues(current, { permissionMode: "plan" })
+              : current;
+          this.idleConfigs.remember(nativeId, revision, effective);
+        };
+      },
+      onPromptError: async (nativeId, errorMessage) => {
+        const hasDisk =
+          (await this.hasDiskTranscript(nativeId)) ||
+          (await this.hasForkMarkerWithDb(nativeId));
+        if (!hasDisk) {
+          return { fileless: true };
+        }
+        this.lastErrorBySession.set(nativeId, errorMessage);
+        return { fileless: false };
+      },
+      onRuntimeClosed: async (nativeId, _pid, terminalError, closeOpts) => {
+        const confirmedPerm = this.confirmedLivePermission.get(nativeId);
+        this.confirmedLivePermission.delete(nativeId);
+        const replayed = this.unconfirmedReplayConfig.get(nativeId);
+        this.unconfirmedReplayConfig.delete(nativeId);
+        this.acpConfigBySession.delete(nativeId);
+        this.runtimeBypassFlag.delete(nativeId);
+        this.pendingDispatchConsume.delete(nativeId);
+        if (closeOpts?.externalLock) {
+          if (replayed) {
+            const restored = applySessionSelection(
+              replayed,
+              this.pendingConfigOverrides.get(nativeId),
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
+            }
+          }
+          this.clearElevatedPendingOnExternalLock(nativeId);
+        } else if (!closeOpts?.idleRelease) {
+          // Unexpected close before `onPromptDispatched` must re-queue both
+          // cold-replayed config (`model`/`effort`/`permissionMode`) and any
+          // confirmed idle-PATCH `permissionMode` for the replacement child,
+          // with any newer `pendingConfigOverrides` winning over older replay.
+          const restoreBase = applySessionSelection(
+            replayed,
+            confirmedPerm !== undefined
+              ? { permissionMode: confirmedPerm }
+              : undefined,
+          );
+          if (restoreBase) {
+            const restored = applySessionSelection(
+              restoreBase,
+              this.pendingConfigOverrides.get(nativeId),
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
+            }
+            if (restored?.permissionMode !== undefined) {
+              if (restored.permissionMode === AGY_BYPASS_PERMISSION_MODE) {
+                this.sessionBypassEnabled.add(nativeId);
+              } else {
+                this.sessionBypassEnabled.delete(nativeId);
+              }
+            }
+          }
+        }
+        await this.handlePostRuntimeClose(
+          nativeId,
+          terminalError,
+          Boolean(closeOpts?.silent),
+          Boolean(closeOpts?.preserveFileless),
+        );
+      },
+      onPollDisk: (nativeId) => this.pollSessionTail(nativeId, true),
+      onSessionChanged: async (nativeId) => {
+        await this.emitSessionUpdate(nativeId);
+      },
+      onStreamEvent: (nativeId, event) => {
+        this.onEventCb?.(nativeId, event);
+      },
+    });
+  }
+
+  setOnPendingInteractionsChanged(cb: (() => void) | undefined): void {
+    this.managed.setOnPendingInteractionsChanged(cb);
+  }
+
+  setOnTurnFinished(cb: (event: TurnFinishedEvent) => void): void {
+    this.managed.setOnTurnFinished(cb);
+  }
+
+  hasActiveManagedTurn(nativeId: string): boolean {
+    return this.managed.hasActiveTurn(nativeId);
+  }
+
+  hasPendingQuestion(nativeId: string): boolean {
+    return Boolean(
+      this.managed.hasRuntime(nativeId) &&
+      pendingAgyQuestionId(this.activeTails.get(nativeId)?.normalizer),
+    );
+  }
+
+  async probe(options?: ProbeOptions): Promise<AgentInfo> {
+    const agyHome = this.getAgyHome();
+    const brainDir = path.join(agyHome, "brain");
+    const crossOs = await this.isCrossOsHomeCanonical();
+    const cliAvailable = await this.isCliAvailableCached(true);
+    const cliVersionPromise = cliAvailable
+      ? this.getCliVersionCached(Boolean(options?.refresh))
+      : Promise.resolve(undefined);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
+
+    const warnings: string[] = [];
+    let storageReadable = false;
+    let storageReadError = false;
+    let sessionCount = 0;
+
+    try {
+      const st = await fsPromises.stat(brainDir);
+      if (!st.isDirectory()) {
+        storageReadError = true;
+        warnings.push(
+          `Antigravity storage path is not a directory (${brainDir})`,
+        );
+      } else {
+        await fsPromises.access(
+          brainDir,
+          fs.constants.R_OK | fs.constants.X_OK,
+        );
+        const dirs = await this.discoverBrainSessions(true);
+        storageReadable = true;
+        const summaryIndex = await this.readConversationSummaries();
+        let validCount = 0;
+        for (const dir of dirs) {
+          if (
+            await this.buildSessionSnapshot(dir.nativeId, false, summaryIndex)
+          ) {
+            validCount++;
+          }
+        }
+        sessionCount = validCount;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        storageReadError = true;
+        warnings.push(
+          `Unable to read Antigravity storage (${brainDir}): ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      } else if (cliAvailable) {
+        warnings.push(`Antigravity storage directory not found at ${brainDir}`);
+      }
+    }
+
+    const installed = cliAvailable || storageReadable || storageReadError;
+    if (crossOs && installed) {
+      warnings.push(CROSS_OS_MOUNT_WARNING);
+    } else if (!cliAvailable && (storageReadable || storageReadError)) {
+      warnings.push(CLI_MISSING_REASON);
+    } else if (!homeFlags.supported && !this.createTransportFn && installed) {
+      warnings.push(CUSTOM_HOME_WATCH_ONLY_WARNING);
+    }
+
+    const canControl =
+      cliAvailable &&
+      !crossOs &&
+      (homeFlags.supported || Boolean(this.createTransportFn));
+    const cliVersion = await cliVersionPromise;
+
+    return {
+      id: this.id,
+      displayName: "Antigravity",
+      installed,
+      cliAvailable,
+      ...(cliVersion ? { cliVersion } : {}),
+      storagePath: brainDir,
+      storageReadable,
+      sessionCount,
+      capabilities: canControl
+        ? {
+            ...DISCOVERED_AGY_CAPABILITIES,
+            forkSession: true,
+            deleteSession: homeFlags.isDefault,
+          }
+        : { ...READ_ONLY_AGY_CAPABILITIES },
+      warnings,
+    };
+  }
+
+  async listSessions(limit = 50): Promise<UnifiedSession[]> {
+    const boundedLimit = Math.max(1, Math.min(limit, 500));
+    const discovered = await this.discoverBrainSessions();
+    // Over-fetch slightly so filtering out internal subagent conversations
+    // (which have no explicit user prompt) still fills `limit` main sessions.
+    const scanCap = Math.min(discovered.length, boundedLimit * 2 + 20);
+    const candidates = discovered.slice(0, scanCap);
+
+    // Pre-probe presence locks with bounded concurrency.
+    await this.probePresenceLocksBatch(
+      candidates.map((c) => c.nativeId),
+      false,
+    );
+
+    const [historyMap, summaryIndex] = await Promise.all([
+      this.readHistoryIndex(),
+      this.readConversationSummaries(),
+    ]);
+    const missingCwd = candidates.some(
+      (c) =>
+        !historyMap.get(c.nativeId)?.workspace &&
+        !this.createdCwdBySession.has(c.nativeId),
+    );
+    if (missingCwd) {
+      await this.getAcpListMetadata(false);
+    }
+
+    const sessions: UnifiedSession[] = [];
+    const seenIds = new Set<string>();
+    for (const item of candidates) {
+      if (sessions.length >= boundedLimit) {
+        break;
+      }
+      const session = await this.buildSessionSnapshot(
+        item.nativeId,
+        false,
+        summaryIndex,
+      );
+      if (session) {
+        sessions.push(session);
+        seenIds.add(item.nativeId);
+      }
+    }
+
+    for (const nativeId of this.createdSessions.keys()) {
+      if (seenIds.has(nativeId)) {
+        continue;
+      }
+      const session = await this.buildSessionSnapshot(
+        nativeId,
+        false,
+        summaryIndex,
+      );
+      if (session) {
+        sessions.push(session);
+        seenIds.add(nativeId);
+      }
+    }
+
+    return sessions
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, boundedLimit);
+  }
+
+  async getSession(nativeId: string): Promise<UnifiedSession | undefined> {
+    if (!isSafeNativeId(nativeId)) {
+      return undefined;
+    }
+    return this.buildSessionSnapshot(nativeId, true);
+  }
+
+  getTurnJournal(nativeId: string): TurnJournal | undefined {
+    return (
+      this.activeTails.get(nativeId)?.journal ??
+      this.managed.getTurnJournal(nativeId)
+    );
+  }
+
+  private readonly newJournal = createJournalFactory(() => this.onEventCb);
+
+  private attachJournal(nativeId: string): TurnJournal {
+    return this.managed.attachTurnJournal(nativeId, () =>
+      this.newJournal(nativeId),
+    );
+  }
+
+  async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
+    if (!isSafeNativeId(nativeId)) {
+      return [];
+    }
+    const tail = await this.ensureTail(nativeId);
+    if (!tail) {
+      return [];
+    }
+    await this.pollTail(tail, false);
+    return afterSeq > 0
+      ? tail.events.filter((e) => e.seq > afterSeq)
+      : [...tail.events];
+  }
+
+  getPendingInteractions(nativeId: string): PendingInteraction[] {
+    return this.managed.getPendingInteractions(nativeId);
+  }
+
+  hasPendingInteractions(): boolean {
+    return this.managed.hasPendingInteractions();
+  }
+
+  async hydrateSessionCwd(nativeId: string): Promise<string | undefined> {
+    if (!isSafeNativeId(nativeId)) {
+      return undefined;
+    }
+    const hist = await this.readHistoryIndex();
+    const fromHist = hist.get(nativeId)?.workspace;
+    if (fromHist) {
+      return fromHist;
+    }
+    const createdCwd =
+      this.createdSessions.get(nativeId)?.cwd ??
+      this.createdCwdBySession.get(nativeId);
+    if (createdCwd) {
+      return createdCwd;
+    }
+    const marker = await this.readForkMarker(nativeId);
+    if (marker?.cwd) {
+      return marker.cwd;
+    }
+    const acpMap = await this.getAcpListMetadata(true);
+    return acpMap.get(nativeId)?.cwd;
+  }
+
+  private getForkMarkerPath(nativeId: string): string {
+    return path.join(
+      this.getAgyHome(),
+      "brain",
+      nativeId,
+      AGY_FORK_MARKER_FILENAME,
+    );
+  }
+
+  private getConversationDbPath(nativeId: string): string {
+    return path.join(this.getAgyHome(), "conversations", `${nativeId}.db`);
+  }
+
+  private async hasNonEmptyConversationDb(nativeId: string): Promise<boolean> {
+    try {
+      const st = await fsPromises.lstat(this.getConversationDbPath(nativeId));
+      return st.isFile() && !st.isSymbolicLink() && st.size > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private getPersistedTailRevision(nativeId: string): number | undefined {
+    const tail = this.activeTails.get(nativeId);
+    if (!tail) {
+      return undefined;
+    }
+    if (tail.fileStat.size === 0 && tail.events.length === 0) {
+      return undefined;
+    }
+    return tail.lastMtimeMs || undefined;
+  }
+
+  private async readForkMarker(
+    nativeId: string,
+  ): Promise<AgyForkMarker | undefined> {
+    if (!isSafeNativeId(nativeId)) {
+      return undefined;
+    }
+    const raw = await readSafeBoundedTextFile(
+      this.getForkMarkerPath(nativeId),
+      FORK_SIDECAR_MAX_BYTES,
+    );
+    if (!raw) {
+      return undefined;
+    }
+    return parseAgyForkMarker(raw);
+  }
+
+  private async writeForkMarker(
+    nativeId: string,
+    marker: AgyForkMarker,
+    exclusive: boolean,
+  ): Promise<void> {
+    const canonicalAgyHome = await fsPromises.realpath(this.getAgyHome());
+    const brainRoot = path.join(canonicalAgyHome, "brain");
+    const brainRootIdentity = await assertSafeDescendantDir(
+      canonicalAgyHome,
+      brainRoot,
+      this.platform,
+    );
+    const sessionBrainDir = path.join(brainRoot, nativeId);
+    const sessionBrainIdentity = await assertSafeDescendantDir(
+      brainRootIdentity.canonicalDir,
+      sessionBrainDir,
+      this.platform,
+    );
+    const targetPath = path.join(sessionBrainDir, AGY_FORK_MARKER_FILENAME);
+    await writeSafeAtomicTextFile(targetPath, `${JSON.stringify(marker)}\n`, {
+      canonicalRoot: brainRootIdentity.canonicalDir,
+      expectedParent: sessionBrainIdentity,
+      exclusive,
+      platform: this.platform,
+    });
+  }
+
+  private async hasForkMarkerWithDb(nativeId: string): Promise<boolean> {
+    const [marker, hasDb] = await Promise.all([
+      this.readForkMarker(nativeId),
+      this.hasNonEmptyConversationDb(nativeId),
+    ]);
+    return Boolean(marker) && hasDb;
+  }
+
+  private async isCrossOsHomeCanonical(): Promise<boolean> {
+    return isCrossOsStorageHome(this.getAgyHome(), this.platform);
+  }
+
+  async forkSession(
+    nativeId: string,
+    input: DriverForkSessionInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Antigravity driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const agyHome = this.getAgyHome();
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
+    if (!this.createTransportFn && !homeFlags.supported) {
+      throw new AgentControlError(
+        "unsupported",
+        CUSTOM_HOME_WATCH_ONLY_WARNING,
+      );
+    }
+    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    await this.assertNotCaseMismatchedMutation(nativeId);
+
+    const verifiedCwd = await verifyAuthorizedDirectoryIdentity(
+      input.canonicalCwd,
+      input.cwdIdentity,
+      { platform: this.platform },
+    );
+    const cwd = verifiedCwd.canonicalPath;
+
+    const hasHistory =
+      (await this.hasDiskTranscript(nativeId)) ||
+      (await this.hasNonEmptyConversationDb(nativeId));
+    if (!hasHistory) {
+      throw new AgentControlError(
+        "unsupported",
+        "Session has no persisted history on disk yet",
+      );
+    }
+
+    const sourceSnapshot = await this.buildSessionSnapshot(nativeId, false);
+    const forkedTitle = deriveForkTitle(sourceSnapshot?.title, input.title);
+
+    const client = this.createAcpClient(`__fork__:${randomUUID()}`, cwd, {});
+    this.forkClients.add(client);
+
+    let forkedNativeId: string | undefined;
+    let forkDispatched = false;
+    let helperExited = false;
+    let closeTimedOut = false;
+    try {
+      const initRes = await client.initialize();
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Antigravity driver has been disposed",
+        );
+      }
+      const sessionCaps = asRecord(
+        initRes.agentCapabilities?.sessionCapabilities,
+      );
+      if (
+        !sessionCaps ||
+        sessionCaps.fork === undefined ||
+        sessionCaps.fork === false
+      ) {
+        throw new AgentControlError(
+          "unsupported",
+          "Installed Antigravity CLI does not advertise sessionCapabilities.fork",
+        );
+      }
+
+      forkDispatched = true;
+      let forkRes: Record<string, unknown>;
+      try {
+        forkRes = await client.forkSession({
+          sessionId: nativeId,
+          cwd,
+          mcpServers: [],
+        });
+      } catch (error) {
+        if (error instanceof AcpRpcError && error.code === -32601) {
+          throw new AgentControlError(
+            "unsupported",
+            "Installed Antigravity CLI does not support session/fork",
+          );
+        }
+        const msg =
+          error instanceof Error
+            ? error.message
+            : "Antigravity session/fork failed";
+        throw new AgentControlError("runtime_unavailable", msg, {
+          uncertainDispatch: true,
+        });
+      }
+
+      const rawForkId = asString(forkRes.sessionId);
+      if (this.disposed) {
+        const validForkId =
+          rawForkId && isSafeNativeId(rawForkId) && rawForkId !== nativeId
+            ? rawForkId
+            : undefined;
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Antigravity driver has been disposed",
+          {
+            uncertainDispatch: true,
+            ...(validForkId
+              ? { sessionId: makeSessionId("antigravity", validForkId) }
+              : {}),
+          },
+        );
+      }
+      if (!rawForkId || !isSafeNativeId(rawForkId) || rawForkId === nativeId) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Antigravity session/fork returned an invalid session identifier",
+        );
+      }
+      forkedNativeId = rawForkId;
+
+      // Persist fork marker FIRST (before any best-effort config setter or close)
+      // so the forked conversation is cleanly tracked across restarts even on errors.
+      const marker: AgyForkMarker = {
+        forkedFrom: makeSessionId("antigravity", nativeId),
+        title: forkedTitle,
+        cwd,
+        cwdIdentity: serializeCwdIdentity(verifiedCwd),
+        safePermissionMode: "default",
+        createdAt: new Date().toISOString(),
+      };
+      try {
+        await this.writeForkMarker(forkedNativeId, marker, true);
+      } catch (err) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `Failed to persist Antigravity fork marker: ${err instanceof Error ? err.message : String(err)}`,
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("antigravity", forkedNativeId),
+          },
+        );
+      }
+
+      // Best-effort immediate safe mode on the ephemeral fork helper; `afterLoad`
+      // enforces fail-closed before any prompt regardless.
+      const forkConfig = parseAcpLoadConfigState(forkRes, {
+        permissionConfigId: "mode",
+      });
+      if (forkConfig.current?.permissionMode !== "default") {
+        try {
+          await client.setConfigOption({
+            sessionId: forkedNativeId,
+            configId: "mode",
+            value: "default",
+          });
+        } catch (err) {
+          logger.debug(
+            `[antigravity] Best-effort mode=default after session/fork failed for ${forkedNativeId}:`,
+            err,
+          );
+        }
+      }
+
+      const exited = await client.closeAndWait(AGY_FORK_CLOSE_TIMEOUT_MS);
+      if (exited) {
+        helperExited = true;
+        this.forkClients.delete(client);
+      } else {
+        closeTimedOut = true;
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Antigravity fork helper did not exit cleanly",
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("antigravity", forkedNativeId),
+          },
+        );
+      }
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Antigravity driver has been disposed",
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("antigravity", forkedNativeId),
+          },
+        );
+      }
+
+      this.pendingConfigOverrides.set(forkedNativeId, {
+        permissionMode: "default",
+      });
+      this.recordCreatedCwd(forkedNativeId, cwd);
+      this.acpListCache = undefined;
+
+      const snapshot = await this.buildSessionSnapshot(forkedNativeId, false);
+      if (!snapshot) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Unable to load forked Antigravity session snapshot",
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("antigravity", forkedNativeId),
+          },
+        );
+      }
+      this.lastEmittedState.delete(forkedNativeId);
+      this.onSessionCb?.({
+        type: "session_upsert",
+        sessionId: snapshot.id,
+        session: snapshot,
+      });
+      return snapshot;
+    } catch (error) {
+      if (!helperExited && this.forkClients.has(client)) {
+        // Keep tracked in `forkClients` only when `closeAndWait` timed out on a
+        // lingering child so `dispose()` can still reap it; otherwise close now.
+        if (!closeTimedOut) {
+          this.forkClients.delete(client);
+          client.close();
+        }
+      }
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Failed to fork Antigravity session: ${msg}`,
+        forkDispatched && forkedNativeId
+          ? {
+              uncertainDispatch: true,
+              sessionId: makeSessionId("antigravity", forkedNativeId),
+            }
+          : undefined,
+      );
+    }
+  }
+
+  async createSession(
+    input: Omit<CreateSessionInput, "agentId" | "clientRequestId">,
+  ): Promise<CreateSessionResult> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Antigravity driver has been disposed",
+      );
+    }
+    const agyHome = this.getAgyHome();
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
+    if (!this.createTransportFn && !homeFlags.supported) {
+      throw new AgentControlError(
+        "unsupported",
+        CUSTOM_HOME_WATCH_ONLY_WARNING,
+      );
+    }
+    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    const text = input.text.trim();
+    if (!text) {
+      throw new AgentControlError(
+        "unsupported",
+        "Message text cannot be empty",
+      );
+    }
+
+    let normalizedModel = input.config?.model?.trim() || undefined;
+    let normalizedEffort =
+      input.config?.effort?.trim().toLowerCase() || undefined;
+    if (normalizedModel) {
+      const split = splitAgyModelAndEffort(normalizedModel);
+      normalizedModel = split.model;
+      if (!normalizedEffort && split.effort) {
+        normalizedEffort = split.effort;
+      }
+    }
+    if (normalizedEffort && !AGY_VALID_EFFORTS.has(normalizedEffort)) {
+      throw new AgentControlError(
+        "unsupported",
+        `Unsupported Antigravity reasoning effort "${input.config?.effort}"`,
+      );
+    }
+    const targetPermission = input.config?.permissionMode?.trim() || "default";
+    if (!AGY_VALID_MODES.has(targetPermission)) {
+      throw new AgentControlError(
+        "unsupported",
+        `Unsupported Antigravity permission mode "${targetPermission}"`,
+      );
+    }
+
+    const resolvedConfig: SessionConfig = {
+      ...(normalizedModel ? { model: normalizedModel } : {}),
+      ...(normalizedEffort ? { effort: normalizedEffort } : {}),
+      permissionMode: targetPermission,
+    };
+
+    const { nativeId } = await this.managed.createSession(
+      input.cwd.trim(),
+      text,
+      resolvedConfig,
+      input.cwdIdentity,
+    );
+    if (this.watching) {
+      this.ensureBrainWatcher();
+    }
+    let session: UnifiedSession | undefined;
+    try {
+      session = await this.buildSessionSnapshot(nativeId, false);
+    } catch (error) {
+      // Prompt write already succeeded (`managed.createSession` resolved), so
+      // mark failure as uncertainDispatch so `SessionHub` retains the idempotency
+      // key instead of allowing a retry to run turn 1 a second time.
+      throw new AgentControlError(
+        "runtime_unavailable",
+        error instanceof Error
+          ? error.message
+          : "Antigravity session snapshot failed after turn 1 dispatch",
+        {
+          uncertainDispatch: true,
+          sessionId: makeSessionId(this.id, nativeId),
+        },
+      );
+    }
+    if (!session) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Antigravity session closed before snapshot could be built",
+        {
+          uncertainDispatch: true,
+          sessionId: makeSessionId(this.id, nativeId),
+        },
+      );
+    }
+    return { session };
+  }
+
+  async sendMessage(
+    nativeId: string,
+    input: SendMessageInput,
+  ): Promise<SendMessageResult> {
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const pendingConfigsOnEntry = Array.from(
+      this.activeConfigUpdates.get(nativeId) ?? [],
+    );
+    const agyHome = this.getAgyHome();
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
+    if (!this.createTransportFn && !homeFlags.supported) {
+      throw new AgentControlError(
+        "unsupported",
+        CUSTOM_HOME_WATCH_ONLY_WARNING,
+      );
+    }
+    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    await this.assertNotCaseMismatchedMutation(nativeId);
+
+    let session = await this.buildSessionSnapshot(nativeId, true);
+    if (!session) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    // If cwd was still missing from disk metadata, perform one fresh ACP
+    // `session/list` hydration before giving up with 503.
+    if (!session.cwd) {
+      await this.getAcpListMetadata(true);
+      session = await this.buildSessionSnapshot(nativeId, true);
+      if (!session) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+    }
+
+    const awaitedConfigs = new Set<Promise<unknown>>();
+    const awaitConfigSet = async (list: Promise<unknown>[]) => {
+      for (const p of list) {
+        if (awaitedConfigs.has(p)) {
+          continue;
+        }
+        awaitedConfigs.add(p);
+        try {
+          await p;
+        } catch (err) {
+          if (err instanceof AgentControlError) {
+            throw err;
+          }
+          throw new AgentControlError(
+            "unsupported",
+            err instanceof Error
+              ? `Aborted send because pending configuration update failed: ${err.message}`
+              : "Aborted send because pending configuration update failed",
+          );
+        }
+      }
+    };
+    await awaitConfigSet(pendingConfigsOnEntry);
+    while (
+      this.configChains.has(nativeId) ||
+      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+    ) {
+      const activeSet = Array.from(
+        this.activeConfigUpdates.get(nativeId) ?? [],
+      );
+      if (activeSet.length > 0) {
+        await awaitConfigSet(activeSet);
+      } else {
+        const tail = this.configChains.get(nativeId);
+        if (tail) {
+          await awaitConfigSet([tail]);
+        }
+      }
+    }
+
+    this.sendAdmissions.set(
+      nativeId,
+      (this.sendAdmissions.get(nativeId) ?? 0) + 1,
+    );
+    try {
+      await this.ensureTail(nativeId);
+      // If a mid-turn config edit toggled `bypassPermissions` relative to the
+      // open idle child's `--dangerously-skip-permissions` flag, restart the
+      // idle child now so `managed.sendMessage` spawns with the updated CLI flag
+      // and `afterLoad` replays any deferred model/effort/mode changes.
+      const pendingBeforeTurn = this.pendingConfigOverrides.get(nativeId);
+      if (
+        pendingBeforeTurn?.permissionMode !== undefined &&
+        this.managed.hasRuntime(nativeId) &&
+        !this.managed.hasActiveTurn(nativeId)
+      ) {
+        const currentRuntimeBypass =
+          this.runtimeBypassFlag.get(nativeId) === true;
+        const wantsBypass =
+          pendingBeforeTurn.permissionMode === AGY_BYPASS_PERMISSION_MODE;
+        if (wantsBypass !== currentRuntimeBypass) {
+          const prevAcpCurrent = this.acpConfigBySession.get(nativeId)?.current;
+          const carryBase: SessionConfig = {
+            ...(prevAcpCurrent?.model ? { model: prevAcpCurrent.model } : {}),
+            ...(prevAcpCurrent?.effort
+              ? { effort: prevAcpCurrent.effort }
+              : {}),
+          };
+          const carried = applySessionSelection(carryBase, pendingBeforeTurn);
+          if (carried) {
+            this.pendingConfigOverrides.set(nativeId, carried);
+          }
+          await this.managed.releaseIdleRuntime(
+            nativeId,
+            "switching Antigravity permission mode",
+            { silent: true, preserveFileless: true },
+          );
+        }
+      }
+      return await this.managed.sendMessage(nativeId, session.cwd, input);
+    } finally {
+      const remaining = (this.sendAdmissions.get(nativeId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.sendAdmissions.delete(nativeId);
+        if (!this.disposed) {
+          void this.emitSessionUpdate(nativeId);
+        }
+      } else {
+        this.sendAdmissions.set(nativeId, remaining);
+      }
+    }
+  }
+
+  private retainClosingDeleteHelper(
+    nativeId: string,
+    waitPromise: Promise<void>,
+  ): void {
+    let set = this.closingDeleteHelpers.get(nativeId);
+    if (!set) {
+      set = new Set();
+      this.closingDeleteHelpers.set(nativeId, set);
+    }
+    set.add(waitPromise);
+    void waitPromise
+      .catch(() => undefined)
+      .finally(() => {
+        const current = this.closingDeleteHelpers.get(nativeId);
+        if (!current) {
+          return;
+        }
+        current.delete(waitPromise);
+        if (current.size === 0) {
+          this.closingDeleteHelpers.delete(nativeId);
+        }
+      });
+  }
+
+  private async inspectAgyExactCasePresence(
+    nativeId: string,
+    options?: { strict?: boolean },
+  ): Promise<{
+    hasExact: boolean;
+    hasCaseMismatch: boolean;
+  }> {
+    const agyHome = this.getAgyHome();
+    const brainDir = path.join(agyHome, "brain");
+    const convDir = path.join(agyHome, "conversations");
+    let hasExact = false;
+    let hasCaseMismatch = false;
+
+    try {
+      const brainMatch = await checkExactCaseEntry(brainDir, nativeId);
+      if (brainMatch === "exact") {
+        hasExact = true;
+      } else if (brainMatch === "case_mismatch") {
+        hasCaseMismatch = true;
+      }
+    } catch (error) {
+      if (
+        options?.strict &&
+        (error as NodeJS.ErrnoException)?.code !== "ENOENT"
+      ) {
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to inspect Antigravity brain directory before deletion",
+        );
+      }
+    }
+
+    try {
+      const names = await fsPromises.readdir(convDir);
+      const exactPrefix = `${nativeId}.`;
+      const lowerPrefix = exactPrefix.toLowerCase();
+      for (const name of names) {
+        if (name.startsWith(exactPrefix)) {
+          hasExact = true;
+        } else if (name.toLowerCase().startsWith(lowerPrefix)) {
+          hasCaseMismatch = true;
+        }
+      }
+    } catch (error) {
+      if (
+        options?.strict &&
+        (error as NodeJS.ErrnoException)?.code !== "ENOENT"
+      ) {
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to inspect Antigravity conversations directory before deletion",
+        );
+      }
+    }
+
+    return { hasExact, hasCaseMismatch };
+  }
+
+  private async assertNotCaseMismatchedMutation(
+    nativeId: string,
+  ): Promise<void> {
+    if (this.createdSessions.has(nativeId)) {
+      return;
+    }
+    const { hasExact, hasCaseMismatch } =
+      await this.inspectAgyExactCasePresence(nativeId);
+    if (!hasExact && hasCaseMismatch) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+  }
+
+  private async checkPresenceLockedForDelete(
+    nativeId: string,
+  ): Promise<"locked" | "unlocked" | "unknown"> {
+    const lockPath = path.join(
+      this.getAgyHome(),
+      "presence",
+      `${nativeId}.lock`,
+    );
+
+    if (this.probePresenceLockForDeleteOverride) {
+      try {
+        return await this.probePresenceLockForDeleteOverride(
+          lockPath,
+          nativeId,
+        );
+      } catch {
+        return "unknown";
+      }
+    }
+
+    if (this.isPresenceLockedOverride) {
+      try {
+        return (await this.isPresenceLockedOverride(lockPath, nativeId))
+          ? "locked"
+          : "unlocked";
+      } catch {
+        return "unknown";
+      }
+    }
+
+    let lockExists = false;
+    try {
+      const st = await fsPromises.lstat(lockPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return "unknown";
+      }
+      lockExists = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        lockExists = false;
+      } else {
+        return "unknown";
+      }
+    }
+
+    if (!lockExists) {
+      return "unlocked";
+    }
+
+    if (this.platform !== "win32") {
+      if (this.flockAvailableCache === undefined) {
+        this.flockAvailableCache = await isCliAvailable(
+          "flock",
+          this.platform,
+        ).catch(() => false);
+      }
+      if (this.flockAvailableCache) {
+        const res = await this.execFileFn(
+          "flock",
+          ["-n", lockPath, "true"],
+          LOCK_PROBE_TIMEOUT_MS,
+        );
+        if (res.code === 0) {
+          return "unlocked";
+        }
+        if (res.code === 1) {
+          return "locked";
+        }
+        return "unknown";
+      }
+    }
+
+    const homeFlags = resolveAgyHomeCliFlags(
+      this.getAgyHome(),
+      this.getHomeDir(),
+    );
+    if (homeFlags.isDefault && (await this.isCliAvailableCached())) {
+      const res = await this.execFileFn(
+        this.agyCommand,
+        ["conversations", "list", "--limit", "0"],
+        CONVERSATIONS_LIST_TIMEOUT_MS,
+      );
+      if (res.code !== 0) {
+        return "unknown";
+      }
+      const parsed = parseAgyConversationsListActiveIds(res.stdout);
+      if (parsed.active.has(nativeId)) {
+        return "locked";
+      }
+      if (!parsed.complete) {
+        return "unknown";
+      }
+      return "unlocked";
+    }
+
+    return "unknown";
+  }
+
+  private runAgyCleanCommand(
+    nativeId: string,
+    timeoutMs: number,
+  ): Promise<{
+    code: number | null;
+    timedOut: boolean;
+    stderr: string;
+    waitForExit?: () => Promise<void>;
+  }> {
+    if (this.runDeleteCommandOverride) {
+      return this.runDeleteCommandOverride(nativeId, timeoutMs);
+    }
+    return new Promise((resolve) => {
+      const spawnSpec = buildCliSpawnSpec(
+        this.agyCommand,
+        ["conversations", "clean", "--yes", nativeId],
+        { cwd: os.homedir(), platform: this.platform },
+      );
+      const child = spawn(spawnSpec.command, spawnSpec.args, {
+        cwd: spawnSpec.cwd,
+        env: spawnSpec.env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        ...(spawnSpec.windowsVerbatimArguments
+          ? { windowsVerbatimArguments: true }
+          : {}),
+      });
+
+      let stderr = "";
+      let exited = false;
+      let settled = false;
+      let exitResolve: (() => void) | undefined;
+      const exitPromise = new Promise<void>((res) => {
+        exitResolve = res;
+      });
+
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        if (stderr.length < 16_384) {
+          stderr += String(chunk);
+        }
+      });
+
+      const finishExit = (code: number | null) => {
+        if (!exited) {
+          exited = true;
+          exitResolve?.();
+        }
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve({ code, timedOut: false, stderr });
+        }
+      };
+
+      child.once("error", (err) => {
+        stderr = stderr || err.message;
+        finishExit(-1);
+      });
+      child.once("close", (code) => {
+        finishExit(code);
+      });
+
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        terminateChildProcess(child, {
+          platform: this.platform,
+          usesWindowsCmdWrapper: spawnSpec.usesWindowsCmdWrapper,
+        });
+        const waitGrace = Promise.race([
+          exitPromise.then(() => true),
+          new Promise<boolean>((r) => {
+            const g = setTimeout(() => r(false), AGY_CLEAN_KILL_GRACE_MS);
+            g.unref();
+          }),
+        ]);
+        void waitGrace.then((didExit) => {
+          resolve({
+            code: null,
+            timedOut: true,
+            stderr,
+            ...(didExit ? {} : { waitForExit: () => exitPromise }),
+          });
+        });
+      }, timeoutMs);
+      timer.unref();
+    });
+  }
+
+  private async removeSafeDescendantTree(
+    canonicalRoot: string,
+    targetDir: string,
+  ): Promise<void> {
+    try {
+      await fsPromises.lstat(targetDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return;
+      }
+      throw error;
+    }
+    await assertSafeDescendantDir(canonicalRoot, targetDir, this.platform);
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsPromises.readdir(targetDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return;
+      }
+      throw error;
+    }
+    for (const entry of entries) {
+      const childPath = path.join(targetDir, entry.name);
+      let lst: fs.Stats;
+      try {
+        lst = await fsPromises.lstat(childPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          continue;
+        }
+        throw error;
+      }
+      if (lst.isSymbolicLink()) {
+        throw new AgentControlError(
+          "unsupported",
+          "Refusing to delete symlink inside Antigravity session directory",
+        );
+      }
+      if (lst.isDirectory()) {
+        await this.removeSafeDescendantTree(canonicalRoot, childPath);
+      } else if (lst.isFile()) {
+        try {
+          await fsPromises.unlink(childPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            throw error;
+          }
+        }
+      } else {
+        throw new AgentControlError(
+          "unsupported",
+          "Refusing to delete special file inside Antigravity session directory",
+        );
+      }
+    }
+    try {
+      await fsPromises.rmdir(targetDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw error;
+      }
+    }
+  }
+
+  private async hasAgyConversationFiles(
+    canonicalAgyHome: string,
+    nativeId: string,
+  ): Promise<"present" | "absent" | "inconclusive"> {
+    const convDir = path.join(canonicalAgyHome, "conversations");
+    const exactPrefix = `${nativeId}.`;
+    try {
+      const convEntries = await fsPromises.readdir(convDir);
+      return convEntries.some((name) => name.startsWith(exactPrefix))
+        ? "present"
+        : "absent";
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+        ? "absent"
+        : "inconclusive";
+    }
+  }
+
+  private async removeOrphanBrainOnlySession(
+    canonicalAgyHome: string,
+    nativeId: string,
+  ): Promise<boolean> {
+    if (
+      (await this.hasAgyConversationFiles(canonicalAgyHome, nativeId)) !==
+      "absent"
+    ) {
+      return false;
+    }
+    const brainDir = path.join(canonicalAgyHome, "brain", nativeId);
+    let brainStat: fs.Stats;
+    try {
+      brainStat = await fsPromises.lstat(brainDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return false;
+      }
+      throw error;
+    }
+    if (brainStat.isSymbolicLink() || !brainStat.isDirectory()) {
+      return false;
+    }
+    await this.removeSafeDescendantTree(canonicalAgyHome, brainDir);
+
+    // Best-effort cleanup of optional orphan annotation file when regular & safe.
+    const annotationsDir = path.join(canonicalAgyHome, "annotations");
+    const annotationFile = path.join(annotationsDir, `${nativeId}.pbtxt`);
+    try {
+      await assertSafeDescendantDir(
+        canonicalAgyHome,
+        annotationsDir,
+        this.platform,
+      );
+      const st = await fsPromises.lstat(annotationFile);
+      if (st.isFile() && !st.isSymbolicLink()) {
+        await fsPromises.unlink(annotationFile);
+      }
+    } catch {
+      // Ignore absent or inaccessible optional annotation file.
+    }
+    return true;
+  }
+
+  private async reconcileAgyDeleteArtifacts(
+    canonicalAgyHome: string,
+    nativeId: string,
+    options?: { allowCleanup?: boolean },
+  ): Promise<"absent" | "present" | "inconclusive"> {
+    // 1. First verify `conversations/<id>.*` is completely absent via error-propagating readdir.
+    //    `ENOENT` on `conversations/` itself confirms absence (brain-only sessions).
+    const convPresence = await this.hasAgyConversationFiles(
+      canonicalAgyHome,
+      nativeId,
+    );
+    if (convPresence !== "absent") {
+      // Preserve `brain/<id>/.podium-fork.json` untouched while conversation files survive!
+      return convPresence;
+    }
+
+    // 2. Only after `conversations/<id>.*` is confirmed absent — and only when
+    //    the caller has verified a fresh `unlocked` presence-lock result — clean up
+    //    a leftover `brain/<id>/` directory if it contains ONLY Podium's `.podium-fork.json`.
+    const brainDir = path.join(canonicalAgyHome, "brain");
+    const sessionBrainDir = path.join(brainDir, nativeId);
+    let brainStat: fs.Stats | undefined;
+    try {
+      brainStat = await fsPromises.lstat(sessionBrainDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return "absent";
+      }
+      return "inconclusive";
+    }
+
+    if (brainStat.isSymbolicLink()) {
+      return "inconclusive";
+    }
+    if (brainStat.isDirectory() && options?.allowCleanup === true) {
+      try {
+        await assertSafeDescendantDir(
+          canonicalAgyHome,
+          sessionBrainDir,
+          this.platform,
+        );
+        const entries = await fsPromises.readdir(sessionBrainDir);
+        if (entries.length === 1 && entries[0] === AGY_FORK_MARKER_FILENAME) {
+          const markerPath = path.join(
+            sessionBrainDir,
+            AGY_FORK_MARKER_FILENAME,
+          );
+          const markerStat = await fsPromises.lstat(markerPath);
+          if (markerStat.isFile() && !markerStat.isSymbolicLink()) {
+            await fsPromises.unlink(markerPath);
+            await fsPromises.rmdir(sessionBrainDir);
+          }
+        }
+      } catch {
+        // Fall through to authoritative absence verification below.
+      }
+    }
+
+    // 3. Verify `brain/<id>` is absent.
+    try {
+      await fsPromises.lstat(sessionBrainDir);
+      return "present";
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return "absent";
+      }
+      return "inconclusive";
+    }
+  }
+
+  private finalizeDeletedAgySession(nativeId: string): void {
+    this.deleteGeneration.set(
+      nativeId,
+      (this.deleteGeneration.get(nativeId) ?? 0) + 1,
+    );
+    this.activeTails.delete(nativeId);
+    this.pendingTails.delete(nativeId);
+    this.viewedNativeIds.delete(nativeId);
+    this.lastEmittedState.delete(nativeId);
+    this.lockProbeCache.delete(nativeId);
+    this.createdSessions.delete(nativeId);
+    this.stagedCreatedSessions.delete(nativeId);
+    this.createdCwdBySession.delete(nativeId);
+    this.sessionBypassEnabled.delete(nativeId);
+    this.runtimeBypassFlag.delete(nativeId);
+    this.pendingConfigOverrides.delete(nativeId);
+    this.pendingDispatchConsume.delete(nativeId);
+    this.confirmedLivePermission.delete(nativeId);
+    this.unconfirmedReplayConfig.delete(nativeId);
+    this.acpConfigBySession.delete(nativeId);
+    this.lastErrorBySession.delete(nativeId);
+    this.idleConfigs.forget(nativeId);
+    this.acpListCache = undefined;
+  }
+
+  async deleteSession(nativeId: string): Promise<void> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Antigravity driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const agyHome = this.getAgyHome();
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
+    if (!homeFlags.isDefault) {
+      throw new AgentControlError(
+        "unsupported",
+        "Antigravity session deletion is only supported for the default Antigravity home directory",
+      );
+    }
+    if (
+      !this.runDeleteCommandOverride &&
+      !(await this.isCliAvailableCached())
+    ) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    if ((this.closingDeleteHelpers.get(nativeId)?.size ?? 0) > 0) {
+      throw new AgentControlError(
+        "session_busy",
+        "Previous Antigravity delete helper is still shutting down; try again shortly",
+      );
+    }
+    if (this.managed.hasClosingRuntime(nativeId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "Previous session process is still closing; wait a moment before delete",
+      );
+    }
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.hasActiveTurn(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot delete a session while a turn or pending request is active",
+      );
+    }
+    if (
+      this.configChains.has(nativeId) ||
+      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+    ) {
+      throw new AgentControlError(
+        "session_busy",
+        "Another operation is currently in progress on this session",
+      );
+    }
+
+    let canonicalAgyHome: string;
+    try {
+      canonicalAgyHome = await fsPromises.realpath(agyHome);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (this.createdSessions.has(nativeId)) {
+          throw new AgentControlError(
+            "unsupported",
+            "Session has no persisted history on disk yet",
+          );
+        }
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw new AgentControlError(
+        "session_busy",
+        "Unable to inspect Antigravity home directory before deletion",
+      );
+    }
+
+    const { hasExact, hasCaseMismatch } =
+      await this.inspectAgyExactCasePresence(nativeId, { strict: true });
+    if (!hasExact) {
+      if (!hasCaseMismatch && this.createdSessions.has(nativeId)) {
+        throw new AgentControlError(
+          "unsupported",
+          "Session has no persisted history on disk yet",
+        );
+      }
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    const lockBefore = await this.checkPresenceLockedForDelete(nativeId);
+    if (lockBefore !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        lockBefore === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify Antigravity session lock before deletion",
+      );
+    }
+
+    const hadRuntime = this.managed.hasRuntime(nativeId);
+    const released = await this.managed.releaseIdleRuntime(nativeId, "delete", {
+      silent: true,
+    });
+    const runtimeReleased = hadRuntime || released;
+    const postOpts = runtimeReleased ? { runtimeReleased: true } : undefined;
+
+    if (this.managed.hasClosingRuntime(nativeId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "Previous session process is still closing; wait a moment before delete",
+        postOpts,
+      );
+    }
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.hasActiveTurn(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot delete a session while a turn or pending request is active",
+        postOpts,
+      );
+    }
+
+    const lockAfter = await this.checkPresenceLockedForDelete(nativeId);
+    if (lockAfter !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        lockAfter === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify Antigravity session lock before deletion",
+        postOpts,
+      );
+    }
+
+    const cleanRes = await this.runAgyCleanCommand(
+      nativeId,
+      this.deleteTimeoutMs,
+    );
+
+    if (cleanRes.timedOut) {
+      if (cleanRes.waitForExit) {
+        this.retainClosingDeleteHelper(nativeId, cleanRes.waitForExit());
+        throw new AgentControlError(
+          "endpoint_outcome_unknown",
+          "Antigravity delete timed out and the helper process is still running. Refresh to check whether the session was deleted.",
+          postOpts,
+        );
+      }
+      const timeoutLock = await this.checkPresenceLockedForDelete(nativeId);
+      if (timeoutLock === "unlocked") {
+        const outcome = await this.reconcileAgyDeleteArtifacts(
+          canonicalAgyHome,
+          nativeId,
+          { allowCleanup: true },
+        );
+        if (outcome === "absent") {
+          this.finalizeDeletedAgySession(nativeId);
+          return;
+        }
+      }
+      throw new AgentControlError(
+        "endpoint_outcome_unknown",
+        "Antigravity delete timed out before confirmation. Refresh to check whether the session was deleted.",
+        postOpts,
+      );
+    }
+
+    const postCleanLock = await this.checkPresenceLockedForDelete(nativeId);
+    if (postCleanLock !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        postCleanLock === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify Antigravity session lock after delete attempt",
+        postOpts,
+      );
+    }
+
+    const convPresence = await this.hasAgyConversationFiles(
+      canonicalAgyHome,
+      nativeId,
+    );
+    if (cleanRes.code === 0 && convPresence === "absent") {
+      // `agy conversations clean` removes `conversations/<id>.db`, `annotations/<id>.pbtxt`,
+      // and `presence/<id>.lock`, but intentionally leaves `brain/<id>/` (transcripts,
+      // scratch, artifacts, `.podium-fork.json`) on disk. Once `agy` succeeds, the
+      // session is still unlocked, and `conversations/<id>.*` is confirmed absent,
+      // safely remove `brain/<id>/` so the session is actually gone from Podium and disk.
+      try {
+        await this.removeOrphanBrainOnlySession(canonicalAgyHome, nativeId);
+      } catch (err) {
+        if (err instanceof AgentControlError) {
+          throw new AgentControlError(err.code, err.message, postOpts);
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `Antigravity conversation deleted, but removing session files under brain/ failed: ${detail}`,
+          postOpts,
+        );
+      }
+    }
+
+    const outcome = await this.reconcileAgyDeleteArtifacts(
+      canonicalAgyHome,
+      nativeId,
+      { allowCleanup: cleanRes.code === 0 },
+    );
+    if (cleanRes.code === 0 && outcome === "absent") {
+      this.finalizeDeletedAgySession(nativeId);
+      return;
+    }
+
+    const detail = cleanRes.stderr.trim();
+    if (cleanRes.code !== 0) {
+      if (/not found|does not exist/i.test(detail)) {
+        if (outcome === "absent") {
+          this.finalizeDeletedAgySession(nativeId);
+          throw new AgentControlError(
+            "session_not_found",
+            "Session not found",
+            postOpts,
+          );
+        }
+        // Historical brain-only Antigravity sessions have no `conversations/<id>.*`
+        // entry, so `agy conversations clean` reports "not found" while leaving
+        // `brain/<id>/` intact. Once unlocked and confirmed absent from
+        // `conversations/`, safely remove the orphaned `brain/<id>/` directory.
+        if (outcome === "present") {
+          const orphanLock = await this.checkPresenceLockedForDelete(nativeId);
+          if (orphanLock !== "unlocked") {
+            throw new AgentControlError(
+              "session_busy",
+              orphanLock === "locked"
+                ? BUSY_LOCK_REASON
+                : "Unable to verify Antigravity session lock after delete attempt",
+              postOpts,
+            );
+          }
+          let removed = false;
+          try {
+            removed = await this.removeOrphanBrainOnlySession(
+              canonicalAgyHome,
+              nativeId,
+            );
+          } catch (err) {
+            if (err instanceof AgentControlError) {
+              throw new AgentControlError(err.code, err.message, postOpts);
+            }
+            const errDetail = err instanceof Error ? err.message : String(err);
+            throw new AgentControlError(
+              "runtime_unavailable",
+              `Failed to remove orphaned Antigravity session files under brain/: ${errDetail}`,
+              postOpts,
+            );
+          }
+          if (removed) {
+            const afterOrphanCleanup = await this.reconcileAgyDeleteArtifacts(
+              canonicalAgyHome,
+              nativeId,
+            );
+            if (afterOrphanCleanup === "absent") {
+              this.finalizeDeletedAgySession(nativeId);
+              return;
+            }
+          }
+        }
+      }
+      throw new AgentControlError(
+        "runtime_unavailable",
+        detail
+          ? `Antigravity delete failed: ${detail}`
+          : `Antigravity delete exited with code ${String(cleanRes.code)}`,
+        postOpts,
+      );
+    }
+
+    // Exit 0, unlocked, yet session artifacts remain on disk -> surface explicit reason.
+    throw new AgentControlError(
+      "runtime_unavailable",
+      convPresence === "present"
+        ? "Antigravity delete exited 0, but conversation files still remain on disk"
+        : "Antigravity delete completed, but session files under brain/ could not be fully removed",
+      postOpts,
+    );
+  }
+
+  async interruptTurn(nativeId: string): Promise<void> {
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    return this.managed.interruptTurn(nativeId);
+  }
+
+  async respondInteraction(
+    nativeId: string,
+    requestId: string,
+    reply: InteractionReply,
+  ): Promise<void> {
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    return this.managed.respondInteraction(nativeId, requestId, reply);
+  }
+
+  watchSession(nativeId: string): void {
+    if (!isSafeNativeId(nativeId)) {
+      return;
+    }
+    this.viewedNativeIds.add(nativeId);
+    if (this.watching) {
+      void this.ensureTail(nativeId).then((tail) => {
+        if (tail) {
+          void this.pollTail(tail, true);
+        }
+      });
+    }
+  }
+
+  unwatchSession(nativeId: string): void {
+    this.viewedNativeIds.delete(nativeId);
+    this.pruneInactiveTails();
+  }
+
+  startWatching(
+    onSession: (delta: SessionDelta) => void,
+    onEvent: (nativeId: string, streamEvent: SessionStreamEvent) => void,
+  ): void {
+    this.onSessionCb = onSession;
+    this.onEventCb = onEvent;
+    if (this.watching) {
+      return;
+    }
+    this.watching = true;
+    this.watchingSince = Date.now();
+    this.ensureBrainWatcher();
+
+    void this.triggerRescan();
+    this.pollTimer = setInterval(() => {
+      void this.triggerRescan();
+    }, this.pollIntervalMs);
+    this.pollTimer.unref();
+  }
+
+  private ensureBrainWatcher(): void {
+    if (!this.watching || this.dirWatcher) {
+      return;
+    }
+    const brainDir = path.join(this.getAgyHome(), "brain");
+    try {
+      if (fs.existsSync(brainDir)) {
+        this.dirWatcher = fs.watch(brainDir, () => {
+          void this.triggerRescan();
+        });
+        this.dirWatcher.on("error", (err) => {
+          logger.debug("AgyDriver directory watcher error:", err);
+          this.dirWatcher = undefined;
+        });
+      }
+    } catch (err) {
+      logger.debug("AgyDriver failed to watch brain dir:", err);
+    }
+  }
+
+  stopWatching(): void {
+    this.watching = false;
+    if (this.dirWatcher) {
+      this.dirWatcher.close();
+      this.dirWatcher = undefined;
+    }
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+    this.activeTails.clear();
+    this.lastEmittedState.clear();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const client of Array.from(this.forkClients)) {
+      client.close();
+    }
+    this.forkClients.clear();
+    this.managed.dispose();
+    this.pendingConfigOverrides.clear();
+    this.pendingDispatchConsume.clear();
+    this.confirmedLivePermission.clear();
+    this.unconfirmedReplayConfig.clear();
+    this.idleConfigs.clear();
+    this.acpConfigBySession.clear();
+    this.sessionBypassEnabled.clear();
+    this.runtimeBypassFlag.clear();
+    this.stagedCreatedSessions.clear();
+    this.createdSessions.clear();
+    this.createdCwdBySession.clear();
+    this.lastErrorBySession.clear();
+    this.pendingTails.clear();
+    this.latestAcpCatalog = undefined;
+    this.cliModelsCache = undefined;
+    this.cliModelsInFlight = undefined;
+    this.summaryDbCache = undefined;
+    this.summaryDbFailed = undefined;
+    this.stopWatching();
+  }
+
+  private recordCreatedCwd(nativeId: string, cwd: string): void {
+    if (this.createdCwdBySession.has(nativeId)) {
+      this.createdCwdBySession.delete(nativeId);
+    }
+    this.createdCwdBySession.set(nativeId, cwd);
+    while (this.createdCwdBySession.size > 100) {
+      const oldestKey = this.createdCwdBySession.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.createdCwdBySession.delete(oldestKey);
+    }
+  }
+
+  private applyParsedAgyConfigState(
+    nativeId: string,
+    parsed: ParsedAcpSessionConfigState,
+  ): boolean {
+    const hasAnyOptions =
+      parsed.models.length > 0 ||
+      parsed.efforts.length > 0 ||
+      parsed.permissionModes.length > 0;
+    const hasAnyCurrent = Boolean(
+      parsed.current &&
+      (parsed.current.model !== undefined ||
+        parsed.current.effort !== undefined ||
+        parsed.current.permissionMode !== undefined),
+    );
+    if (hasAnyOptions) {
+      this.acpConfigBySession.set(nativeId, parsed);
+      this.recordSharedCatalog(parsed);
+      return true;
+    }
+    if (hasAnyCurrent) {
+      const existing = this.acpConfigBySession.get(nativeId);
+      this.acpConfigBySession.set(nativeId, {
+        models: existing?.models ?? this.latestAcpCatalog?.models.slice() ?? [],
+        efforts:
+          existing?.efforts ?? this.latestAcpCatalog?.efforts.slice() ?? [],
+        permissionModes:
+          existing?.permissionModes ??
+          this.latestAcpCatalog?.permissionModes.slice() ??
+          [],
+        current: mergeConfigValues(existing?.current, parsed.current) ?? {},
+        configIds: existing?.configIds ?? parsed.configIds,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  private applyAgyConfigUpdate(
+    nativeId: string,
+    update: Record<string, unknown>,
+    emitUpdate: boolean,
+  ): void {
+    if (Array.isArray(update.configOptions)) {
+      const parsed = parseAcpConfigOptionsList(update.configOptions, {
+        permissionConfigId: "mode",
+      });
+      if (this.applyParsedAgyConfigState(nativeId, parsed)) {
+        if (emitUpdate) {
+          void this.emitSessionUpdate(nativeId);
+        }
+      }
+      return;
+    }
+    const currentModeId = asString(update.currentModeId);
+    if (currentModeId) {
+      const existing = this.acpConfigBySession.get(nativeId);
+      const nextState: ParsedAcpSessionConfigState = existing
+        ? {
+            ...existing,
+            current: {
+              ...existing.current,
+              permissionMode: currentModeId,
+            },
+          }
+        : {
+            models: this.latestAcpCatalog?.models.slice() ?? [],
+            efforts: this.latestAcpCatalog?.efforts.slice() ?? [],
+            permissionModes:
+              this.latestAcpCatalog?.permissionModes.slice() ?? [],
+            current: { permissionMode: currentModeId },
+            configIds: { permissionMode: "mode" },
+          };
+      this.acpConfigBySession.set(nativeId, nextState);
+      if (emitUpdate) {
+        void this.emitSessionUpdate(nativeId);
+      }
+    }
+  }
+
+  private async hasDiskTranscript(nativeId: string): Promise<boolean> {
+    return Boolean((await this.resolveTranscript(nativeId))?.stat.size);
+  }
+
+  private async handlePostRuntimeClose(
+    nativeId: string,
+    terminalError?: string,
+    silent = false,
+    preserveFileless = false,
+  ): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    if (preserveFileless) {
+      // Preserve fileless metadata while still re-emitting when the closing
+      // guard finishes so `capabilities.configureSession` recovers from false.
+      if (!this.managed.hasRuntime(nativeId)) {
+        this.lastEmittedState.delete(nativeId);
+        await this.emitSessionUpdate(nativeId);
+      }
+      return;
+    }
+    const hasDisk =
+      (await this.hasDiskTranscript(nativeId)) ||
+      (await this.hasForkMarkerWithDb(nativeId));
+    if (this.disposed || this.managed.hasRuntime(nativeId)) {
+      return;
+    }
+    this.stagedCreatedSessions.delete(nativeId);
+    if (!hasDisk) {
+      const wasCreated = this.createdSessions.delete(nativeId);
+      this.createdCwdBySession.delete(nativeId);
+      this.sessionBypassEnabled.delete(nativeId);
+      this.activeTails.delete(nativeId);
+      this.lastErrorBySession.delete(nativeId);
+      this.lastEmittedState.delete(nativeId);
+      if (wasCreated && !silent) {
+        this.onSessionCb?.({
+          type: "session_removed",
+          sessionId: makeSessionId(this.id, nativeId),
+          ...(terminalError ? { reason: terminalError } : {}),
+        });
+      }
+      return;
+    }
+    if (terminalError) {
+      this.lastErrorBySession.set(nativeId, terminalError);
+    }
+    if (this.lastEmittedState.has(nativeId)) {
+      // Force the post-close update to emit while retaining awareness that the
+      // session was previously emitted so a late subagent reclassification can
+      // still retract it with `session_removed`.
+      this.lastEmittedState.set(nativeId, "");
+    }
+    if (!silent) {
+      await this.emitSessionUpdate(nativeId);
+    }
+  }
+
+  private recordSharedCatalog(parsed: ParsedAcpSessionConfigState): void {
+    const prev = this.latestAcpCatalog;
+    this.latestAcpCatalog = {
+      models:
+        parsed.models.length > 0 ? parsed.models.slice() : (prev?.models ?? []),
+      efforts:
+        parsed.efforts.length > 0
+          ? parsed.efforts.slice()
+          : (prev?.efforts ?? []),
+      permissionModes:
+        parsed.permissionModes.length > 0
+          ? parsed.permissionModes.slice()
+          : (prev?.permissionModes ?? []),
+    };
+  }
+
+  private consumePendingOverrides(
+    nativeId: string,
+    applied: SessionConfig,
+    options?: { clearStaleEffort?: boolean },
+  ): void {
+    const prev = this.pendingConfigOverrides.get(nativeId);
+    if (!prev) {
+      return;
+    }
+    const remaining: SessionConfig = { ...prev };
+    if (applied.model !== undefined) {
+      delete remaining.model;
+    }
+    if (applied.effort !== undefined || options?.clearStaleEffort) {
+      delete remaining.effort;
+    }
+    if (applied.permissionMode !== undefined) {
+      delete remaining.permissionMode;
+    }
+    if (Object.keys(remaining).length === 0) {
+      this.pendingConfigOverrides.delete(nativeId);
+    } else {
+      this.pendingConfigOverrides.set(nativeId, remaining);
+    }
+  }
+
+  private async persistPreTurnForkModeIfNeeded(
+    nativeId: string,
+    mode: string,
+    options?: { downgradesOnly?: boolean },
+  ): Promise<void> {
+    if (await this.hasDiskTranscript(nativeId)) {
+      return;
+    }
+    const existing = await this.readForkMarker(nativeId);
+    if (!existing || existing.explicitPermissionMode === mode) {
+      return;
+    }
+    if (
+      options?.downgradesOnly &&
+      !isAgyPermissionDowngrade(
+        mode,
+        existing.explicitPermissionMode,
+        existing.safePermissionMode,
+      )
+    ) {
+      return;
+    }
+    try {
+      await this.writeForkMarker(
+        nativeId,
+        {
+          ...existing,
+          explicitPermissionMode: mode,
+        },
+        false,
+      );
+    } catch (err) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Failed to persist Antigravity fork permissionMode: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private async fetchAgyCliModels(): Promise<SessionConfigOption[]> {
+    const now = Date.now();
+    if (
+      this.cliModelsCache &&
+      now - this.cliModelsCache.fetchedAt < ACP_LIST_CACHE_MS
+    ) {
+      return this.cliModelsCache.models;
+    }
+    if (now - this.cliModelsFailedAt < CLI_MODELS_FAILURE_BACKOFF_MS) {
+      return this.cliModelsCache?.models ?? [];
+    }
+    if (this.cliModelsInFlight) {
+      return this.cliModelsInFlight;
+    }
+
+    const task = (async (): Promise<SessionConfigOption[]> => {
+      if (this.createTransportFn || this.disposed) {
+        return [];
+      }
+      const homeFlags = resolveAgyHomeCliFlags(
+        this.getAgyHome(),
+        this.getHomeDir(),
+      );
+      if (!homeFlags.supported) {
+        return [];
+      }
+      const spec = buildCliSpawnSpec(
+        this.agyCommand,
+        ["models", ...homeFlags.extraArgs],
+        {
+          cwd: os.tmpdir(),
+          platform: this.platform,
+        },
+      );
+      return new Promise<SessionConfigOption[]>((resolve) => {
+        let settled = false;
+        let stdout = "";
+        let killTimer: NodeJS.Timeout | undefined;
+        const finish = (models: SessionConfigOption[]) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          if (killTimer) {
+            clearTimeout(killTimer);
+            killTimer = undefined;
+          }
+          resolve(models);
+        };
+        const child = spawn(spec.command, spec.args, {
+          cwd: spec.cwd,
+          env: spec.env,
+          stdio: ["ignore", "pipe", "ignore"],
+          windowsHide: true,
+          ...(spec.windowsVerbatimArguments
+            ? { windowsVerbatimArguments: true }
+            : {}),
+        });
+        const timer = setTimeout(() => {
+          killTimer = terminateChildProcess(child, {
+            platform: this.platform,
+            usesWindowsCmdWrapper: spec.usesWindowsCmdWrapper,
+            graceMs: 0,
+          });
+          this.cliModelsFailedAt = Date.now();
+          logger.debug("`agy models` timed out");
+          finish(this.cliModelsCache?.models ?? []);
+        }, CONVERSATIONS_LIST_TIMEOUT_MS);
+        timer.unref();
+        child.stdout?.on("data", (chunk: Buffer) => {
+          if (stdout.length < 2 * 1024 * 1024) {
+            stdout += chunk.toString("utf8");
+          }
+        });
+        child.on("error", (err) => {
+          this.cliModelsFailedAt = Date.now();
+          logger.debug("`agy models` failed:", err);
+          finish(this.cliModelsCache?.models ?? []);
+        });
+        child.on("close", (code) => {
+          if (killTimer) {
+            clearTimeout(killTimer);
+            killTimer = undefined;
+          }
+          if (code !== 0) {
+            this.cliModelsFailedAt = Date.now();
+            logger.debug(`\`agy models\` exited with code ${code}`);
+            finish(this.cliModelsCache?.models ?? []);
+            return;
+          }
+          const parsed = parseAgyModelsCliOutput(stdout);
+          if (!this.disposed) {
+            this.cliModelsCache = {
+              fetchedAt: Date.now(),
+              models: parsed.models,
+            };
+          }
+          finish(parsed.models);
+        });
+      });
+    })().finally(() => {
+      if (this.cliModelsInFlight === task) {
+        this.cliModelsInFlight = undefined;
+      }
+    });
+
+    this.cliModelsInFlight = task;
+    return task;
+  }
+
+  private async applyAgyAcpConfigPatch(
+    nativeId: string,
+    client: AcpClient,
+    patch: UpdateSessionConfigInput,
+    appliedOut: SessionConfig = {},
+    failureState?: { failedField?: keyof SessionConfig },
+  ): Promise<SessionConfig> {
+    const applyOne = async (configId: string, value: string) => {
+      // Apply `res.configOptions` synchronously inside `onResult` (wire receive order)
+      // so a trailing `session/update` notification in the same stdout chunk is never
+      // overwritten after `await` resumes.
+      await client.setConfigOption({
+        sessionId: nativeId,
+        configId,
+        value,
+        onResult: (res) => {
+          if (Array.isArray(res.configOptions)) {
+            const parsed = parseAcpConfigOptionsList(res.configOptions, {
+              permissionConfigId: "mode",
+            });
+            this.applyParsedAgyConfigState(nativeId, parsed);
+          }
+        },
+      });
+    };
+
+    if (patch.model !== undefined) {
+      if (failureState) {
+        failureState.failedField = "model";
+      }
+      await applyOne("model", patch.model);
+      const effectiveModel =
+        this.acpConfigBySession.get(nativeId)?.current?.model;
+      if (effectiveModel !== undefined && effectiveModel !== patch.model) {
+        throw new AgentControlError(
+          "unsupported",
+          `Antigravity failed to confirm model "${patch.model}" (effective: ${effectiveModel})`,
+        );
+      }
+      appliedOut.model = patch.model;
+      if (failureState) {
+        failureState.failedField = undefined;
+      }
+    }
+    if (patch.effort !== undefined) {
+      if (failureState) {
+        failureState.failedField = "effort";
+      }
+      await applyOne("thought_level", patch.effort);
+      const effectiveEffort =
+        this.acpConfigBySession.get(nativeId)?.current?.effort;
+      if (effectiveEffort !== undefined && effectiveEffort !== patch.effort) {
+        throw new AgentControlError(
+          "unsupported",
+          `Antigravity failed to confirm reasoning effort "${patch.effort}" (effective: ${effectiveEffort})`,
+        );
+      }
+      appliedOut.effort = patch.effort;
+      if (failureState) {
+        failureState.failedField = undefined;
+      }
+    }
+    if (patch.permissionMode !== undefined) {
+      if (failureState) {
+        failureState.failedField = "permissionMode";
+      }
+      await applyOne("mode", patch.permissionMode);
+      const effectivePerm =
+        this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+      if (effectivePerm !== patch.permissionMode) {
+        throw new AgentControlError(
+          "unsupported",
+          `Antigravity failed to confirm permission mode "${patch.permissionMode}" (effective: ${effectivePerm ?? "unknown"})`,
+        );
+      }
+      appliedOut.permissionMode = patch.permissionMode;
+      if (failureState) {
+        failureState.failedField = undefined;
+      }
+    }
+    return appliedOut;
+  }
+
+  async getConfigOptions(nativeId?: string): Promise<SessionConfigOptions> {
+    const agyHome = this.getAgyHome();
+    const crossOs = await this.isCrossOsHomeCanonical();
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
+    const cliAvailable =
+      Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
+    let session: UnifiedSession | undefined;
+    if (nativeId) {
+      session = await this.buildSessionSnapshot(nativeId, true);
+    }
+
+    const sessionCatalog = nativeId
+      ? this.acpConfigBySession.get(nativeId)
+      : undefined;
+    const sharedCatalog = this.latestAcpCatalog;
+
+    let models: SessionConfigOption[] = [];
+    if (sessionCatalog && sessionCatalog.models.length > 0) {
+      models = sessionCatalog.models.slice();
+    } else if (sharedCatalog && sharedCatalog.models.length > 0) {
+      models = sharedCatalog.models.slice();
+    } else if (
+      cliAvailable &&
+      !crossOs &&
+      (homeFlags.supported || this.createTransportFn)
+    ) {
+      models = (await this.fetchAgyCliModels()).slice();
+    }
+
+    // If ACP provided base models without per-model `supportedEfforts`, enrich from `agy models`.
+    if (
+      models.length > 0 &&
+      models.every((m) => m.supportedEfforts === undefined) &&
+      cliAvailable &&
+      !crossOs &&
+      homeFlags.supported &&
+      !this.createTransportFn
+    ) {
+      const cliModels = await this.fetchAgyCliModels();
+      if (cliModels.length > 0) {
+        const byVal = new Map(cliModels.map((m) => [m.value, m]));
+        models = models.map((m) => {
+          const extra = byVal.get(m.value);
+          return extra?.supportedEfforts !== undefined
+            ? { ...m, supportedEfforts: extra.supportedEfforts }
+            : m;
+        });
+      }
+    }
+
+    // Never leak another session's `current` config into a different session
+    // or into agent-level discovery (`nativeId === undefined`).
+    const current = nativeId
+      ? applySessionSelection(sessionCatalog?.current, session?.config)
+      : undefined;
+    if (current?.model && !models.some((m) => m.value === current.model)) {
+      models.unshift({ value: current.model, label: current.model });
+    }
+
+    const selectedModelMeta = current?.model
+      ? models.find((m) => m.value === current.model)
+      : undefined;
+    const pendingModelDiffers = Boolean(
+      sessionCatalog &&
+      current?.model &&
+      sessionCatalog.current?.model &&
+      current.model !== sessionCatalog.current.model,
+    );
+    let efforts: SessionConfigOption[];
+    if (sessionCatalog && !pendingModelDiffers) {
+      // Live ACP `session/load` or `config_option_update` is authoritative for
+      // whether `thought_level` exists for the loaded model.
+      efforts = sessionCatalog.efforts.slice();
+    } else if (selectedModelMeta?.supportedEfforts !== undefined) {
+      efforts = selectedModelMeta.supportedEfforts.map((value) => ({
+        value,
+        label: formatEffortLabel(value),
+      }));
+    } else if (sharedCatalog && sharedCatalog.efforts.length > 0) {
+      efforts = sharedCatalog.efforts.slice();
+    } else if (sessionCatalog && sessionCatalog.efforts.length > 0) {
+      efforts = sessionCatalog.efforts.slice();
+    } else if (selectedModelMeta) {
+      // Model came from an ACP catalog that advertised no `thought_level` option.
+      efforts = [];
+    } else if (
+      models.length > 0 &&
+      models.every(
+        (m) =>
+          m.supportedEfforts !== undefined && m.supportedEfforts.length === 0,
+      )
+    ) {
+      // Agent-level catalog contains only models known to have no effort variants.
+      efforts = [];
+    } else if (
+      models.length > 0 &&
+      sharedCatalog &&
+      sharedCatalog.efforts.length === 0
+    ) {
+      // Agent-level catalog came from ACP without any `thought_level` option.
+      efforts = [];
+    } else {
+      efforts = [
+        { value: "low", label: "Low" },
+        { value: "medium", label: "Medium" },
+        { value: "high", label: "High" },
+        { value: "xhigh", label: "XHigh" },
+      ];
+    }
+    if (
+      current?.effort &&
+      efforts.length > 0 &&
+      selectedModelMeta?.supportedEfforts === undefined &&
+      !efforts.some((e) => e.value === current.effort)
+    ) {
+      efforts.push({
+        value: current.effort,
+        label: formatEffortLabel(current.effort),
+      });
+    }
+
+    const basePermissionModes = (
+      sessionCatalog && sessionCatalog.permissionModes.length > 0
+        ? sessionCatalog.permissionModes
+        : sharedCatalog && sharedCatalog.permissionModes.length > 0
+          ? sharedCatalog.permissionModes
+          : AGY_FALLBACK_MODES
+    ).slice();
+    const permissionModes = basePermissionModes.some(
+      (opt) => opt.value === AGY_BYPASS_PERMISSION_MODE,
+    )
+      ? basePermissionModes
+      : [...basePermissionModes, AGY_BYPASS_MODE_OPTION];
+
+    const canConfigure = session
+      ? session.capabilities.configureSession
+      : !crossOs &&
+        cliAvailable &&
+        (homeFlags.supported || Boolean(this.createTransportFn));
+
+    return {
+      models,
+      efforts,
+      permissionModes,
+      ...(current ? { current } : {}),
+      editable: {
+        model: canConfigure && models.length > 0,
+        effort: canConfigure && efforts.length > 0,
+        permissionMode: canConfigure && permissionModes.length > 0,
+      },
+    };
+  }
+
+  async updateSessionConfig(
+    nativeId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Antigravity driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (
+      patch.permissionMode !== undefined &&
+      !AGY_VALID_MODES.has(patch.permissionMode)
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        `Unsupported Antigravity mode "${patch.permissionMode}"`,
+      );
+    }
+    if (
+      patch.effort !== undefined &&
+      !AGY_VALID_EFFORTS.has(patch.effort.toLowerCase())
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        `Unsupported Antigravity reasoning effort "${patch.effort}"`,
+      );
+    }
+    // Register into `configChains` / `activeConfigUpdates` synchronously BEFORE
+    // any await so a concurrent `sendMessage` / queue auto-drain cannot slip
+    // ahead of an in-flight mid-turn permission downgrade.
+    const prev = this.configChains.get(nativeId) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(() => this.performUpdateSessionConfig(nativeId, patch));
+    this.configChains.set(nativeId, run);
+    let activeSet = this.activeConfigUpdates.get(nativeId);
+    if (!activeSet) {
+      activeSet = new Set();
+      this.activeConfigUpdates.set(nativeId, activeSet);
+    }
+    activeSet.add(run);
+    try {
+      return await run;
+    } finally {
+      activeSet.delete(run);
+      if (activeSet.size === 0) {
+        this.activeConfigUpdates.delete(nativeId);
+      }
+      if (this.configChains.get(nativeId) === run) {
+        this.configChains.delete(nativeId);
+      }
+    }
+  }
+
+  private async performUpdateSessionConfig(
+    nativeId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Antigravity driver has been disposed",
+      );
+    }
+    const agyHome = this.getAgyHome();
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
+    if (!homeFlags.supported && !this.createTransportFn) {
+      throw new AgentControlError(
+        "unsupported",
+        CUSTOM_HOME_WATCH_ONLY_WARNING,
+      );
+    }
+    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    await this.assertNotCaseMismatchedMutation(nativeId);
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.isTransitioning(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot change configuration while a turn is starting or waiting for input; wait for completion first",
+      );
+    }
+    const runtimeBeforeCheck = this.managed.getRuntime(nativeId);
+    const isRunningTurnBeforeCheck = Boolean(
+      runtimeBeforeCheck &&
+      (runtimeBeforeCheck.turnInFlight ||
+        runtimeBeforeCheck.status === "running"),
+    );
+    // `agy acp --stdio` acquires `presence/<id>.lock` while running our own turn,
+    // matching `buildSessionSnapshot`: only probe external presence locks when idle.
+    if (
+      !isRunningTurnBeforeCheck &&
+      (await this.checkPresenceLocked(nativeId, true))
+    ) {
+      this.managed.retireIdleForExternalLock(nativeId);
+      this.clearElevatedPendingOnExternalLock(nativeId);
+      void this.emitSessionUpdate(nativeId);
+      throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+    }
+
+    const existingSnap = await this.buildSessionSnapshot(nativeId, false);
+    if (!existingSnap) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    const normalizedModel = patch.model
+      ? splitAgyModelAndEffort(patch.model).model
+      : undefined;
+    const normalizedPatch: UpdateSessionConfigInput = {
+      ...(normalizedModel ? { model: normalizedModel } : {}),
+      ...(patch.effort ? { effort: patch.effort.toLowerCase() } : {}),
+      ...(patch.permissionMode ? { permissionMode: patch.permissionMode } : {}),
+    };
+
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.isTransitioning(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot change configuration while a turn is starting or waiting for input; wait for completion first",
+      );
+    }
+
+    const appliedLive: SessionConfig = {};
+    const runtime = this.managed.getRuntime(nativeId);
+    if (
+      existingSnap.status === "waiting_approval" ||
+      existingSnap.status === "waiting_question" ||
+      (existingSnap.status === "running" && !runtime)
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot change configuration while a turn is waiting for input or running externally; wait for completion first",
+      );
+    }
+    const runtimeOpen = Boolean(runtime);
+    const isRunningTurn = Boolean(
+      runtime && (runtime.turnInFlight || runtime.status === "running"),
+    );
+    const currentRuntimeBypass = this.runtimeBypassFlag.get(nativeId) === true;
+    const effectiveSelection =
+      applySessionSelection(
+        this.pendingConfigOverrides.get(nativeId),
+        normalizedPatch,
+      ) ?? normalizedPatch;
+    const permChange = normalizedPatch.permissionMode;
+    const effectivePerm = effectiveSelection.permissionMode;
+    const needsRuntimeRestartForBypass =
+      runtimeOpen &&
+      !isRunningTurn &&
+      effectivePerm !== undefined &&
+      (effectivePerm === AGY_BYPASS_PERMISSION_MODE) !== currentRuntimeBypass;
+
+    if (isRunningTurn) {
+      // Defer mid-turn edits until the next turn starts (including queued
+      // auto-drain) so the active turn runs unmodified. Pre-turn fork marker
+      // persistence is also deferred until `beforePrompt` / `afterLoad`.
+      if (permChange !== undefined) {
+        this.confirmedLivePermission.delete(nativeId);
+        if (permChange === AGY_BYPASS_PERMISSION_MODE) {
+          this.sessionBypassEnabled.add(nativeId);
+        } else {
+          this.sessionBypassEnabled.delete(nativeId);
+        }
+      }
+      this.pendingConfigOverrides.set(nativeId, effectiveSelection);
+    } else if (needsRuntimeRestartForBypass) {
+      // `--dangerously-skip-permissions` is a process-level CLI flag on `agy acp`,
+      // so toggling into or out of `bypassPermissions` requires closing the idle
+      // ACP child BEFORE persisting any fork marker (so a rejected/timed-out
+      // release never leaves a broader mode written to `.podium-fork.json`).
+      const prevAcpCurrent = this.acpConfigBySession.get(nativeId)?.current;
+      await this.managed.releaseIdleRuntime(
+        nativeId,
+        "switching Antigravity permission mode",
+        { silent: true, preserveFileless: true },
+      );
+      this.confirmedLivePermission.delete(nativeId);
+      if (await this.checkPresenceLocked(nativeId, true)) {
+        this.clearElevatedPendingOnExternalLock(nativeId);
+        this.lastEmittedState.delete(nativeId);
+        void this.emitSessionUpdate(nativeId);
+        throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+      }
+      if (permChange !== undefined) {
+        await this.persistPreTurnForkModeIfNeeded(nativeId, permChange);
+      }
+      if (effectivePerm === AGY_BYPASS_PERMISSION_MODE) {
+        this.sessionBypassEnabled.add(nativeId);
+      } else {
+        this.sessionBypassEnabled.delete(nativeId);
+      }
+      const carryBase: SessionConfig = {
+        ...(prevAcpCurrent?.model ? { model: prevAcpCurrent.model } : {}),
+        ...(prevAcpCurrent?.effort ? { effort: prevAcpCurrent.effort } : {}),
+      };
+      const nextPending = applySessionSelection(carryBase, effectiveSelection);
+      if (nextPending) {
+        this.pendingConfigOverrides.set(nativeId, nextPending);
+      }
+    } else {
+      const existingPending = this.pendingConfigOverrides.get(nativeId);
+      const preRequestCurrent = this.acpConfigBySession.get(nativeId)?.current;
+      const preRequestPerm =
+        this.confirmedLivePermission.get(nativeId) ??
+        preRequestCurrent?.permissionMode;
+      const livePatch: UpdateSessionConfigInput = {
+        ...(effectiveSelection.model !== undefined
+          ? { model: effectiveSelection.model }
+          : {}),
+        ...(effectiveSelection.effort !== undefined
+          ? { effort: effectiveSelection.effort }
+          : {}),
+        ...(effectiveSelection.permissionMode !== undefined &&
+        effectiveSelection.permissionMode !== AGY_BYPASS_PERMISSION_MODE
+          ? { permissionMode: effectiveSelection.permissionMode }
+          : {}),
+      };
+      const failureState: { failedField?: keyof SessionConfig } = {};
+      let activeApply: { applied: true; result: void } | { applied: false };
+      try {
+        activeApply = await this.managed.withActiveClient(
+          nativeId,
+          async (client) => {
+            if (
+              livePatch.model !== undefined ||
+              livePatch.effort !== undefined ||
+              livePatch.permissionMode !== undefined
+            ) {
+              await this.applyAgyAcpConfigPatch(
+                nativeId,
+                client,
+                livePatch,
+                appliedLive,
+                failureState,
+              );
+            }
+          },
+        );
+      } catch (error) {
+        const ambiguousPermTimeout =
+          failureState.failedField === "permissionMode" &&
+          error instanceof AcpRpcError &&
+          error.timedOut === true;
+        const runtimeClosed = !this.managed.hasRuntime(nativeId);
+        if (ambiguousPermTimeout || runtimeClosed) {
+          delete appliedLive.model;
+          delete appliedLive.effort;
+          delete appliedLive.permissionMode;
+          if (ambiguousPermTimeout) {
+            if (preRequestPerm === "plan") {
+              this.confirmedLivePermission.set(nativeId, "plan");
+            }
+            await this.managed
+              .releaseIdleRuntime(
+                nativeId,
+                "closing runtime after timed-out permission update",
+                { silent: true, preserveFileless: true },
+              )
+              .catch(() => undefined);
+          }
+          if (
+            runtimeClosed &&
+            !ambiguousPermTimeout &&
+            !(error instanceof AgentControlError) &&
+            !(error instanceof AcpRpcError && typeof error.code === "number")
+          ) {
+            failureState.failedField = undefined;
+          }
+        }
+        const toConsume: SessionConfig = { ...appliedLive };
+        if (
+          failureState.failedField &&
+          normalizedPatch[failureState.failedField] === undefined &&
+          existingPending?.[failureState.failedField] !== undefined
+        ) {
+          toConsume[failureState.failedField] =
+            existingPending[failureState.failedField];
+        }
+        if (Object.keys(toConsume).length > 0) {
+          this.consumePendingOverrides(nativeId, toConsume, {
+            clearStaleEffort:
+              appliedLive.model !== undefined &&
+              normalizedPatch.effort === undefined,
+          });
+          this.lastEmittedState.delete(nativeId);
+          void this.emitSessionUpdate(nativeId);
+        }
+        if (ambiguousPermTimeout && preRequestPerm === "plan") {
+          const revision = this.getPersistedTailRevision(nativeId);
+          const restoredIdle = mergeConfigValues(
+            this.idleConfigs.get(nativeId, revision) ?? preRequestCurrent,
+            { permissionMode: "plan" },
+          );
+          this.idleConfigs.remember(nativeId, revision, restoredIdle);
+          this.lastEmittedState.delete(nativeId);
+          void this.emitSessionUpdate(nativeId);
+        }
+        if (error instanceof AgentControlError) {
+          throw error;
+        }
+        throw new AgentControlError(
+          "unsupported",
+          error instanceof Error
+            ? error.message
+            : "Failed to apply Antigravity configuration change",
+        );
+      }
+
+      if (activeApply.applied) {
+        if (effectivePerm === AGY_BYPASS_PERMISSION_MODE) {
+          this.sessionBypassEnabled.add(nativeId);
+          appliedLive.permissionMode = AGY_BYPASS_PERMISSION_MODE;
+        } else if (appliedLive.permissionMode !== undefined) {
+          this.sessionBypassEnabled.delete(nativeId);
+        }
+        const liveRuntime = this.managed.getRuntime(nativeId);
+        if (!liveRuntime) {
+          const restored = applySessionSelection(
+            this.pendingConfigOverrides.get(nativeId),
+            appliedLive,
+          );
+          if (restored) {
+            this.pendingConfigOverrides.set(nativeId, restored);
+          }
+          if (appliedLive.permissionMode !== undefined) {
+            if (appliedLive.permissionMode === AGY_BYPASS_PERMISSION_MODE) {
+              this.sessionBypassEnabled.add(nativeId);
+            } else {
+              this.sessionBypassEnabled.delete(nativeId);
+            }
+          }
+        } else {
+          if (await this.checkPresenceLocked(nativeId, true)) {
+            const restored = applySessionSelection(
+              this.pendingConfigOverrides.get(nativeId),
+              appliedLive,
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
+            }
+            this.managed.retireIdleForExternalLock(nativeId);
+            this.clearElevatedPendingOnExternalLock(nativeId);
+            this.lastEmittedState.delete(nativeId);
+            void this.emitSessionUpdate(nativeId);
+            throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+          }
+          const expectedLivePerm = appliedLive.permissionMode;
+          if (expectedLivePerm !== undefined) {
+            const reverted =
+              expectedLivePerm === AGY_BYPASS_PERMISSION_MODE
+                ? this.runtimeBypassFlag.get(nativeId) !== true
+                : this.acpConfigBySession.get(nativeId)?.current
+                    ?.permissionMode !== expectedLivePerm;
+            if (reverted) {
+              const finalPerm =
+                expectedLivePerm === AGY_BYPASS_PERMISSION_MODE
+                  ? (this.acpConfigBySession.get(nativeId)?.current
+                      ?.permissionMode ?? "default")
+                  : this.acpConfigBySession.get(nativeId)?.current
+                      ?.permissionMode;
+              const toConsume: SessionConfig = { ...appliedLive };
+              delete toConsume.permissionMode;
+              if (Object.keys(toConsume).length > 0) {
+                this.consumePendingOverrides(nativeId, toConsume, {
+                  clearStaleEffort:
+                    appliedLive.model !== undefined &&
+                    normalizedPatch.effort === undefined,
+                });
+              }
+              const nextPending = applySessionSelection(
+                this.pendingConfigOverrides.get(nativeId),
+                { permissionMode: expectedLivePerm },
+              );
+              if (nextPending) {
+                this.pendingConfigOverrides.set(nativeId, nextPending);
+              }
+              this.lastEmittedState.delete(nativeId);
+              void this.emitSessionUpdate(nativeId);
+              throw new AgentControlError(
+                "unsupported",
+                `Antigravity permission mode reverted to "${finalPerm ?? "unknown"}" (expected "${expectedLivePerm}")`,
+              );
+            }
+            // Persist pre-turn fork mode as the LAST step that can fail, only
+            // after live RPC confirmation, lock recheck, and sync mode verification.
+            try {
+              await this.persistPreTurnForkModeIfNeeded(
+                nativeId,
+                expectedLivePerm,
+              );
+            } catch (persistErr) {
+              await this.managed
+                .releaseIdleRuntime(
+                  nativeId,
+                  "closing runtime after failed fork mode persistence",
+                  { silent: true, preserveFileless: true },
+                )
+                .catch(() => undefined);
+              throw persistErr;
+            }
+          }
+          if (this.managed.hasRuntime(nativeId)) {
+            this.consumePendingOverrides(nativeId, appliedLive, {
+              clearStaleEffort:
+                appliedLive.model !== undefined &&
+                normalizedPatch.effort === undefined,
+            });
+            if (expectedLivePerm !== undefined) {
+              this.confirmedLivePermission.set(nativeId, expectedLivePerm);
+            }
+          } else {
+            // Idle child exited during `persistPreTurnForkModeIfNeeded`: restore
+            // all applied fields so the replacement child replays them.
+            const restored = applySessionSelection(
+              this.pendingConfigOverrides.get(nativeId),
+              appliedLive,
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
+            }
+            if (appliedLive.permissionMode !== undefined) {
+              if (appliedLive.permissionMode === AGY_BYPASS_PERMISSION_MODE) {
+                this.sessionBypassEnabled.add(nativeId);
+              } else {
+                this.sessionBypassEnabled.delete(nativeId);
+              }
+            }
+          }
+        }
+      } else {
+        // Offline branch: persist pre-turn mode as the LAST fallible step
+        // before recording in-memory pending overrides.
+        if (permChange !== undefined) {
+          if (await this.checkPresenceLocked(nativeId, true)) {
+            this.managed.retireIdleForExternalLock(nativeId);
+            this.clearElevatedPendingOnExternalLock(nativeId);
+            this.lastEmittedState.delete(nativeId);
+            void this.emitSessionUpdate(nativeId);
+            throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+          }
+          await this.persistPreTurnForkModeIfNeeded(nativeId, permChange);
+          this.confirmedLivePermission.delete(nativeId);
+          if (permChange === AGY_BYPASS_PERMISSION_MODE) {
+            this.sessionBypassEnabled.add(nativeId);
+          } else {
+            this.sessionBypassEnabled.delete(nativeId);
+          }
+        }
+        this.pendingConfigOverrides.set(nativeId, effectiveSelection);
+      }
+    }
+
+    const updated = await this.buildSessionSnapshot(nativeId, false);
+    if (!updated) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    this.lastEmittedState.delete(nativeId);
+    this.onSessionCb?.({
+      type: "session_upsert",
+      sessionId: updated.id,
+      session: updated,
+    });
+    return updated;
+  }
+
+  private createAcpClient(
+    nativeId: string,
+    cwd: string,
+    callbacks: Pick<
+      AcpClientOptions,
+      | "onPermissionRequest"
+      | "onSessionUpdate"
+      | "onVendorNotification"
+      | "onClose"
+    >,
+    options?: { bypassPermissions?: boolean },
+  ): AcpClient {
+    const bypassPermissions = Boolean(options?.bypassPermissions);
+    if (this.createTransportFn) {
+      return new AcpClient({
+        label: "antigravity",
+        transport: this.createTransportFn(nativeId, cwd, { bypassPermissions }),
+        ...callbacks,
+      });
+    }
+    const homeFlags = resolveAgyHomeCliFlags(
+      this.getAgyHome(),
+      this.getHomeDir(),
+    );
+    const args = [
+      "acp",
+      "--stdio",
+      ...(bypassPermissions ? ["--dangerously-skip-permissions"] : []),
+      ...homeFlags.extraArgs,
+    ];
+    const spawnSpec = buildCliSpawnSpec(this.agyCommand, args, {
+      cwd,
+      platform: this.platform,
+    });
+    return new AcpClient({
+      label: "antigravity",
+      spawnSpec,
+      ...callbacks,
+    });
+  }
+
+  private async isCliAvailableCached(force = false): Promise<boolean> {
+    const now = Date.now();
+    if (
+      !force &&
+      this.cliAvailableCache &&
+      now - this.cliAvailableCache.checkedAt < CLI_CHECK_CACHE_MS
+    ) {
+      return this.cliAvailableCache.value;
+    }
+    const value = await this.checkCliAvailableFn().catch(() => false);
+    this.cliAvailableCache = { value, checkedAt: now };
+    return value;
+  }
+
+  // Undefined means absent or ineligible. Null means the filesystem could not
+  // establish whether a fallback was available, so a rewrite must wait.
+  private async inspectTranscript(
+    nativeId: string,
+    kind: AgyTranscript["kind"],
+    active?: JsonlTailer,
+  ): Promise<AgyTranscript | undefined | null> {
+    const filePath = path.join(
+      this.getAgyHome(),
+      "brain",
+      nativeId,
+      ".system_generated",
+      "logs",
+      kind === "full" ? "transcript_full.jsonl" : "transcript.jsonl",
+    );
+    try {
+      const stat = await fsPromises.lstat(filePath);
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        return undefined;
+      }
+      await fsPromises.access(filePath, fs.constants.R_OK);
+      return { filePath, stat, kind };
+    } catch (error) {
+      // A recreated file may reuse both the inode and the old byte length.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        return null;
+      }
+      if (active?.filePath === filePath) {
+        active.reset();
+      }
+      return undefined;
+    }
+  }
+
+  private async resolveTranscript(
+    nativeId: string,
+    active?: JsonlTailer,
+  ): Promise<AgyTranscript | undefined> {
+    // The compact log can replace the middle of a reply with <truncated N bytes>.
+    const full = await this.inspectTranscript(nativeId, "full", active);
+    if (full && (full.stat.size || active?.filePath === full.filePath)) {
+      return full;
+    }
+    // Keep an empty file watchable without treating it as persisted history.
+    return (
+      (await this.inspectTranscript(nativeId, "compact", active)) ??
+      full ??
+      undefined
+    );
+  }
+
+  private async latestTranscriptMtimeMs(
+    nativeId: string,
+  ): Promise<number | undefined> {
+    // The compact log can advance first, even while full supplies the text.
+    const [full, compact] = await Promise.all([
+      this.inspectTranscript(nativeId, "full"),
+      this.inspectTranscript(nativeId, "compact"),
+    ]);
+    if (!full?.stat.size && !compact?.stat.size) {
+      return undefined;
+    }
+    return Math.max(
+      full?.stat.size ? full.stat.mtimeMs : 0,
+      compact?.stat.size ? compact.stat.mtimeMs : 0,
+    );
+  }
+
+  private async discoverBrainSessions(
+    throwOnError = false,
+  ): Promise<Array<{ nativeId: string; mtimeMs: number }>> {
+    const agyHome = this.getAgyHome();
+    const brainDir = path.join(agyHome, "brain");
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsPromises.readdir(brainDir, { withFileTypes: true });
+    } catch (err) {
+      if (throwOnError) {
+        throw err;
+      }
+      return [];
+    }
+
+    // If `conversations/` exists with `.db` files, filter out ephemeral
+    // subagent brain folders that have neither a conversation DB nor a presence
+    // lock nor a history entry.
+    const knownMainIds = await this.collectMainConversationIds(agyHome);
+
+    const found: Array<{ nativeId: string; mtimeMs: number }> = [];
+
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || !isSafeNativeId(entry.name)) {
+        continue;
+      }
+      if (!entry.isDirectory() || entry.isSymbolicLink()) {
+        continue;
+      }
+      if (knownMainIds && !knownMainIds.has(entry.name)) {
+        continue;
+      }
+      const transcriptMtimeMs = await this.latestTranscriptMtimeMs(entry.name);
+      if (transcriptMtimeMs !== undefined) {
+        found.push({ nativeId: entry.name, mtimeMs: transcriptMtimeMs });
+      } else if (await this.hasForkMarkerWithDb(entry.name)) {
+        // Only marked Podium forks qualify before the first transcript arrives.
+        let mtimeMs = Date.now();
+        try {
+          const [markerStat, dbStat] = await Promise.all([
+            fsPromises.lstat(this.getForkMarkerPath(entry.name)),
+            fsPromises.lstat(this.getConversationDbPath(entry.name)),
+          ]);
+          mtimeMs = Math.max(markerStat.mtimeMs, dbStat.mtimeMs);
+        } catch {
+          // Use current timestamp fallback.
+        }
+        found.push({ nativeId: entry.name, mtimeMs });
+      }
+    }
+
+    found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return found;
+  }
+
+  private async collectMainConversationIds(
+    agyHome: string,
+  ): Promise<Set<string> | undefined> {
+    const convDir = path.join(agyHome, "conversations");
+    let names: string[];
+    try {
+      names = await fsPromises.readdir(convDir);
+    } catch {
+      return undefined;
+    }
+    const ids = new Set<string>();
+    for (const name of names) {
+      if (name.endsWith(".db")) {
+        ids.add(name.slice(0, -3));
+      }
+    }
+    if (ids.size === 0) {
+      return undefined;
+    }
+    try {
+      for (const lockName of await fsPromises.readdir(
+        path.join(agyHome, "presence"),
+      )) {
+        if (lockName.endsWith(".lock")) {
+          ids.add(lockName.slice(0, -5));
+        }
+      }
+    } catch {
+      // Optional presence dir.
+    }
+    const history = await this.readHistoryIndex();
+    for (const id of history.keys()) {
+      ids.add(id);
+    }
+    for (const id of this.createdSessions.keys()) {
+      ids.add(id);
+    }
+    for (const id of this.createdCwdBySession.keys()) {
+      ids.add(id);
+    }
+    return ids;
+  }
+
+  private async readHistoryIndex(): Promise<Map<string, HistoryEntryMeta>> {
+    const historyPath = path.join(this.getAgyHome(), "history.jsonl");
+    let st: fs.Stats;
+    try {
+      st = await fsPromises.lstat(historyPath);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return new Map();
+      }
+    } catch {
+      return new Map();
+    }
+
+    if (
+      this.historyCache &&
+      this.historyCache.mtimeMs === st.mtimeMs &&
+      this.historyCache.size === st.size
+    ) {
+      return this.historyCache.byId;
+    }
+
+    const byId = new Map<string, HistoryEntryMeta>();
+    try {
+      const content = await fsPromises.readFile(historyPath, "utf8");
+      for (const rawLine of content.split(/\r?\n/)) {
+        if (!rawLine.trim()) {
+          continue;
+        }
+        try {
+          const rec = asRecord(JSON.parse(rawLine));
+          const id = asString(rec?.conversationId);
+          if (!id) {
+            continue;
+          }
+          const workspace = asString(rec?.workspace);
+          const display = asString(rec?.display);
+          const ts = typeof rec?.timestamp === "number" ? rec.timestamp : 0;
+          const prev = byId.get(id);
+          byId.set(id, {
+            workspace: workspace ?? prev?.workspace,
+            display: display ?? prev?.display,
+            timestampMs: Math.max(prev?.timestampMs ?? 0, ts),
+          });
+        } catch {
+          // Ignore malformed history line.
+        }
+      }
+    } catch {
+      return new Map();
+    }
+
+    this.historyCache = { mtimeMs: st.mtimeMs, size: st.size, byId };
+    return byId;
+  }
+
+  private async readConversationSummaries(): Promise<
+    Map<string, ConversationSummaryMeta>
+  > {
+    const agyHome = this.getAgyHome();
+    const dbPath = path.join(agyHome, "conversation_summaries.db");
+    // Include `-wal` in the cache fingerprint because `agy` keeps the summary
+    // DB in WAL mode and writes new frames to `-wal` (including in-place
+    // overwrites after checkpoints, which still update `-wal` mtime/ctime).
+    // Reject symlinked or non-regular `-wal` / `-shm` sidecars before SQLite
+    // opens them, but keep `-shm` out of the fingerprint because SQLite's own
+    // read-only open rebuilds `-shm` and bumps its timestamps on every idle open.
+    // Normalize absent and empty (`size === 0`) `-wal` files to the same token
+    // so SQLite's first read-only open creating a 0-byte `-wal` still hits cache
+    // without post-read fingerprint re-sampling (which could mask concurrent writes).
+    const statSidecar = async (
+      sidecarPath: string,
+      normalizeEmpty: boolean,
+    ): Promise<string | "unsafe"> => {
+      try {
+        const st = await fsPromises.lstat(sidecarPath);
+        if (!st.isFile() || st.isSymbolicLink()) {
+          return "unsafe";
+        }
+        if (normalizeEmpty && st.size === 0) {
+          return "0:0:0:0";
+        }
+        return `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          return "0:0:0:0";
+        }
+        return "unsafe";
+      }
+    };
+    const computeFingerprint = async (): Promise<string | "unsafe"> => {
+      let curDbStat: fs.Stats;
+      try {
+        curDbStat = await fsPromises.lstat(dbPath);
+        if (!curDbStat.isFile() || curDbStat.isSymbolicLink()) {
+          return "unsafe";
+        }
+      } catch {
+        return "unsafe";
+      }
+      const [walFp, shmFp] = await Promise.all([
+        statSidecar(`${dbPath}-wal`, true),
+        statSidecar(`${dbPath}-shm`, false),
+      ]);
+      if (walFp === "unsafe" || shmFp === "unsafe") {
+        return "unsafe";
+      }
+      return `${dbPath}|${curDbStat.dev}:${curDbStat.ino}:${curDbStat.mtimeMs}:${curDbStat.ctimeMs}:${curDbStat.size}|${walFp}`;
+    };
+
+    const fingerprint = await computeFingerprint();
+    if (fingerprint === "unsafe") {
+      this.summaryDbCache = undefined;
+      this.summaryDbFailed = undefined;
+      return new Map();
+    }
+    if (this.summaryDbCache?.fingerprint === fingerprint) {
+      return this.summaryDbCache.byId;
+    }
+
+    const sameDbCached =
+      this.summaryDbCache?.dbPath === dbPath
+        ? this.summaryDbCache.byId
+        : new Map<string, ConversationSummaryMeta>();
+    if (
+      this.summaryDbFailed?.dbPath === dbPath &&
+      Date.now() - this.summaryDbFailed.failedAt < SUMMARY_DB_FAILURE_BACKOFF_MS
+    ) {
+      return sameDbCached;
+    }
+
+    const getBuiltin = (
+      process as unknown as {
+        getBuiltinModule?: (id: string) => unknown;
+      }
+    ).getBuiltinModule;
+    if (typeof getBuiltin !== "function") {
+      return new Map();
+    }
+    let sqlite:
+      | {
+          DatabaseSync?: new (
+            location: string,
+            options?: { readOnly?: boolean; timeout?: number },
+          ) => {
+            prepare: (sql: string) => {
+              all: () => Array<Record<string, unknown>>;
+            };
+            close: () => void;
+          };
+        }
+      | undefined;
+    try {
+      sqlite = getBuiltin("node:sqlite") as typeof sqlite;
+    } catch {
+      return new Map();
+    }
+    if (typeof sqlite?.DatabaseSync !== "function") {
+      return new Map();
+    }
+
+    const byId = new Map<string, ConversationSummaryMeta>();
+    let db: InstanceType<NonNullable<typeof sqlite.DatabaseSync>> | undefined;
+    try {
+      db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 250 });
+      const cols = new Set(
+        db
+          .prepare("PRAGMA table_info(conversation_summaries)")
+          .all()
+          .map((row) => asString(row.name) ?? "")
+          .filter(Boolean),
+      );
+      if (!cols.has("conversation_id") || !cols.has("non_top_level")) {
+        this.summaryDbFailed = undefined;
+        this.summaryDbCache = { dbPath, fingerprint, byId };
+        return byId;
+      }
+      const depthCol = cols.has("nesting_depth") ? "nesting_depth" : "0";
+      const parentCol = cols.has("parent_conversation_id")
+        ? "parent_conversation_id"
+        : "''";
+      const rows = db
+        .prepare(
+          `SELECT conversation_id, non_top_level, ${depthCol} AS nesting_depth, ${parentCol} AS parent_conversation_id FROM conversation_summaries`,
+        )
+        .all();
+      for (const row of rows) {
+        const id = asString(row.conversation_id);
+        if (!id) {
+          continue;
+        }
+        const nonTopLevel = Number(row.non_top_level) === 1;
+        const depthNum = Number(row.nesting_depth);
+        const nestingDepth =
+          Number.isFinite(depthNum) && depthNum > 0 ? Math.floor(depthNum) : 0;
+        const parentId = asString(row.parent_conversation_id)?.trim();
+        byId.set(id, {
+          nonTopLevel,
+          nestingDepth,
+          ...(parentId ? { parentConversationId: parentId } : {}),
+        });
+      }
+    } catch (error) {
+      this.summaryDbFailed = { dbPath, failedAt: Date.now() };
+      logger.debug(
+        "AgyDriver failed to read conversation_summaries.db:",
+        error,
+      );
+      return sameDbCached;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+
+    this.summaryDbFailed = undefined;
+    this.summaryDbCache = { dbPath, fingerprint, byId };
+    return byId;
+  }
+
+  private async readAnnotationTitle(
+    nativeId: string,
+  ): Promise<string | undefined> {
+    const annPath = path.join(
+      this.getAgyHome(),
+      "annotations",
+      `${nativeId}.pbtxt`,
+    );
+    try {
+      const st = await fsPromises.lstat(annPath);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return undefined;
+      }
+      const raw = await fsPromises.readFile(annPath, "utf8");
+      return parseAgyAnnotationTitle(raw);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async getAcpListMetadata(
+    force: boolean,
+  ): Promise<Map<string, AcpSessionSummary>> {
+    const now = Date.now();
+    if (
+      !force &&
+      this.acpListCache &&
+      now - this.acpListCache.fetchedAt < ACP_LIST_CACHE_MS
+    ) {
+      return this.acpListCache.byId;
+    }
+    if (!force && now - this.acpListFailedAt < ACP_LIST_FAILURE_BACKOFF_MS) {
+      return this.acpListCache?.byId ?? new Map();
+    }
+    if (this.acpListInFlight) {
+      return this.acpListInFlight;
+    }
+
+    // Never spawn `agy acp --stdio` for discovery metadata when `agyHome` is
+    // overridden to any non-default directory (unless a test injected a loader).
+    const homeFlags = resolveAgyHomeCliFlags(
+      this.getAgyHome(),
+      this.getHomeDir(),
+    );
+    if (!this.fetchAcpSessionListOverride && !homeFlags.isDefault) {
+      return this.acpListCache?.byId ?? new Map();
+    }
+    if (
+      !this.fetchAcpSessionListOverride &&
+      !(await this.isCliAvailableCached())
+    ) {
+      return this.acpListCache?.byId ?? new Map();
+    }
+
+    const run = async (): Promise<Map<string, AcpSessionSummary>> => {
+      try {
+        const list = this.fetchAcpSessionListOverride
+          ? await this.fetchAcpSessionListOverride()
+          : await this.fetchAcpSessionListViaCli(homeFlags.extraArgs);
+        const byId = new Map<string, AcpSessionSummary>();
+        for (const item of list) {
+          byId.set(item.sessionId, item);
+        }
+        this.acpListCache = { fetchedAt: Date.now(), byId };
+        return byId;
+      } catch (err) {
+        this.acpListFailedAt = Date.now();
+        logger.debug("AgyDriver ACP session/list metadata lookup failed:", err);
+        return this.acpListCache?.byId ?? new Map();
+      }
+    };
+
+    this.acpListInFlight = run().finally(() => {
+      this.acpListInFlight = undefined;
+    });
+    return this.acpListInFlight;
+  }
+
+  private async fetchAcpSessionListViaCli(
+    extraArgs: string[],
+  ): Promise<AcpSessionSummary[]> {
+    const spawnSpec = buildCliSpawnSpec(
+      this.agyCommand,
+      ["acp", "--stdio", ...extraArgs],
+      { cwd: os.homedir(), platform: this.platform },
+    );
+    const client = new AcpClient({
+      label: "antigravity:list",
+      spawnSpec,
+      controlTimeoutMs: 10_000,
+    });
+    try {
+      await client.initialize();
+      return await client.listSessions(10_000);
+    } finally {
+      client.close();
+    }
+  }
+
+  private async probePresenceLocksBatch(
+    nativeIds: string[],
+    fresh: boolean,
+  ): Promise<void> {
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < nativeIds.length) {
+        const nativeId = nativeIds[cursor++];
+        await this.checkPresenceLocked(nativeId, fresh);
+      }
+    };
+    const count = Math.min(LOCK_PROBE_CONCURRENCY, nativeIds.length);
+    await Promise.all(Array.from({ length: count }, () => worker()));
+  }
+
+  private async checkPresenceLocked(
+    nativeId: string,
+    fresh: boolean,
+  ): Promise<boolean> {
+    const now = Date.now();
+    if (!fresh) {
+      const cached = this.lockProbeCache.get(nativeId);
+      if (cached && now - cached.checkedAt < LOCK_PROBE_CACHE_MS) {
+        return cached.locked;
+      }
+    }
+
+    const lockPath = path.join(
+      this.getAgyHome(),
+      "presence",
+      `${nativeId}.lock`,
+    );
+
+    if (this.isPresenceLockedOverride) {
+      const locked = await this.isPresenceLockedOverride(
+        lockPath,
+        nativeId,
+      ).catch(() => false);
+      this.lockProbeCache.set(nativeId, { locked, checkedAt: Date.now() });
+      return locked;
+    }
+
+    let lockExists = false;
+    try {
+      const st = await fsPromises.lstat(lockPath);
+      lockExists = st.isFile() && !st.isSymbolicLink();
+    } catch {
+      lockExists = false;
+    }
+
+    if (!lockExists) {
+      this.lockProbeCache.set(nativeId, {
+        locked: false,
+        checkedAt: Date.now(),
+      });
+      return false;
+    }
+
+    // Prefer non-blocking `flock -n <lockPath> true` on POSIX when available.
+    if (this.platform !== "win32") {
+      if (this.flockAvailableCache === undefined) {
+        this.flockAvailableCache = await isCliAvailable(
+          "flock",
+          this.platform,
+        ).catch(() => false);
+      }
+      if (this.flockAvailableCache) {
+        const res = await this.execFileFn(
+          "flock",
+          ["-n", lockPath, "true"],
+          LOCK_PROBE_TIMEOUT_MS,
+        );
+        const locked = res.code === 1;
+        this.lockProbeCache.set(nativeId, { locked, checkedAt: Date.now() });
+        return locked;
+      }
+    }
+
+    // Fallback when `flock` binary is unavailable (e.g. macOS without GNU flock / Windows):
+    // query `agy conversations list --limit 0` (throttled & single-flight) if default home.
+    const homeFlags = resolveAgyHomeCliFlags(
+      this.getAgyHome(),
+      this.getHomeDir(),
+    );
+    if (homeFlags.isDefault && (await this.isCliAvailableCached())) {
+      const activeIds = await this.getActiveIdsViaConversationsList(fresh);
+      const locked = activeIds.has(nativeId);
+      this.lockProbeCache.set(nativeId, { locked, checkedAt: Date.now() });
+      return locked;
+    }
+
+    this.lockProbeCache.set(nativeId, { locked: false, checkedAt: Date.now() });
+    return false;
+  }
+
+  private async getActiveIdsViaConversationsList(
+    fresh: boolean,
+  ): Promise<Set<string>> {
+    const now = Date.now();
+    if (
+      !fresh &&
+      this.activeIdsFallbackCache &&
+      now - this.activeIdsFallbackCache.fetchedAt < CONVERSATIONS_LIST_CACHE_MS
+    ) {
+      return this.activeIdsFallbackCache.activeIds;
+    }
+    if (this.activeIdsFallbackInFlight) {
+      return this.activeIdsFallbackInFlight;
+    }
+    const run = async (): Promise<Set<string>> => {
+      const res = await this.execFileFn(
+        this.agyCommand,
+        ["conversations", "list", "--limit", "0"],
+        CONVERSATIONS_LIST_TIMEOUT_MS,
+      );
+      const activeIds =
+        res.code === 0
+          ? parseAgyConversationsListActiveIds(res.stdout).active
+          : new Set<string>();
+      this.activeIdsFallbackCache = { fetchedAt: Date.now(), activeIds };
+      return activeIds;
+    };
+    this.activeIdsFallbackInFlight = run().finally(() => {
+      this.activeIdsFallbackInFlight = undefined;
+    });
+    return this.activeIdsFallbackInFlight;
+  }
+
+  private async ensureTail(
+    nativeId: string,
+  ): Promise<AgySessionTail | undefined> {
+    const existing = this.activeTails.get(nativeId);
+    if (existing) {
+      return existing;
+    }
+    const pending = this.pendingTails.get(nativeId);
+    if (pending) {
+      return pending;
+    }
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
+    const task = (async (): Promise<AgySessionTail | undefined> => {
+      const transcript = await this.resolveTranscript(nativeId);
+      if (
+        !transcript ||
+        this.disposed ||
+        (this.deleteGeneration.get(nativeId) ?? 0) !== gen
+      ) {
+        return undefined;
+      }
+
+      const already = this.activeTails.get(nativeId);
+      if (already) {
+        return already;
+      }
+
+      const tail: AgySessionTail = {
+        nativeId,
+        tailer: new JsonlTailer(transcript.filePath),
+        fileStat: transcript.stat,
+        rejected: {},
+        normalizer: createAgyNormalizerState(),
+        journal: this.attachJournal(nativeId),
+        events: [],
+        lastMtimeMs: 0,
+        pendingEmitEvents: false,
+      };
+      this.activeTails.set(nativeId, tail);
+      return tail;
+    })().finally(() => {
+      if (this.pendingTails.get(nativeId) === task) {
+        this.pendingTails.delete(nativeId);
+      }
+    });
+    this.pendingTails.set(nativeId, task);
+    return task;
+  }
+
+  private async pollSessionTail(
+    nativeId: string,
+    emitEvents: boolean,
+  ): Promise<boolean> {
+    const tail = await this.ensureTail(nativeId);
+    if (!tail) {
+      return false;
+    }
+    // An overlapping watcher may have sampled the file before the final append.
+    if (tail.polling) {
+      await tail.polling;
+    }
+    return this.pollTail(tail, emitEvents);
+  }
+
+  // Null marks a known incomplete copy. An unavailable read (undefined)
+  // can still display the fallback, but cannot establish a send cursor.
+  private async readTranscriptUpdate(
+    tail: AgySessionTail,
+    transcript: AgyTranscript,
+  ) {
+    const switched = transcript.filePath !== tail.tailer.filePath;
+    if (
+      !switched &&
+      (transcript.stat.dev !== tail.fileStat.dev ||
+        transcript.stat.ino !== tail.fileStat.ino ||
+        transcript.stat.size < tail.tailer.offset)
+    ) {
+      tail.tailer.reset();
+    }
+    const initialFull = transcript.kind === "full" && !tail.events.length;
+    const restarting = tail.tailer.offset === 0 && tail.events.length > 0;
+    // Recheck eligibility every poll, but don't repeatedly parse an unchanged
+    // replacement that is still missing steps from the current transcript.
+    const rejected = tail.rejected[transcript.kind];
+    if (
+      (switched || initialFull || (restarting && transcript.stat.size > 0)) &&
+      rejected?.dev === transcript.stat.dev &&
+      rejected.ino === transcript.stat.ino &&
+      rejected.size === transcript.stat.size &&
+      rejected.mtimeMs === transcript.stat.mtimeMs &&
+      rejected.ctimeMs === transcript.stat.ctimeMs
+    ) {
+      return null;
+    }
+    const reader =
+      switched || initialFull
+        ? new JsonlTailer(transcript.filePath)
+        : tail.tailer;
+    const start = reader.offset;
+    let result;
+    try {
+      result = await reader.readNewLines();
+      if (reader.offset !== start || result.truncated) {
+        // A rename between selection and opening can make this a suffix of
+        // another log. Discard it before feeding any events to the normalizer.
+        const current = await fsPromises.lstat(transcript.filePath);
+        if (
+          !current.isFile() ||
+          current.dev !== transcript.stat.dev ||
+          current.ino !== transcript.stat.ino ||
+          current.size < reader.offset
+        ) {
+          reader.reset();
+          return;
+        }
+      }
+    } catch (error) {
+      if (
+        reader.offset !== start ||
+        (error as NodeJS.ErrnoException).code === "ENOENT"
+      ) {
+        reader.reset();
+      }
+      logger.debug("AgyDriver failed to read transcript", error);
+      return;
+    }
+    if (!result.mtimeMs && !result.size) {
+      reader.reset();
+      return;
+    }
+    // Normalize a replacement separately. A newline can end a malformed or
+    // internal record, and a full log being populated can trail the live log.
+    const reset = switched || restarting || result.truncated;
+    const normalizer =
+      reset || initialFull ? createAgyNormalizerState() : tail.normalizer;
+    const events = result.lines.flatMap((line) =>
+      normalizeAgyTranscriptLine(line, normalizer),
+    );
+    const incomplete =
+      reset &&
+      (!events.length ||
+        Array.from(tail.normalizer.visibleEvents ?? []).some(
+          (id) => !normalizer.visibleEvents?.has(id),
+        ));
+    const stable =
+      result.size === transcript.stat.size &&
+      result.mtimeMs === transcript.stat.mtimeMs;
+    if ((switched && incomplete) || (initialFull && !events.length)) {
+      if (stable) {
+        tail.rejected[transcript.kind] = transcript.stat;
+        return null;
+      }
+      return;
+    }
+    return {
+      reader,
+      fileStat: transcript.stat,
+      normalizer,
+      events,
+      reset,
+      incomplete,
+      stable,
+      mtimeMs: result.mtimeMs,
+    };
+  }
+
+  private async pollTail(
+    tail: AgySessionTail,
+    emitEvents: boolean,
+  ): Promise<boolean> {
+    if (emitEvents) {
+      tail.pendingEmitEvents = true;
+    }
+    if (tail.polling) {
+      await tail.polling;
+      return false;
+    }
+    let verified = false;
+    const run = async () => {
+      const transcript = await this.resolveTranscript(
+        tail.nativeId,
+        tail.tailer,
+      );
+      if (!transcript) {
+        tail.pendingEmitEvents = false;
+        return;
+      }
+      let update = await this.readTranscriptUpdate(tail, transcript);
+      const sourceChecked = update === null || update?.stable === true;
+      if (transcript.kind === "full" && (!update || update.incomplete)) {
+        const compact = await this.inspectTranscript(
+          tail.nativeId,
+          "compact",
+          tail.tailer,
+        );
+        if (
+          compact === null ||
+          (compact &&
+            (compact.stat.size || compact.filePath === tail.tailer.filePath))
+        ) {
+          // A read can observe a shrink after selection. If neither copy has
+          // caught up, keep the displayed history and retry from byte zero.
+          if (update?.incomplete) {
+            update.reader.reset();
+            if (update.stable) {
+              tail.rejected.full = transcript.stat;
+            }
+          }
+          update = compact
+            ? await this.readTranscriptUpdate(tail, compact)
+            : undefined;
+        } else if (
+          !update &&
+          tail.events.length &&
+          tail.tailer.filePath === transcript.filePath
+        ) {
+          // A previously lagging compact copy is gone. Reconsider a shorter
+          // full-only history as an authoritative truncation on the next poll.
+          delete tail.rejected.full;
+        }
+      }
+      const shouldEmit =
+        emitEvents ||
+        tail.pendingEmitEvents ||
+        this.viewedNativeIds.has(tail.nativeId);
+      tail.pendingEmitEvents = false;
+      if (!update || this.activeTails.get(tail.nativeId) !== tail) {
+        return;
+      }
+      tail.tailer = update.reader;
+      tail.fileStat = update.fileStat;
+      tail.normalizer = update.normalizer;
+      tail.lastMtimeMs = update.mtimeMs;
+      if (update.reset && tail.events.length) {
+        tail.rejected = {};
+        tail.events = [];
+        tail.journal = this.attachJournal(tail.nativeId);
+        if (shouldEmit) {
+          this.onEventCb?.(tail.nativeId, { kind: "reset" });
+        }
+      }
+      for (const ev of update.events) {
+        tail.events.push(ev);
+        if (shouldEmit) {
+          this.onEventCb?.(tail.nativeId, { kind: "event", event: ev });
+        }
+      }
+      verified =
+        sourceChecked &&
+        update.stable &&
+        !update.incomplete &&
+        update.reader.offset === update.fileStat.size;
+      tail.journal.reconcile(
+        this.id,
+        tail.events,
+        tail.tailer.hasPartialLine,
+        tail.normalizer.finalStep,
+        tail.normalizer.contentStep,
+      );
+    };
+    tail.polling = run().finally(() => {
+      tail.polling = undefined;
+    });
+    await tail.polling;
+    return verified && this.activeTails.get(tail.nativeId) === tail;
+  }
+
+  private isConfirmedNestedSubagent(
+    summaryMeta: ConversationSummaryMeta | undefined,
+  ): boolean {
+    return (
+      Boolean(summaryMeta) &&
+      (summaryMeta!.nestingDepth > 0 ||
+        Boolean(summaryMeta!.parentConversationId))
+    );
+  }
+
+  private async buildSessionSnapshot(
+    nativeId: string,
+    freshLockCheck: boolean,
+    preloadedSummaryIndex?: Map<string, ConversationSummaryMeta>,
+  ): Promise<UnifiedSession | undefined> {
+    const created = this.createdSessions.get(nativeId);
+    const isPodiumCreated =
+      Boolean(created) || this.createdCwdBySession.has(nativeId);
+    const [forkMarker, summaryIndex] = await Promise.all([
+      this.readForkMarker(nativeId),
+      preloadedSummaryIndex
+        ? Promise.resolve(preloadedSummaryIndex)
+        : this.readConversationSummaries(),
+    ]);
+    const hasForkDb = forkMarker
+      ? await this.hasNonEmptyConversationDb(nativeId)
+      : false;
+    const summaryMeta = summaryIndex.get(nativeId);
+
+    // Filter out internal subagent conversations before opening or polling a
+    // transcript tail so confirmed nested subagents incur no transcript I/O.
+    // Podium-owned created/forked/managed sessions are never hidden.
+    const isSubagentSession =
+      this.isConfirmedNestedSubagent(summaryMeta) &&
+      !isPodiumCreated &&
+      !hasForkDb &&
+      !this.managed.hasRuntime(nativeId);
+    if (isSubagentSession) {
+      return undefined;
+    }
+
+    const tail = await this.ensureTail(nativeId);
+    if (tail) {
+      await this.pollTail(tail, false);
+    } else if (!created && !hasForkDb) {
+      return undefined;
+    }
+
+    const [annotationTitle, historyIndex] = await Promise.all([
+      this.readAnnotationTitle(nativeId),
+      this.readHistoryIndex(),
+    ]);
+    const histMeta = historyIndex.get(nativeId);
+    const acpMeta = this.acpListCache?.byId.get(nativeId);
+
+    const isUserSession =
+      Boolean(tail?.normalizer.firstUserText) ||
+      Boolean(annotationTitle) ||
+      Boolean(histMeta) ||
+      Boolean(acpMeta) ||
+      Boolean(created) ||
+      hasForkDb ||
+      this.managed.hasRuntime(nativeId);
+    if (!isUserSession) {
+      return undefined;
+    }
+
+    // Antigravity CLI (verified on v1.6.6) marks headless `-p` / print-mode
+    // invocations in `conversation_summaries.db` with `non_top_level = 1` and
+    // `nesting_depth = 0` (no parent conversation). Surface them as `exec` so
+    // Podium's Automated runs filter handles them consistently with Codex Exec
+    // and Claude SDK. Keep provenance stable even while a managed Podium
+    // follow-up runtime is active, and keep Podium-created (`createdCwdBySession`)
+    // and forked sessions classified as `cli` even after `createdSessions`
+    // finishes hydrating.
+    const source =
+      summaryMeta?.nonTopLevel && !isPodiumCreated && !hasForkDb
+        ? "exec"
+        : "cli";
+
+    const agyHome = this.getAgyHome();
+    const crossOs = await this.isCrossOsHomeCanonical();
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
+    const cliAvailable =
+      Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
+    const runtime = this.managed.getRuntime(nativeId);
+    const pendingInteractions = this.managed.getPendingInteractions(nativeId);
+    const lastError = this.lastErrorBySession.get(nativeId);
+    // `agy acp --stdio` acquires `presence/<id>.lock` while running our own
+    // turn (and releases it when idle). Never classify a running/transitioning
+    // session as externally locked, and always confirm a cached positive probe
+    // with a fresh check so our own just-finished turn's cached lock never
+    // marks the session busy.
+    let externallyLocked = false;
+    if (!this.managed.hasActiveTurn(nativeId)) {
+      let locked = await this.checkPresenceLocked(nativeId, freshLockCheck);
+      if (locked && !freshLockCheck) {
+        locked = await this.checkPresenceLocked(nativeId, true);
+      }
+      externallyLocked = locked && !this.managed.hasActiveTurn(nativeId);
+    }
+
+    const controlMode: SessionControlMode = runtime ? "managed" : "discovered";
+
+    let status: SessionStatus;
+    if (runtime) {
+      status =
+        pendingInteractions.length > 0 ? "waiting_approval" : runtime.status;
+    } else if (lastError) {
+      status = "error";
+    } else if (externallyLocked) {
+      const k = tail?.normalizer.lastStepKind;
+      if (k === "user" || k === "planner_tools" || k === "generic_running") {
+        status = "running";
+      } else if (k === "error") {
+        status = "error";
+      } else {
+        status = "idle";
+      }
+    } else {
+      status = tail?.normalizer.lastStepKind === "error" ? "error" : "idle";
+    }
+
+    const observedRequestId =
+      status === "running" ? pendingAgyQuestionId(tail?.normalizer) : undefined;
+    if (observedRequestId) {
+      status = "waiting_question";
+    }
+    let lockState: SessionLockState | undefined;
+    let lockReason: string | undefined;
+    let capabilities: AgentCapabilities;
+
+    const canForkBase =
+      !crossOs &&
+      cliAvailable &&
+      (homeFlags.supported || Boolean(this.createTransportFn));
+    const transcriptMtimeMs =
+      tail && (await this.latestTranscriptMtimeMs(nativeId));
+    const hasPersistedHistory =
+      transcriptMtimeMs !== undefined ||
+      (await this.hasNonEmptyConversationDb(nativeId));
+    const canFork = canForkBase && hasPersistedHistory;
+    const isBusyOrActive =
+      externallyLocked ||
+      status === "running" ||
+      status === "waiting_approval" ||
+      status === "waiting_question" ||
+      this.managed.hasActiveTurn(nativeId) ||
+      pendingInteractions.length > 0;
+    const canDelete =
+      !crossOs && cliAvailable && homeFlags.isDefault && !isBusyOrActive;
+
+    if (runtime) {
+      if (externallyLocked) {
+        lockState = "busy";
+        lockReason = BUSY_LOCK_REASON;
+        capabilities = {
+          ...READ_ONLY_AGY_CAPABILITIES,
+          forkSession: canFork,
+          interruptTurn: this.managed.hasActiveTurn(nativeId),
+          approveInteraction: pendingInteractions.length > 0,
+          deleteSession: false,
+        };
+      } else {
+        lockState = "available";
+        capabilities = {
+          ...MANAGED_AGY_CAPABILITIES,
+          forkSession: canFork,
+          configureSession:
+            !this.managed.isTransitioning(nativeId) &&
+            (this.sendAdmissions.get(nativeId) ?? 0) === 0 &&
+            pendingInteractions.length === 0 &&
+            status !== "waiting_approval" &&
+            status !== "waiting_question",
+          deleteSession: canDelete,
+        };
+      }
+    } else if (crossOs) {
+      capabilities = { ...READ_ONLY_AGY_CAPABILITIES };
+      lockReason = CROSS_OS_MOUNT_WARNING;
+    } else if (!cliAvailable) {
+      capabilities = { ...READ_ONLY_AGY_CAPABILITIES };
+      lockReason = CLI_MISSING_REASON;
+    } else if (!homeFlags.supported && !this.createTransportFn) {
+      capabilities = { ...READ_ONLY_AGY_CAPABILITIES };
+      lockReason = CUSTOM_HOME_WATCH_ONLY_WARNING;
+    } else if (externallyLocked) {
+      lockState = "busy";
+      lockReason = BUSY_LOCK_REASON;
+      capabilities = {
+        ...READ_ONLY_AGY_CAPABILITIES,
+        forkSession: canFork,
+        deleteSession: false,
+      };
+    } else {
+      lockState = "available";
+      capabilities = {
+        ...DISCOVERED_AGY_CAPABILITIES,
+        forkSession: canFork,
+        configureSession:
+          !this.managed.isTransitioning(nativeId) &&
+          (this.sendAdmissions.get(nativeId) ?? 0) === 0 &&
+          pendingInteractions.length === 0 &&
+          status !== "running" &&
+          status !== "waiting_approval" &&
+          status !== "waiting_question",
+        deleteSession: canDelete,
+      };
+    }
+
+    const diskTitle =
+      annotationTitle ||
+      acpMeta?.title ||
+      histMeta?.display ||
+      tail?.normalizer.firstUserText ||
+      forkMarker?.title;
+    const diskCwd = histMeta?.workspace ?? acpMeta?.cwd ?? forkMarker?.cwd;
+    if (created && tail && diskTitle && diskCwd) {
+      this.createdSessions.delete(nativeId);
+    }
+
+    const title = truncateTitle(
+      diskTitle ||
+        created?.title ||
+        `Antigravity session ${nativeId.slice(0, 8)}`,
+    );
+    const cwd =
+      diskCwd ?? created?.cwd ?? this.createdCwdBySession.get(nativeId) ?? "";
+
+    const createdAt =
+      tail?.normalizer.createdAt ||
+      created?.createdAt ||
+      forkMarker?.createdAt ||
+      new Date(tail?.lastMtimeMs || Date.now()).toISOString();
+
+    const acpUpdatedMs = acpMeta?.updatedAt
+      ? Date.parse(acpMeta.updatedAt)
+      : NaN;
+    const forkCreatedMs = forkMarker?.createdAt
+      ? Date.parse(forkMarker.createdAt)
+      : NaN;
+    const latestMs = Math.max(
+      transcriptMtimeMs ?? tail?.lastMtimeMs ?? 0,
+      histMeta?.timestampMs ?? 0,
+      Number.isNaN(acpUpdatedMs) ? 0 : acpUpdatedMs,
+      Number.isNaN(forkCreatedMs) ? 0 : forkCreatedMs,
+    );
+    const updatedAt =
+      latestMs > 0 ? new Date(latestMs).toISOString() : createdAt;
+
+    const hasPersistedTail = Boolean(
+      tail && (tail.fileStat.size > 0 || tail.events.length > 0),
+    );
+    const forkPermissionConfig: SessionConfig | undefined =
+      !hasPersistedTail && forkMarker
+        ? {
+            permissionMode:
+              forkMarker.explicitPermissionMode ??
+              forkMarker.safePermissionMode,
+          }
+        : undefined;
+    const diskConfig = mergeConfigValues({
+      ...(tail?.normalizer.model ? { model: tail.normalizer.model } : {}),
+      ...(tail?.normalizer.effort ? { effort: tail.normalizer.effort } : {}),
+    });
+    const acpConfig = runtime
+      ? mergeConfigValues(
+          this.acpConfigBySession.get(nativeId)?.current,
+          this.runtimeBypassFlag.get(nativeId) === true
+            ? { permissionMode: AGY_BYPASS_PERMISSION_MODE }
+            : undefined,
+        )
+      : !externallyLocked && this.sessionBypassEnabled.has(nativeId)
+        ? { permissionMode: AGY_BYPASS_PERMISSION_MODE }
+        : undefined;
+    const rawQueued = this.pendingConfigOverrides.get(nativeId);
+    const restored =
+      externallyLocked || this.managed.isTransitioning(nativeId)
+        ? undefined
+        : this.idleConfigs.get(
+            nativeId,
+            this.getPersistedTailRevision(nativeId),
+          );
+    const rawSessionConfig = applySessionSelection(
+      mergeConfigValues(created?.config, diskConfig),
+      forkPermissionConfig,
+      acpConfig,
+      restored,
+      rawQueued,
+    );
+    const sessionConfig =
+      externallyLocked &&
+      !this.managed.hasActiveTurn(nativeId) &&
+      rawSessionConfig?.permissionMode === AGY_BYPASS_PERMISSION_MODE
+        ? mergeConfigValues({
+            model: rawSessionConfig.model,
+            effort: rawSessionConfig.effort,
+          })
+        : rawSessionConfig;
+
+    return {
+      id: makeSessionId(this.id, nativeId),
+      agentId: this.id,
+      nativeId,
+      title,
+      cwd,
+      source,
+      controlMode,
+      status,
+      capabilities,
+      ...(sessionConfig ? { config: sessionConfig } : {}),
+      ...(forkMarker?.forkedFrom ? { forkedFrom: forkMarker.forkedFrom } : {}),
+      ...(lockState ? { lockState } : {}),
+      ...(lockReason ? { lockReason } : {}),
+      ...(observedRequestId ? { observedRequestId } : {}),
+      ...(lastError && status === "error" ? { lastError } : {}),
+      ...(pendingInteractions.length > 0 ? { pendingInteractions } : {}),
+      createdAt,
+      updatedAt,
+    };
+  }
+
+  private async emitSessionUpdate(
+    nativeId: string,
+    preloadedSummaryIndex?: Map<string, ConversationSummaryMeta>,
+  ): Promise<void> {
+    if (!this.watching || !this.onSessionCb) {
+      return;
+    }
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
+    const wasCreatedBefore = this.createdSessions.has(nativeId);
+    const summaryIndex =
+      preloadedSummaryIndex ?? (await this.readConversationSummaries());
+    const session = await this.buildSessionSnapshot(
+      nativeId,
+      false,
+      summaryIndex,
+    );
+    if ((this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
+      return;
+    }
+    if (!session) {
+      // If a previously emitted session is later confirmed in
+      // `conversation_summaries.db` as a nested internal subagent, retract it
+      // from live viewers rather than leaving a stale sidebar entry.
+      if (this.isConfirmedNestedSubagent(summaryIndex.get(nativeId))) {
+        this.activeTails.delete(nativeId);
+        if (this.lastEmittedState.has(nativeId)) {
+          this.lastEmittedState.delete(nativeId);
+          this.onSessionCb({
+            type: "session_removed",
+            sessionId: makeSessionId(this.id, nativeId),
+          });
+        }
+      }
+      return;
+    }
+    // Guard against an in-flight snapshot racing with fileless close cleanup:
+    // if `createdSessions` was deleted mid-read and there is still no disk tail
+    // and no active runtime, discard the stale snapshot rather than resurrecting.
+    if (
+      wasCreatedBefore &&
+      !this.createdSessions.has(nativeId) &&
+      !this.managed.hasRuntime(nativeId) &&
+      !this.activeTails.has(nativeId)
+    ) {
+      return;
+    }
+    const fingerprint = JSON.stringify([
+      session.title,
+      session.source,
+      session.status,
+      session.controlMode,
+      session.lockState,
+      session.capabilities.configureSession,
+      session.capabilities.deleteSession,
+      session.lastError,
+      session.updatedAt,
+      session.config?.model,
+      session.config?.effort,
+      session.config?.permissionMode,
+      session.observedRequestId,
+      session.pendingInteractions?.map((p) => p.requestId),
+      this.hasPendingQuestion(nativeId),
+    ]);
+    const previous = this.lastEmittedState.get(nativeId);
+    if (previous === fingerprint) {
+      return;
+    }
+    this.lastEmittedState.set(nativeId, fingerprint);
+    // The initial list already includes this request. Only later writes are live alerts.
+    if (
+      !previous &&
+      session.observedRequestId &&
+      !session.pendingInteractions?.length &&
+      (this.activeTails.get(nativeId)?.lastMtimeMs ?? Infinity) <
+        this.watchingSince
+    ) {
+      return;
+    }
+    this.onSessionCb({
+      type: "session_upsert",
+      sessionId: session.id,
+      session,
+    });
+  }
+
+  private async triggerRescan(): Promise<void> {
+    if (!this.watching) {
+      return;
+    }
+    if (this.rescanInFlight) {
+      return this.rescanInFlight;
+    }
+    const run = async () => {
+      this.ensureBrainWatcher();
+      const dirs = await this.discoverBrainSessions();
+      const hotIds = new Set<string>(
+        dirs.slice(0, MAX_HOT_TAILS).map((d) => d.nativeId),
+      );
+      for (const viewed of this.viewedNativeIds) {
+        hotIds.add(viewed);
+      }
+      for (const createdId of this.createdSessions.keys()) {
+        hotIds.add(createdId);
+      }
+      const probeIds = Array.from(hotIds).filter(
+        (id) => !this.managed.hasActiveTurn(id),
+      );
+      await this.probePresenceLocksBatch(probeIds, false);
+      const summaryIndex = await this.readConversationSummaries();
+      for (const nativeId of hotIds) {
+        if (!this.watching) {
+          break;
+        }
+        // Skip transcript tailing and live event emission for confirmed nested
+        // subagents (unless Podium owns the session via create/fork/runtime);
+        // `emitSessionUpdate` still runs to clean up any prior tail and emit a
+        // one-time `session_removed` retraction if previously visible.
+        let skipTail = false;
+        if (
+          this.isConfirmedNestedSubagent(summaryIndex.get(nativeId)) &&
+          !this.createdSessions.has(nativeId) &&
+          !this.createdCwdBySession.has(nativeId) &&
+          !this.managed.hasRuntime(nativeId)
+        ) {
+          const forkMarker = await this.readForkMarker(nativeId);
+          const hasForkDb = forkMarker
+            ? await this.hasNonEmptyConversationDb(nativeId)
+            : false;
+          skipTail = !hasForkDb;
+        }
+        if (!skipTail) {
+          const tail = await this.ensureTail(nativeId);
+          if (tail) {
+            await this.pollTail(tail, true);
+          }
+        }
+        await this.emitSessionUpdate(nativeId, summaryIndex);
+      }
+      // Also retract previously emitted sessions that aged past `MAX_HOT_TAILS`
+      // before `conversation_summaries.db` confirmed them as nested subagents.
+      for (const emittedId of Array.from(this.lastEmittedState.keys())) {
+        if (!this.watching) {
+          break;
+        }
+        if (
+          hotIds.has(emittedId) ||
+          !this.isConfirmedNestedSubagent(summaryIndex.get(emittedId))
+        ) {
+          continue;
+        }
+        await this.emitSessionUpdate(emittedId, summaryIndex);
+      }
+      this.pruneInactiveTails(hotIds);
+    };
+    this.rescanInFlight = run().finally(() => {
+      this.rescanInFlight = undefined;
+    });
+    return this.rescanInFlight;
+  }
+
+  /**
+   * Drops only the most permissive pending permission mode (`bypassPermissions`)
+   * plus `sessionBypassEnabled` when an external TUI lock is observed at a write
+   * boundary, leaving `"plan"`, `"default"`, `"accept-edits"`, and queued
+   * model/effort edits intact in `pendingConfigOverrides`.
+   */
+  private clearElevatedPendingOnExternalLock(nativeId: string): void {
+    this.sessionBypassEnabled.delete(nativeId);
+    const pending = this.pendingConfigOverrides.get(nativeId);
+    if (pending?.permissionMode === AGY_BYPASS_PERMISSION_MODE) {
+      const remaining = mergeConfigValues({
+        model: pending.model,
+        effort: pending.effort,
+      });
+      if (remaining) {
+        this.pendingConfigOverrides.set(nativeId, remaining);
+      } else {
+        this.pendingConfigOverrides.delete(nativeId);
+      }
+    }
+  }
+
+  private pruneInactiveTails(keepIds?: Set<string>): void {
+    if (this.activeTails.size <= MAX_HOT_TAILS) {
+      return;
+    }
+    const entries = Array.from(this.activeTails.values()).sort(
+      (a, b) => b.lastMtimeMs - a.lastMtimeMs,
+    );
+    let keptHot = 0;
+    for (const tail of entries) {
+      if (
+        this.viewedNativeIds.has(tail.nativeId) ||
+        this.managed.hasRuntime(tail.nativeId) ||
+        keepIds?.has(tail.nativeId)
+      ) {
+        continue;
+      }
+      if (keptHot < MAX_HOT_TAILS) {
+        keptHot += 1;
+        continue;
+      }
+      this.activeTails.delete(tail.nativeId);
+    }
+  }
+}

@@ -684,11 +684,13 @@ suite("SSE Heartbeat Test Suite", () => {
       const reader = response.body!.getReader();
       const decoder = new TextDecoder();
       let body = "";
-      while (body.length < 2) {
+      while (body.length < 4) {
         const heartbeat = await reader.read();
         assert.strictEqual(heartbeat.done, false);
         const text = decoder.decode(heartbeat.value);
-        assert.match(text, /^\n+$/);
+        // Each heartbeat is a whole empty event, so Go SDKs that split on
+        // "\n\n" never see a newline prefixed to the next data event.
+        assert.match(text, /^(\n\n)+$/);
         body += text;
       }
       releaseModel();

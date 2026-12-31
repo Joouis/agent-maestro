@@ -28,7 +28,10 @@ import {
 } from "../utils/anthropicWebSearch";
 import { handleErrorWithLogging } from "../utils/errorDiagnostics";
 import { isResponseTooLongError } from "../utils/languageModelErrors";
-import { sendLanguageModelRequest } from "../utils/languageModelRequest";
+import {
+  prepareMessagesForLanguageModel,
+  sendLanguageModelRequest,
+} from "../utils/languageModelRequest";
 import {
   LANGUAGE_MODEL_REQUEST_TIMEOUT_MS,
   LanguageModelClientDisconnectedError,
@@ -413,7 +416,11 @@ export function registerAnthropicRoutes(
       const { vsCodeLmMessages } = await prepareAnthropicMessages({
         requestBody,
       });
-      lmChatMessages = vsCodeLmMessages;
+      const preparedMessages = prepareMessagesForLanguageModel(
+        client,
+        vsCodeLmMessages,
+      );
+      lmChatMessages = preparedMessages;
       requestLifecycle = new LanguageModelRequestLifecycle(
         c.req.raw.signal,
         requestTimeoutMs,
@@ -426,16 +433,20 @@ export function registerAnthropicRoutes(
       );
 
       // 4. Build VS Code Language Model request options
+      // Copilot Chat checks its private _enableThinking flag before applying Claude's effort.
+      const rawThinkingType = msgCreateParams.thinking?.type;
+      const thinkingType =
+        typeof rawThinkingType === "string" ? rawThinkingType.trim() : "";
       const lmRequestOptions: vscode.LanguageModelChatRequestOptions = {
         justification:
           "Anthropic-compatible /v1/messages endpoint with streaming support using VS Code Language Model API",
-        modelOptions: msgCreateParams,
+        modelOptions:
+          thinkingType && thinkingType !== "disabled"
+            ? { ...msgCreateParams, _enableThinking: true }
+            : msgCreateParams,
         tools: preparedTools.tools,
         toolMode: preparedTools.toolMode,
       };
-      // Forwarded to Copilot, but Copilot's Anthropic Messages path does not yet
-      // apply reasoning effort to the outgoing request, so this is a no-op until
-      // upstream support lands. Keep forwarding so it works once it does.
       const copilotConfiguration = getCopilotModelConfiguration({
         reasoningEffort: output_config?.effort,
       });
@@ -446,7 +457,7 @@ export function registerAnthropicRoutes(
           heartbeatIntervalMs: options.heartbeatIntervalMs,
           lifecycle: requestLifecycle,
           maxTokens: requestBody.max_tokens,
-          messages: vsCodeLmMessages,
+          messages: preparedMessages,
           model: client.id,
           preparedTools,
           provider: options.webSearchProvider!,
@@ -463,7 +474,7 @@ export function registerAnthropicRoutes(
       // 5. Send request to the VS Code LM API
       const sent = await sendLanguageModelRequest({
         client,
-        messages: vsCodeLmMessages,
+        messages: preparedMessages,
         options: lmRequestOptions,
         copilotConfiguration,
         lifecycle: requestLifecycle,
@@ -548,6 +559,7 @@ export function registerAnthropicRoutes(
           model: client.id,
           container: null,
           content,
+          diagnostics: null,
           stop_details: null,
           stop_reason:
             stopReason === "max_tokens"
@@ -563,8 +575,10 @@ export function registerAnthropicRoutes(
             inference_geo: null,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
+            output_tokens_details: null,
             server_tool_use: null,
             service_tier: null,
+            speed: null,
           },
           // container: null,
         };
@@ -603,6 +617,7 @@ export function registerAnthropicRoutes(
               model: client.id,
               container: null,
               content: [],
+              diagnostics: null,
               stop_details: null,
               stop_reason: null,
               stop_sequence: null,
@@ -610,11 +625,13 @@ export function registerAnthropicRoutes(
                 cache_creation: null,
                 input_tokens: 1,
                 output_tokens: 1,
+                output_tokens_details: null,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
                 inference_geo: null,
                 server_tool_use: null,
                 service_tier: "standard",
+                speed: null,
               },
             },
           });
@@ -760,6 +777,7 @@ export function registerAnthropicRoutes(
             usage: {
               input_tokens: usage.input_tokens,
               output_tokens: usage.output_tokens,
+              output_tokens_details: null,
               cache_creation_input_tokens: usage.cache_creation_input_tokens,
               cache_read_input_tokens: usage.cache_read_input_tokens,
               server_tool_use: null,

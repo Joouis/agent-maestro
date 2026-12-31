@@ -13,8 +13,13 @@ import {
   convertGeminiToolConfigToVSCode,
   convertGeminiToolsToVSCode,
   extractGeminiUsage,
+  isBadRequestLikeError,
   normalizeSchemaTypes,
+  stripThinkingPartsFromMessages,
+  thinkingToGeminiThoughtSignature,
 } from "../../server/utils/gemini";
+import { getThinkingRuntime } from "../../server/utils/languageModelThinking";
+import { orderGeminiToolResults } from "../../server/utils/toolResultPairing";
 
 suite("Gemini Conversion Utils Test Suite", () => {
   suite("extractGeminiUsage", () => {
@@ -44,7 +49,7 @@ suite("Gemini Conversion Utils Test Suite", () => {
       });
     });
 
-    test("should subtract cached prompt tokens from promptTokenCount", () => {
+    test("should keep promptTokenCount inclusive of cached tokens per Gemini spec", () => {
       const result = extractGeminiUsage(
         usagePart({
           completion_tokens: 15,
@@ -58,13 +63,51 @@ suite("Gemini Conversion Utils Test Suite", () => {
       assert.deepStrictEqual(result, {
         cachedContentTokenCount: 13429,
         candidatesTokenCount: 15,
-        promptTokenCount: 698,
+        promptTokenCount: 14127,
         thoughtsTokenCount: 0,
         totalTokenCount: 14142,
       });
     });
 
-    test("should map reasoning tokens to thoughtsTokenCount", () => {
+    test("should exclude reasoning tokens from candidatesTokenCount when included in completion_tokens", () => {
+      const result = extractGeminiUsage(
+        usagePart({
+          completion_tokens: 2199,
+          prompt_tokens: 391980,
+          prompt_tokens_details: { cached_tokens: 388980 },
+          total_tokens: 394179,
+          reasoning_tokens: 2181,
+        }),
+      );
+
+      assert.deepStrictEqual(result, {
+        cachedContentTokenCount: 388980,
+        candidatesTokenCount: 18,
+        promptTokenCount: 391980,
+        thoughtsTokenCount: 2181,
+        totalTokenCount: 394179,
+      });
+    });
+
+    test("should subtract nested completion_tokens_details.reasoning_tokens when total_tokens is omitted", () => {
+      const result = extractGeminiUsage(
+        usagePart({
+          completion_tokens: 38,
+          completion_tokens_details: { reasoning_tokens: 31 },
+          prompt_tokens: 231,
+        }),
+      );
+
+      assert.deepStrictEqual(result, {
+        cachedContentTokenCount: 0,
+        candidatesTokenCount: 7,
+        promptTokenCount: 231,
+        thoughtsTokenCount: 31,
+        totalTokenCount: 269,
+      });
+    });
+
+    test("should preserve candidatesTokenCount when legacy payload excludes reasoning from completion_tokens", () => {
       const result = extractGeminiUsage(
         usagePart({
           completion_tokens: 36,
@@ -329,6 +372,141 @@ suite("Gemini Conversion Utils Test Suite", () => {
         "call_B",
         "id-less response must drain to call_B, not stale call_A",
       );
+    });
+
+    suite("functionResponse in model-role contents (Antigravity CLI)", () => {
+      const calls = {
+        role: "model",
+        parts: [
+          {
+            functionCall: {
+              id: "call_1",
+              name: "run_command",
+              args: { c: "a" },
+            },
+          },
+          {
+            functionCall: {
+              id: "call_2",
+              name: "run_command",
+              args: { c: "b" },
+            },
+          },
+        ],
+      };
+      const modelRoleResults = {
+        role: "model",
+        parts: [
+          {
+            functionResponse: {
+              id: "call_1",
+              name: "run_command",
+              response: { output: "A" },
+            },
+          },
+          {
+            functionResponse: {
+              id: "call_2",
+              name: "run_command",
+              response: { output: "B" },
+            },
+          },
+        ],
+      };
+      const isUser = (m: vscode.LanguageModelChatMessage) =>
+        m.role === vscode.LanguageModelChatMessageRole.User;
+
+      test("pairs the results and ends on a user message", () => {
+        const result = convertGeminiContentsToVSCode([
+          { role: "user", parts: [{ text: "review PR" }] },
+          calls,
+          modelRoleResults,
+        ]);
+
+        assert.strictEqual(result.length, 3);
+        assert.ok(isUser(result.at(-1)!));
+        const ids = (
+          result[2].content as vscode.LanguageModelToolResultPart[]
+        ).map(
+          (p) => (
+            assert.ok(p instanceof vscode.LanguageModelToolResultPart), p.callId
+          ),
+        );
+        assert.deepStrictEqual(ids, ["call_1", "call_2"]);
+      });
+
+      test("keeps a later turn after model-role results", () => {
+        const result = convertGeminiContentsToVSCode([
+          { role: "user", parts: [{ text: "review PR" }] },
+          calls,
+          modelRoleResults,
+          { role: "model", parts: [{ text: "Done." }] },
+          { role: "user", parts: [{ text: "thanks" }] },
+        ]);
+
+        assert.ok(isUser(result.at(-1)!));
+        assert.ok(
+          result.some((m) =>
+            m.content.some(
+              (p) => p instanceof vscode.LanguageModelToolResultPart,
+            ),
+          ),
+        );
+        const text = (m: vscode.LanguageModelChatMessage) =>
+          m.content
+            .filter((p) => p instanceof vscode.LanguageModelTextPart)
+            .map((p) => (p as vscode.LanguageModelTextPart).value)
+            .join("");
+        assert.ok(result.some((m) => !isUser(m) && text(m) === "Done."));
+      });
+
+      test("pairs a call and its result sent in one model content", () => {
+        const result = convertGeminiContentsToVSCode([
+          { role: "user", parts: [{ text: "go" }] },
+          {
+            role: "model",
+            parts: [
+              { functionCall: { id: "call_A", name: "f", args: {} } },
+              { functionResponse: { id: "call_A", name: "f", response: {} } },
+            ],
+          },
+        ]);
+
+        const call = result[1].content[0];
+        const response = result[2].content[0];
+        assert.ok(!isUser(result[1]));
+        assert.ok(isUser(result[2]));
+        assert.ok(call instanceof vscode.LanguageModelToolCallPart);
+        assert.ok(response instanceof vscode.LanguageModelToolResultPart);
+        assert.strictEqual(response.callId, call.callId);
+      });
+
+      test("pairs results followed by text in the middle of a conversation", () => {
+        const result = convertGeminiContentsToVSCode([
+          { role: "user", parts: [{ text: "go" }] },
+          calls,
+          {
+            role: "model",
+            parts: [
+              ...modelRoleResults.parts,
+              { text: "Both commands finished." },
+            ],
+          },
+          { role: "user", parts: [{ text: "next" }] },
+        ]);
+
+        const results = result.flatMap((m) =>
+          m.content.filter(
+            (p): p is vscode.LanguageModelToolResultPart =>
+              p instanceof vscode.LanguageModelToolResultPart,
+          ),
+        );
+        assert.deepStrictEqual(
+          results.map((p) => p.callId),
+          ["call_1", "call_2"],
+        );
+        assert.ok(isUser(result.at(-1)!));
+      });
     });
   });
 
@@ -1089,6 +1267,411 @@ suite("Gemini Conversion Utils Test Suite", () => {
         assert.strictEqual(result.properties.location.description, "City name");
         assert.deepStrictEqual(result.required, ["location"]);
       });
+    });
+  });
+
+  suite("thoughtSignature conversion", () => {
+    test("extracts only chatCompletions encrypted thinking signatures", () => {
+      assert.strictEqual(
+        thinkingToGeminiThoughtSignature({
+          value: "",
+          id: "c2lnMQ==",
+          metadata: {
+            encrypted_content: "c2lnMQ==",
+            vscode_thinking_origin_api: "chatCompletions",
+          },
+        }),
+        "c2lnMQ==",
+      );
+      assert.strictEqual(
+        thinkingToGeminiThoughtSignature({
+          value: "",
+          id: "rs_123",
+          metadata: {
+            encrypted_content: "gAAAAAB...",
+            vscode_thinking_origin_api: "responses",
+          },
+        }),
+        undefined,
+      );
+      assert.strictEqual(
+        thinkingToGeminiThoughtSignature({
+          value: "plain thought",
+          id: "t1",
+          metadata: {
+            vscode_thinking_origin_api: "chatCompletions",
+          },
+        }),
+        undefined,
+      );
+    });
+
+    test("replays model thoughtSignature as ThinkingPart when enabled and drops synthetic sentinels", () => {
+      const runtime = getThinkingRuntime();
+      const syntheticBase64 = Buffer.from(
+        "skip_thought_signature_validator",
+        "utf8",
+      ).toString("base64");
+      const contents: Content[] = [
+        { role: "user", parts: [{ text: "check weather" }] },
+        {
+          role: "model",
+          parts: [
+            { text: "internal reasoning", thought: true },
+            {
+              functionCall: {
+                id: "call_1",
+                name: "get_weather",
+                args: { city: "Tokyo" },
+              },
+              thoughtSignature: "cmVhbC1zaWctMQ==",
+            },
+          ],
+        },
+        {
+          role: "user",
+          parts: [
+            {
+              functionResponse: {
+                id: "call_1",
+                name: "get_weather",
+                response: { temp: 18 },
+              },
+            },
+          ],
+        },
+        {
+          role: "model",
+          parts: [
+            { text: "Sunny 18C." },
+            { text: "", thoughtSignature: "cmVhbC1zaWctMg==" },
+          ],
+        },
+        { role: "user", parts: [{ text: "again" }] },
+        {
+          role: "model",
+          parts: [
+            {
+              functionCall: {
+                id: "call_2",
+                name: "get_weather",
+                args: { city: "Osaka" },
+              },
+              thoughtSignature: syntheticBase64,
+            },
+          ],
+        },
+        {
+          role: "user",
+          parts: [
+            {
+              functionResponse: {
+                id: "call_2",
+                name: "get_weather",
+                response: { temp: 20 },
+              },
+            },
+          ],
+        },
+      ];
+
+      const preserved = convertGeminiContentsToVSCode(contents, {
+        preserveThoughtSignatures: true,
+      });
+
+      const firstModelParts = preserved[1].content;
+      // Thought text must never leak as visible LanguageModelTextPart.
+      assert.strictEqual(
+        firstModelParts.some(
+          (p) =>
+            p instanceof vscode.LanguageModelTextPart &&
+            p.value.includes("internal reasoning"),
+        ),
+        false,
+      );
+      if (runtime) {
+        const thinking1 = firstModelParts.find(
+          (p) => p instanceof runtime.Thinking,
+        ) as
+          | { value: string; id?: string; metadata?: Record<string, unknown> }
+          | undefined;
+        assert.ok(thinking1);
+        assert.strictEqual(thinking1.value, "internal reasoning");
+        assert.strictEqual(thinking1.id, "cmVhbC1zaWctMQ==");
+        assert.strictEqual(
+          thinking1.metadata?.encrypted_content,
+          "cmVhbC1zaWctMQ==",
+        );
+        assert.strictEqual(
+          thinking1.metadata?.vscode_thinking_origin_api,
+          "chatCompletions",
+        );
+
+        // Text-only turn with signature-only carrier drops empty text and keeps signature.
+        const secondModelParts = preserved[3].content;
+        const thinking2 = secondModelParts.find(
+          (p) => p instanceof runtime.Thinking,
+        ) as { id?: string } | undefined;
+        assert.ok(thinking2);
+        assert.strictEqual(thinking2.id, "cmVhbC1zaWctMg==");
+        const text2 = secondModelParts.filter(
+          (p): p is vscode.LanguageModelTextPart =>
+            p instanceof vscode.LanguageModelTextPart,
+        );
+        assert.deepStrictEqual(
+          text2.map((t) => t.value),
+          ["Sunny 18C."],
+        );
+
+        // Synthetic sentinel is ignored.
+        const thirdModelParts = preserved[5].content;
+        assert.strictEqual(
+          thirdModelParts.some((p) => p instanceof runtime.Thinking),
+          false,
+        );
+      }
+
+      // When preserveThoughtSignatures is false (non-Gemini target), neither
+      // ThinkingPart nor thought: true text leaks into the converted messages.
+      const nonGemini = convertGeminiContentsToVSCode(contents, {
+        preserveThoughtSignatures: false,
+      });
+      for (const msg of nonGemini) {
+        assert.strictEqual(
+          msg.content.some(
+            (p) =>
+              p instanceof vscode.LanguageModelTextPart &&
+              p.value.includes("internal reasoning"),
+          ),
+          false,
+        );
+        if (runtime) {
+          assert.strictEqual(
+            msg.content.some((p) => p instanceof runtime.Thinking),
+            false,
+          );
+        }
+      }
+    });
+
+    test("does not merge standalone signature-only model content into a preceding tool-call turn", () => {
+      const runtime = getThinkingRuntime();
+      const contents: Content[] = [
+        { role: "user", parts: [{ text: "step 1" }] },
+        {
+          role: "model",
+          parts: [
+            {
+              functionCall: { id: "call_1", name: "lookup", args: { q: "a" } },
+            },
+          ],
+        },
+        {
+          role: "model",
+          parts: [{ text: "", thoughtSignature: "b3JwaGFuLXNpZw==" }],
+        },
+        {
+          role: "user",
+          parts: [
+            {
+              functionResponse: {
+                id: "call_1",
+                name: "lookup",
+                response: { ok: true },
+              },
+            },
+          ],
+        },
+      ];
+
+      const converted = convertGeminiContentsToVSCode(contents, {
+        preserveThoughtSignatures: true,
+      });
+      const callMsg = converted.find((m) =>
+        m.content.some((p) => p instanceof vscode.LanguageModelToolCallPart),
+      )!;
+      assert.ok(callMsg);
+      if (runtime) {
+        assert.strictEqual(
+          callMsg.content.some((p) => p instanceof runtime.Thinking),
+          false,
+        );
+      }
+    });
+
+    test("preserves restored ThinkingPart when orderGeminiToolResults reorders out-of-order parallel tool results", () => {
+      const runtime = getThinkingRuntime();
+      const contents: Content[] = [
+        { role: "user", parts: [{ text: "run both" }] },
+        {
+          role: "model",
+          parts: [
+            {
+              functionCall: { id: "call_a", name: "lookup", args: { q: "a" } },
+              thoughtSignature: "cGFyYWxsZWwtc2ln",
+            },
+            {
+              functionCall: { id: "call_b", name: "lookup", args: { q: "b" } },
+            },
+          ],
+        },
+        {
+          role: "user",
+          parts: [
+            {
+              functionResponse: {
+                id: "call_b",
+                name: "lookup",
+                response: { out: "B" },
+              },
+            },
+            {
+              functionResponse: {
+                id: "call_a",
+                name: "lookup",
+                response: { out: "A" },
+              },
+            },
+          ],
+        },
+      ];
+
+      const converted = convertGeminiContentsToVSCode(contents, {
+        preserveThoughtSignatures: true,
+      });
+      const ordered = orderGeminiToolResults(converted);
+
+      const assistantMsg = ordered[1];
+      const userResultMsg = ordered[2];
+      const resultIds = userResultMsg.content
+        .filter(
+          (p): p is vscode.LanguageModelToolResultPart =>
+            p instanceof vscode.LanguageModelToolResultPart,
+        )
+        .map((p) => p.callId);
+      assert.deepStrictEqual(resultIds, ["call_a", "call_b"]);
+      if (runtime) {
+        const thinking = assistantMsg.content.find(
+          (p) => p instanceof runtime.Thinking,
+        ) as { id?: string } | undefined;
+        assert.ok(thinking);
+        assert.strictEqual(thinking.id, "cGFyYWxsZWwtc2ln");
+      }
+    });
+
+    test("stripThinkingPartsFromMessages and isBadRequestLikeError helpers behave as expected", () => {
+      const runtime = getThinkingRuntime();
+      assert.strictEqual(
+        isBadRequestLikeError(new Error("400 Bad Request: invalid signature")),
+        true,
+      );
+      assert.strictEqual(
+        isBadRequestLikeError(new Error("invalid_request_body")),
+        true,
+      );
+      assert.strictEqual(
+        isBadRequestLikeError(
+          Object.assign(new Error("Request failed"), { code: "BadRequest" }),
+        ),
+        true,
+      );
+      assert.strictEqual(
+        isBadRequestLikeError(
+          new Error("Request failed with status 400: context_length_exceeded"),
+        ),
+        false,
+      );
+      assert.strictEqual(
+        isBadRequestLikeError(
+          new Error("400 Bad Request: prompt exceeds token limit of 400"),
+        ),
+        false,
+      );
+      assert.strictEqual(
+        isBadRequestLikeError(new Error("Exceeded 400 retries")),
+        false,
+      );
+      assert.strictEqual(
+        isBadRequestLikeError(new Error("429 Too Many Requests")),
+        false,
+      );
+      assert.strictEqual(isBadRequestLikeError("400"), false);
+
+      const plain = [vscode.LanguageModelChatMessage.User("hello")];
+      assert.strictEqual(stripThinkingPartsFromMessages(plain), undefined);
+
+      if (runtime) {
+        const withThinking = convertGeminiContentsToVSCode(
+          [
+            { role: "user", parts: [{ text: "hi" }] },
+            {
+              role: "model",
+              parts: [{ text: "ok", thoughtSignature: "cmVhbC1zaWc=" }],
+            },
+          ],
+          { preserveThoughtSignatures: true },
+        );
+        const stripped = stripThinkingPartsFromMessages(withThinking);
+        assert.ok(stripped);
+        assert.strictEqual(
+          stripped[1].content.some((p) => p instanceof runtime.Thinking),
+          false,
+        );
+        assert.strictEqual(
+          stripped[1].content.some(
+            (p) =>
+              p instanceof vscode.LanguageModelTextPart && p.value === "ok",
+          ),
+          true,
+        );
+      }
+    });
+
+    test("preserves signed structured model parts instead of treating them as signature-only carriers", () => {
+      const runtime = getThinkingRuntime();
+      const contents: Content[] = [
+        { role: "user", parts: [{ text: "run code" }] },
+        {
+          role: "model",
+          parts: [
+            {
+              executableCode: { language: "PYTHON", code: "print(1)" },
+              thoughtSignature: "Y29kZS1zaWc=",
+            } as unknown as Content["parts"] extends Array<infer P> ? P : never,
+            {
+              codeExecutionResult: { outcome: "OUTCOME_OK", output: "1\n" },
+              thoughtSignature: "Y29kZS1zaWc=",
+            } as unknown as Content["parts"] extends Array<infer P> ? P : never,
+          ],
+        },
+        { role: "user", parts: [{ text: "thanks" }] },
+      ];
+
+      const converted = convertGeminiContentsToVSCode(contents, {
+        preserveThoughtSignatures: true,
+      });
+
+      assert.strictEqual(converted.length, 3);
+      assert.strictEqual(
+        converted[1].role,
+        vscode.LanguageModelChatMessageRole.Assistant,
+      );
+      const texts = converted[1].content
+        .filter(
+          (p): p is vscode.LanguageModelTextPart =>
+            p instanceof vscode.LanguageModelTextPart,
+        )
+        .map((p) => p.value);
+      assert.strictEqual(texts.length, 2);
+      assert.ok(texts[0].includes("print(1)"));
+      assert.ok(texts[1].includes("OUTCOME_OK"));
+      if (runtime) {
+        const thinking = converted[1].content.find(
+          (p) => p instanceof runtime.Thinking,
+        ) as { id?: string } | undefined;
+        assert.ok(thinking);
+        assert.strictEqual(thinking.id, "Y29kZS1zaWc=");
+      }
     });
   });
 });

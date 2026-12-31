@@ -4,20 +4,59 @@ import { logger } from "../../utils/logger";
 
 // Some released hosts expose these runtime objects without stable typings.
 // Keep the optional contract local; do not enable or augment a proposed API.
+export type EncryptedThinkingOriginApi = "responses" | "chatCompletions";
+
+export function isSupportedEncryptedOriginApi(
+  value: unknown,
+): value is EncryptedThinkingOriginApi {
+  return value === "responses" || value === "chatCompletions";
+}
+
 export interface ThinkingPart {
   value: string | string[];
   id?: string;
   metadata?: Readonly<Record<string, unknown>>;
 }
 
+export const thinkingPartText = (part: ThinkingPart): string =>
+  Array.isArray(part.value)
+    ? part.value
+        .filter((entry): entry is string => typeof entry === "string")
+        .join("")
+    : typeof part.value === "string"
+      ? part.value
+      : "";
+
+export class ChatCompletionsThoughtBuffer {
+  private pending = "";
+
+  pushUnencrypted(part: ThinkingPart): void {
+    if (part.metadata?.vscode_thinking_origin_api === "chatCompletions") {
+      this.pending += thinkingPartText(part);
+    }
+  }
+
+  consumeFor(part: ThinkingPart): string {
+    if (part.metadata?.vscode_thinking_origin_api !== "chatCompletions") {
+      return "";
+    }
+    const text = this.pending + thinkingPartText(part);
+    this.pending = "";
+    return text;
+  }
+}
+
 export function hasEncryptedThinking(
   part: ThinkingPart,
 ): part is ThinkingPart & {
   id: string;
-  metadata: Readonly<Record<string, unknown>> & { encrypted_content: string };
+  metadata: Readonly<Record<string, unknown>> & {
+    encrypted_content: string;
+    vscode_thinking_origin_api: EncryptedThinkingOriginApi;
+  };
 } {
   return (
-    part.metadata?.vscode_thinking_origin_api === "responses" &&
+    isSupportedEncryptedOriginApi(part.metadata?.vscode_thinking_origin_api) &&
     typeof part.id === "string" &&
     part.id.length > 0 &&
     typeof part.metadata.encrypted_content === "string" &&

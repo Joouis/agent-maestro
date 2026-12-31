@@ -9,6 +9,7 @@ import {
 } from "../../utils/chatModels";
 import { logger } from "../../utils/logger";
 import type { LanguageModelRequestLifecycle } from "./languageModelRequestLifecycle";
+import { orderGeminiToolResults } from "./toolResultPairing";
 
 type ResolveChatModelClient = (
   modelId: string,
@@ -32,6 +33,11 @@ export interface SendLanguageModelRequestParams {
   cancellationToken?: vscode.CancellationToken;
   /** Injected by route tests; defaults to {@link getChatModelClient}. */
   resolve?: ResolveChatModelClient;
+  /**
+   * Invoked immediately before each `sendRequest` attempt with the exact
+   * model-prepared message array dispatched to the active handle.
+   */
+  onPreparedMessages?: (messages: vscode.LanguageModelChatMessage[]) => void;
 }
 
 export interface SentLanguageModelRequest {
@@ -65,6 +71,23 @@ export async function sendLanguageModelRequest(
   return lifecycle.waitFor(sendWithStaleModelRetry(params));
 }
 
+export const isGeminiClient = (client: vscode.LanguageModelChat): boolean =>
+  client.family?.toLowerCase().includes("gemini") ||
+  client.id?.toLowerCase().includes("gemini");
+
+/**
+ * Prepares VS Code LM messages for the target model before dispatch.
+ * Idempotent: routes call this ahead of time so error diagnostics match the
+ * dispatched payload, while {@link sendWithStaleModelRetry} also applies it
+ * to guarantee direct callers (e.g. web-search rounds) stay normalized.
+ */
+export function prepareMessagesForLanguageModel(
+  client: vscode.LanguageModelChat,
+  messages: vscode.LanguageModelChatMessage[],
+): vscode.LanguageModelChatMessage[] {
+  return isGeminiClient(client) ? orderGeminiToolResults(messages) : messages;
+}
+
 async function sendWithStaleModelRetry({
   client,
   messages,
@@ -73,19 +96,27 @@ async function sendWithStaleModelRetry({
   lifecycle,
   cancellationToken = lifecycle?.token,
   resolve = getChatModelClient,
+  onPreparedMessages,
 }: SendLanguageModelRequestParams): Promise<SentLanguageModelRequest> {
   const send = async (
     lmClient: vscode.LanguageModelChat,
-  ): Promise<SentLanguageModelRequest> => ({
-    response: await lmClient.sendRequest(
+  ): Promise<SentLanguageModelRequest> => {
+    const preparedMessages = prepareMessagesForLanguageModel(
+      lmClient,
       messages,
-      copilotConfiguration === false
-        ? options
-        : withCopilotConfiguration(lmClient, options, copilotConfiguration),
-      cancellationToken,
-    ),
-    client: lmClient,
-  });
+    );
+    onPreparedMessages?.(preparedMessages);
+    return {
+      response: await lmClient.sendRequest(
+        preparedMessages,
+        copilotConfiguration === false
+          ? options
+          : withCopilotConfiguration(lmClient, options, copilotConfiguration),
+        cancellationToken,
+      ),
+      client: lmClient,
+    };
+  };
 
   try {
     return await send(client);

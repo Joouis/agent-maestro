@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 
-import packageJson from "../../package.json";
+import { displayName as metaDisplayName } from "../../package.json";
 
 export class Logger {
   private readonly outputChannel: vscode.LogOutputChannel;
@@ -30,6 +30,11 @@ export class Logger {
    */
   error(message: string | Error, ...args: any[]): void {
     this.outputChannel.error(message, ...args);
+  }
+
+  get debugEnabled(): boolean {
+    const level = this.outputChannel.logLevel;
+    return level === vscode.LogLevel.Trace || level === vscode.LogLevel.Debug;
   }
 
   /**
@@ -75,4 +80,4 @@ export class Logger {
   }
 }
 
-export const logger = new Logger(packageJson.displayName || "Agent Maestro");
+export const logger = new Logger(metaDisplayName || "Agent Maestro");

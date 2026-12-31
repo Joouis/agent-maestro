@@ -1,5 +1,6 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
 import * as assert from "assert";
+import { encode } from "jpeg-js";
 import OpenAI from "openai";
 import * as vscode from "vscode";
 
@@ -260,6 +261,89 @@ const staleHandleOf = (model: vscode.LanguageModelChat) => {
 };
 
 suite("OpenAI Responses Server Web Search Test Suite", () => {
+  test("a web search validation message containing HTTP 413 stays a 400", async () => {
+    const app = createTestApp({
+      rounds: [],
+      provider: createProvider(async () => []),
+    });
+    const response = await app.request("/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-5.6-test",
+        input: "Check",
+        tools: [webSearchTool({ "HTTP 413": true })],
+      }),
+    });
+    assert.strictEqual(response.status, 400);
+    assert.match(await response.text(), /HTTP 413/);
+  });
+  test("preserves 413 guidance and runs initial image shrinking for hosted search in JSON and SSE", async () => {
+    const data = encode(
+      { width: 1664, height: 1109, data: Buffer.alloc(1664 * 1109 * 4, 125) },
+      80,
+    ).data;
+    const image = {
+      type: "input_image",
+      image_url: "data:image/jpeg;base64," + data.toString("base64"),
+      detail: "auto",
+    };
+    const sixImages = Array.from({ length: 6 }, () => image);
+    for (const stream of [false, true]) {
+      const requests: Parameters<typeof createRoundModel>[1] = [];
+      const app = createTestApp({
+        requests,
+        rounds: [
+          {
+            chunks: [],
+            error: stream
+              ? ({ status: 413 } as unknown as Error)
+              : new Error("Request Failed: 413"),
+          },
+        ],
+        provider: createProvider(async () => []),
+      });
+      const response = await app.request("/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gpt-5.6-test",
+          input: [
+            {
+              role: "user",
+              content: [...sixImages, { type: "input_text", text: "Check" }],
+            },
+          ],
+          tools: [webSearchTool()],
+          stream,
+        }),
+      });
+      const body = await response.text();
+      assert.strictEqual(requests.length, 1);
+      const imageParts = requests[0].messages
+        .flatMap((m) => m.content)
+        .filter(
+          (p): p is vscode.LanguageModelDataPart =>
+            p instanceof vscode.LanguageModelDataPart,
+        );
+      assert.strictEqual(imageParts.length, 6);
+      // Initial over-budget resize must shrink older screenshots and keep the newest intact.
+      assert.ok(imageParts[0].data.byteLength < data.byteLength);
+      assert.strictEqual(imageParts[0].mimeType, "image/jpeg");
+      assert.strictEqual(imageParts[5].data.byteLength, data.byteLength);
+      assert.strictEqual(response.status, stream ? 200 : 413);
+      const events = stream ? parseSseData(body) : [];
+      if (stream) {
+        assert.strictEqual(events.at(-1)?.type, "response.failed");
+        assert.ok(!events.some((event) => event.type === "response.completed"));
+      }
+      const error = stream
+        ? events.at(-1)!.response.error
+        : JSON.parse(body).error;
+      assert.strictEqual(error.code, "request_too_large");
+      assert.match(error.message, /compact/i);
+    }
+  });
   test("reports provider reasoning conflicts when the hosted-search route returns client output", async () => {
     for (const stream of [false, true]) {
       const runtime = getThinkingRuntime()!;
@@ -766,6 +850,318 @@ suite("OpenAI Responses Server Web Search Test Suite", () => {
         replayed.map(({ id }) => id),
         ["rs_synthesis"],
       );
+    }
+  });
+
+  test("preserves chatCompletions plaintext reasoning_text between search and synthesis rounds", async () => {
+    const runtime = getThinkingRuntime()!;
+    for (const stream of [false, true]) {
+      const requests: Array<{
+        messages: readonly vscode.LanguageModelChatMessage[];
+        options: vscode.LanguageModelChatRequestOptions;
+      }> = [];
+      const app = createTestApp({
+        requests,
+        rounds: [
+          {
+            chunks: [
+              new runtime.Thinking("Plan search ", undefined, {
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              new runtime.Thinking("query carefully.", undefined, {
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              new runtime.Thinking("", "gem_search_sig", {
+                encrypted_content: "opaque-gem-search",
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              new vscode.LanguageModelToolCallPart(
+                "search",
+                "agent_maestro_web_search",
+                { query: "latest result" },
+              ),
+              usagePart(),
+            ],
+          },
+          {
+            chunks: [
+              new runtime.Thinking("Synthesize ", undefined, {
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              new runtime.Thinking("search answer.", undefined, {
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              new vscode.LanguageModelTextPart("ready"),
+              new runtime.Thinking("", "gem_synthesis_sig", {
+                encrypted_content: "opaque-gem-synthesis",
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              usagePart(),
+            ],
+          },
+        ],
+        provider: createProvider(async () => []),
+      });
+      const response = await app.request("/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          input: "Search",
+          tools: [webSearchTool()],
+          stream,
+        }),
+      });
+      assert.strictEqual(response.status, 200);
+      const body = await response.text();
+      const output = stream
+        ? parseSseData(body).find(
+            (event) => event.type === "response.completed",
+          )!.response.output
+        : JSON.parse(body).output;
+
+      // Verify internal continuation to synthesis round preserved first-round plaintext reasoning_text.
+      assert.strictEqual(requests.length, 2);
+      const continuedThinking = requests[1].messages
+        .flatMap(({ content }) => content)
+        .find(
+          (part) => part instanceof runtime.Thinking,
+        ) as unknown as ThinkingPart;
+      assert.ok(continuedThinking);
+      assert.strictEqual(continuedThinking.id, "gem_search_sig");
+      assert.strictEqual(
+        continuedThinking.value,
+        "Plan search query carefully.",
+      );
+      assert.strictEqual(
+        continuedThinking.metadata?.encrypted_content,
+        "opaque-gem-search",
+      );
+      assert.strictEqual(
+        continuedThinking.metadata?.vscode_thinking_origin_api,
+        "chatCompletions",
+      );
+
+      // Verify final output preserves synthesis round's reasoning_text in reasoning.content and SSE events.
+      assert.deepStrictEqual(
+        output.map(({ type }: { type: string }) => type),
+        ["web_search_call", "message", "reasoning"],
+      );
+      assert.deepStrictEqual(output[2].content, [
+        { type: "reasoning_text", text: "Synthesize search answer." },
+      ]);
+      if (stream) {
+        const events = parseSseData(body);
+        assert.strictEqual(
+          events
+            .filter((event) => event.type === "response.reasoning_text.delta")
+            .map((event) => event.delta)
+            .join(""),
+          "Synthesize search answer.",
+        );
+        assert.deepStrictEqual(
+          events
+            .filter((event) => event.type === "response.output_item.done")
+            .map((event) => event.item),
+          output,
+        );
+      }
+    }
+
+    // Verify OpenAI SDK stream accumulator accepts hosted-search reasoning_text and duplicate carriers do not leak thought text.
+    const sdkApp = createTestApp({
+      rounds: [
+        {
+          chunks: [
+            new runtime.Thinking("Plan search.", undefined, {
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new runtime.Thinking("", "gem_search_dup", {
+              encrypted_content: "opaque-search",
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new runtime.Thinking("Plan search.", undefined, {
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new runtime.Thinking("", "gem_search_dup", {
+              encrypted_content: "opaque-search",
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new vscode.LanguageModelToolCallPart(
+              "search",
+              "agent_maestro_web_search",
+              { query: "latest result" },
+            ),
+            usagePart(),
+          ],
+        },
+        {
+          chunks: [
+            new runtime.Thinking("Dup thought.", undefined, {
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new runtime.Thinking("", "gem_synth_1", {
+              encrypted_content: "opaque-synth-1",
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new runtime.Thinking("Dup thought.", undefined, {
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new runtime.Thinking("", "gem_synth_1", {
+              encrypted_content: "opaque-synth-1",
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new runtime.Thinking("Second thought.", undefined, {
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new vscode.LanguageModelTextPart("Done."),
+            new runtime.Thinking("", "gem_synth_2", {
+              encrypted_content: "opaque-synth-2",
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            usagePart(),
+          ],
+        },
+      ],
+      provider: createProvider(async () => []),
+    });
+    const sdkClient = new OpenAI({
+      apiKey: "test",
+      baseURL: "http://localhost/v1",
+      maxRetries: 0,
+      fetch: async (input, init) => sdkApp.request(new Request(input, init)),
+    });
+    const sdkStream = sdkClient.responses.stream({
+      model: "gemini-4-neon",
+      input: "Search",
+      tools: [{ type: "web_search" }],
+    });
+    const final = await sdkStream.finalResponse();
+    assert.strictEqual(final.output_text, "Done.");
+    const reasoningItems = final.output.filter(
+      (item): item is OpenAI.Responses.ResponseReasoningItem =>
+        item.type === "reasoning",
+    );
+    assert.deepStrictEqual(
+      reasoningItems.map((item) => [item.id, item.content]),
+      [
+        ["gem_synth_1", [{ type: "reasoning_text", text: "Dup thought." }]],
+        ["gem_synth_2", [{ type: "reasoning_text", text: "Second thought." }]],
+      ],
+    );
+
+    // Duplicate encrypted carrier between two text segments keeps message splitting parity with ordinary serialization.
+    const splitApp = createTestApp({
+      rounds: [
+        {
+          chunks: [
+            new runtime.Thinking("", "gem_split_sig", {
+              encrypted_content: "opaque-split",
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new vscode.LanguageModelTextPart("Part A."),
+            new runtime.Thinking("", "gem_split_sig", {
+              encrypted_content: "opaque-split",
+              vscode_thinking_origin_api: "chatCompletions",
+            }),
+            new vscode.LanguageModelTextPart("Part B."),
+            usagePart(),
+          ],
+        },
+      ],
+      provider: createProvider(async () => []),
+    });
+    const splitRes = await splitApp.request("/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        input: "No search needed",
+        tools: [webSearchTool()],
+        stream: false,
+      }),
+    });
+    assert.strictEqual(splitRes.status, 200);
+    const splitBody = (await splitRes.json()) as {
+      output: Array<{
+        type: string;
+        phase?: string;
+        content?: Array<{ text?: string }>;
+      }>;
+    };
+    assert.deepStrictEqual(
+      splitBody.output.map((item) =>
+        item.type === "message"
+          ? [item.type, item.phase, item.content?.[0]?.text]
+          : [item.type],
+      ),
+      [
+        ["reasoning"],
+        ["message", "commentary", "Part A."],
+        ["message", "final_answer", "Part B."],
+      ],
+    );
+
+    // Host reconstruction failure on provider chunks maps to ProviderReasoningError (502 JSON / invalid_provider_reasoning SSE), never 400 blaming client input.
+    const originalThinking = runtime.Thinking;
+    const validProviderChunk = new originalThinking("", "gem_host_fail", {
+      encrypted_content: "opaque-host-fail",
+      vscode_thinking_origin_api: "chatCompletions",
+    });
+    class DiscardingThinking extends originalThinking {
+      readonly metadata = {};
+      constructor(value: string | string[], id?: string) {
+        super(value, id, {});
+      }
+    }
+    runtime.Thinking = DiscardingThinking as typeof runtime.Thinking;
+    try {
+      for (const stream of [false, true]) {
+        const failApp = createTestApp({
+          rounds: [
+            {
+              chunks: [
+                Object.assign(
+                  Object.create(DiscardingThinking.prototype),
+                  validProviderChunk,
+                ),
+                new vscode.LanguageModelTextPart("Should fail"),
+                usagePart(),
+              ],
+            },
+          ],
+          provider: createProvider(async () => []),
+        });
+        const failRes = await failApp.request("/v1/responses", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "gemini-4-neon",
+            input: "Plain prompt without reasoning history",
+            tools: [webSearchTool()],
+            stream,
+          }),
+        });
+        if (!stream) {
+          assert.strictEqual(failRes.status, 502);
+          const errBody = (await failRes.json()) as {
+            error: { type: string; code: string };
+          };
+          assert.strictEqual(errBody.error.type, "upstream_error");
+          assert.strictEqual(errBody.error.code, "invalid_provider_reasoning");
+        } else {
+          assert.strictEqual(failRes.status, 200);
+          const events = parseSseData(await failRes.text());
+          const failed = events.find((e) => e.type === "response.failed");
+          assert.ok(failed);
+          assert.strictEqual(
+            failed.response.error.code,
+            "invalid_provider_reasoning",
+          );
+        }
+      }
+    } finally {
+      runtime.Thinking = originalThinking;
     }
   });
   suite("classification and validation", () => {
@@ -1646,8 +2042,49 @@ suite("OpenAI Responses Server Web Search Test Suite", () => {
           message.content[0].type === "output_text"
         ) {
           assert.strictEqual(message.content[0].text, "");
+          assert.strictEqual(message.phase, "final_answer");
         }
       }
+    });
+
+    test("reuses the synthesis answer message as final_answer when encrypted thinking trails it", async () => {
+      const prepared = prepareSearch();
+      const result = await runLoop({
+        prepared,
+        rounds: [
+          { chunks: [internalCall(prepared), usagePart()] },
+          {
+            chunks: [
+              new vscode.LanguageModelTextPart("Synthesized final answer."),
+              new (getThinkingRuntime()!.Thinking)("", "gem_trailing", {
+                encrypted_content: "gemini-trailing-sig",
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              usagePart(),
+            ],
+          },
+        ],
+        provider: createProvider(async () => []),
+      });
+
+      assert.deepStrictEqual(
+        result.output.map((item) =>
+          item.type === "message"
+            ? [
+                item.type,
+                item.phase,
+                item.content[0].type === "output_text"
+                  ? item.content[0].text
+                  : "",
+              ]
+            : [item.type],
+        ),
+        [
+          ["web_search_call"],
+          ["message", "final_answer", "Synthesized final answer."],
+          ["reasoning"],
+        ],
+      );
     });
 
     test("marks buffered partial no-search text as an incomplete message", async () => {

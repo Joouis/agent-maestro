@@ -40,7 +40,7 @@ export const LanguageModelToolSchema = z.object({
     ),
   inputSchema: z
     .record(z.string(), z.any())
-    .nullable()
+    .nullish()
     .describe("A JSON schema for the input this tool accepts"),
   tags: z
     .array(z.string())
@@ -75,6 +75,6 @@ export const WorkspaceUpdateResponseSchema = z.object({
     .describe("Current workspace folders after update"),
 });
 
-export const CloseWorkspacesResponseSchema = z.object({
+export const WorkspaceActionResponseSchema = z.object({
   message: z.string().describe("Status message"),
 });

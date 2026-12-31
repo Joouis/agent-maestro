@@ -1,6 +1,6 @@
 # Claude Code Context Window Handling
 
-Current implementation note, reviewed on 2026-09-05. See [LLM compatibility](llm-compatibility.md) for usage reporting and general proxy limits.
+Current implementation note, reviewed on 2026-12-23. See [LLM compatibility](llm-compatibility.md) for usage reporting and general proxy limits.
 
 Agent Maestro bridges three different context-window models when Claude Code uses
 VS Code language models through the Anthropic-compatible proxy:
@@ -12,8 +12,9 @@ VS Code language models through the Anthropic-compatible proxy:
 - Claude Code has its own model and compaction logic, including special handling
   for 1M-context models.
 
-The goal is to make all three use the same source of truth: the selected VS Code
-model's advertised `maxInputTokens`.
+The proxy passes the selected VS Code model's advertised `maxInputTokens` to
+Copilot as `configuration.contextSize`, and the configurator uses it only to
+append `[1m]` for 1M-tier models. Claude Code itself decides when to compact.
 
 ## Source Of Truth
 
@@ -31,7 +32,7 @@ The prompt budget is separate from the response budget:
 ## Configurator Behavior
 
 `Agent Maestro: Configure Claude Code Settings` writes Claude Code environment
-variables using the selected model metadata.
+variables to the selected user or project `settings.json` file.
 
 For models whose `maxInputTokens` looks like a 1M tier, Agent Maestro appends
 `[1m]` to `ANTHROPIC_MODEL` so Claude Code enables its extended-context path.
@@ -43,20 +44,17 @@ The current band is:
 This intentionally targets the current 1M tier. Future larger tiers should get a
 separate rule instead of widening this band.
 
-The configurator also writes:
-
-- `CLAUDE_CODE_AUTO_COMPACT_WINDOW=<selected maxInputTokens>` when the selected
-  model has a positive `maxInputTokens` value.
-- `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=85` only when the user has not already set a
-  value.
-
-Users must rerun `Agent Maestro: Configure Claude Code Settings` for these env
-vars to be written into an existing Claude Code settings file.
+The configurator no longer writes `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or
+`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`. Existing values already present in
+`~/.claude/settings.json` or `.claude/settings.json` are left untouched so
+custom user overrides are never deleted. If an earlier version of Agent Maestro
+wrote them and you want Claude Code's built-in compaction defaults, remove those
+keys from your settings file manually.
 
 Fallback token estimates and `/v1/messages/count_tokens` responses report VS Code's
-raw token count unscaled. Earlier compaction is driven by the two env vars above —
-lower `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` for more headroom — rather than by inflating
-the reported counts.
+raw token count unscaled. If you need earlier compaction for a specific setup,
+use `/autocompact` or set those environment variables in your Claude settings or
+shell environment.
 
 ## Proxy Behavior
 
@@ -92,8 +90,5 @@ continue to route to `claude-opus-4.8` instead of a fabricated internal variant.
 
 - The `[1m]` threshold is a 1M-tier heuristic based on currently advertised
   Copilot model windows.
-- Claude Code's status-line percentage can differ from auto-compaction math when
-  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is set; this is expected Claude Code
-  behavior.
 - If Copilot changes the meaning of `maxInputTokens` or `configuration.contextSize`,
   update this design and the tests together.

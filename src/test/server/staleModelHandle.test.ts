@@ -216,6 +216,44 @@ suite("Stale model handle recovery", () => {
       assert.strictEqual(resolves, 0);
     });
 
+    test("orders parallel tool results for Gemini models only", async () => {
+      const firstCall = new vscode.LanguageModelToolCallPart("a", "lookup", {
+        side: "left",
+      });
+      const secondCall = new vscode.LanguageModelToolCallPart("b", "lookup", {
+        side: "right",
+      });
+      const firstResult = new vscode.LanguageModelToolResultPart("a", [
+        new vscode.LanguageModelTextPart("LEFT"),
+      ]);
+      const secondResult = new vscode.LanguageModelToolResultPart("b", [
+        new vscode.LanguageModelTextPart("RIGHT"),
+      ]);
+      const messages = [
+        vscode.LanguageModelChatMessage.Assistant([firstCall, secondCall]),
+        vscode.LanguageModelChatMessage.User([secondResult, firstResult]),
+      ];
+
+      let geminiReceived: vscode.LanguageModelChatMessage[] = [];
+      const geminiClient = model(async (sent) => {
+        geminiReceived = sent;
+        return textResponse("OK");
+      }, "gemini-4-neon");
+      await send(geminiClient, { messages });
+      assert.deepStrictEqual(geminiReceived[1].content, [
+        firstResult,
+        secondResult,
+      ]);
+
+      let gptReceived: vscode.LanguageModelChatMessage[] = [];
+      const gptClient = model(async (sent) => {
+        gptReceived = sent;
+        return textResponse("OK");
+      }, "gpt-6.2-astra");
+      await send(gptClient, { messages });
+      assert.strictEqual(gptReceived, messages);
+    });
+
     test("does not retry when the request is cancelled during re-resolution", async () => {
       const source = new vscode.CancellationTokenSource();
       let freshCalls = 0;
@@ -354,6 +392,53 @@ suite("Stale model handle recovery", () => {
         token,
       } as unknown as vscode.LanguageModelChatResponse;
     };
+
+    test("maps thinkingLevel to Copilot reasoning effort", async () => {
+      const efforts: unknown[] = [];
+      const app = new OpenAPIHono();
+      registerGeminiRoutes(app, {
+        resolveChatModelClient: async () => ({
+          client: model(async (_messages, options) => {
+            efforts.push(
+              (options as { configuration?: { reasoningEffort?: string } })
+                .configuration?.reasoningEffort,
+            );
+            return textResponse("OK");
+          }, "gemini-3.5-flash"),
+        }),
+      });
+      const send = (generationConfig?: object) =>
+        app.request("/v1beta/models/gemini-3.5-flash:generateContent", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: "hi" }] }],
+            generationConfig,
+          }),
+        });
+
+      for (const [level, expected] of [
+        ["LOW", "low"],
+        ["MEDIUM", "medium"],
+        ["HIGH", "high"],
+        ["MINIMAL", "low"],
+        ["XHIGH", "high"],
+        ["MODEL_DEFAULT", undefined],
+        ["UNKNOWN", undefined],
+      ] as const) {
+        efforts.length = 0;
+        const response = await send({
+          thinkingConfig: { includeThoughts: true, thinkingLevel: level },
+        });
+        assert.strictEqual(response.status, 200);
+        assert.deepStrictEqual(efforts, [expected], level);
+      }
+
+      efforts.length = 0;
+      await send({ thinkingConfig: { thinkingBudget: 1024 } });
+      await send();
+      assert.deepStrictEqual(efforts, [undefined, undefined]);
+    });
 
     test("times out a hung model with 504 and cancels it", async () => {
       let cancelled = false;

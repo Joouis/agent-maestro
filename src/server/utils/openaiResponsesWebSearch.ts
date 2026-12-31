@@ -19,6 +19,7 @@ import {
   runWebSearchProviderWithTimeout,
   validateWebSearchQueryInput,
 } from "../webSearch/webSearchProvider";
+import { logMissingToolCallBoundaryDiagnostic } from "./errorDiagnostics";
 import { isResponseTooLongError } from "./languageModelErrors";
 import { sendLanguageModelRequest } from "./languageModelRequest";
 import {
@@ -26,23 +27,29 @@ import {
   interruptibleLanguageModelStream,
 } from "./languageModelRequestLifecycle";
 import {
+  ChatCompletionsThoughtBuffer,
   createModelMessage,
+  getThinkingRuntime,
   hasEncryptedThinking,
   isThinkingPart,
 } from "./languageModelThinking";
 import { extractOpenAIResponsesUsage } from "./openai";
 import {
   OutputItem,
+  ProviderReasoningError,
   ReasoningItems,
   ResponsesModelPart,
+  ResponsesReasoningError,
   ToolChoice,
   ToolMap,
+  assignMessagePhases,
   buildResponseOutputFromParts,
   convertResponsesToolsToVSCode,
   convertToolChoice,
   generateMessageId,
   generateWebSearchCallId,
   narrowToolsForChoice,
+  restoreReasoningPart,
 } from "./openaiResponses";
 
 const INTERNAL_WEB_SEARCH_TOOL_BASE = "agent_maestro_web_search";
@@ -333,9 +340,9 @@ const validatePositiveInteger = (
 const isSearchChoice = (choice: unknown): choice is RawRecord =>
   Boolean(
     choice &&
-      typeof choice === "object" &&
-      !Array.isArray(choice) &&
-      SUPPORTED_WEB_SEARCH_TYPES.has(String((choice as RawRecord).type ?? "")),
+    typeof choice === "object" &&
+    !Array.isArray(choice) &&
+    SUPPORTED_WEB_SEARCH_TYPES.has(String((choice as RawRecord).type ?? "")),
   );
 
 export const isImmediateResponsesToolContinuation = (
@@ -428,8 +435,7 @@ export function prepareOpenAIResponsesTools({
 }): PreparedOpenAIResponsesTools {
   const clientTools: unknown[] = [];
   let webSearch:
-    | Omit<OpenAIResponsesWebSearchConfiguration, "includeSources">
-    | undefined;
+    Omit<OpenAIResponsesWebSearchConfiguration, "includeSources"> | undefined;
 
   for (const value of tools) {
     if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -713,20 +719,36 @@ const collectModelRound = async ({
   requestOptions: vscode.LanguageModelChatRequestOptions;
   lifecycle: LanguageModelRequestLifecycle;
 }): Promise<CollectedModelRound> => {
-  // Request options were configured for this model; a re-resolved handle of
-  // the same model shares its context size, so they are reused as is.
-  const sent = await sendLanguageModelRequest({
-    client,
-    messages: messages,
-    options: requestOptions,
-    // Already configured for this model by the caller.,
-    copilotConfiguration: false,
-    lifecycle,
-  });
+  let dispatchedMessages = messages;
+  let streamPartArrived = false;
+  let sent: Awaited<ReturnType<typeof sendLanguageModelRequest>>;
+  try {
+    // Request options were configured for this model; a re-resolved handle of
+    // the same model shares its context size, so they are reused as is.
+    sent = await sendLanguageModelRequest({
+      client,
+      messages,
+      options: requestOptions,
+      // Already configured for this model by the caller.,
+      copilotConfiguration: false,
+      lifecycle,
+      onPreparedMessages: (prepared) => {
+        dispatchedMessages = prepared;
+      },
+    });
+  } catch (error) {
+    logMissingToolCallBoundaryDiagnostic(
+      error,
+      dispatchedMessages,
+      streamPartArrived,
+    );
+    throw error;
+  }
   const response = sent.response;
   client = sent.client;
   const parts: ResponsesModelPart[] = [];
   const reasoning = new ReasoningItems("provider");
+  const chatCompletionsThoughts = new ChatCompletionsThoughtBuffer();
   let usage: ResponseUsage | undefined;
   let incomplete = false;
 
@@ -735,6 +757,7 @@ const collectModelRound = async ({
       response.stream,
       lifecycle,
     )) {
+      streamPartArrived = true;
       if (chunk instanceof vscode.LanguageModelTextPart) {
         const previous = parts.at(-1);
         if (previous instanceof vscode.LanguageModelTextPart) {
@@ -745,12 +768,57 @@ const collectModelRound = async ({
       } else if (chunk instanceof vscode.LanguageModelToolCallPart) {
         parts.push(chunk);
       } else if (isThinkingPart(chunk)) {
+        const runtime = getThinkingRuntime();
         if (hasEncryptedThinking(chunk)) {
-          if (reasoning.accept(chunk.id, chunk.metadata.encrypted_content)) {
-            parts.push(chunk);
+          const thoughtText = chatCompletionsThoughts.consumeFor(chunk);
+          if (
+            reasoning.accept(
+              chunk.id,
+              chunk.metadata.encrypted_content,
+              thoughtText,
+            )
+          ) {
+            const originApi = chunk.metadata.vscode_thinking_origin_api;
+            try {
+              parts.push(
+                restoreReasoningPart(
+                  {
+                    type: "reasoning",
+                    id: chunk.id,
+                    encrypted_content: chunk.metadata.encrypted_content,
+                    summary: [],
+                  },
+                  runtime,
+                  originApi,
+                  thoughtText,
+                ),
+              );
+            } catch (error) {
+              if (error instanceof ResponsesReasoningError) {
+                throw new ProviderReasoningError(
+                  "This VS Code host cannot preserve encrypted reasoning state returned by the provider.",
+                );
+              }
+              throw error;
+            }
+          } else if (!isThinkingPart(parts.at(-1)) && runtime) {
+            // Preserve thinking text-splitting boundaries even when an identical
+            // encrypted carrier is deduplicated.
+            parts.push(new runtime.Thinking("", undefined));
           }
-        } else if (!isThinkingPart(parts.at(-1))) {
-          parts.push(chunk);
+        } else {
+          chatCompletionsThoughts.pushUnencrypted(chunk);
+          if (!isThinkingPart(parts.at(-1))) {
+            // Retain a non-chatCompletions marker so buildResponseOutputFromParts
+            // still splits adjacent text across thinking boundaries without
+            // re-buffering already-folded chatCompletions plaintext.
+            parts.push(
+              chunk.metadata?.vscode_thinking_origin_api ===
+                "chatCompletions" && runtime
+                ? new runtime.Thinking("", undefined)
+                : chunk,
+            );
+          }
         }
       } else if (chunk instanceof vscode.LanguageModelDataPart) {
         usage = extractOpenAIResponsesUsage(chunk) ?? usage;
@@ -758,6 +826,11 @@ const collectModelRound = async ({
     }
   } catch (error) {
     if (!isResponseTooLongError(error)) {
+      logMissingToolCallBoundaryDiagnostic(
+        error,
+        dispatchedMessages,
+        streamPartArrived,
+      );
       throw error;
     }
     incomplete = true;
@@ -779,7 +852,7 @@ const collectModelRound = async ({
       .join("");
     const [inputTokens, outputTokens] = await lifecycle.waitFor(
       Promise.all([
-        client.countTokens(JSON.stringify(messages), lifecycle.token),
+        client.countTokens(JSON.stringify(dispatchedMessages), lifecycle.token),
         output
           ? client.countTokens(output, lifecycle.token)
           : Promise.resolve(0),
@@ -1187,15 +1260,23 @@ export async function runOpenAIResponsesWebSearchLoop({
     maxOutputTokens === undefined
       ? undefined
       : maxOutputTokens - firstRound.usage.output_tokens;
+  const continuationParts: vscode.LanguageModelInputPart[] = [];
+  for (const part of firstRound.parts) {
+    if (!isThinkingPart(part)) {
+      continuationParts.push(part);
+      continue;
+    }
+    if (hasEncryptedThinking(part)) {
+      continuationParts.push(part as unknown as vscode.LanguageModelInputPart);
+    }
+  }
   const synthesisRound = await collectModelRound({
     client,
     messages: [
       ...messages,
       createModelMessage(
         vscode.LanguageModelChatMessageRole.Assistant,
-        firstRound.parts.filter(
-          (part) => !isThinkingPart(part) || hasEncryptedThinking(part),
-        ),
+        continuationParts,
       ),
       vscode.LanguageModelChatMessage.User(toolResults),
     ],
@@ -1224,11 +1305,19 @@ export async function runOpenAIResponsesWebSearchLoop({
       preparedTools.toolMap,
     ),
   ];
-  let finalMessage = output.at(-1);
-  if (finalMessage?.type !== "message") {
+  let finalMessage: ResponseOutputMessage | undefined;
+  for (let index = output.length - 1; index >= 0; index--) {
+    const candidate = output[index];
+    if (candidate.type === "message") {
+      finalMessage = candidate;
+      break;
+    }
+  }
+  if (!finalMessage) {
     finalMessage = createMessageOutput("", [], false);
     output.push(finalMessage);
   }
+  assignMessagePhases(output);
   if (searchSucceeded && results.length > 0) {
     const cited = await appendSourcesAndBuildCitations({
       textParts: output.flatMap((item) =>
