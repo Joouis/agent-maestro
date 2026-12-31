@@ -3341,4 +3341,181 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
       copDriver.dispose();
     }
   });
+
+  test("Antigravity preserves unreadable-vs-absent transcript state on delete and permission restart; Copilot deduplicates pre-disk call+agent completions before resumption", async () => {
+    // 1. Antigravity: when transcript copies become unreadable (`EACCES`), delete
+    //    without confirmation must return `background_tasks_running`, bypass-mode
+    //    restart must fail closed with `session_busy`, and confirmed delete succeeds.
+    const agyHome = path.join(
+      tmpDir,
+      "unreadable-home",
+      ".gemini",
+      "antigravity-cli",
+    );
+    const agyId = "31313131-1111-4222-8333-444444444444";
+    await seedAgyManagedSession(agyHome, agyId);
+    const agyTransport = new ScriptedAcpTransport({ pid: 7297 });
+    const agyDriver = new AgyDriver({
+      getAgyHome: () => agyHome,
+      getHomeDir: () => path.join(tmpDir, "unreadable-home"),
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      probePresenceLockForDelete: async () => "unlocked",
+      runDeleteCommand: async (nativeId) => {
+        await fs.rm(path.join(agyHome, "conversations", `${nativeId}.db`), {
+          force: true,
+        });
+        await fs.rm(path.join(agyHome, "brain", nativeId), {
+          recursive: true,
+          force: true,
+        });
+        return {
+          code: 0,
+          timedOut: false,
+          stderr: "",
+        };
+      },
+      fetchAcpSessionList: async () => [
+        {
+          sessionId: agyId,
+          cwd: workspaceDir,
+          title: "Unreadable transcript guards",
+        },
+      ],
+      createTransport: () => agyTransport,
+      idleTimeoutMs: 5_000,
+    });
+    try {
+      await agyDriver.sendMessage(agyId, { text: "Initial verified turn" });
+      agyTransport.resolvePrompt("end_turn");
+      await waitFor(() => !agyDriver.hasActiveManagedTurn(agyId));
+
+      // Simulate `inspectTranscript` returning `null` for both copies (unreadable
+      // filesystem error such as EACCES/EIO, works identically on Windows/root/POSIX)
+      // while `resolveTranscript` returns `undefined`.
+      const agyDriverInternal = agyDriver as unknown as {
+        inspectTranscript: (
+          nativeId: string,
+          kind: "full" | "compact",
+          active?: unknown,
+        ) => Promise<unknown>;
+      };
+      const origInspectTranscript =
+        agyDriverInternal.inspectTranscript.bind(agyDriver);
+      agyDriverInternal.inspectTranscript = async () => null;
+      try {
+        await assert.rejects(
+          () =>
+            agyDriver.updateSessionConfig(agyId, {
+              permissionMode: "bypassPermissions",
+            }),
+          (err: unknown) =>
+            err instanceof AgentControlError && err.code === "session_busy",
+        );
+        assert.strictEqual(agyTransport.closed, false);
+
+        await assert.rejects(
+          () => agyDriver.deleteSession(agyId),
+          (err: unknown) =>
+            err instanceof AgentControlError &&
+            err.code === "background_tasks_running",
+        );
+        assert.strictEqual(agyTransport.closed, false);
+
+        await agyDriver.deleteSession(agyId, { confirmBackgroundStop: true });
+        assert.strictEqual(agyTransport.closed, true);
+      } finally {
+        agyDriverInternal.inspectTranscript = origInspectTranscript;
+      }
+    } finally {
+      agyDriver.dispose();
+    }
+
+    // 2. Copilot: vendor `subagent.completed(call1)` + `system.notification(agent_idle, agentA)`
+    //    both arrive before disk `subagent.started(call1, agentA)` is polled.
+    //    Resuming `agentA` with `call2` must NOT consume a leftover unmatched token.
+    const copId = "32323232-1111-4222-8333-444444444444";
+    const reusableAgentId = "resumable-agent-02";
+    await seedCopilotSession(tmpDir, copId, workspaceDir);
+    const copEventsPath = path.join(
+      tmpDir,
+      "session-state",
+      copId,
+      "events.jsonl",
+    );
+    const copTransport = new ScriptedAcpTransport({ pid: 5546 });
+    const copDriver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      idleTimeoutMs: 5_000,
+      createTransport: () => copTransport,
+    });
+    try {
+      await copDriver.sendMessage(copId, {
+        text: "Vendor completions before disk start then resume",
+      });
+      // Both vendor completions arrive before disk `subagent.started` reveals call1 <-> agentA.
+      copTransport.emit({
+        jsonrpc: "2.0",
+        method: "github.com/copilot/sessionEvent",
+        params: {
+          sessionId: copId,
+          type: "subagent.completed",
+          data: { toolCallId: "call-pre-1" },
+        },
+      });
+      copTransport.emit({
+        jsonrpc: "2.0",
+        method: "github.com/copilot/sessionEvent",
+        params: {
+          sessionId: copId,
+          type: "system.notification",
+          data: {
+            kind: {
+              type: "agent_idle",
+              agentId: reusableAgentId,
+            },
+          },
+        },
+      });
+      // Now disk catches up with invocation 1's `subagent.started(call-pre-1, agentA)`
+      // followed by invocation 2 resuming `agentA` with `call-pre-2`.
+      await fs.appendFile(
+        copEventsPath,
+        jsonl(
+          {
+            type: "subagent.started",
+            id: "pre-inv1-start",
+            timestamp: "2026-12-31T12:00:01Z",
+            agentId: reusableAgentId,
+            data: { toolCallId: "call-pre-1", agentName: "worker" },
+          },
+          {
+            type: "subagent.started",
+            id: "pre-inv2-start",
+            timestamp: "2026-12-31T12:00:02Z",
+            agentId: reusableAgentId,
+            data: { toolCallId: "call-pre-2", agentName: "worker" },
+          },
+        ),
+      );
+      copTransport.resolvePrompt("end_turn");
+      await waitFor(() => !copDriver.hasActiveManagedTurn(copId));
+
+      assert.strictEqual(
+        (await copDriver.getSession(copId))?.activity?.subagentsRunning,
+        1,
+      );
+      await assert.rejects(
+        () => copDriver.deleteSession(copId),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "background_tasks_running",
+      );
+      assert.strictEqual(copTransport.closed, false);
+    } finally {
+      copDriver.dispose();
+    }
+  });
 });

@@ -3904,10 +3904,14 @@ export class AgyDriver implements AgentDriver {
           "Cannot delete a session while a turn or pending request is active",
         );
       }
-      const hasDisk = await this.hasDiskTranscript(nativeId);
-      let polled = await this.pollSessionTail(nativeId, false);
-      if (!polled && hasDisk) {
-        polled = await this.pollSessionTail(nativeId, false);
+      const transcriptState = await this.inspectDiskTranscriptState(nativeId);
+      const hasDisk = transcriptState !== "absent";
+      let polled =
+        transcriptState === "present"
+          ? await this.pollSessionTail(nativeId, false).catch(() => false)
+          : transcriptState === "absent";
+      if (!polled && transcriptState === "present") {
+        polled = await this.pollSessionTail(nativeId, false).catch(() => false);
       }
       if (this.managed.hasClosingRuntime(nativeId)) {
         throw new AgentControlError(
@@ -4350,6 +4354,22 @@ export class AgyDriver implements AgentDriver {
         void this.emitSessionUpdate(nativeId);
       }
     }
+  }
+
+  private async inspectDiskTranscriptState(
+    nativeId: string,
+  ): Promise<"present" | "absent" | "unreadable"> {
+    const [full, compact] = await Promise.all([
+      this.inspectTranscript(nativeId, "full"),
+      this.inspectTranscript(nativeId, "compact"),
+    ]);
+    if ((full && full.stat.size > 0) || (compact && compact.stat.size > 0)) {
+      return "present";
+    }
+    if (full === null || compact === null) {
+      return "unreadable";
+    }
+    return "absent";
   }
 
   private async hasDiskTranscript(nativeId: string): Promise<boolean> {
@@ -6939,12 +6959,15 @@ export class AgyDriver implements AgentDriver {
     let floorStepIndex = -1;
     let baselineUnverified = false;
     if (!isNewSession) {
-      const hasDisk = await this.hasDiskTranscript(nativeId);
-      const polled = await this.pollSessionTail(nativeId, false);
+      const transcriptState = await this.inspectDiskTranscriptState(nativeId);
+      const polled =
+        transcriptState === "present"
+          ? await this.pollSessionTail(nativeId, false).catch(() => false)
+          : false;
       const tail = this.activeTails.get(nativeId);
       if (polled && tail) {
         floorStepIndex = tail.normalizer.maxStepIndex ?? -1;
-      } else if (hasDisk) {
+      } else if (transcriptState !== "absent") {
         // Keep floor at infinity so historical lines cannot be imported as live
         // on a subsequent read, while failing closed on unconfirmed Delete and
         // bypass-restart until a fresh runtime establishes a verified baseline.
@@ -6973,10 +6996,14 @@ export class AgyDriver implements AgentDriver {
   private async assertNoManagedBackgroundWorkForRestart(
     nativeId: string,
   ): Promise<void> {
-    const hasDisk = await this.hasDiskTranscript(nativeId);
-    let polled = hasDisk ? await this.pollSessionTail(nativeId, false) : true;
-    if (!polled && hasDisk) {
-      polled = await this.pollSessionTail(nativeId, false);
+    const transcriptState = await this.inspectDiskTranscriptState(nativeId);
+    const hasDisk = transcriptState !== "absent";
+    let polled =
+      transcriptState === "present"
+        ? await this.pollSessionTail(nativeId, false).catch(() => false)
+        : transcriptState === "absent";
+    if (!polled && transcriptState === "present") {
+      polled = await this.pollSessionTail(nativeId, false).catch(() => false);
     }
     const baselineUnverified =
       this.backgroundTrackers.get(nativeId)?.baselineUnverified === true;
@@ -7290,12 +7317,15 @@ export class AgyDriver implements AgentDriver {
     }
 
     const bgState = this.backgroundTrackers.get(nativeId);
-    const hasDisk = await this.hasDiskTranscript(nativeId);
+    const transcriptState = await this.inspectDiskTranscriptState(nativeId);
     let pollExhausted = false;
-    if (hasDisk) {
-      let polled = await this.pollSessionTail(nativeId, false);
-      if (!polled) {
-        polled = await this.pollSessionTail(nativeId, false);
+    if (transcriptState !== "absent") {
+      let polled =
+        transcriptState === "present"
+          ? await this.pollSessionTail(nativeId, false).catch(() => false)
+          : false;
+      if (!polled && transcriptState === "present") {
+        polled = await this.pollSessionTail(nativeId, false).catch(() => false);
       }
       if (!polled) {
         if (bgState) {
@@ -7306,7 +7336,7 @@ export class AgyDriver implements AgentDriver {
             return "defer";
           }
           // Bounded poll failures exhausted: allow release (unless a viewed
-          // `ask_question` below still needs the runtime).
+          // `ask_question` or tracked background work below still needs the runtime).
           pollExhausted = true;
         }
       } else if (bgState) {

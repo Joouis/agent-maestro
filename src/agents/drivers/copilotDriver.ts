@@ -7037,6 +7037,22 @@ export class CopilotDriver implements AgentDriver {
     if (toolCallId && state.completedSubagentCallIds.has(toolCallId)) {
       let cleanedOrphan = false;
       if (resolvedAgentId) {
+        // If an agent-only terminal (e.g. `agent_idle(agentA)`) also arrived
+        // before disk `subagent.started` revealed `callId <-> agentId`,
+        // reconcile and drop that duplicate unmatched completion token now so
+        // it cannot later consume a resumed invocation of the same `agentId`.
+        const duplicateUnmatched =
+          state.unmatchedCompletedAgentIds.get(resolvedAgentId) ?? 0;
+        if (duplicateUnmatched > 0) {
+          if (duplicateUnmatched === 1) {
+            state.unmatchedCompletedAgentIds.delete(resolvedAgentId);
+          } else {
+            state.unmatchedCompletedAgentIds.set(
+              resolvedAgentId,
+              duplicateUnmatched - 1,
+            );
+          }
+        }
         state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
         if (
           callKey &&
