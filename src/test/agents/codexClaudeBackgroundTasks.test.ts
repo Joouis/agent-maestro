@@ -1289,8 +1289,11 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
               "standalone autonomous wake-up turn must emit onTurnFinished once to drain queued messages",
             );
             assert.strictEqual(finishedEvents[1].outcome, "completed");
-            // Verify SessionQueueManager actually dispatched the queued message onto the managed transport!
-            const drainedUserFrame = transport.sent.find(
+            // Verify SessionQueueManager actually dispatched the queued message onto the managed transport
+            // (reusing the same transport when idle timeout hasn't elapsed, or transparently spawning a
+            // fresh transport if an idle tick closed the empty runtime under slow CI scheduling).
+            const activeTransport = transports[transports.length - 1];
+            const drainedUserFrame = activeTransport.sent.find(
               (m) =>
                 m.type === "user" &&
                 JSON.stringify(m).includes("Queued during autonomous wake-up"),
@@ -1300,7 +1303,7 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
               "SessionQueueManager must dispatch message queued during autonomous wake-up",
             );
             // Finish the drained turn and verify clearing activity session_upsert was emitted.
-            transport.emit({
+            activeTransport.emit({
               type: "result",
               subtype: "success",
               is_error: false,
@@ -1321,12 +1324,16 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
             );
 
             // After drained turn finishes with empty task set, runtime releases after idle timeout.
-            await sleep(90);
-            assert.strictEqual(transport.closed, true);
+            const closeDeadline = Date.now() + 1000;
+            while (!activeTransport.closed && Date.now() < closeDeadline) {
+              await sleep(15);
+            }
+            assert.strictEqual(activeTransport.closed, true);
 
             // 5. Hard inactivity ceiling releases leaked runtime when NO log growth occurs (even across stopWatching!).
+            const transportCountBeforeCeiling = transports.length;
             await driver.sendMessage(sid, { text: "Start stalled task" });
-            const transport2 = transports[1];
+            const transport2 = transports[transportCountBeforeCeiling];
             const userFrame2 = transport2.sent.find((m) => m.type === "user");
             transport2.emit(
               CLAUDE_BACKGROUND_TASK_FIXTURES.streamSystemTaskFrames[0],
@@ -2664,6 +2671,154 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
               (await driver.getSession(parentId))?.activity?.backgroundRunning,
               1,
               "child discovered during terminal poll must be polled before reconciliation",
+            );
+          } finally {
+            driver.dispose();
+          }
+        });
+      });
+
+      test("PR #367 R3 Copilot regressions: prevents newer tracked subagent completion from subtracting an older count-only snapshot and records untracked subagent terminal IDs when pending count is zero", async () => {
+        // 1. Snapshot represents count-only agent A (`pendingBackgroundAgentCount: 1`).
+        //    Newer tracked agent B starts (`upsertTask`) and completes (`completeTask`).
+        //    Completing B must NOT subtract from A's snapshot count!
+        const tracker = new ManagedBackgroundTaskTracker({ now: () => 1000 });
+        tracker.setPendingBackgroundAgentCount(1);
+        assert.strictEqual(tracker.toActivitySummary()?.subagentsRunning, 1);
+
+        tracker.upsertTask({
+          id: "agent_B_tracked",
+          kind: "subagent",
+          label: "Newer tracked agent B",
+        });
+        // Both count-only A and newer tracked B are running concurrently -> 2 subagents.
+        assert.strictEqual(tracker.toActivitySummary()?.subagentsRunning, 2);
+
+        const doneB = tracker.completeTask("agent_B_tracked", {
+          kind: "subagent",
+        });
+        assert.strictEqual(doneB.removed, true);
+        assert.strictEqual(
+          doneB.becameEmpty,
+          false,
+          "completing newer tracked agent B must not clear count-only agent A",
+        );
+        assert.strictEqual(tracker.pendingAgentCount, 1);
+        assert.strictEqual(tracker.hasActiveWork(), true);
+        assert.strictEqual(tracker.toActivitySummary()?.subagentsRunning, 1);
+
+        // Conversely, if a tracked subagent C WAS already present when the snapshot was captured,
+        // completing C DOES decrement that snapshot count.
+        tracker.upsertTask({
+          id: "agent_C_in_snapshot",
+          kind: "subagent",
+          label: "Tracked agent C",
+        });
+        tracker.setPendingBackgroundAgentCount(2); // represents A (count-only) + C (tracked)
+        assert.strictEqual(tracker.toActivitySummary()?.subagentsRunning, 2);
+        const doneC = tracker.completeTask("agent_C_in_snapshot", {
+          kind: "subagent",
+        });
+        assert.strictEqual(doneC.removed, true);
+        assert.strictEqual(doneC.becameEmpty, false);
+        assert.strictEqual(tracker.pendingAgentCount, 1);
+        assert.strictEqual(tracker.toActivitySummary()?.subagentsRunning, 1);
+
+        // Completing A now clears the remaining count-only snapshot cleanly.
+        const doneA = tracker.completeTask("agent_A_count_only", {
+          kind: "subagent",
+        });
+        assert.deepStrictEqual(doneA, { removed: true, becameEmpty: true });
+        assert.strictEqual(tracker.hasActiveWork(), false);
+        assert.strictEqual(tracker.toActivitySummary(), undefined);
+
+        // 2. Interleaved stdout/disk race:
+        //    Untracked subagent X emits `task_updated` while `pendingBackgroundAgentCount === 0`,
+        //    then disk `turn_duration` reports `pendingBackgroundAgentCount: 1` for active agent Y,
+        //    then X's paired `task_notification` arrives -> X's duplicate MUST NOT clear Y's count!
+        await withTempDir(async (claudeHome) => {
+          const sid = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+          const cwd = path.join(claudeHome, "workspace");
+          await fs.mkdir(cwd, { recursive: true });
+          const jsonlPath = await writeClaudeSession(claudeHome, sid, {
+            cwd,
+            title: "Stdout/disk terminal deduplication test",
+          });
+
+          let fakeNow = Date.parse("2026-12-31T11:30:00.000Z");
+          const { driver, transports } = makeClaudeDriver(claudeHome, {
+            managedIdleTimeoutMs: 500,
+            backgroundIdleMaxMs: 10_000,
+            now: () => fakeNow,
+            createTransport: (idx) =>
+              new ScriptedClaudeTransport({
+                pid: 9930 + idx,
+                initializePid: 9940 + idx,
+              }),
+          });
+
+          try {
+            await driver.sendMessage(sid, { text: "Spawn background agents" });
+            const transport = transports[0];
+            const u1 = String(
+              transport.sent.find((m) => m.type === "user")?.uuid ?? "",
+            );
+            // X emits `task_updated` (completed) BEFORE any disk count is loaded (pending count is 0).
+            transport.emit({
+              type: "system",
+              subtype: "task_updated",
+              task_id: "a_untracked_X",
+              patch: { status: "completed" },
+              session_id: sid,
+            });
+            // Turn finishes and disk reports `pendingBackgroundAgentCount: 1` for still-running agent Y.
+            transport.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              stop_reason: "end_turn",
+              terminal_reason: "completed",
+              user_message_uuid: u1,
+              origin: { kind: "human" },
+            });
+            fakeNow = Date.parse("2026-12-31T11:30:05.000Z");
+            await fs.appendFile(
+              jsonlPath,
+              JSON.stringify({
+                type: "system",
+                subtype: "turn_duration",
+                durationMs: 300,
+                pendingBackgroundAgentCount: 1,
+                timestamp: "2026-12-31T11:30:05.000Z",
+                sessionId: sid,
+              }) + "\n",
+              "utf8",
+            );
+            await driver.getEvents(sid);
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity?.subagentsRunning,
+              1,
+            );
+            // Now X's paired `task_notification` arrives -> must be deduplicated and NOT clear Y!
+            transport.emit({
+              type: "system",
+              subtype: "task_notification",
+              task_id: "a_untracked_X",
+              status: "completed",
+              summary: "Agent X finished",
+              session_id: sid,
+            });
+            assert.strictEqual(
+              (await driver.getSession(sid))?.activity?.subagentsRunning,
+              1,
+              "paired terminal frame for earlier untracked subagent X must not decrement Y's count",
+            );
+            // Unconfirmed delete must still fail closed because Y is still active!
+            await assert.rejects(
+              () => driver.deleteSession(sid),
+              (err: unknown) =>
+                err instanceof AgentControlError &&
+                err.code === "background_tasks_running",
             );
           } finally {
             driver.dispose();

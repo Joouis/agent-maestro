@@ -121,6 +121,7 @@ export class ManagedBackgroundTaskTracker {
     this.touchActivity(ts);
     this.completedTaskIds.delete(input.id);
     this.foregroundTaskIds.delete(input.id);
+    this.pendingCountSubagentIds.delete(input.id);
     this.tasks.set(input.id, {
       id: input.id,
       kind: input.kind,
@@ -139,14 +140,20 @@ export class ManagedBackgroundTaskTracker {
    */
   markForegroundTask(id: string): void {
     this.foregroundTaskIds.add(id);
+    this.pendingCountSubagentIds.delete(id);
   }
 
   /**
    * Mark a tracked task finished. When `options.kind` is `"subagent"`, also
-   * reconciles disk-only `pendingBackgroundAgentCount` fallback evidence even
-   * if the subagent was never individually upserted, excluding known
-   * foreground-only tasks and deduplicating duplicate terminal frames (e.g.
-   * `task_updated` followed by `task_notification`) via `completedTaskIds`.
+   * reconciles disk-only `pendingBackgroundAgentCount` fallback evidence:
+   * - Tracked subagents only decrement `pendingBackgroundAgentCount` if they
+   *   were already tracked when the latest `pendingBackgroundAgentCount`
+   *   snapshot was recorded (preventing a newer tracked subagent from
+   *   canceling out an older count-only subagent).
+   * - Untracked subagent terminal IDs are ALWAYS recorded in `completedTaskIds`
+   *   (even when `pendingBackgroundAgentCount === 0`) so a paired duplicate
+   *   terminal frame (`task_updated` + `task_notification`) cannot decrement an
+   *   unrelated count supplied by a disk poll in between.
    */
   completeTask(
     id: string,
@@ -157,8 +164,10 @@ export class ManagedBackgroundTaskTracker {
       this.tasks.delete(id);
       this.foregroundTaskIds.delete(id);
       this.completedTaskIds.add(id);
+      const includedInPendingSnapshot = this.pendingCountSubagentIds.delete(id);
       if (
         existing.kind === "subagent" &&
+        includedInPendingSnapshot &&
         this.pendingBackgroundAgentCount > 0
       ) {
         this.pendingBackgroundAgentCount -= 1;
@@ -173,19 +182,23 @@ export class ManagedBackgroundTaskTracker {
     if (this.foregroundTaskIds.has(id)) {
       return { removed: false, becameEmpty: false };
     }
-    if (
-      options?.kind === "subagent" &&
-      this.pendingBackgroundAgentCount > 0 &&
-      !this.completedTaskIds.has(id)
-    ) {
+    if (options?.kind === "subagent") {
+      if (this.completedTaskIds.has(id)) {
+        return { removed: false, becameEmpty: false };
+      }
+      // Always record terminal subagent IDs even when `pendingBackgroundAgentCount`
+      // is currently 0 so a subsequent paired terminal frame (`task_updated` /
+      // `task_notification`) cannot consume an unrelated count loaded in between.
       this.completedTaskIds.add(id);
-      this.pendingBackgroundAgentCount -= 1;
-      this.touchActivity();
-      return {
-        removed: true,
-        becameEmpty:
-          this.tasks.size === 0 && this.pendingBackgroundAgentCount === 0,
-      };
+      if (this.pendingBackgroundAgentCount > 0) {
+        this.pendingBackgroundAgentCount -= 1;
+        this.touchActivity();
+        return {
+          removed: true,
+          becameEmpty:
+            this.tasks.size === 0 && this.pendingBackgroundAgentCount === 0,
+        };
+      }
     }
     return { removed: false, becameEmpty: false };
   }
@@ -241,6 +254,7 @@ export class ManagedBackgroundTaskTracker {
       }
       if (!incomingIds.has(id)) {
         this.tasks.delete(id);
+        this.pendingCountSubagentIds.delete(id);
         changed = true;
       }
     }
@@ -261,6 +275,7 @@ export class ManagedBackgroundTaskTracker {
       } else {
         this.completedTaskIds.delete(entry.id);
         this.foregroundTaskIds.delete(entry.id);
+        this.pendingCountSubagentIds.delete(entry.id);
         this.tasks.set(entry.id, {
           id: entry.id,
           kind: entry.kind,
@@ -287,6 +302,8 @@ export class ManagedBackgroundTaskTracker {
 
   /** Optional pending background agent count reported by live runtime disk records (e.g. Claude `turn_duration.pendingBackgroundAgentCount`). */
   private pendingBackgroundAgentCount = 0;
+  /** Tracked subagent IDs already present when `pendingBackgroundAgentCount` was last set (only these tracked completions may decrement that snapshot count). */
+  private readonly pendingCountSubagentIds = new Set<string>();
   /** Terminal task IDs already reconciled against this tracker (deduplicates paired `task_updated` + `task_notification` frames for count-only subagents). */
   private readonly completedTaskIds = new Set<string>();
   /** Known foreground-only task IDs that must never decrement count-only `pendingBackgroundAgentCount`. */
@@ -300,6 +317,18 @@ export class ManagedBackgroundTaskTracker {
     const hadAny = this.tasks.size > 0 || this.pendingBackgroundAgentCount > 0;
     const normalized =
       Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+    const snapshotIds = new Set<string>();
+    if (normalized > 0) {
+      for (const [id, task] of this.tasks) {
+        if (task.kind === "subagent") {
+          snapshotIds.add(id);
+        }
+      }
+    }
+    this.pendingCountSubagentIds.clear();
+    for (const id of snapshotIds) {
+      this.pendingCountSubagentIds.add(id);
+    }
     if (this.pendingBackgroundAgentCount === normalized) {
       return { changed: false, becameEmpty: false };
     }
@@ -369,6 +398,7 @@ export class ManagedBackgroundTaskTracker {
       this.autonomousTurnActive ||
       this.pendingBackgroundAgentCount > 0;
     this.tasks.clear();
+    this.pendingCountSubagentIds.clear();
     this.completedTaskIds.clear();
     this.foregroundTaskIds.clear();
     this.autonomousTurnActive = false;
@@ -436,17 +466,21 @@ export class ManagedBackgroundTaskTracker {
    */
   toActivitySummary(): SessionActivitySummary | undefined {
     let backgroundRunning = 0;
-    let subagentsRunning = 0;
-    for (const task of this.tasks.values()) {
+    let trackedSubagents = 0;
+    let trackedNotInSnapshot = 0;
+    for (const [id, task] of this.tasks) {
       if (task.kind === "subagent") {
-        subagentsRunning++;
+        trackedSubagents++;
+        if (!this.pendingCountSubagentIds.has(id)) {
+          trackedNotInSnapshot++;
+        }
       } else {
         backgroundRunning++;
       }
     }
-    subagentsRunning = Math.max(
-      subagentsRunning,
-      this.pendingBackgroundAgentCount,
+    const subagentsRunning = Math.max(
+      trackedSubagents,
+      this.pendingBackgroundAgentCount + trackedNotInSnapshot,
     );
     if (backgroundRunning === 0 && subagentsRunning === 0) {
       return undefined;
