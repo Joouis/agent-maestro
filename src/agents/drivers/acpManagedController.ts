@@ -138,9 +138,32 @@ export interface AcpManagedControllerOptions {
   onCreateCommitted?: (nativeId: string) => void;
   /** Optional hook called when `session/update` delivers live config/mode updates. */
   onConfigUpdate?: (nativeId: string, update: Record<string, unknown>) => void;
+  /** Optional hook called when a vendor notification arrives on an active managed runtime. */
+  onVendorNotification?: (
+    nativeId: string,
+    method: string,
+    params: Record<string, unknown>,
+  ) => void;
+  /** Optional predicate returning true when a vendor notification should trigger a disk poll. */
+  shouldPollOnVendorNotification?: (
+    nativeId: string,
+    method: string,
+    params: Record<string, unknown>,
+  ) => boolean;
   /** Capture the transcript revision on idle, before another writer or watcher teardown can change it. */
   prepareIdleRelease?: (nativeId: string) => () => void;
-  shouldDeferIdleRelease?: (nativeId: string) => boolean;
+  /**
+   * Optional async idle-release evaluator invoked on each idle timer tick after
+   * verifying the runtime is still idle. Drivers with background-task deferral
+   * use this to check external ownership, actively refresh disk/runtime state
+   * even when watchers are stopped, and decide whether to release, defer, or
+   * retire for external lock.
+   */
+  evaluateIdleRelease?: (
+    nativeId: string,
+  ) => Promise<"release" | "defer" | "external_lock">;
+  /** Optional driver-side send-admission guard (true while `sendMessage` is in pre-dispatch setup). */
+  isSendAdmitted?: (nativeId: string) => boolean;
   /** Optional hook called when a runtime closes (cleanly or crash) to release tracked PIDs and handle terminal errors. */
   onRuntimeClosed?: (
     nativeId: string,
@@ -162,8 +185,16 @@ export interface AcpManagedControllerOptions {
   beforePrompt?: (nativeId: string, client: AcpClient) => Promise<void>;
   /** Optional hook called right before a new turn starts on an existing runtime (e.g. clear prior lastError). */
   onTurnStart?: (nativeId: string) => void;
-  /** Optional hook called when an active managed turn ends (before post-turn snapshot emission). */
-  onTurnEnded?: (nativeId: string) => void;
+  /** Optional hook called when an active managed turn ends (before post-turn disk polling / snapshot emission). */
+  onTurnEnded?: (nativeId: string, outcome: TurnFinishOutcome) => void;
+  /** Optional hook called right after the post-turn disk poll completes (while `completingTurn` is still true). */
+  onAfterTurnPoll?: (
+    nativeId: string,
+    outcome: TurnFinishOutcome,
+    pollVerified: boolean,
+  ) => void;
+  /** Optional hook invoked after an idle-time `session/cancel` (no foreground turn in flight) cancels pending interaction(s). */
+  onIdleCancel?: (nativeId: string) => void;
   /** Optional hook called right after `startPrompt` confirms the prompt frame write succeeded. */
   onPromptDispatched?: (nativeId: string) => void;
   beginTurn?: (
@@ -171,12 +202,6 @@ export interface AcpManagedControllerOptions {
     text: string,
     verified: boolean,
   ) => TurnJournal | undefined;
-  /** Optional predicate returning true when a vendor notification should trigger a disk poll. */
-  shouldPollOnVendorNotification?: (
-    nativeId: string,
-    method: string,
-    params: Record<string, unknown>,
-  ) => boolean;
   /** True only when this poll verified the current transcript cursor. */
   onPollDisk: (nativeId: string) => Promise<boolean>;
   /** Emit updated session metadata (`session_upsert`). */
@@ -229,6 +254,16 @@ interface ManagedAcpRuntime {
   activeTurnFinish?: ManagedTurnFinishState;
   interruptRequested: boolean;
   idleTimer?: NodeJS.Timeout;
+  /** Monotonic generation counter bumped whenever the idle timer is cleared or re-armed. */
+  idleScheduleSeq: number;
+  /** Monotonic counter bumped whenever a managed turn starts on this runtime. */
+  turnSeq: number;
+  /** True while an async `evaluateIdleRelease` check is awaiting for this runtime. */
+  idleReleaseInFlight?: boolean;
+  /** Deferred reschedule requested while `idleReleaseInFlight` was true. */
+  pendingIdleReschedule?: { refreshRevision: boolean };
+  /** True when a managed background completion requested an idle revision refresh while an idle-time interaction was pending. */
+  pendingIdleRevisionRefresh?: boolean;
   onIdleRelease?: () => void;
   pollDebounceTimer?: NodeJS.Timeout;
 }
@@ -485,14 +520,41 @@ export class AcpManagedSessionController {
       confirmed = true;
       return { applied: true, result };
     } finally {
-      if (
-        this.runtimes.get(nativeId) === rt &&
-        !rt.turnInFlight &&
-        !rt.dispatching
-      ) {
+      if (this.isRuntimeIdleForRelease(rt)) {
         this.scheduleIdleRelease(rt, confirmed);
       }
     }
+  }
+
+  /**
+   * Re-arms a fresh idle-release timer for an idle managed runtime (e.g., when
+   * the last tracked background task finishes so the CLI gets a full 60s window
+   * to deliver any autonomous follow-up before release). No-op when no runtime
+   * exists or a turn/dispatch/interaction/send-admission is active.
+   */
+  rescheduleIdleRelease(nativeId: string, refreshRevision = false): void {
+    const rt = this.runtimes.get(nativeId);
+    if (!rt) {
+      return;
+    }
+    if (!this.isRuntimeIdleForRelease(rt)) {
+      if (
+        refreshRevision &&
+        !this.disposed &&
+        !rt.client.isClosed &&
+        !rt.turnInFlight &&
+        !rt.dispatching &&
+        !rt.completingTurn &&
+        this.getPendingEntriesForSession(nativeId).length > 0
+      ) {
+        // Preserve revision refresh across an idle-time pending subagent
+        // approval so resolving the approval still captures our own managed
+        // transcript update in `prepareIdleRelease`.
+        rt.pendingIdleRevisionRefresh = true;
+      }
+      return;
+    }
+    this.scheduleIdleRelease(rt, refreshRevision);
   }
 
   /**
@@ -699,6 +761,34 @@ export class AcpManagedSessionController {
     );
   }
 
+  /**
+   * True only while a foreground managed turn is actively running/dispatching/completing,
+   * excluding idle-time pending subagent interactions.
+   */
+  hasForegroundTurn(nativeId: string): boolean {
+    if (this.isTransitioning(nativeId)) {
+      return true;
+    }
+    const rt = this.runtimes.get(nativeId);
+    if (!rt) {
+      return false;
+    }
+    return (
+      rt.turnInFlight ||
+      Boolean(rt.dispatching) ||
+      Boolean(rt.completingTurn) ||
+      rt.status === "running"
+    );
+  }
+
+  /**
+   * Monotonic count of foreground turns started on the live runtime (`0` after
+   * `session/load` before the first prompt dispatches; `undefined` when no runtime exists).
+   */
+  getRuntimeTurnSeq(nativeId: string): number | undefined {
+    return this.runtimes.get(nativeId)?.turnSeq;
+  }
+
   getOwnedPids(): Set<number> {
     const pids = new Set<number>(this.closingPids);
     for (const client of this.connectingClients) {
@@ -825,8 +915,11 @@ export class AcpManagedSessionController {
           }
         },
         onVendorNotification: (method, params) => {
+          if (!runtimeRef) {
+            return;
+          }
+          this.opts.onVendorNotification?.(runtimeRef.nativeId, method, params);
           if (
-            runtimeRef &&
             this.opts.shouldPollOnVendorNotification?.(
               runtimeRef.nativeId,
               method,
@@ -944,6 +1037,8 @@ export class AcpManagedSessionController {
         turnInFlight: true,
         activeTurnFinish: turnFinish,
         interruptRequested: false,
+        idleScheduleSeq: 0,
+        turnSeq: 1,
       };
       configuring = false;
       runtimeRef = runtime;
@@ -1246,6 +1341,8 @@ export class AcpManagedSessionController {
       }
     }
     const turnFinish = this.createTurnFinishState();
+    runtime.turnSeq += 1;
+    runtime.pendingIdleRevisionRefresh = false;
     runtime.turnInFlight = true;
     runtime.activeTurnFinish = turnFinish;
     runtime.interruptRequested = false;
@@ -1368,10 +1465,20 @@ export class AcpManagedSessionController {
           wasInterrupted ? "cancelled" : "expired",
         );
         runtime.status = "idle";
-        this.opts.onTurnEnded?.(nativeId);
+        const turnOutcome: TurnFinishOutcome = wasInterrupted
+          ? "interrupted"
+          : result.stopReason === "end_turn"
+            ? "completed"
+            : "failed";
+        this.opts.onTurnEnded?.(nativeId, turnOutcome);
         let retirementDone: Promise<void> | undefined;
         try {
-          await this.opts.onPollDisk(nativeId).catch(() => undefined);
+          const pollVerified = await this.opts
+            .onPollDisk(nativeId)
+            .catch(() => false);
+          if (this.runtimes.get(nativeId) === runtime) {
+            this.opts.onAfterTurnPoll?.(nativeId, turnOutcome, pollVerified);
+          }
           retirementDone = runtime.teardownPromise;
           if (
             this.runtimes.get(nativeId) === runtime &&
@@ -1447,7 +1554,10 @@ export class AcpManagedSessionController {
           wasInterrupted ? "cancelled" : "expired",
         );
         runtime.status = wasInterrupted ? "idle" : "error";
-        this.opts.onTurnEnded?.(nativeId);
+        const turnOutcome: TurnFinishOutcome = wasInterrupted
+          ? "interrupted"
+          : "failed";
+        this.opts.onTurnEnded?.(nativeId, turnOutcome);
         if (!wasInterrupted) {
           runtime.journal?.finish("failed", errorMessage);
         }
@@ -1460,7 +1570,12 @@ export class AcpManagedSessionController {
         let filelessFailed = false;
         let shouldEmitSessionChanged = false;
         try {
-          await this.opts.onPollDisk(nativeId).catch(() => undefined);
+          const pollVerified = await this.opts
+            .onPollDisk(nativeId)
+            .catch(() => false);
+          if (this.runtimes.get(nativeId) === runtime) {
+            this.opts.onAfterTurnPoll?.(nativeId, turnOutcome, pollVerified);
+          }
           if (this.runtimes.get(nativeId) !== runtime) {
             if (runtime.teardownPromise) {
               await runtime.teardownPromise.catch(() => undefined);
@@ -1559,7 +1674,10 @@ export class AcpManagedSessionController {
       );
     }
 
-    runtime.interruptRequested = true;
+    const hadTurnInFlight = runtime.turnInFlight;
+    if (hadTurnInFlight) {
+      runtime.interruptRequested = true;
+    }
 
     for (const entry of pendingForSession) {
       this.pendingInteractions.delete(entry.pending.requestId);
@@ -1579,6 +1697,13 @@ export class AcpManagedSessionController {
     if (pendingForSession.length > 0) {
       if (runtime.turnInFlight) {
         runtime.status = "running";
+      } else {
+        runtime.status = "idle";
+        const refreshRevision = Boolean(runtime.pendingIdleRevisionRefresh);
+        runtime.pendingIdleRevisionRefresh = false;
+        if (this.isRuntimeIdleForRelease(runtime)) {
+          this.scheduleIdleRelease(runtime, refreshRevision);
+        }
       }
       this.onPendingChangedCb?.();
     }
@@ -1586,11 +1711,17 @@ export class AcpManagedSessionController {
     try {
       runtime.client.cancel(nativeId);
     } catch (err) {
-      runtime.interruptRequested = false;
+      if (hadTurnInFlight) {
+        runtime.interruptRequested = false;
+      }
       throw new AgentControlError(
         "runtime_unavailable",
         `Failed to cancel turn: ${err instanceof Error ? err.message : String(err)}`,
       );
+    }
+
+    if (!hadTurnInFlight && this.runtimes.get(nativeId) === runtime) {
+      this.opts.onIdleCancel?.(nativeId);
     }
 
     await this.opts.onSessionChanged(nativeId).catch(() => undefined);
@@ -1675,7 +1806,10 @@ export class AcpManagedSessionController {
       });
       outcome = "declined";
     } else {
-      runtime.interruptRequested = true;
+      const hadTurnInFlight = runtime.turnInFlight;
+      if (hadTurnInFlight) {
+        runtime.interruptRequested = true;
+      }
       if (entry.form) {
         runtime.client.respondElicitation(entry.rpcId);
       } else {
@@ -1683,12 +1817,21 @@ export class AcpManagedSessionController {
           outcome: "cancelled",
         });
       }
+      let cancelSent = false;
       try {
         runtime.client.cancel(nativeId);
+        cancelSent = true;
       } catch {
         // Ignore cancel send error if process already exiting.
       }
       outcome = "cancelled";
+      if (
+        cancelSent &&
+        !hadTurnInFlight &&
+        this.runtimes.get(nativeId) === runtime
+      ) {
+        this.opts.onIdleCancel?.(nativeId);
+      }
     }
 
     this.pendingInteractions.delete(requestId);
@@ -1702,6 +1845,17 @@ export class AcpManagedSessionController {
         : "waiting_approval";
     } else if (runtime.turnInFlight) {
       runtime.status = "running";
+    } else {
+      // A background subagent can emit an approval request while the parent
+      // turn is idle; once the last pending interaction resolves, restore
+      // `idle` and re-arm the idle timer (which may have exited while the
+      // interaction was pending).
+      runtime.status = "idle";
+      const refreshRevision = Boolean(runtime.pendingIdleRevisionRefresh);
+      runtime.pendingIdleRevisionRefresh = false;
+      if (this.isRuntimeIdleForRelease(runtime)) {
+        this.scheduleIdleRelease(runtime, refreshRevision);
+      }
     }
     await this.opts.onSessionChanged(nativeId).catch(() => undefined);
   }
@@ -1857,8 +2011,11 @@ export class AcpManagedSessionController {
           }
         },
         onVendorNotification: (method, params) => {
+          if (!runtimeRef) {
+            return;
+          }
+          this.opts.onVendorNotification?.(nativeId, method, params);
           if (
-            runtimeRef &&
             this.opts.shouldPollOnVendorNotification?.(nativeId, method, params)
           ) {
             this.scheduleDiskPoll(runtimeRef);
@@ -1945,6 +2102,8 @@ export class AcpManagedSessionController {
         status: "idle",
         turnInFlight: false,
         interruptRequested: false,
+        idleScheduleSeq: 0,
+        turnSeq: 0,
       };
       configuring = false;
       runtimeRef = runtime;
@@ -2147,14 +2306,37 @@ export class AcpManagedSessionController {
     runtime.pollDebounceTimer.unref();
   }
 
+  private isRuntimeIdleForRelease(runtime: ManagedAcpRuntime): boolean {
+    return (
+      !this.disposed &&
+      this.runtimes.get(runtime.nativeId) === runtime &&
+      !runtime.client.isClosed &&
+      !runtime.turnInFlight &&
+      !runtime.dispatching &&
+      !runtime.completingTurn &&
+      !this.opts.isSendAdmitted?.(runtime.nativeId) &&
+      this.getPendingEntriesForSession(runtime.nativeId).length === 0
+    );
+  }
+
   private scheduleIdleRelease(
     runtime: ManagedAcpRuntime,
     refreshRevision = true,
   ): void {
+    const prevPendingRefresh = runtime.idleReleaseInFlight
+      ? Boolean(runtime.pendingIdleReschedule?.refreshRevision)
+      : false;
     this.clearIdleTimer(runtime);
     if (this.idleTimeoutMs <= 0) {
       return;
     }
+    if (runtime.idleReleaseInFlight) {
+      runtime.pendingIdleReschedule = {
+        refreshRevision: prevPendingRefresh || refreshRevision,
+      };
+      return;
+    }
+    const seq = runtime.idleScheduleSeq;
     // A rejected edit restarts the timer without adopting an external writer's revision.
     if (refreshRevision) {
       runtime.onIdleRelease = this.opts.prepareIdleRelease?.(runtime.nativeId);
@@ -2162,16 +2344,62 @@ export class AcpManagedSessionController {
     runtime.idleTimer = setTimeout(() => {
       runtime.idleTimer = undefined;
       if (
-        this.runtimes.get(runtime.nativeId) !== runtime ||
-        runtime.turnInFlight ||
-        runtime.dispatching ||
-        runtime.completingTurn ||
-        this.getPendingEntriesForSession(runtime.nativeId).length > 0
+        runtime.idleScheduleSeq !== seq ||
+        runtime.idleReleaseInFlight ||
+        !this.isRuntimeIdleForRelease(runtime)
       ) {
         return;
       }
-      if (this.opts.shouldDeferIdleRelease?.(runtime.nativeId)) {
-        this.scheduleIdleRelease(runtime, false);
+      if (this.opts.evaluateIdleRelease) {
+        const startTurnSeq = runtime.turnSeq;
+        runtime.idleReleaseInFlight = true;
+        void (async () => {
+          let decision: "release" | "defer" | "external_lock" = "release";
+          try {
+            decision = await this.opts.evaluateIdleRelease!(runtime.nativeId);
+          } catch (error) {
+            logger.debug(
+              `[${this.opts.agentId}] Idle-release evaluation failed for ${runtime.nativeId}:`,
+              error,
+            );
+            decision = "defer";
+          } finally {
+            runtime.idleReleaseInFlight = false;
+          }
+          const pendingReschedule = runtime.pendingIdleReschedule;
+          runtime.pendingIdleReschedule = undefined;
+          if (!this.isRuntimeIdleForRelease(runtime)) {
+            return;
+          }
+          // External ownership always wins over a concurrent background-task
+          // reschedule when no intervening managed turn ran during the probe
+          // (a concurrent turn can briefly hold our own session lock, making
+          // the older probe's `external_lock` result stale).
+          if (
+            decision === "external_lock" &&
+            runtime.turnSeq === startTurnSeq
+          ) {
+            this.retireIdleForExternalLock(runtime.nativeId);
+            return;
+          }
+          if (runtime.idleScheduleSeq !== seq) {
+            if (pendingReschedule) {
+              this.scheduleIdleRelease(
+                runtime,
+                pendingReschedule.refreshRevision,
+              );
+            }
+            return;
+          }
+          if (decision === "defer") {
+            this.scheduleIdleRelease(runtime, false);
+            return;
+          }
+          runtime.onIdleRelease?.();
+          this.teardownRuntime(runtime, true, false, undefined, {
+            idleRelease: true,
+          });
+        })();
         return;
       }
       runtime.onIdleRelease?.();
@@ -2183,6 +2411,8 @@ export class AcpManagedSessionController {
   }
 
   private clearIdleTimer(runtime: ManagedAcpRuntime): void {
+    runtime.idleScheduleSeq += 1;
+    runtime.pendingIdleReschedule = undefined;
     if (runtime.idleTimer) {
       clearTimeout(runtime.idleTimer);
       runtime.idleTimer = undefined;
@@ -2227,7 +2457,10 @@ export class AcpManagedSessionController {
     runtime.activeTurnFinish = undefined;
     runtime.interruptRequested = false;
     runtime.status = wasRunning ? "error" : "idle";
-    this.opts.onTurnEnded?.(runtime.nativeId);
+    this.opts.onTurnEnded?.(
+      runtime.nativeId,
+      wasInterrupted ? "interrupted" : wasRunning ? "failed" : "completed",
+    );
     if (terminalError && runtime.journal) {
       runtime.journal.finish("failed", terminalError);
       void this.opts.onPollDisk(runtime.nativeId).catch(() => undefined);

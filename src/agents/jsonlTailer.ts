@@ -10,6 +10,10 @@ export interface JsonlTailResult {
   mtimeMs: number;
   /** Current file size in bytes (0 if file does not exist). */
   size: number;
+  /** File device ID from the stat used for this read (undefined if file does not exist). */
+  dev?: number;
+  /** File inode from the stat used for this read (undefined if file does not exist). */
+  ino?: number;
 }
 
 const READ_CHUNK_BYTES = 64 * 1024;
@@ -75,6 +79,8 @@ export class JsonlTailer {
         truncated,
         mtimeMs: stat.mtimeMs,
         size: stat.size,
+        dev: stat.dev,
+        ino: stat.ino,
       };
     }
 
@@ -124,6 +130,8 @@ export class JsonlTailer {
       truncated,
       mtimeMs: stat.mtimeMs,
       size: stat.size,
+      dev: stat.dev,
+      ino: stat.ino,
     };
   }
 }

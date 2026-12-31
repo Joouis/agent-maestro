@@ -1137,7 +1137,7 @@ function summarizeBackgroundWork(session: UnifiedSession): string {
     );
   }
   if (parts.length === 0) {
-    return "Active background work is running in this session.";
+    return "Background work may still be running in this session.";
   }
   const summary =
     parts.length === 1
