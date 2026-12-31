@@ -20,50 +20,28 @@ import {
   type RestoredDraftState,
   resolveSafeDraftPermissionMode,
 } from "./NewChatPane";
+import {
+  makeCapabilities,
+  makeReadOnlyCapabilities,
+  makeTestAgent,
+} from "./testFixtures";
 
 const AGENTS: AgentInfo[] = [
-  {
+  makeTestAgent({
     id: "codex",
     displayName: "Codex",
-    installed: true,
     cliAvailable: true,
-    storageReadable: true,
     sessionCount: 2,
-    capabilities: {
-      discoverSessions: true,
-      liveTail: true,
-      sendMessage: true,
-      steerTurn: true,
-      approveInteraction: true,
-      interruptTurn: true,
-      forkSession: false,
-      renameSession: true,
-      configureSession: true,
-      createSession: true,
-    },
-    warnings: [],
-  },
-  {
+    capabilities: makeCapabilities({ steerTurn: true }),
+  }),
+  makeTestAgent({
     id: "claude",
     displayName: "Claude Code",
-    installed: true,
     cliAvailable: false,
-    storageReadable: true,
     sessionCount: 1,
-    capabilities: {
-      discoverSessions: true,
-      liveTail: true,
-      sendMessage: false,
-      steerTurn: false,
-      approveInteraction: false,
-      interruptTurn: false,
-      forkSession: false,
-      renameSession: false,
-      configureSession: false,
-      createSession: false,
-    },
+    capabilities: makeReadOnlyCapabilities(),
     warnings: ["Claude CLI not found on PATH — live watch only"],
-  },
+  }),
 ];
 
 const WORKSPACES: PodiumWorkspacesResponse = {
@@ -108,6 +86,31 @@ const CODEX_OPTIONS: SessionConfigOptions = {
   editable: { model: true, effort: true, permissionMode: true },
 };
 
+type NewChatPaneProps = React.ComponentProps<typeof NewChatPane>;
+
+function newChatPane(overrides: Partial<NewChatPaneProps> = {}) {
+  return (
+    <NewChatPane
+      agents={AGENTS}
+      selectedSidebarAgent="all"
+      workspaces={WORKSPACES}
+      workspacesLoading={false}
+      configOptionsByAgent={{ codex: CODEX_OPTIONS }}
+      configLoadingAgent={null}
+      restoredDraft={null}
+      onRequestAgentConfig={vi.fn()}
+      onCreateSession={vi.fn(async () => undefined)}
+      onBackMobile={vi.fn()}
+      onOpenDoctorModal={vi.fn()}
+      {...overrides}
+    />
+  );
+}
+
+function renderNewChatPane(overrides: Partial<NewChatPaneProps> = {}) {
+  return render(newChatPane(overrides));
+}
+
 afterEach(() => {
   cleanup();
   window.localStorage.clear();
@@ -124,21 +127,7 @@ describe("NewChatPane", () => {
           }) as MediaQueryList,
       );
       const onCreateSession = vi.fn().mockResolvedValue(undefined);
-      render(
-        <NewChatPane
-          agents={AGENTS}
-          selectedSidebarAgent="all"
-          workspaces={WORKSPACES}
-          workspacesLoading={false}
-          configOptionsByAgent={{ codex: CODEX_OPTIONS }}
-          configLoadingAgent={null}
-          restoredDraft={null}
-          onRequestAgentConfig={vi.fn()}
-          onCreateSession={onCreateSession}
-          onBackMobile={vi.fn()}
-          onOpenDoctorModal={vi.fn()}
-        />,
-      );
+      renderNewChatPane({ onCreateSession });
 
       const input = screen.getByLabelText("Initial prompt");
       const button = screen.getByRole("button", { name: "Start new chat" });
@@ -198,21 +187,14 @@ describe("NewChatPane", () => {
         .mockRejectedValueOnce(
           new ApiError(409, "Request conflict", "idempotency_conflict"),
         );
-      const pane = (restoredDraft: RestoredDraftState | null = null) => (
-        <NewChatPane
-          agents={[{ ...AGENTS[0], id: agentId }]}
-          selectedSidebarAgent={agentId}
-          workspaces={WORKSPACES}
-          workspacesLoading={false}
-          configOptionsByAgent={{ [agentId]: options }}
-          configLoadingAgent={null}
-          restoredDraft={restoredDraft}
-          onRequestAgentConfig={vi.fn()}
-          onCreateSession={onCreateSession}
-          onBackMobile={vi.fn()}
-          onOpenDoctorModal={vi.fn()}
-        />
-      );
+      const pane = (restoredDraft: RestoredDraftState | null = null) =>
+        newChatPane({
+          agents: [{ ...AGENTS[0], id: agentId }],
+          selectedSidebarAgent: agentId,
+          configOptionsByAgent: { [agentId]: options },
+          restoredDraft,
+          onCreateSession,
+        });
       const { unmount } = render(pane());
       const mode = () =>
         screen.getByRole("button", { name: "Permission mode" });
@@ -278,9 +260,9 @@ describe("NewChatPane", () => {
       current: { permissionMode: "default" },
     };
     const create = vi.fn();
-    const pane = (claudeAvailable: boolean) => (
-      <NewChatPane
-        agents={[
+    const pane = (claudeAvailable: boolean) =>
+      newChatPane({
+        agents: [
           {
             ...AGENTS[0],
             id: "claude",
@@ -290,19 +272,11 @@ describe("NewChatPane", () => {
             },
           },
           { ...AGENTS[0], id: "antigravity" },
-        ]}
-        selectedSidebarAgent="claude"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{ claude: options, antigravity: options }}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={create}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />
-    );
+        ],
+        selectedSidebarAgent: "claude",
+        configOptionsByAgent: { claude: options, antigravity: options },
+        onCreateSession: create,
+      });
     const { rerender } = render(pane(true));
     fireEvent.change(screen.getByLabelText("Initial prompt"), {
       target: { value: "Keep this draft" },
@@ -335,21 +309,7 @@ describe("NewChatPane", () => {
       }
     });
 
-    render(
-      <NewChatPane
-        agents={AGENTS}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{ codex: CODEX_OPTIONS }}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
-    );
+    renderNewChatPane({ onCreateSession });
 
     // Claude pill is disabled with warning tooltip.
     const claudeBtn = screen.getByRole("radio", { name: "Claude" });
@@ -397,21 +357,7 @@ describe("NewChatPane", () => {
     const onCreateSession = vi.fn(
       async (_input: CreateSessionInput) => undefined,
     );
-    render(
-      <NewChatPane
-        agents={AGENTS}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{ codex: CODEX_OPTIONS }}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
-    );
+    renderNewChatPane({ onCreateSession });
 
     expect(
       screen.getByRole("button", { name: "Reasoning effort" }),
@@ -439,21 +385,11 @@ describe("NewChatPane", () => {
 
   it("shows Environment Doctor CTA when zero agents support createSession", () => {
     const onOpenDoctorModal = vi.fn();
-    render(
-      <NewChatPane
-        agents={[AGENTS[1]]}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{}}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={vi.fn(async () => undefined)}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={onOpenDoctorModal}
-      />,
-    );
+    renderNewChatPane({
+      agents: [AGENTS[1]],
+      configOptionsByAgent: {},
+      onOpenDoctorModal,
+    });
 
     const doctorBtn = screen.getByRole("button", {
       name: /Open Environment Doctor/i,
@@ -464,36 +400,25 @@ describe("NewChatPane", () => {
 
   it("keeps Target Machine selector visible and shows remoteAgentsError when remote machine has zero creatable agents", () => {
     const onSelectTargetEndpoint = vi.fn();
-    render(
-      <NewChatPane
-        agents={[AGENTS[1]]}
-        endpoints={[
-          {
-            id: "ep12345678",
-            name: "Remote Box",
-            baseUrl: "https://remote.devtunnels.ms",
-            enabled: true,
-            hasApiKey: true,
-            status: "connected",
-            createdAt: "2026-12-11T00:00:00.000Z",
-            updatedAt: "2026-12-11T00:00:00.000Z",
-          },
-        ]}
-        targetEndpointId="ep12345678"
-        remoteAgentsError="Remote endpoint is temporarily unreachable"
-        onSelectTargetEndpoint={onSelectTargetEndpoint}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{}}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={vi.fn(async () => undefined)}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
-    );
+    renderNewChatPane({
+      agents: [AGENTS[1]],
+      endpoints: [
+        {
+          id: "ep12345678",
+          name: "Remote Box",
+          baseUrl: "https://remote.devtunnels.ms",
+          enabled: true,
+          hasApiKey: true,
+          status: "connected",
+          createdAt: "2026-12-11T00:00:00.000Z",
+          updatedAt: "2026-12-11T00:00:00.000Z",
+        },
+      ],
+      targetEndpointId: "ep12345678",
+      remoteAgentsError: "Remote endpoint is temporarily unreachable",
+      onSelectTargetEndpoint,
+      configOptionsByAgent: {},
+    });
 
     const select = screen.getByTestId(
       "new-chat-endpoint-select",
@@ -513,26 +438,14 @@ describe("NewChatPane", () => {
   });
 
   it("disables Send and shows guidance on fresh-install restricted state with zero eligible workspaces", () => {
-    render(
-      <NewChatPane
-        agents={AGENTS}
-        selectedSidebarAgent="all"
-        workspaces={{
-          vscodeWorkspaces: [],
-          recentWorkspaces: [],
-          homeDir: null,
-          allowOutsideWorkspaceAccess: false,
-        }}
-        workspacesLoading={false}
-        configOptionsByAgent={{ codex: CODEX_OPTIONS }}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={vi.fn(async () => undefined)}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
-    );
+    renderNewChatPane({
+      workspaces: {
+        vscodeWorkspaces: [],
+        recentWorkspaces: [],
+        homeDir: null,
+        allowOutsideWorkspaceAccess: false,
+      },
+    });
 
     expect(screen.getByText(/allowOutsideWorkspaceAccess/i)).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Initial prompt"), {
@@ -557,21 +470,11 @@ describe("NewChatPane", () => {
       }
     });
 
-    const { rerender } = render(
-      <NewChatPane
-        agents={AGENTS}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{}}
-        configLoadingAgent="codex"
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
-    );
+    const { rerender } = renderNewChatPane({
+      configOptionsByAgent: {},
+      configLoadingAgent: "codex",
+      onCreateSession,
+    });
 
     const readOnlyCatalog: SessionConfigOptions = {
       ...CODEX_OPTIONS,
@@ -582,19 +485,10 @@ describe("NewChatPane", () => {
       },
     };
     rerender(
-      <NewChatPane
-        agents={AGENTS}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{ codex: readOnlyCatalog }}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
+      newChatPane({
+        configOptionsByAgent: { codex: readOnlyCatalog },
+        onCreateSession,
+      }),
     );
 
     expect(
@@ -639,21 +533,11 @@ describe("NewChatPane", () => {
       }
     });
 
-    const { rerender } = render(
-      <NewChatPane
-        agents={AGENTS}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{}}
-        configLoadingAgent="codex"
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
-    );
+    const { rerender } = renderNewChatPane({
+      configOptionsByAgent: {},
+      configLoadingAgent: "codex",
+      onCreateSession,
+    });
 
     fireEvent.change(screen.getByLabelText("Initial prompt"), {
       target: { value: "Cold submit" },
@@ -667,21 +551,7 @@ describe("NewChatPane", () => {
     expect(calls[0]?.config?.permissionMode).toBeUndefined();
 
     // Catalog arrives while error is shown; untouched retry MUST keep exact payload & key.
-    rerender(
-      <NewChatPane
-        agents={AGENTS}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{ codex: CODEX_OPTIONS }}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
-    );
+    rerender(newChatPane({ onCreateSession }));
 
     fireEvent.click(sendBtn);
     await waitFor(() => {
@@ -696,21 +566,7 @@ describe("NewChatPane", () => {
       async (_input: CreateSessionInput) => undefined,
     );
 
-    const { rerender } = render(
-      <NewChatPane
-        agents={AGENTS}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{ codex: CODEX_OPTIONS }}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
-    );
+    const { rerender } = renderNewChatPane({ onCreateSession });
 
     expect(
       screen.getByRole("button", { name: "Permission mode" }).textContent,
@@ -718,19 +574,11 @@ describe("NewChatPane", () => {
 
     // Simulate expired catalog refresh clearing `options` back to null.
     rerender(
-      <NewChatPane
-        agents={AGENTS}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{}}
-        configLoadingAgent="codex"
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
+      newChatPane({
+        configOptionsByAgent: {},
+        configLoadingAgent: "codex",
+        onCreateSession,
+      }),
     );
 
     fireEvent.change(screen.getByLabelText("Initial prompt"), {
@@ -757,21 +605,7 @@ describe("NewChatPane", () => {
       }
     });
 
-    render(
-      <NewChatPane
-        agents={AGENTS}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{ codex: CODEX_OPTIONS }}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
-    );
+    renderNewChatPane({ onCreateSession });
 
     fireEvent.change(screen.getByLabelText("Initial prompt"), {
       target: { value: "Retry after unchanged config click" },
@@ -811,22 +645,16 @@ describe("NewChatPane", () => {
       const create = vi
         .fn()
         .mockRejectedValueOnce(new Error("Model unavailable"));
-      const pane = (catalog?: SessionConfigOptions) => (
-        <NewChatPane
-          agents={AGENTS}
-          selectedSidebarAgent="codex"
-          workspaces={WORKSPACES}
-          workspacesLoading={false}
-          configOptionsByAgent={{ codex: catalog }}
-          configLoadingAgent={catalog ? null : "codex"}
-          modelPreferences={{ codex: { model: "unavailable", effort: "high" } }}
-          restoredDraft={null}
-          onRequestAgentConfig={vi.fn()}
-          onCreateSession={create}
-          onBackMobile={vi.fn()}
-          onOpenDoctorModal={vi.fn()}
-        />
-      );
+      const pane = (catalog?: SessionConfigOptions) =>
+        newChatPane({
+          selectedSidebarAgent: "codex",
+          configOptionsByAgent: { codex: catalog },
+          configLoadingAgent: catalog ? null : "codex",
+          modelPreferences: {
+            codex: { model: "unavailable", effort: "high" },
+          },
+          onCreateSession: create,
+        });
       const { rerender } = render(
         pane(field === "Model" ? undefined : CODEX_OPTIONS),
       );
@@ -878,22 +706,13 @@ describe("NewChatPane", () => {
         { value: "saved", label: "Saved", supportedEfforts: ["low", "high"] },
       ],
     };
-    const pane = (modelPreferences: ModelPreferences | null) => (
-      <NewChatPane
-        agents={AGENTS}
-        selectedSidebarAgent="codex"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{ codex: catalog }}
-        configLoadingAgent={null}
-        modelPreferences={modelPreferences}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={create}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />
-    );
+    const pane = (modelPreferences: ModelPreferences | null) =>
+      newChatPane({
+        selectedSidebarAgent: "codex",
+        configOptionsByAgent: { codex: catalog },
+        modelPreferences,
+        onCreateSession: create,
+      });
     const { rerender } = render(pane(null));
     const send = screen.getByRole("button", { name: "Start new chat" });
     fireEvent.change(screen.getByLabelText("Initial prompt"), {
@@ -927,15 +746,12 @@ describe("NewChatPane", () => {
       current: {},
       permissionModes: [],
     };
-    const pane = (
-      options?: SessionConfigOptions,
-      targetEndpointId = "local",
-    ) => (
-      <NewChatPane
-        agents={[{ ...AGENTS[0], id: "antigravity" }]}
-        selectedSidebarAgent="antigravity"
-        targetEndpointId={targetEndpointId}
-        endpoints={[
+    const pane = (options?: SessionConfigOptions, targetEndpointId = "local") =>
+      newChatPane({
+        agents: [{ ...AGENTS[0], id: "antigravity" }],
+        selectedSidebarAgent: "antigravity",
+        targetEndpointId,
+        endpoints: [
           {
             id: "win98765",
             name: "Windows",
@@ -947,24 +763,17 @@ describe("NewChatPane", () => {
             createdAt: "",
             updatedAt: "",
           },
-        ]}
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{ antigravity: options }}
-        configLoadingAgent={options ? null : "antigravity"}
-        modelPreferences={preferences}
-        onChooseModel={(agentId, choice) => {
+        ],
+        configOptionsByAgent: { antigravity: options },
+        configLoadingAgent: options ? null : "antigravity",
+        modelPreferences: preferences,
+        onChooseModel: (agentId, choice) => {
           preferences[agentId] = choice.model
             ? choice
             : { ...preferences[agentId], ...choice };
-        }}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />
-    );
+        },
+        onCreateSession,
+      });
     const model = () => screen.getByRole("button", { name: "Model" });
     const effort = () =>
       screen.getByRole("button", { name: "Reasoning effort" });
@@ -1054,46 +863,27 @@ describe("NewChatPane", () => {
       },
     ];
 
-    const { rerender } = render(
-      <NewChatPane
-        agents={AGENTS}
-        endpoints={endpoints}
-        targetEndpointId="local"
-        onSelectTargetEndpoint={onSelectTargetEndpoint}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{ codex: CODEX_OPTIONS }}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={onRequestAgentConfig}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
-    );
+    const { rerender } = renderNewChatPane({
+      endpoints,
+      targetEndpointId: "local",
+      onSelectTargetEndpoint,
+      onRequestAgentConfig,
+      onCreateSession,
+    });
 
     const select = screen.getByTestId("new-chat-endpoint-select");
     fireEvent.change(select, { target: { value: "win98765" } });
     expect(onSelectTargetEndpoint).toHaveBeenCalledWith("win98765");
 
     rerender(
-      <NewChatPane
-        agents={AGENTS}
-        endpoints={endpoints}
-        targetEndpointId="win98765"
-        onSelectTargetEndpoint={onSelectTargetEndpoint}
-        selectedSidebarAgent="all"
-        workspaces={winWorkspaces}
-        workspacesLoading={false}
-        configOptionsByAgent={{ codex: CODEX_OPTIONS }}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={onRequestAgentConfig}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
+      newChatPane({
+        endpoints,
+        targetEndpointId: "win98765",
+        onSelectTargetEndpoint,
+        workspaces: winWorkspaces,
+        onRequestAgentConfig,
+        onCreateSession,
+      }),
     );
 
     await waitFor(() => {

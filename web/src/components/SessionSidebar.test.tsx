@@ -18,6 +18,15 @@ import {
   pendingTargets,
   projectGroups,
 } from "./sessionViews";
+import {
+  makeCapabilities,
+  makePodiumSettings,
+  makeReadOnlyCapabilities,
+  makeSessionOwner,
+  makeTestAgent,
+  makeTestSession,
+  mockViewportMedia,
+} from "./testFixtures";
 
 afterEach(() => {
   cleanup();
@@ -27,82 +36,31 @@ afterEach(() => {
 });
 
 function mockMobileViewport() {
-  const media = window.matchMedia("(width < 48rem)");
-  const matches = vi.spyOn(media, "matches", "get").mockReturnValue(true);
-  vi.spyOn(window, "matchMedia").mockReturnValue(media);
-  return matches;
+  return mockViewportMedia("(width < 48rem)").matches;
 }
 
 function makeAgent(overrides: Partial<AgentInfo>): AgentInfo {
-  return {
-    id: "codex",
-    displayName: "Codex",
-    installed: true,
-    storageReadable: true,
-    sessionCount: 1,
-    capabilities: {
-      discoverSessions: true,
-      liveTail: true,
-      sendMessage: true,
-      steerTurn: true,
-      approveInteraction: true,
-      interruptTurn: true,
-      forkSession: false,
-      renameSession: true,
-      configureSession: true,
-      createSession: true,
-    },
-    warnings: [],
-    ...overrides,
-  };
+  return makeTestAgent(overrides);
 }
 
 function makeSession(overrides: Partial<UnifiedSession>): UnifiedSession {
-  return {
+  return makeTestSession({
     id: "codex:1",
-    agentId: "codex",
     nativeId: "1",
     title: "Refactor proxy",
     cwd: "/home/dev/agent-maestro",
-    source: "cli",
-    controlMode: "discovered",
-    status: "idle",
-    capabilities: {
-      discoverSessions: true,
-      liveTail: true,
-      sendMessage: true,
-      steerTurn: false,
-      approveInteraction: true,
-      interruptTurn: true,
-      forkSession: false,
-      renameSession: true,
-      configureSession: true,
-      createSession: true,
-    },
-    createdAt: "2026-12-10T10:00:00.000Z",
-    updatedAt: "2026-12-10T10:00:00.000Z",
     ...overrides,
-  };
+  });
 }
 
 function makeSettings(
   hookState: PodiumSettings["claudeHook"]["state"],
   awayMode = false,
 ): PodiumSettings {
-  return {
-    serverInstanceId: "srv-1",
-    version: 1,
-    awayMode,
-    awayModeEffective: awayMode,
-    activeClients: 1,
-    claudeHook: {
-      installed: hookState === "installed",
-      state: hookState,
-      settingsPath: "/home/dev/.claude/settings.json",
-      expectedUrl: "http://127.0.0.1:23333/api/v1/hooks/claude/permission",
-      warning: hookState === "port_mismatch" ? "Hook port mismatch" : undefined,
-    },
-  };
+  return makePodiumSettings(hookState, awayMode, {
+    settingsPath: "/home/dev/.claude/settings.json",
+    warning: hookState === "port_mismatch" ? "Hook port mismatch" : undefined,
+  });
 }
 
 type SidebarProps = Parameters<typeof SessionSidebar>[0];
@@ -1060,35 +1018,13 @@ describe("SessionSidebar", () => {
       id: "codex:1",
       agentId: "codex",
       title: "Original Codex Title",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: true,
-        steerTurn: true,
-        approveInteraction: true,
-        interruptTurn: true,
-        forkSession: false,
-        renameSession: true,
-        configureSession: true,
-        createSession: true,
-      },
+      capabilities: makeCapabilities({ steerTurn: true }),
     });
     const agySession = makeSession({
       id: "antigravity:2",
       agentId: "antigravity",
       title: "Antigravity Session",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: true,
-        steerTurn: false,
-        approveInteraction: true,
-        interruptTurn: true,
-        forkSession: false,
-        renameSession: false,
-        configureSession: true,
-        createSession: true,
-      },
+      capabilities: makeCapabilities({ renameSession: false }),
     });
 
     const onRenameSession = vi
@@ -1332,19 +1268,11 @@ describe("SessionSidebar", () => {
       id: "antigravity:row-1",
       agentId: "antigravity",
       title: "Agy Workspace Task",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: true,
-        steerTurn: false,
-        approveInteraction: true,
-        interruptTurn: true,
+      capabilities: makeCapabilities({
         forkSession: true,
         renameSession: false,
         deleteSession: true,
-        configureSession: true,
-        createSession: true,
-      },
+      }),
     });
     const remoteReadOnly = makeSession({
       id: "ep:peer1234:codex:r1",
@@ -1353,40 +1281,24 @@ describe("SessionSidebar", () => {
       endpointId: "peer1234",
       endpointName: "Laptop",
       title: "Remote Task",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: false,
-        steerTurn: false,
-        approveInteraction: false,
-        interruptTurn: false,
-        forkSession: false,
-        renameSession: false,
-        deleteSession: true,
-        configureSession: false,
-        createSession: false,
-      },
+      capabilities: makeReadOnlyCapabilities({ deleteSession: true }),
     });
     const onForkSession = vi.fn();
     const onDeleteSession = vi.fn();
     const resolveOwner = (sessionId: string) =>
       sessionId.startsWith("ep:peer1234:")
-        ? {
+        ? makeSessionOwner({
             endpointId: "peer1234",
             isRemote: true,
             ownerNodeId: "node-peer",
             ownerName: "Laptop",
-            ready: true,
+            primaryReady: undefined,
             hasApiKey: false,
-          }
-        : {
-            endpointId: "local",
-            isRemote: false,
+          })
+        : makeSessionOwner({
             ownerNodeId: "node-local",
-            ownerName: "Local",
-            ready: true,
-            hasApiKey: true,
-          };
+            primaryReady: undefined,
+          });
 
     const { container } = renderSidebar({
       sessions: [agySession, remoteReadOnly],
@@ -1441,7 +1353,7 @@ describe("SessionSidebar", () => {
       endpointName: "MacBook Pro",
     });
 
-    const { rerender } = renderSidebar({
+    const { rerenderWith } = renderSidebar({
       sessions: [localSession],
       agents: [makeAgent({ id: "codex" })],
       endpoints: [],
@@ -1450,29 +1362,25 @@ describe("SessionSidebar", () => {
     expect(screen.queryByTestId("endpoint-filter-strip")).toBeNull();
     expect(screen.queryByTestId("session-endpoint-badge")).toBeNull();
 
-    rerender(
-      <SessionSidebar
-        {...buildSidebarProps({
-          sessions: [localSession, remoteClaude],
-          agents: [makeAgent({ id: "codex" })],
-          podiumSettings: makeSettings("installed", false),
-          endpoints: [
-            {
-              id: "ep123456",
-              name: "MacBook Pro",
-              baseUrl: "https://mac.devtunnels.ms",
-              enabled: true,
-              hasApiKey: true,
-              status: "unreachable",
-              lastError: "Connection timed out",
-              createdAt: "2026-12-11T00:00:00.000Z",
-              updatedAt: "2026-12-11T00:00:00.000Z",
-            },
-          ],
-          onOpenEndpointsModal: vi.fn(),
-        })}
-      />,
-    );
+    rerenderWith({
+      sessions: [localSession, remoteClaude],
+      agents: [makeAgent({ id: "codex" })],
+      podiumSettings: makeSettings("installed", false),
+      endpoints: [
+        {
+          id: "ep123456",
+          name: "MacBook Pro",
+          baseUrl: "https://mac.devtunnels.ms",
+          enabled: true,
+          hasApiKey: true,
+          status: "unreachable",
+          lastError: "Connection timed out",
+          createdAt: "2026-12-11T00:00:00.000Z",
+          updatedAt: "2026-12-11T00:00:00.000Z",
+        },
+      ],
+      onOpenEndpointsModal: vi.fn(),
+    });
 
     expect(screen.getByTestId("endpoint-filter-strip")).toBeTruthy();
     expect(screen.getByTestId("endpoint-degraded-banner")).toBeTruthy();
@@ -1511,7 +1419,7 @@ describe("SessionSidebar", () => {
     const onToggleAwayMode = vi
       .fn()
       .mockRejectedValue(new Error("Away toggle failed"));
-    const { rerender } = renderSidebar({
+    const { rerenderWith } = renderSidebar({
       agents: [makeAgent({ id: "claude", displayName: "Claude Code" })],
       podiumSettings: makeSettings("port_mismatch", false),
       onOpenRemoteApprovalModal,
@@ -1523,16 +1431,12 @@ describe("SessionSidebar", () => {
     expect(onOpenRemoteApprovalModal).toHaveBeenCalledTimes(1);
 
     // Switch to installed hook and verify Away Mode error appears inside the dialog.
-    rerender(
-      <SessionSidebar
-        {...buildSidebarProps({
-          agents: [makeAgent({ id: "claude", displayName: "Claude Code" })],
-          podiumSettings: makeSettings("installed", false),
-          onOpenRemoteApprovalModal,
-          onToggleAwayMode,
-        })}
-      />,
-    );
+    rerenderWith({
+      agents: [makeAgent({ id: "claude", displayName: "Claude Code" })],
+      podiumSettings: makeSettings("installed", false),
+      onOpenRemoteApprovalModal,
+      onToggleAwayMode,
+    });
     const dialog = document.querySelector("dialog") as HTMLDialogElement;
     dialog.showModal = vi.fn(() => dialog.setAttribute("open", ""));
     dialog.close = vi.fn(() => dialog.removeAttribute("open"));

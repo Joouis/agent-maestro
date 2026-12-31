@@ -11,14 +11,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api";
 import { ApiError } from "../api";
 import type {
-  ConnectionState,
   PendingInteraction,
-  SessionConfigOptions,
   UnifiedEvent,
   UnifiedSession,
 } from "../types";
 import { TranscriptPane } from "./TranscriptPane";
 import { ReplyDrafts } from "./replyDrafts";
+import {
+  makeCapabilities,
+  makeReadOnlyCapabilities,
+  makeSessionOwner,
+  makeTestSession,
+  mockViewportMedia,
+} from "./testFixtures";
 import type { EarlierTurns } from "./useEarlierTurns";
 import type { ReadingPosition } from "./useTranscriptScroll";
 
@@ -47,89 +52,56 @@ afterEach(() => {
 });
 
 function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
-  return {
-    id: "codex:s1",
-    agentId: "codex",
-    nativeId: "s1",
+  return makeTestSession({
     title: "Midnight Rollover Test",
-    cwd: "/workspace/demo",
-    source: "cli",
-    controlMode: "discovered",
-    status: "idle",
-    capabilities: {
-      discoverSessions: true,
-      liveTail: true,
-      sendMessage: true,
-      steerTurn: false,
-      approveInteraction: true,
-      interruptTurn: true,
-      forkSession: false,
-      renameSession: true,
-      configureSession: true,
-      createSession: true,
-    },
     createdAt: "2026-12-10T23:55:00.000Z",
     updatedAt: "2026-12-10T23:55:00.000Z",
     ...overrides,
-  };
+  });
 }
 
-function pane(
-  events: UnifiedEvent[],
-  options: {
-    readingPositions?: Map<string, ReadingPosition>;
-    previewCovering?: boolean;
-    earlierTurns?: EarlierTurns;
-    replayComplete?: boolean;
-    history?: React.ComponentProps<typeof TranscriptPane>["history"];
-    deliveryReady?: boolean;
-    ownerReady?: boolean;
-    connectionState?: ConnectionState;
-    streamError?: { code: string; message: string };
-    onRetryStream?: () => void;
-    loading?: boolean;
-    session?: UnifiedSession;
-    replyDrafts?: ReplyDrafts;
-    onSendMessage?: (text: string) => Promise<void>;
-    onRespondInteraction?: React.ComponentProps<
-      typeof TranscriptPane
-    >["onRespondInteraction"];
-    configOptions?: SessionConfigOptions | null;
-    onRenameSession?: (
-      sessionId: string,
-      title: string,
-    ) => Promise<UnifiedSession>;
-  } = {},
-) {
-  const session = options.session ?? makeSession();
+type TranscriptPaneOptions = Partial<
+  Omit<React.ComponentProps<typeof TranscriptPane>, "events">
+>;
+
+function pane(events: UnifiedEvent[], options: TranscriptPaneOptions = {}) {
+  const {
+    session = makeSession(),
+    ownerReady = true,
+    pendingInteractions,
+    loading = false,
+    connectionState = "connected",
+    globalConnectionState = "connected",
+    podiumSettings = null,
+    onBackMobile = vi.fn(),
+    onRefreshSession = vi.fn(),
+    onSendMessage = vi.fn(),
+    onInterruptTurn = vi.fn(),
+    onRespondInteraction = vi.fn(),
+    onToggleAwayMode = vi.fn(),
+    onOpenRemoteApprovalModal = vi.fn(),
+    ...rest
+  } = options;
   return (
     <TranscriptPane
-      readingPositions={options.readingPositions}
-      previewCovering={options.previewCovering}
-      earlierTurns={options.earlierTurns}
-      replayComplete={options.replayComplete}
-      history={options.history}
-      deliveryReady={options.deliveryReady}
-      ownerReady={options.ownerReady ?? true}
+      {...rest}
+      ownerReady={ownerReady}
       session={session}
-      replyDrafts={options.replyDrafts}
-      configOptions={options.configOptions}
       events={events}
-      pendingInteractions={session.pendingInteractions ?? []}
-      loading={options.loading ?? false}
-      connectionState={options.connectionState ?? "connected"}
-      streamError={options.streamError}
-      onRetryStream={options.onRetryStream}
-      globalConnectionState="connected"
-      podiumSettings={null}
-      onBackMobile={vi.fn()}
-      onRenameSession={options.onRenameSession}
-      onRefreshSession={vi.fn()}
-      onSendMessage={options.onSendMessage ?? vi.fn()}
-      onInterruptTurn={vi.fn()}
-      onRespondInteraction={options.onRespondInteraction ?? vi.fn()}
-      onToggleAwayMode={vi.fn()}
-      onOpenRemoteApprovalModal={vi.fn()}
+      pendingInteractions={
+        pendingInteractions ?? session?.pendingInteractions ?? []
+      }
+      loading={loading}
+      connectionState={connectionState}
+      globalConnectionState={globalConnectionState}
+      podiumSettings={podiumSettings}
+      onBackMobile={onBackMobile}
+      onRefreshSession={onRefreshSession}
+      onSendMessage={onSendMessage}
+      onInterruptTurn={onInterruptTurn}
+      onRespondInteraction={onRespondInteraction}
+      onToggleAwayMode={onToggleAwayMode}
+      onOpenRemoteApprovalModal={onOpenRemoteApprovalModal}
     />
   );
 }
@@ -536,37 +508,70 @@ it("keeps a question through reconnect but retires its answers when the question
 
 describe("Recorded Codex questions", () => {
   const ts = "2026-12-15T16:30:00Z";
-  const call: UnifiedEvent = {
-    type: "tool_call",
-    callId: "call_1",
-    name: "request_user_input_async",
-    seq: 1,
-    ts,
-    status: "running",
-    kind: "other",
-    input: {
-      questions: [
-        { title: "Update `settings.json`?", options: ["Yes", "No"] },
-        { title: "Which folder?" },
-      ],
-    },
+  const asyncQuestionEvents = (
+    callId: string,
+    seqStart: number,
+    questions: { title: string; options?: string[] }[],
+    options: { turnId?: string; text?: string } = {},
+  ): [
+    Extract<UnifiedEvent, { type: "tool_call" }>,
+    Extract<UnifiedEvent, { type: "assistant_text" }>,
+    Extract<UnifiedEvent, { type: "tool_result" }>,
+  ] => {
+    const turn = options.turnId ? { turnId: options.turnId } : {};
+    const renderedText =
+      options.text ??
+      questions
+        .map((q) =>
+          q.options?.length
+            ? `${q.title}\n${q.options.map((opt) => `- ${opt}`).join("\n")}`
+            : q.title,
+        )
+        .join("\n\n");
+    return [
+      {
+        type: "tool_call",
+        callId,
+        name: "request_user_input_async",
+        seq: seqStart,
+        ts,
+        ...turn,
+        status: "running",
+        kind: "other",
+        input: { questions },
+      },
+      {
+        type: "assistant_text",
+        id: callId,
+        phase: "final",
+        seq: seqStart + 1,
+        ts,
+        ...turn,
+        text: renderedText,
+      },
+      {
+        type: "tool_result",
+        callId,
+        seq: seqStart + 2,
+        ts,
+        ...turn,
+        output: '{"accepted":true}',
+      },
+    ];
   };
-  const text = "Update `settings.json`?\n- Yes\n- No\n\nWhich folder?";
-  const message: UnifiedEvent = {
-    type: "assistant_text",
-    id: "call_1",
-    phase: "final",
-    seq: 2,
-    ts,
-    text,
-  };
-  const accepted: UnifiedEvent = {
-    type: "tool_result",
-    callId: "call_1",
-    seq: 3,
-    ts,
-    output: '{"accepted":true}',
-  };
+  const managedQuestionSession = (observedRequestId: string) =>
+    makeSession({
+      controlMode: "managed",
+      status: "waiting_question",
+      observedRequestId,
+      activeTurnId: "t1",
+      capabilities: makeCapabilities({ steerTurn: true }),
+    });
+  const [call, message, accepted] = asyncQuestionEvents("call_1", 1, [
+    { title: "Update `settings.json`?", options: ["Yes", "No"] },
+    { title: "Which folder?" },
+  ]);
+  const text = message.text;
 
   it("restores the same live Codex question after remount and drops answers after submission", async () => {
     const session = makeSession({
@@ -942,33 +947,9 @@ describe("Recorded Codex questions", () => {
   );
 
   it("submits a single-question async Codex prompt immediately on option click", async () => {
-    const singleCall: UnifiedEvent = {
-      type: "tool_call",
-      callId: "call_single",
-      name: "request_user_input_async",
-      seq: 1,
-      ts,
-      status: "running",
-      kind: "other",
-      input: {
-        questions: [{ title: "Continue?", options: ["Yes", "No"] }],
-      },
-    };
-    const singleMessage: UnifiedEvent = {
-      type: "assistant_text",
-      id: "call_single",
-      phase: "final",
-      seq: 2,
-      ts,
-      text: "Continue?\n- Yes\n- No",
-    };
-    const singleAccepted: UnifiedEvent = {
-      type: "tool_result",
-      callId: "call_single",
-      seq: 3,
-      ts,
-      output: '{"accepted":true}',
-    };
+    const singleEvents = asyncQuestionEvents("call_single", 1, [
+      { title: "Continue?", options: ["Yes", "No"] },
+    ]);
     const idle: UnifiedEvent = {
       type: "turn_status",
       status: "idle",
@@ -976,7 +957,7 @@ describe("Recorded Codex questions", () => {
       ts,
     };
     const onSendMessage = vi.fn().mockResolvedValue(undefined);
-    renderPane([singleCall, singleMessage, singleAccepted, idle], {
+    renderPane([...singleEvents, idle], {
       session: makeSession({ controlMode: "discovered", status: "idle" }),
       onSendMessage,
       ownerReady: true,
@@ -1033,62 +1014,18 @@ describe("Recorded Codex questions", () => {
       turnId: "t1",
       output: "Success. Updated the following files:\nM src/app.ts",
     };
-    const call1: UnifiedEvent = {
-      type: "tool_call",
-      callId: "call_a",
-      name: "request_user_input_async",
-      seq: 4,
-      ts,
-      turnId: "t1",
-      status: "running",
-      kind: "other",
-      input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
-    };
-    const msg1: UnifiedEvent = {
-      type: "assistant_text",
-      id: "call_a",
-      phase: "final",
-      seq: 5,
-      ts,
-      turnId: "t1",
-      text: "Target?\n- Local\n- CI",
-    };
-    const res1: UnifiedEvent = {
-      type: "tool_result",
-      callId: "call_a",
-      seq: 6,
-      ts,
-      turnId: "t1",
-      output: '{"accepted":true}',
-    };
-    const call2: UnifiedEvent = {
-      type: "tool_call",
-      callId: "call_b",
-      name: "request_user_input_async",
-      seq: 7,
-      ts,
-      turnId: "t1",
-      status: "running",
-      kind: "other",
-      input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
-    };
-    const msg2: UnifiedEvent = {
-      type: "assistant_text",
-      id: "call_b",
-      phase: "final",
-      seq: 8,
-      ts,
-      turnId: "t1",
-      text: "Format?\n- JSON\n- Text",
-    };
-    const res2: UnifiedEvent = {
-      type: "tool_result",
-      callId: "call_b",
-      seq: 9,
-      ts,
-      turnId: "t1",
-      output: '{"accepted":true}',
-    };
+    const [call1, msg1, res1] = asyncQuestionEvents(
+      "call_a",
+      4,
+      [{ title: "Target?", options: ["Local", "CI"] }],
+      { turnId: "t1" },
+    );
+    const [call2, msg2, res2] = asyncQuestionEvents(
+      "call_b",
+      7,
+      [{ title: "Format?", options: ["JSON", "Text"] }],
+      { turnId: "t1" },
+    );
     const done: UnifiedEvent = {
       type: "turn_status",
       status: "idle",
@@ -1167,34 +1104,12 @@ describe("Recorded Codex questions", () => {
 
   it("keeps idle Codex async questions read-only when completion outcome is failed or interrupted", () => {
     const events: UnifiedEvent[] = [
-      {
-        type: "tool_call",
-        callId: "call_failed",
-        name: "request_user_input_async",
-        seq: 1,
-        ts,
-        turnId: "t_fail",
-        status: "running",
-        kind: "other",
-        input: { questions: [{ title: "Deploy?", options: ["Yes", "No"] }] },
-      },
-      {
-        type: "assistant_text",
-        id: "call_failed",
-        phase: "final",
-        seq: 2,
-        ts,
-        turnId: "t_fail",
-        text: "Deploy?\n- Yes\n- No",
-      },
-      {
-        type: "tool_result",
-        callId: "call_failed",
-        seq: 3,
-        ts,
-        turnId: "t_fail",
-        output: '{"accepted":true}',
-      },
+      ...asyncQuestionEvents(
+        "call_failed",
+        1,
+        [{ title: "Deploy?", options: ["Yes", "No"] }],
+        { turnId: "t_fail" },
+      ),
       {
         type: "turn_status",
         status: "idle",
@@ -1217,62 +1132,18 @@ describe("Recorded Codex questions", () => {
   it("preserves an in-flight joined Codex draft when a session update announces the next call before its transcript arrives", async () => {
     const replyDrafts = new ReplyDrafts();
     const events: UnifiedEvent[] = [
-      {
-        type: "tool_call",
-        callId: "call_a",
-        name: "request_user_input_async",
-        seq: 1,
-        ts,
-        turnId: "t1",
-        status: "running",
-        kind: "other",
-        input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
-      },
-      {
-        type: "assistant_text",
-        id: "call_a",
-        phase: "final",
-        seq: 2,
-        ts,
-        turnId: "t1",
-        text: "Target?\n- Local\n- CI",
-      },
-      {
-        type: "tool_result",
-        callId: "call_a",
-        seq: 3,
-        ts,
-        turnId: "t1",
-        output: '{"accepted":true}',
-      },
-      {
-        type: "tool_call",
-        callId: "call_b",
-        name: "request_user_input_async",
-        seq: 4,
-        ts,
-        turnId: "t1",
-        status: "running",
-        kind: "other",
-        input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
-      },
-      {
-        type: "assistant_text",
-        id: "call_b",
-        phase: "final",
-        seq: 5,
-        ts,
-        turnId: "t1",
-        text: "Format?\n- JSON\n- Text",
-      },
-      {
-        type: "tool_result",
-        callId: "call_b",
-        seq: 6,
-        ts,
-        turnId: "t1",
-        output: '{"accepted":true}',
-      },
+      ...asyncQuestionEvents(
+        "call_a",
+        1,
+        [{ title: "Target?", options: ["Local", "CI"] }],
+        { turnId: "t1" },
+      ),
+      ...asyncQuestionEvents(
+        "call_b",
+        4,
+        [{ title: "Format?", options: ["JSON", "Text"] }],
+        { turnId: "t1" },
+      ),
     ];
     let resolveSend!: () => void;
     const onSendMessage = vi.fn(
@@ -1281,20 +1152,9 @@ describe("Recorded Codex questions", () => {
           resolveSend = resolve;
         }),
     );
-    const managedSession = (observedRequestId: string) =>
-      makeSession({
-        controlMode: "managed",
-        status: "waiting_question",
-        observedRequestId,
-        activeTurnId: "t1",
-        capabilities: {
-          ...makeSession().capabilities,
-          steerTurn: true,
-        },
-      });
     const { rerender } = renderPane(events, {
       replyDrafts,
-      session: managedSession("call_b"),
+      session: managedQuestionSession("call_b"),
       onSendMessage,
       ownerReady: true,
       deliveryReady: true,
@@ -1317,7 +1177,7 @@ describe("Recorded Codex questions", () => {
     rerender(
       pane(events, {
         replyDrafts,
-        session: managedSession("call_c"),
+        session: managedQuestionSession("call_c"),
         onSendMessage,
         ownerReady: true,
         deliveryReady: true,
@@ -1339,93 +1199,27 @@ describe("Recorded Codex questions", () => {
   it("keeps delivery-unconfirmed warning visible and blocks resubmission when call_c arrives after an uncertain call_a+call_b reply", async () => {
     const replyDrafts = new ReplyDrafts();
     const eventsAB: UnifiedEvent[] = [
-      {
-        type: "tool_call",
-        callId: "call_a",
-        name: "request_user_input_async",
-        seq: 1,
-        ts,
-        turnId: "t1",
-        status: "running",
-        kind: "other",
-        input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
-      },
-      {
-        type: "assistant_text",
-        id: "call_a",
-        phase: "final",
-        seq: 2,
-        ts,
-        turnId: "t1",
-        text: "Target?\n- Local\n- CI",
-      },
-      {
-        type: "tool_result",
-        callId: "call_a",
-        seq: 3,
-        ts,
-        turnId: "t1",
-        output: '{"accepted":true}',
-      },
-      {
-        type: "tool_call",
-        callId: "call_b",
-        name: "request_user_input_async",
-        seq: 4,
-        ts,
-        turnId: "t1",
-        status: "running",
-        kind: "other",
-        input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
-      },
-      {
-        type: "assistant_text",
-        id: "call_b",
-        phase: "final",
-        seq: 5,
-        ts,
-        turnId: "t1",
-        text: "Format?\n- JSON\n- Text",
-      },
-      {
-        type: "tool_result",
-        callId: "call_b",
-        seq: 6,
-        ts,
-        turnId: "t1",
-        output: '{"accepted":true}',
-      },
+      ...asyncQuestionEvents(
+        "call_a",
+        1,
+        [{ title: "Target?", options: ["Local", "CI"] }],
+        { turnId: "t1" },
+      ),
+      ...asyncQuestionEvents(
+        "call_b",
+        4,
+        [{ title: "Format?", options: ["JSON", "Text"] }],
+        { turnId: "t1" },
+      ),
     ];
     const eventsABC: UnifiedEvent[] = [
       ...eventsAB,
-      {
-        type: "tool_call",
-        callId: "call_c",
-        name: "request_user_input_async",
-        seq: 7,
-        ts,
-        turnId: "t1",
-        status: "running",
-        kind: "other",
-        input: { questions: [{ title: "Color?", options: ["Blue", "Green"] }] },
-      },
-      {
-        type: "assistant_text",
-        id: "call_c",
-        phase: "final",
-        seq: 8,
-        ts,
-        turnId: "t1",
-        text: "Color?\n- Blue\n- Green",
-      },
-      {
-        type: "tool_result",
-        callId: "call_c",
-        seq: 9,
-        ts,
-        turnId: "t1",
-        output: '{"accepted":true}',
-      },
+      ...asyncQuestionEvents(
+        "call_c",
+        7,
+        [{ title: "Color?", options: ["Blue", "Green"] }],
+        { turnId: "t1" },
+      ),
     ];
     let rejectSend!: (err: Error) => void;
     const onSendMessage = vi.fn(
@@ -1434,20 +1228,9 @@ describe("Recorded Codex questions", () => {
           rejectSend = reject;
         }),
     );
-    const managedSession = (observedRequestId: string) =>
-      makeSession({
-        controlMode: "managed",
-        status: "waiting_question",
-        observedRequestId,
-        activeTurnId: "t1",
-        capabilities: {
-          ...makeSession().capabilities,
-          steerTurn: true,
-        },
-      });
     const { rerender } = renderPane(eventsAB, {
       replyDrafts,
-      session: managedSession("call_b"),
+      session: managedQuestionSession("call_b"),
       onSendMessage,
       ownerReady: true,
       deliveryReady: true,
@@ -1462,7 +1245,7 @@ describe("Recorded Codex questions", () => {
     rerender(
       pane(eventsABC, {
         replyDrafts,
-        session: managedSession("call_c"),
+        session: managedQuestionSession("call_c"),
         onSendMessage,
         ownerReady: true,
         deliveryReady: true,
@@ -1500,109 +1283,32 @@ describe("Recorded Codex questions", () => {
   it("does not apply a settled sent receipt from call_a+call_b to newly arrived call_c", async () => {
     const replyDrafts = new ReplyDrafts();
     const eventsAB: UnifiedEvent[] = [
-      {
-        type: "tool_call",
-        callId: "call_a",
-        name: "request_user_input_async",
-        seq: 1,
-        ts,
-        turnId: "t1",
-        status: "running",
-        kind: "other",
-        input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
-      },
-      {
-        type: "assistant_text",
-        id: "call_a",
-        phase: "final",
-        seq: 2,
-        ts,
-        turnId: "t1",
-        text: "Target?\n- Local\n- CI",
-      },
-      {
-        type: "tool_result",
-        callId: "call_a",
-        seq: 3,
-        ts,
-        turnId: "t1",
-        output: '{"accepted":true}',
-      },
-      {
-        type: "tool_call",
-        callId: "call_b",
-        name: "request_user_input_async",
-        seq: 4,
-        ts,
-        turnId: "t1",
-        status: "running",
-        kind: "other",
-        input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
-      },
-      {
-        type: "assistant_text",
-        id: "call_b",
-        phase: "final",
-        seq: 5,
-        ts,
-        turnId: "t1",
-        text: "Format?\n- JSON\n- Text",
-      },
-      {
-        type: "tool_result",
-        callId: "call_b",
-        seq: 6,
-        ts,
-        turnId: "t1",
-        output: '{"accepted":true}',
-      },
+      ...asyncQuestionEvents(
+        "call_a",
+        1,
+        [{ title: "Target?", options: ["Local", "CI"] }],
+        { turnId: "t1" },
+      ),
+      ...asyncQuestionEvents(
+        "call_b",
+        4,
+        [{ title: "Format?", options: ["JSON", "Text"] }],
+        { turnId: "t1" },
+      ),
     ];
     const eventsABC: UnifiedEvent[] = [
       ...eventsAB,
-      {
-        type: "tool_call",
-        callId: "call_c",
-        name: "request_user_input_async",
-        seq: 7,
-        ts,
-        turnId: "t1",
-        status: "running",
-        kind: "other",
-        input: { questions: [{ title: "Color?", options: ["Blue", "Green"] }] },
-      },
-      {
-        type: "assistant_text",
-        id: "call_c",
-        phase: "final",
-        seq: 8,
-        ts,
-        turnId: "t1",
-        text: "Color?\n- Blue\n- Green",
-      },
-      {
-        type: "tool_result",
-        callId: "call_c",
-        seq: 9,
-        ts,
-        turnId: "t1",
-        output: '{"accepted":true}',
-      },
+      ...asyncQuestionEvents(
+        "call_c",
+        7,
+        [{ title: "Color?", options: ["Blue", "Green"] }],
+        { turnId: "t1" },
+      ),
     ];
     const onSendMessage = vi.fn().mockResolvedValue(undefined);
-    const managedSession = (observedRequestId: string) =>
-      makeSession({
-        controlMode: "managed",
-        status: "waiting_question",
-        observedRequestId,
-        activeTurnId: "t1",
-        capabilities: {
-          ...makeSession().capabilities,
-          steerTurn: true,
-        },
-      });
     const { rerender } = renderPane(eventsAB, {
       replyDrafts,
-      session: managedSession("call_b"),
+      session: managedQuestionSession("call_b"),
       onSendMessage,
       ownerReady: true,
       deliveryReady: true,
@@ -1619,7 +1325,7 @@ describe("Recorded Codex questions", () => {
     rerender(
       pane(eventsABC, {
         replyDrafts,
-        session: managedSession("call_c"),
+        session: managedQuestionSession("call_c"),
         onSendMessage,
         ownerReady: true,
         deliveryReady: true,
@@ -1631,86 +1337,24 @@ describe("Recorded Codex questions", () => {
 
   it("migrates unsent prefix answers when another async call arrives mid-edit", () => {
     const replyDrafts = new ReplyDrafts();
-    const eventsA: UnifiedEvent[] = [
-      {
-        type: "tool_call",
-        callId: "call_a",
-        name: "request_user_input_async",
-        seq: 1,
-        ts,
-        turnId: "t1",
-        status: "running",
-        kind: "other",
-        input: {
-          questions: [
-            { title: "Target?", options: ["Local", "CI"] },
-            { title: "Note?" },
-          ],
-        },
-      },
-      {
-        type: "assistant_text",
-        id: "call_a",
-        phase: "final",
-        seq: 2,
-        ts,
-        turnId: "t1",
-        text: "Target?\n- Local\n- CI\n\nNote?",
-      },
-      {
-        type: "tool_result",
-        callId: "call_a",
-        seq: 3,
-        ts,
-        turnId: "t1",
-        output: '{"accepted":true}',
-      },
-    ];
+    const eventsA: UnifiedEvent[] = asyncQuestionEvents(
+      "call_a",
+      1,
+      [{ title: "Target?", options: ["Local", "CI"] }, { title: "Note?" }],
+      { turnId: "t1" },
+    );
     const eventsAB: UnifiedEvent[] = [
       ...eventsA,
-      {
-        type: "tool_call",
-        callId: "call_b",
-        name: "request_user_input_async",
-        seq: 4,
-        ts,
-        turnId: "t1",
-        status: "running",
-        kind: "other",
-        input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
-      },
-      {
-        type: "assistant_text",
-        id: "call_b",
-        phase: "final",
-        seq: 5,
-        ts,
-        turnId: "t1",
-        text: "Format?\n- JSON\n- Text",
-      },
-      {
-        type: "tool_result",
-        callId: "call_b",
-        seq: 6,
-        ts,
-        turnId: "t1",
-        output: '{"accepted":true}',
-      },
+      ...asyncQuestionEvents(
+        "call_b",
+        4,
+        [{ title: "Format?", options: ["JSON", "Text"] }],
+        { turnId: "t1" },
+      ),
     ];
-    const managedSession = (observedRequestId: string) =>
-      makeSession({
-        controlMode: "managed",
-        status: "waiting_question",
-        observedRequestId,
-        activeTurnId: "t1",
-        capabilities: {
-          ...makeSession().capabilities,
-          steerTurn: true,
-        },
-      });
     const { rerender } = renderPane(eventsA, {
       replyDrafts,
-      session: managedSession("call_a"),
+      session: managedQuestionSession("call_a"),
       onSendMessage: vi.fn().mockResolvedValue(undefined),
       ownerReady: true,
       deliveryReady: true,
@@ -1726,7 +1370,7 @@ describe("Recorded Codex questions", () => {
     rerender(
       pane(eventsAB, {
         replyDrafts,
-        session: managedSession("call_b"),
+        session: managedQuestionSession("call_b"),
         onSendMessage: vi.fn().mockResolvedValue(undefined),
         ownerReady: true,
         deliveryReady: true,
@@ -1746,34 +1390,12 @@ describe("Recorded Codex questions", () => {
   it("keeps delivery-unconfirmed warning visible when an idle async answer switches the session to running before settling", async () => {
     const replyDrafts = new ReplyDrafts();
     const events: UnifiedEvent[] = [
-      {
-        type: "tool_call",
-        callId: "call_idle",
-        name: "request_user_input_async",
-        seq: 1,
-        ts,
-        turnId: "t1",
-        status: "running",
-        kind: "other",
-        input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
-      },
-      {
-        type: "assistant_text",
-        id: "call_idle",
-        phase: "final",
-        seq: 2,
-        ts,
-        turnId: "t1",
-        text: "Target?\n- Local\n- CI",
-      },
-      {
-        type: "tool_result",
-        callId: "call_idle",
-        seq: 3,
-        ts,
-        turnId: "t1",
-        output: '{"accepted":true}',
-      },
+      ...asyncQuestionEvents(
+        "call_idle",
+        1,
+        [{ title: "Target?", options: ["Local", "CI"] }],
+        { turnId: "t1" },
+      ),
       {
         type: "turn_status",
         seq: 4,
@@ -1793,10 +1415,7 @@ describe("Recorded Codex questions", () => {
       controlMode: "managed",
       status: "idle",
       observedRequestId: undefined,
-      capabilities: {
-        ...makeSession().capabilities,
-        sendMessage: true,
-      },
+      capabilities: makeCapabilities({ sendMessage: true }),
     });
     const { rerender } = renderPane(events, {
       replyDrafts,
@@ -1817,10 +1436,7 @@ describe("Recorded Codex questions", () => {
           status: "running",
           observedRequestId: undefined,
           activeTurnId: "t2",
-          capabilities: {
-            ...makeSession().capabilities,
-            sendMessage: true,
-          },
+          capabilities: makeCapabilities({ sendMessage: true }),
         }),
         onSendMessage,
         ownerReady: true,
@@ -3101,10 +2717,7 @@ it("keeps mobile approval details in the conversation, and actions and stop in t
       return new DOMRect(0, 0, 390, 800);
     },
   );
-  const media = window.matchMedia("(width < 64rem)");
-  let narrow = true;
-  vi.spyOn(media, "matches", "get").mockImplementation(() => narrow);
-  vi.spyOn(window, "matchMedia").mockReturnValue(media);
+  const viewport = mockViewportMedia("(width < 64rem)");
   const session = makeSession({
     status: "waiting_approval",
     pendingInteractions: [
@@ -3137,9 +2750,9 @@ it("keeps mobile approval details in the conversation, and actions and stop in t
       .getByRole("button", { name: "Session actions" })
       .getAttribute("aria-expanded"),
   ).toBe("false");
-  narrow = false;
+  viewport.setMatches(false);
   act(() => {
-    media.dispatchEvent(new Event("change"));
+    viewport.media.dispatchEvent(new Event("change"));
   });
   expect(transcript.contains(screen.getByText("pnpm lint"))).toBe(false);
   expect(screen.getByRole("button", { name: "Allow once" })).toBe(allow);
@@ -3153,9 +2766,7 @@ it("keeps mobile approval details in the conversation, and actions and stop in t
 it.each(["command", "detail"] as const)(
   "reveals the hidden approval %s before deciding even when the card title is visible",
   (field) => {
-    const media = window.matchMedia("(width < 64rem)");
-    vi.spyOn(media, "matches", "get").mockReturnValue(true);
-    vi.spyOn(window, "matchMedia").mockReturnValue(media);
+    mockViewportMedia("(width < 64rem)");
     let top = 300;
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
       function (this: HTMLElement) {
@@ -3202,9 +2813,7 @@ it.each(["command", "detail"] as const)(
 );
 
 it("keeps the answer in place when a phone user expands session actions", () => {
-  const media = window.matchMedia("(width < 64rem)");
-  vi.spyOn(media, "matches", "get").mockReturnValue(true);
-  vi.spyOn(window, "matchMedia").mockReturnValue(media);
+  mockViewportMedia("(width < 64rem)");
   const session = makeSession({
     status: "waiting_question",
     pendingInteractions: [
@@ -4017,18 +3626,7 @@ describe("TranscriptPane", () => {
       id: "antigravity:a1",
       agentId: "antigravity",
       title: "Antigravity Chat",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: true,
-        steerTurn: false,
-        approveInteraction: true,
-        interruptTurn: true,
-        forkSession: false,
-        renameSession: false,
-        configureSession: true,
-        createSession: true,
-      },
+      capabilities: makeCapabilities({ renameSession: false }),
     });
     const renamable = makeSession({
       id: "claude:c1",
@@ -4048,25 +3646,7 @@ describe("TranscriptPane", () => {
       screen.queryByRole("button", { name: /rename session/i }),
     ).toBeNull();
 
-    rerender(
-      <TranscriptPane
-        session={renamable}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onRenameSession={onRenameSession}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
-    );
+    rerender(pane([], { session: renamable, onRenameSession }));
 
     fireEvent.click(screen.getByRole("button", { name: /rename session/i }));
     const input = screen.getByLabelText("Session title") as HTMLInputElement;
@@ -4074,23 +3654,10 @@ describe("TranscriptPane", () => {
 
     // Switching sessions exits edit mode cleanly.
     rerender(
-      <TranscriptPane
-        session={makeSession({ id: "codex:c2", title: "Other Session" })}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onRenameSession={onRenameSession}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+      pane([], {
+        session: makeSession({ id: "codex:c2", title: "Other Session" }),
+        onRenameSession,
+      }),
     );
     expect(screen.queryByLabelText("Session title")).toBeNull();
 
@@ -4138,32 +3705,20 @@ describe("TranscriptPane", () => {
 
   it("keeps optimistic user bubble through turn_status: running, clears only on user_message, and shows session.lastError with Restore to draft", () => {
     const onRestore = vi.fn();
-    const { rerender } = render(
-      <TranscriptPane
-        session={makeSession({ status: "running" })}
-        events={[
-          {
-            seq: 1,
-            ts: "2026-12-11T00:00:01.000Z",
-            type: "turn_status",
-            status: "running",
-          },
-        ]}
-        optimisticUserText="My initial prompt"
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onRestoreOptimisticToDraft={onRestore}
-        onBackMobile={vi.fn()}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+    const { rerender } = renderPane(
+      [
+        {
+          seq: 1,
+          ts: "2026-12-11T00:00:01.000Z",
+          type: "turn_status",
+          status: "running",
+        },
+      ],
+      {
+        session: makeSession({ status: "running" }),
+        optimisticUserText: "My initial prompt",
+        onRestoreOptimisticToDraft: onRestore,
+      },
     );
 
     // Still visible after turn_status: running!
@@ -4173,9 +3728,8 @@ describe("TranscriptPane", () => {
 
     // Clears once persisted user_message arrives.
     rerender(
-      <TranscriptPane
-        session={makeSession({ status: "running" })}
-        events={[
+      pane(
+        [
           {
             seq: 1,
             ts: "2026-12-11T00:00:01.000Z",
@@ -4189,48 +3743,26 @@ describe("TranscriptPane", () => {
             id: "u1",
             text: "My initial prompt",
           },
-        ]}
-        optimisticUserText="My initial prompt"
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onRestoreOptimisticToDraft={onRestore}
-        onBackMobile={vi.fn()}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+        ],
+        {
+          session: makeSession({ status: "running" }),
+          optimisticUserText: "My initial prompt",
+          onRestoreOptimisticToDraft: onRestore,
+        },
+      ),
     );
     expect(screen.queryByTestId("optimistic-user-bubble")).toBeNull();
 
     // Renders session.lastError banner with Restore to draft action on terminal error.
     rerender(
-      <TranscriptPane
-        session={makeSession({
+      pane([], {
+        session: makeSession({
           status: "error",
           lastError: "Model authentication failed",
-        })}
-        events={[]}
-        optimisticUserText="My initial prompt"
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onRestoreOptimisticToDraft={onRestore}
-        onBackMobile={vi.fn()}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+        }),
+        optimisticUserText: "My initial prompt",
+        onRestoreOptimisticToDraft: onRestore,
+      }),
     );
     expect(screen.queryByTestId("optimistic-user-bubble")).toBeNull();
     expect(
@@ -4248,41 +3780,18 @@ describe("TranscriptPane", () => {
       agentId: "antigravity",
       nativeId: "fork-1",
       forkedFrom: "antigravity:src-1",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: true,
-        steerTurn: false,
-        approveInteraction: true,
-        interruptTurn: true,
+      capabilities: makeCapabilities({
         forkSession: true,
         renameSession: false,
-        configureSession: true,
-        createSession: true,
-      },
+      }),
     });
 
-    const { rerender } = render(
-      <TranscriptPane
-        session={forkSession}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onForkSession={onFork}
-        forkError={{ message: "Workspace not trusted" }}
-        onDismissForkError={onDismissForkError}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
-    );
+    const { rerender } = renderPane([], {
+      session: forkSession,
+      onForkSession: onFork,
+      forkError: { message: "Workspace not trusted" },
+      onDismissForkError,
+    });
 
     // Fork is no longer a standalone header button; it lives inside Session actions.
     expect(screen.queryByTestId("fork-session-button")).toBeNull();
@@ -4306,124 +3815,52 @@ describe("TranscriptPane", () => {
 
     // Hidden when no menu actions remain (capabilities.forkSession is false, no rename/pin/delete).
     rerender(
-      <TranscriptPane
-        session={makeSession({
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: false,
-            steerTurn: false,
-            approveInteraction: false,
-            interruptTurn: false,
-            forkSession: false,
-            renameSession: false,
-            configureSession: false,
-            createSession: false,
-          },
-        })}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onForkSession={onFork}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+      pane([], {
+        session: makeSession({ capabilities: makeReadOnlyCapabilities() }),
+        onForkSession: onFork,
+      }),
     );
     expect(screen.queryByTestId("session-actions-button")).toBeNull();
   });
 
   it("renders Open fork action when forkError carries an uncertain sessionId", () => {
     const onSelect = vi.fn();
-    render(
-      <TranscriptPane
-        session={makeSession({
-          id: "codex:sess-B",
-          nativeId: "sess-B",
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: true,
-            steerTurn: false,
-            approveInteraction: true,
-            interruptTurn: true,
-            forkSession: true,
-            renameSession: false,
-            configureSession: true,
-            createSession: true,
-          },
-        })}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        forkError={{
-          message: "Fork did not settle cleanly",
-          sessionId: "codex:child-99",
-        }}
-        onDismissForkError={vi.fn()}
-        onBackMobile={vi.fn()}
-        onForkSession={vi.fn()}
-        onSelectSession={onSelect}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
-    );
+    renderPane([], {
+      session: makeSession({
+        id: "codex:sess-B",
+        nativeId: "sess-B",
+        capabilities: makeCapabilities({
+          forkSession: true,
+          renameSession: false,
+        }),
+      }),
+      forkError: {
+        message: "Fork did not settle cleanly",
+        sessionId: "codex:child-99",
+      },
+      onDismissForkError: vi.fn(),
+      onForkSession: vi.fn(),
+      onSelectSession: onSelect,
+    });
 
     fireEvent.click(screen.getByTestId("open-uncertain-fork-button"));
     expect(onSelect).toHaveBeenCalledWith("codex:child-99");
   });
 
   it("disables Fork inside Session actions via forkDisabled without showing a busy header button", () => {
-    render(
-      <TranscriptPane
-        session={makeSession({
-          id: "codex:sess-other",
-          lockState: "busy",
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: false,
-            steerTurn: false,
-            approveInteraction: false,
-            interruptTurn: false,
-            forkSession: true,
-            renameSession: false,
-            configureSession: false,
-            createSession: true,
-          },
-        })}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        forking={false}
-        forkDisabled={true}
-        onBackMobile={vi.fn()}
-        onForkSession={vi.fn()}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
-    );
+    renderPane([], {
+      session: makeSession({
+        id: "codex:sess-other",
+        lockState: "busy",
+        capabilities: makeReadOnlyCapabilities({
+          forkSession: true,
+          createSession: true,
+        }),
+      }),
+      forking: false,
+      forkDisabled: true,
+      onForkSession: vi.fn(),
+    });
 
     fireEvent.click(screen.getByTestId("session-actions-button"));
     expect(
@@ -4441,41 +3878,19 @@ describe("TranscriptPane", () => {
       makeSession({
         id,
         lockState: "available",
-        capabilities: {
-          discoverSessions: true,
-          liveTail: true,
-          sendMessage: true,
-          steerTurn: false,
-          approveInteraction: true,
-          interruptTurn: true,
+        capabilities: makeCapabilities({
           forkSession: true,
           renameSession: false,
-          configureSession: true,
-          createSession: true,
-        },
+        }),
       });
 
     const s1 = makeForkable("codex:s1");
     const s2 = makeForkable("codex:s2");
-    const baseProps = {
-      events: [],
-      pendingInteractions: [],
-      loading: false,
-      connectionState: "connected" as const,
-      globalConnectionState: "connected" as const,
-      podiumSettings: null,
-      onBackMobile: vi.fn(),
+    const { rerender } = renderPane([], {
+      session: s1,
       onForkSession: onFork1,
       replyDrafts,
-      onRefreshSession: vi.fn(),
-      onSendMessage: vi.fn(),
-      onInterruptTurn: vi.fn(),
-      onRespondInteraction: vi.fn(),
-      onToggleAwayMode: vi.fn(),
-      onOpenRemoteApprovalModal: vi.fn(),
-    };
-
-    const { rerender } = render(<TranscriptPane {...baseProps} session={s1} />);
+    });
 
     const textarea1 = screen.getByLabelText(
       "Message input",
@@ -4490,9 +3905,7 @@ describe("TranscriptPane", () => {
     });
     replyDrafts.copy("codex:s1", "codex:s2");
     const onFork2 = vi.fn();
-    rerender(
-      <TranscriptPane {...baseProps} session={s2} onForkSession={onFork2} />,
-    );
+    rerender(pane([], { session: s2, onForkSession: onFork2, replyDrafts }));
 
     const textarea2 = screen.getByLabelText(
       "Message input",
@@ -4510,40 +3923,17 @@ describe("TranscriptPane", () => {
   it("enforces three-state Delete precedence and launches TurnNavigator from compact mobile sheet", () => {
     // 1. deleteSession: undefined -> omitted from menu.
     const onDelete = vi.fn();
-    const { rerender } = render(
-      <TranscriptPane
-        session={makeSession({
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: true,
-            steerTurn: false,
-            approveInteraction: true,
-            interruptTurn: true,
-            forkSession: true,
-            renameSession: false,
-            deleteSession: undefined,
-            configureSession: true,
-            createSession: true,
-          },
-        })}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onForkSession={vi.fn()}
-        onDeleteSession={onDelete}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
-    );
+    const { rerender } = renderPane([], {
+      session: makeSession({
+        capabilities: makeCapabilities({
+          forkSession: true,
+          renameSession: false,
+          deleteSession: undefined,
+        }),
+      }),
+      onForkSession: vi.fn(),
+      onDeleteSession: onDelete,
+    });
     fireEvent.click(screen.getByTestId("session-actions-button"));
     expect(screen.queryByRole("menuitem", { name: /Delete/ })).toBeNull();
     fireEvent.keyDown(window, { key: "Escape" });
@@ -4551,47 +3941,19 @@ describe("TranscriptPane", () => {
     // 1b. Clicking Pin in the popover restores focus to the trigger button.
     const onTogglePinReady = vi.fn();
     rerender(
-      <TranscriptPane
-        session={makeSession({
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: true,
-            steerTurn: false,
-            approveInteraction: true,
-            interruptTurn: true,
-            forkSession: false,
+      pane([], {
+        session: makeSession({
+          capabilities: makeCapabilities({
             renameSession: false,
             deleteSession: false,
             configureSession: false,
             createSession: false,
-          },
-        })}
-        sessionOwner={{
-          endpointId: "local",
-          isRemote: false,
-          ownerNodeId: "node-1",
-          ownerName: "Local",
-          ready: true,
-          primaryReady: true,
-          hasApiKey: true,
-        }}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onTogglePin={onTogglePinReady}
-        canPin
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+          }),
+        }),
+        sessionOwner: makeSessionOwner(),
+        onTogglePin: onTogglePinReady,
+        canPin: true,
+      }),
     );
     const triggerBtn = screen.getByTestId("session-actions-button");
     fireEvent.click(triggerBtn);
@@ -4601,40 +3963,15 @@ describe("TranscriptPane", () => {
 
     // 2. deleteSession: false + attached + running -> attached reason wins over running.
     rerender(
-      <TranscriptPane
-        session={makeSession({
+      pane([], {
+        session: makeSession({
           controlMode: "attached",
           status: "running",
           lockReason: "Open in another Codex terminal",
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: false,
-            steerTurn: false,
-            approveInteraction: false,
-            interruptTurn: false,
-            forkSession: false,
-            renameSession: false,
-            deleteSession: false,
-            configureSession: false,
-            createSession: false,
-          },
-        })}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onDeleteSession={onDelete}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+          capabilities: makeReadOnlyCapabilities({ deleteSession: false }),
+        }),
+        onDeleteSession: onDelete,
+      }),
     );
     fireEvent.click(screen.getByTestId("session-actions-button"));
     const busyDelete = screen.getByRole("menuitem", {
@@ -4649,51 +3986,28 @@ describe("TranscriptPane", () => {
     // 3. Host offline -> single unified status strip, all session actions disabled without repeated subtext.
     const onRenameOffline = vi.fn();
     const onTogglePinOffline = vi.fn();
+    const fullActionCapabilities = makeCapabilities({
+      forkSession: true,
+      deleteSession: true,
+      configureSession: false,
+      createSession: false,
+    });
+    const offlineLocalOwner = makeSessionOwner({
+      ownerNodeId: undefined,
+      ready: false,
+      primaryReady: false,
+    });
     rerender(
-      <TranscriptPane
-        session={makeSession({
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: true,
-            steerTurn: false,
-            approveInteraction: true,
-            interruptTurn: true,
-            forkSession: true,
-            renameSession: true,
-            deleteSession: true,
-            configureSession: false,
-            createSession: false,
-          },
-        })}
-        sessionOwner={{
-          endpointId: "local",
-          isRemote: false,
-          ownerNodeId: undefined,
-          ownerName: "Local",
-          ready: false,
-          primaryReady: false,
-          hasApiKey: true,
-        }}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="offline"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onRenameSession={onRenameOffline}
-        onTogglePin={onTogglePinOffline}
-        canPin
-        onForkSession={vi.fn()}
-        onDeleteSession={onDelete}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+      pane([], {
+        session: makeSession({ capabilities: fullActionCapabilities }),
+        sessionOwner: offlineLocalOwner,
+        globalConnectionState: "offline",
+        onRenameSession: onRenameOffline,
+        onTogglePin: onTogglePinOffline,
+        canPin: true,
+        onForkSession: vi.fn(),
+        onDeleteSession: onDelete,
+      }),
     );
     // Title-click rename is disabled while host is offline.
     expect(screen.queryByRole("button", { name: /Rename session/ })).toBeNull();
@@ -4713,51 +4027,18 @@ describe("TranscriptPane", () => {
 
     // 3b. Reconnecting -> single "Reconnecting…" strip, no duplicate per-row subtext.
     rerender(
-      <TranscriptPane
-        session={makeSession({
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: true,
-            steerTurn: false,
-            approveInteraction: true,
-            interruptTurn: true,
-            forkSession: true,
-            renameSession: true,
-            deleteSession: true,
-            configureSession: false,
-            createSession: false,
-          },
-        })}
-        sessionOwner={{
-          endpointId: "local",
-          isRemote: false,
-          ownerNodeId: undefined,
-          ownerName: "Local",
-          ready: false,
-          primaryReady: false,
-          hasApiKey: true,
-        }}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="reconnecting"
-        globalConnectionState="reconnecting"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onRenameSession={onRenameOffline}
-        onTogglePin={onTogglePinOffline}
-        canPin
-        onForkSession={vi.fn()}
-        forkDisabled
-        onDeleteSession={onDelete}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+      pane([], {
+        session: makeSession({ capabilities: fullActionCapabilities }),
+        sessionOwner: offlineLocalOwner,
+        connectionState: "reconnecting",
+        globalConnectionState: "reconnecting",
+        onRenameSession: onRenameOffline,
+        onTogglePin: onTogglePinOffline,
+        canPin: true,
+        onForkSession: vi.fn(),
+        forkDisabled: true,
+        onDeleteSession: onDelete,
+      }),
     );
     fireEvent.click(screen.getByTestId("session-actions-button"));
     const reconnectingStrip = screen.getByTestId("session-actions-host-status");
@@ -4781,24 +4062,12 @@ describe("TranscriptPane", () => {
 
     // 3c. Remote machine offline -> single strip names the remote machine, all actions disabled.
     rerender(
-      <TranscriptPane
-        session={makeSession({
+      pane([], {
+        session: makeSession({
           id: "ep:peer1:codex:s1",
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: true,
-            steerTurn: false,
-            approveInteraction: true,
-            interruptTurn: true,
-            forkSession: true,
-            renameSession: true,
-            deleteSession: true,
-            configureSession: false,
-            createSession: false,
-          },
-        })}
-        sessionOwner={{
+          capabilities: fullActionCapabilities,
+        }),
+        sessionOwner: makeSessionOwner({
           endpointId: "peer1",
           isRemote: true,
           ownerNodeId: "node-peer-1",
@@ -4806,28 +4075,14 @@ describe("TranscriptPane", () => {
           ready: false,
           primaryReady: true,
           peerStatus: "unreachable",
-          hasApiKey: true,
-        }}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onRenameSession={onRenameOffline}
-        onTogglePin={onTogglePinOffline}
-        canPin={false}
-        onForkSession={vi.fn()}
-        forkDisabled
-        onDeleteSession={onDelete}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+        }),
+        onRenameSession: onRenameOffline,
+        onTogglePin: onTogglePinOffline,
+        canPin: false,
+        onForkSession: vi.fn(),
+        forkDisabled: true,
+        onDeleteSession: onDelete,
+      }),
     );
     fireEvent.click(screen.getByTestId("session-actions-button"));
     expect(
@@ -4852,46 +4107,21 @@ describe("TranscriptPane", () => {
 
     // 3d. Connected while primary identity verification is still pending -> "Checking connection…".
     rerender(
-      <TranscriptPane
-        session={makeSession({
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: true,
-            steerTurn: false,
-            approveInteraction: true,
-            interruptTurn: true,
-            forkSession: false,
+      pane([], {
+        session: makeSession({
+          capabilities: makeCapabilities({
             renameSession: false,
             deleteSession: true,
             configureSession: false,
             createSession: false,
-          },
-        })}
-        sessionOwner={{
-          endpointId: "local",
-          isRemote: false,
-          ownerNodeId: "node-1",
-          ownerName: "Local",
+          }),
+        }),
+        sessionOwner: makeSessionOwner({
           ready: false,
           primaryReady: false,
-          hasApiKey: true,
-        }}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onDeleteSession={onDelete}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+        }),
+        onDeleteSession: onDelete,
+      }),
     );
     fireEvent.click(screen.getByTestId("session-actions-button"));
     expect(
@@ -4900,9 +4130,7 @@ describe("TranscriptPane", () => {
     fireEvent.keyDown(window, { key: "Escape" });
 
     // 4. Compact mobile sheet exposes Turns above the divider and opens TurnNavigator.
-    const media = window.matchMedia("(width < 64rem)");
-    vi.spyOn(media, "matches", "get").mockReturnValue(true);
-    vi.spyOn(window, "matchMedia").mockReturnValue(media);
+    mockViewportMedia("(width < 64rem)");
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
       cb(0);
       return 1;
@@ -4919,47 +4147,27 @@ describe("TranscriptPane", () => {
           actions: ["accept", "decline"],
         },
       ],
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: false,
-        steerTurn: false,
+      capabilities: makeReadOnlyCapabilities({
         approveInteraction: true,
         interruptTurn: true,
-        forkSession: false,
-        renameSession: false,
         deleteSession: false,
-        configureSession: false,
-        createSession: false,
-      },
+      }),
     });
     cleanup();
-    render(
-      <TranscriptPane
-        session={pendingSession}
-        events={[
-          {
-            seq: 1,
-            ts: "2026-12-15T12:00:00Z",
-            id: "u1",
-            type: "user_message",
-            text: "First prompt",
-          },
-        ]}
-        pendingInteractions={pendingSession.pendingInteractions!}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onDeleteSession={onDelete}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+    renderPane(
+      [
+        {
+          seq: 1,
+          ts: "2026-12-15T12:00:00Z",
+          id: "u1",
+          type: "user_message",
+          text: "First prompt",
+        },
+      ],
+      {
+        session: pendingSession,
+        onDeleteSession: onDelete,
+      },
     );
     fireEvent.click(screen.getByTestId("session-actions-button"));
     const sheetDialog = screen.getByRole("dialog", { name: "Session actions" });
@@ -4972,49 +4180,18 @@ describe("TranscriptPane", () => {
 
     // 5. Coarse-pointer / narrow header disables direct title-tap rename (menu Rename remains available).
     cleanup();
-    render(
-      <TranscriptPane
-        session={makeSession({
-          title: "Touch Session",
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: true,
-            steerTurn: false,
-            approveInteraction: true,
-            interruptTurn: true,
-            forkSession: false,
-            renameSession: true,
-            deleteSession: false,
-            configureSession: false,
-            createSession: false,
-          },
-        })}
-        sessionOwner={{
-          endpointId: "local",
-          isRemote: false,
-          ownerNodeId: "node-1",
-          ownerName: "Local",
-          ready: true,
-          primaryReady: true,
-          hasApiKey: true,
-        }}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onRenameSession={vi.fn()}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
-    );
+    renderPane([], {
+      session: makeSession({
+        title: "Touch Session",
+        capabilities: makeCapabilities({
+          deleteSession: false,
+          configureSession: false,
+          createSession: false,
+        }),
+      }),
+      sessionOwner: makeSessionOwner(),
+      onRenameSession: vi.fn(),
+    });
     expect(screen.queryByRole("button", { name: /Rename session/ })).toBeNull();
     expect(
       screen.getByRole("heading", { level: 2, name: "Touch Session" }),
@@ -5035,57 +4212,29 @@ describe("TranscriptPane", () => {
   });
 
   it("uses compact spacing for right-side header actions and inline rename controls", () => {
-    const { container } = render(
-      <TranscriptPane
-        session={makeSession({
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: true,
-            steerTurn: false,
-            approveInteraction: true,
-            interruptTurn: true,
-            forkSession: false,
-            renameSession: true,
+    const { container } = renderPane(
+      [
+        {
+          seq: 1,
+          ts: "2026-12-10T23:55:00.000Z",
+          type: "user_message",
+          id: "u1",
+          text: "Hello",
+        },
+      ],
+      {
+        session: makeSession({
+          capabilities: makeCapabilities({
             deleteSession: true,
             configureSession: false,
             createSession: false,
-          },
-        })}
-        sessionOwner={{
-          endpointId: "local",
-          isRemote: false,
-          ownerNodeId: "node-1",
-          ownerName: "Local",
-          ready: true,
-          primaryReady: true,
-          hasApiKey: true,
-        }}
-        events={[
-          {
-            seq: 1,
-            ts: "2026-12-10T23:55:00.000Z",
-            type: "user_message",
-            id: "u1",
-            text: "Hello",
-          },
-        ]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onNextPending={vi.fn()}
-        onRenameSession={vi.fn()}
-        onDeleteSession={vi.fn()}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+          }),
+        }),
+        sessionOwner: makeSessionOwner(),
+        onNextPending: vi.fn(),
+        onRenameSession: vi.fn(),
+        onDeleteSession: vi.fn(),
+      },
     );
 
     const actions = container.querySelector("#session-actions");
@@ -5122,37 +4271,26 @@ describe("TranscriptPane", () => {
     const longCmd =
       "python3 -c 'print(\"x\" * 500)' && curl https://example.com/" +
       "very-long-unbroken-segment-".repeat(12);
-    const { container } = render(
-      <TranscriptPane
-        ownerReady
-        session={makeSession()}
-        events={[]}
-        loading={false}
-        pendingInteractions={[
-          {
-            requestId: "req-overflow-1",
-            sessionId: "codex:s1",
-            ts: "2026-12-14T16:49:00.000Z",
-            kind: "command_approval",
-            title: `Approve run_command: ${"longtoken".repeat(20)}`,
-            command: longCmd,
-            detail: JSON.stringify({ arg: "y".repeat(400) }),
-            cwd: "/home/john/very/long/workspace/path",
-            actions: ["accept", "decline", "cancel"],
-          },
-        ]}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onRefreshSession={vi.fn().mockResolvedValue(makeSession())}
-        onSendMessage={vi.fn().mockResolvedValue(undefined)}
-        onInterruptTurn={vi.fn().mockResolvedValue(undefined)}
-        onRespondInteraction={vi.fn().mockResolvedValue(undefined)}
-        onToggleAwayMode={vi.fn().mockResolvedValue(undefined)}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
-    );
+    const { container } = renderPane([], {
+      pendingInteractions: [
+        {
+          requestId: "req-overflow-1",
+          sessionId: "codex:s1",
+          ts: "2026-12-14T16:49:00.000Z",
+          kind: "command_approval",
+          title: `Approve run_command: ${"longtoken".repeat(20)}`,
+          command: longCmd,
+          detail: JSON.stringify({ arg: "y".repeat(400) }),
+          cwd: "/home/john/very/long/workspace/path",
+          actions: ["accept", "decline", "cancel"],
+        },
+      ],
+      onRefreshSession: vi.fn().mockResolvedValue(makeSession()),
+      onSendMessage: vi.fn().mockResolvedValue(undefined),
+      onInterruptTurn: vi.fn().mockResolvedValue(undefined),
+      onRespondInteraction: vi.fn().mockResolvedValue(undefined),
+      onToggleAwayMode: vi.fn().mockResolvedValue(undefined),
+    });
 
     const region = container.querySelector('[role="region"]');
     expect(region).toBeTruthy();
