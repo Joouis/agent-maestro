@@ -1692,6 +1692,102 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
       assert.equal(relaunched.endedAt, undefined);
       assert.equal(relaunched.resultSummary, undefined);
 
+      // Delayed disk `<task-notification>` for superseded `call_sub_1` MUST NOT
+      // overwrite Run 2 (`call_sub_2`)!
+      normalizer.feedLine(
+        JSON.stringify({
+          type: "user",
+          uuid: "u-sub-1-delayed",
+          timestamp: "2026-12-31T12:07:05.000Z",
+          message: {
+            role: "user",
+            content:
+              "<task-notification><task-id>reused99</task-id><tool-use-id>call_sub_1</tool-use-id><status>failed</status><result>Stale run 1 failure</result></task-notification>",
+          },
+        }),
+      );
+      const afterDelayedRun1Disk = normalizer
+        .getProjectedDiskTasks()
+        .find((t) => t.id === "sub-reused99");
+      assert.equal(
+        afterDelayedRun1Disk?.state,
+        "unknown",
+        "delayed disk <task-notification> for superseded call_sub_1 must not mark Run 2 failed",
+      );
+      assert.equal(afterDelayedRun1Disk?.originCallId, "call_sub_2");
+      assert.equal(afterDelayedRun1Disk?.resultSummary, undefined);
+
+      // Completion-before-launch on disk for a brand-new invocation (`call_sub_3`)
+      // must preserve its terminal outcome when its launch `tool_result` arrives later.
+      normalizer.feedLine(
+        JSON.stringify({
+          type: "user",
+          uuid: "u-sub-2-done",
+          timestamp: "2026-12-31T12:07:10.000Z",
+          message: {
+            role: "user",
+            content:
+              "<task-notification><task-id>reused99</task-id><tool-use-id>call_sub_2</tool-use-id><status>completed</status><result>Run 2 ok</result></task-notification>",
+          },
+        }),
+      );
+      normalizer.feedLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a-sub-3",
+          timestamp: "2026-12-31T12:08:00.000Z",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "call_sub_3",
+                name: "Agent",
+                input: { description: "Third pass", run_in_background: true },
+              },
+            ],
+          },
+        }),
+      );
+      normalizer.feedLine(
+        JSON.stringify({
+          type: "user",
+          uuid: "u-sub-3-done-early",
+          timestamp: "2026-12-31T12:08:05.000Z",
+          message: {
+            role: "user",
+            content:
+              "<task-notification><task-id>reused99</task-id><tool-use-id>call_sub_3</tool-use-id><status>completed</status><result>Run 3 early result</result></task-notification>",
+          },
+        }),
+      );
+      normalizer.feedLine(
+        JSON.stringify({
+          type: "user",
+          uuid: "u-sub-3-launch-late",
+          timestamp: "2026-12-31T12:08:06.000Z",
+          toolUseResult: { status: "async_launched", agentId: "reused99" },
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "call_sub_3",
+                content: "launched run 3",
+              },
+            ],
+          },
+        }),
+      );
+      const afterEarlyRun3 = normalizer
+        .getProjectedDiskTasks()
+        .find((t) => t.id === "sub-reused99");
+      assert.equal(afterEarlyRun3?.originCallId, "call_sub_3");
+      assert.equal(afterEarlyRun3?.state, "completed");
+      assert.equal(afterEarlyRun3?.label, "Third pass");
+      assert.equal(afterEarlyRun3?.resultSummary, "Run 3 early result");
+      assert.equal(afterEarlyRun3?.durationMs, 5_000);
+
       // 3. Positive + negative subagent metadata guard (fallback-only "Subagent" label):
       //    (a) works from a normal directory EVEN when `~/.claude` itself is a symlink,
       //    (b) rejects a symlinked `subagents/` pointing outside the projects root,
@@ -2014,6 +2110,102 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
           );
           assert.equal(supersededRun3?.resultSummary, "Disk run 3 failed");
           assert.equal(snapAfterDiskSupersede?.counts.subagentsRunning, 0);
+
+          // Live invocation ownership: after `fallbackAgentId` is relaunched on `call_fb_4`,
+          // a delayed live `task_notification` for superseded `call_fb_3` MUST NOT complete
+          // the active tracker entry or overwrite `call_fb_4`'s running state!
+          transport.emit({
+            type: "system",
+            subtype: "task_started",
+            task_id: fallbackAgentId,
+            tool_use_id: "call_fb_4",
+            task_type: "local_agent",
+            description: "Fourth live run",
+          });
+          await waitFor(() => {
+            const s = driver.getCachedTaskSnapshot(okSid);
+            const t = s?.tasks.find((x) => x.id === `sub-${fallbackAgentId}`);
+            return (
+              t?.state === "running" &&
+              t.originCallId === "call_fb_4" &&
+              s?.counts.subagentsRunning === 1
+            );
+          });
+          transport.emit({
+            type: "system",
+            subtype: "task_notification",
+            task_id: fallbackAgentId,
+            tool_use_id: "call_fb_3",
+            status: "failed",
+            summary: "Stale live run 3 failure",
+          });
+          await sleep(25);
+          const snapAfterStaleLive = driver.getCachedTaskSnapshot(okSid);
+          const run4AfterStale = snapAfterStaleLive?.tasks.find(
+            (x) => x.id === `sub-${fallbackAgentId}`,
+          );
+          assert.equal(
+            run4AfterStale?.state,
+            "running",
+            "delayed live task_notification for superseded call_fb_3 must not complete active run 4",
+          );
+          assert.equal(run4AfterStale?.originCallId, "call_fb_4");
+          assert.equal(
+            snapAfterStaleLive?.counts.subagentsRunning,
+            1,
+            "delayed live task_notification must not remove active run 4 from backgroundTasks tracker",
+          );
+
+          // Complete run 4, then test live completion-before-launch for run 5 (`call_fb_5`):
+          // `task_notification` arrives before `task_started` -> `task_started` must enrich
+          // label without reviving the task back to `running`!
+          transport.emit({
+            type: "system",
+            subtype: "task_notification",
+            task_id: fallbackAgentId,
+            tool_use_id: "call_fb_4",
+            status: "completed",
+            summary: "Run 4 done",
+          });
+          await waitFor(
+            () =>
+              driver.getCachedTaskSnapshot(okSid)?.counts.subagentsRunning ===
+              0,
+          );
+          transport.emit({
+            type: "system",
+            subtype: "task_notification",
+            task_id: fallbackAgentId,
+            tool_use_id: "call_fb_5",
+            status: "completed",
+            summary: "Run 5 completed before launch frame",
+            duration_ms: 1_200,
+          });
+          transport.emit({
+            type: "system",
+            subtype: "task_started",
+            task_id: fallbackAgentId,
+            tool_use_id: "call_fb_5",
+            task_type: "local_agent",
+            description: "Fifth live run",
+          });
+          await sleep(25);
+          const snapAfterEarlyLive = driver.getCachedTaskSnapshot(okSid);
+          const run5Early = snapAfterEarlyLive?.tasks.find(
+            (x) => x.id === `sub-${fallbackAgentId}`,
+          );
+          assert.equal(run5Early?.originCallId, "call_fb_5");
+          assert.equal(
+            run5Early?.state,
+            "completed",
+            "live completion-before-launch must not be reverted to running by delayed task_started",
+          );
+          assert.equal(run5Early?.label, "Fifth live run");
+          assert.equal(
+            run5Early?.resultSummary,
+            "Run 5 completed before launch frame",
+          );
+          assert.equal(snapAfterEarlyLive?.counts.subagentsRunning, 0);
         } finally {
           driver.dispose();
         }
@@ -2186,6 +2378,138 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
       assert.equal(resumed?.state, "unknown");
       assert.equal(resumed?.endedAt, undefined);
       assert.equal(resumed?.durationMs, undefined);
+
+      // Delayed disk `subagent.failed` for superseded Run 1 (`parentTaskToolCallId`)
+      // arriving AFTER Run 2 (`call_copilot_task_02`) started MUST NOT overwrite Run 2!
+      normalizeCopilotEventLine(
+        JSON.stringify({
+          type: "subagent.failed",
+          agentId: COPILOT_BACKGROUND_TASK_FIXTURES.agentId,
+          id: "sub-delayed-fail-run1",
+          timestamp: "2026-12-31T11:15:05.000Z",
+          data: {
+            toolCallId: COPILOT_BACKGROUND_TASK_FIXTURES.parentTaskToolCallId,
+            error: "Delayed Run 1 timeout",
+            durationMs: 9_999,
+            totalToolCalls: 99,
+            totalTokens: 99_999,
+          },
+        }),
+        state,
+      );
+      const afterDelayedRun1 = Array.from(
+        (
+          state as {
+            diskTasks?: Map<
+              string,
+              {
+                id: string;
+                kind: string;
+                originCallId?: string;
+                state: string;
+                endedAt?: string;
+                durationMs?: number;
+                resultSummary?: string;
+                toolCalls?: number;
+                tokens?: number;
+              }
+            >;
+          }
+        ).diskTasks?.values() ?? [],
+      ).find((t) => t.kind === "subagent");
+      assert.equal(
+        afterDelayedRun1?.state,
+        "unknown",
+        "delayed disk subagent.failed for superseded Run 1 must not overwrite Run 2",
+      );
+      assert.equal(afterDelayedRun1?.originCallId, "call_copilot_task_02");
+      assert.equal(afterDelayedRun1?.durationMs, undefined);
+      assert.equal(afterDelayedRun1?.resultSummary, undefined);
+      assert.equal(afterDelayedRun1?.tokens, undefined);
+
+      // Complete Run 2, then verify disk completion-before-start for Run 3
+      // (`call_copilot_task_03`): `subagent.completed` (even without agentId, creating a
+      // placeholder) followed by `subagent.started` with `agentId` reconciles onto
+      // canonical `sub-<agentId>` without reverting state back to `unknown`!
+      normalizeCopilotEventLine(
+        JSON.stringify({
+          type: "subagent.completed",
+          agentId: COPILOT_BACKGROUND_TASK_FIXTURES.agentId,
+          id: "sub-run2-done",
+          timestamp: "2026-12-31T11:15:20.000Z",
+          data: {
+            toolCallId: "call_copilot_task_02",
+            durationMs: 2_000,
+            totalToolCalls: 2,
+            totalTokens: 400,
+          },
+        }),
+        state,
+      );
+      normalizeCopilotEventLine(
+        JSON.stringify({
+          type: "subagent.completed",
+          id: "sub-run3-early-done",
+          timestamp: "2026-12-31T11:16:05.000Z",
+          data: {
+            toolCallId: "call_copilot_task_03",
+            durationMs: 1_500,
+            totalToolCalls: 3,
+            totalTokens: 750,
+          },
+        }),
+        state,
+      );
+      normalizeCopilotEventLine(
+        JSON.stringify({
+          type: "subagent.started",
+          agentId: COPILOT_BACKGROUND_TASK_FIXTURES.agentId,
+          id: "sub-run3-late-start",
+          timestamp: "2026-12-31T11:16:00.000Z",
+          data: {
+            toolCallId: "call_copilot_task_03",
+            agentName: "explore",
+            agentDisplayName: "read-readme-v3",
+            executionMode: "background",
+          },
+        }),
+        state,
+      );
+      const afterEarlyRun3Copilot = Array.from(
+        (
+          state as {
+            diskTasks?: Map<
+              string,
+              {
+                id: string;
+                kind: string;
+                label?: string;
+                originCallId?: string;
+                state: string;
+                startedAt?: string;
+                endedAt?: string;
+                durationMs?: number;
+                toolCalls?: number;
+                tokens?: number;
+              }
+            >;
+          }
+        ).diskTasks?.values() ?? [],
+      );
+      assert.equal(
+        afterEarlyRun3Copilot.some((t) => t.id.startsWith("sub-call-")),
+        false,
+        "completion-before-start placeholder must reconcile onto canonical sub-<agentId>",
+      );
+      const run3Copilot = afterEarlyRun3Copilot.find(
+        (t) => t.kind === "subagent",
+      );
+      assert.equal(run3Copilot?.originCallId, "call_copilot_task_03");
+      assert.equal(run3Copilot?.state, "completed");
+      assert.equal(run3Copilot?.durationMs, 1_500);
+      assert.equal(run3Copilot?.toolCalls, 3);
+      assert.equal(run3Copilot?.tokens, 750);
+      assert.equal(run3Copilot?.startedAt, "2026-12-31T11:16:00.000Z");
     });
 
     test("CopilotDriver refreshes disk snapshot and overlays live vendor subagent notifications", async () => {

@@ -430,6 +430,10 @@ interface CopilotNormalizerState {
   subagentTaskIdByCallId?: Map<string, string>;
   /** Maps `agentId` -> canonical task ID (`sub-<agentId>`). */
   subagentTaskIdByAgentId?: Map<string, string>;
+  /** Subagent `toolCallId`s already superseded by a newer invocation of the same `agentId`. */
+  supersededSubagentCallIds?: Set<string>;
+  /** Subagent `toolCallId`s that already recorded a terminal disk event (handles completion-before-start). */
+  completedSubagentCallIds?: Set<string>;
   sawError: boolean;
   /** Root non-memory user prompt count (v2 fork baseline; excludes subagent `user.message`). */
   userTurnCount?: number;
@@ -950,6 +954,10 @@ export function isCopilotSubagentRecord(
   record: Record<string, unknown>,
   data: Record<string, unknown> = asRecord(record.data) ?? {},
 ): boolean {
+  const type = asString(record.type);
+  if (type && type.startsWith("subagent.")) {
+    return true;
+  }
   if (asString(record.agentId)) {
     return true;
   }
@@ -1144,6 +1152,8 @@ function recordCopilotSubagentDiskEvent(
   const diskTasks = (state.diskTasks ??= new Map());
   const byCallId = (state.subagentTaskIdByCallId ??= new Map());
   const byAgentId = (state.subagentTaskIdByAgentId ??= new Map());
+  const superseded = (state.supersededSubagentCallIds ??= new Set());
+  const completed = (state.completedSubagentCallIds ??= new Set());
 
   const ensureSubagentTask = (
     resolvedAgentId: string | undefined,
@@ -1177,12 +1187,17 @@ function recordCopilotSubagentDiskEvent(
       if (placeholder) {
         const existingCanonical = diskTasks.get(canonicalId);
         if (existingCanonical && existingCanonical !== placeholder) {
-          existingCanonical.originCallId = toolCallId;
-          if (!existingCanonical.detail && placeholder.detail) {
-            existingCanonical.detail = placeholder.detail;
-          }
-          if (!existingCanonical.startedAt && placeholder.startedAt) {
-            existingCanonical.startedAt = placeholder.startedAt;
+          if (
+            !existingCanonical.originCallId ||
+            existingCanonical.originCallId === toolCallId
+          ) {
+            existingCanonical.originCallId = toolCallId;
+            if (!existingCanonical.detail && placeholder.detail) {
+              existingCanonical.detail = placeholder.detail;
+            }
+            if (!existingCanonical.startedAt && placeholder.startedAt) {
+              existingCanonical.startedAt = placeholder.startedAt;
+            }
           }
           diskTasks.delete(prevCallTaskId);
           task = existingCanonical;
@@ -1211,8 +1226,17 @@ function recordCopilotSubagentDiskEvent(
         ...(toolCallId ? { originCallId: toolCallId } : {}),
         state: "unknown",
         stateEvidence: "transcript",
-        ...((ts ?? pendingCall?.startedAt)
-          ? { startedAt: ts ?? pendingCall?.startedAt }
+        ...((
+          type === "subagent.started"
+            ? (ts ?? pendingCall?.startedAt)
+            : pendingCall?.startedAt
+        )
+          ? {
+              startedAt:
+                type === "subagent.started"
+                  ? (ts ?? pendingCall?.startedAt)
+                  : pendingCall?.startedAt,
+            }
           : {}),
       };
       diskTasks.set(canonicalId, task);
@@ -1232,6 +1256,14 @@ function recordCopilotSubagentDiskEvent(
 
   if (type === "subagent.started") {
     const toolCallId = asString(data.toolCallId);
+    if (toolCallId && superseded.has(toolCallId)) {
+      const stalePlaceholderId = byCallId.get(toolCallId);
+      const canonicalId = agentId ? sanitizeTaskId("sub", agentId) : undefined;
+      if (stalePlaceholderId && stalePlaceholderId !== canonicalId) {
+        diskTasks.delete(stalePlaceholderId);
+      }
+      return;
+    }
     const pendingCall = toolCallId
       ? state.pendingTaskCalls?.get(toolCallId)
       : undefined;
@@ -1240,9 +1272,66 @@ function recordCopilotSubagentDiskEvent(
       asString(data.agentDescription) ?? pendingCall?.detail,
       240,
     );
+    const canonicalId = agentId ? sanitizeTaskId("sub", agentId) : undefined;
+    const existingCanonical = agentId
+      ? diskTasks.get(byAgentId.get(agentId) ?? canonicalId!)
+      : undefined;
+    const prevPlaceholderId = toolCallId ? byCallId.get(toolCallId) : undefined;
+    const prevPlaceholder =
+      prevPlaceholderId && prevPlaceholderId !== canonicalId
+        ? diskTasks.get(prevPlaceholderId)
+        : undefined;
+    const alreadyCompleted = Boolean(toolCallId && completed.has(toolCallId));
+    if (alreadyCompleted) {
+      // Completion-before-start for `toolCallId`: reconcile placeholder onto
+      // canonical `sub-<agentId>` and enrich missing metadata without wiping
+      // its recorded terminal outcome/timing/usage.
+      if (
+        existingCanonical &&
+        existingCanonical.originCallId &&
+        existingCanonical.originCallId !== toolCallId
+      ) {
+        if (prevPlaceholder) {
+          superseded.add(existingCanonical.originCallId);
+          diskTasks.delete(prevPlaceholderId!);
+          prevPlaceholder.id = canonicalId!;
+          prevPlaceholder.nativeTaskId = agentId!;
+          if (label && label !== "Subagent") {
+            prevPlaceholder.label = label;
+          }
+          if (detail && !prevPlaceholder.detail) {
+            prevPlaceholder.detail = detail;
+          }
+          if (ts) {
+            prevPlaceholder.startedAt = ts;
+          }
+          diskTasks.set(canonicalId!, prevPlaceholder);
+          byAgentId.set(agentId!, canonicalId!);
+          byCallId.set(toolCallId!, canonicalId!);
+        }
+        return;
+      }
+      const task = ensureSubagentTask(agentId, toolCallId, label, detail);
+      if (!task) {
+        return;
+      }
+      if (label && label !== "Subagent") {
+        task.label = label;
+      }
+      if (detail && !task.detail) {
+        task.detail = detail;
+      }
+      if (ts) {
+        task.startedAt = ts;
+      }
+      return;
+    }
     const task = ensureSubagentTask(agentId, toolCallId, label, detail);
     if (!task) {
       return;
+    }
+    if (toolCallId && task.originCallId && task.originCallId !== toolCallId) {
+      superseded.add(task.originCallId);
     }
     task.label = label;
     if (detail) {
@@ -1266,7 +1355,21 @@ function recordCopilotSubagentDiskEvent(
   }
 
   if (type === "subagent.configured") {
-    const task = ensureSubagentTask(agentId, asString(data.toolCallId));
+    const toolCallId = asString(data.toolCallId);
+    if (toolCallId && superseded.has(toolCallId)) {
+      return;
+    }
+    const existingCanonical = agentId
+      ? diskTasks.get(byAgentId.get(agentId) ?? sanitizeTaskId("sub", agentId))
+      : undefined;
+    if (
+      toolCallId &&
+      existingCanonical?.originCallId &&
+      existingCanonical.originCallId !== toolCallId
+    ) {
+      return;
+    }
+    const task = ensureSubagentTask(agentId, toolCallId);
     if (!task) {
       return;
     }
@@ -1325,11 +1428,58 @@ function recordCopilotSubagentDiskEvent(
 
   if (type === "subagent.completed" || type === "subagent.failed") {
     const toolCallId = asString(data.toolCallId);
+    const canonicalId = agentId ? sanitizeTaskId("sub", agentId) : undefined;
+    const existingCanonical = agentId
+      ? diskTasks.get(byAgentId.get(agentId) ?? canonicalId!)
+      : undefined;
+    const existingIsTerminal = Boolean(
+      existingCanonical &&
+      (existingCanonical.state === "completed" ||
+        existingCanonical.state === "failed" ||
+        existingCanonical.state === "cancelled"),
+    );
+    const isStaleInvocation = Boolean(
+      toolCallId &&
+      (superseded.has(toolCallId) ||
+        (existingCanonical?.originCallId &&
+          existingCanonical.originCallId !== toolCallId &&
+          !existingIsTerminal)),
+    );
+    if (isStaleInvocation) {
+      const stalePlaceholderId = byCallId.get(toolCallId!);
+      if (stalePlaceholderId && stalePlaceholderId !== canonicalId) {
+        diskTasks.delete(stalePlaceholderId);
+      }
+      return;
+    }
+    const isNewerCompletion = Boolean(
+      toolCallId &&
+      existingCanonical?.originCallId &&
+      existingCanonical.originCallId !== toolCallId &&
+      existingIsTerminal,
+    );
+    if (isNewerCompletion && existingCanonical?.originCallId) {
+      superseded.add(existingCanonical.originCallId);
+      existingCanonical.originCallId = toolCallId;
+      existingCanonical.resultSummary = undefined;
+      existingCanonical.durationMs = undefined;
+      existingCanonical.toolCalls = undefined;
+      existingCanonical.tokens = undefined;
+      existingCanonical.startedAt = undefined;
+      existingCanonical.endedAt = undefined;
+      existingCanonical.detail = undefined;
+    }
     const task = ensureSubagentTask(agentId, toolCallId);
     if (!task) {
       return;
     }
-    const label = summarizeCopilotSubagentLabel(data, task.label);
+    if (toolCallId) {
+      completed.add(toolCallId);
+    }
+    const label = summarizeCopilotSubagentLabel(
+      data,
+      isNewerCompletion ? undefined : task.label,
+    );
     if (label && label !== "Subagent") {
       task.label = label;
     }
