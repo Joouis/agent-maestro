@@ -2,6 +2,7 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  Download,
   Edit3,
   Globe,
   Link2,
@@ -14,6 +15,7 @@ import {
   Server,
   ShieldAlert,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -28,12 +30,16 @@ import type {
   EndpointPublicView,
   EndpointStatus,
   EndpointTestResult,
+  FleetManifest,
+  ImportFleetResult,
   PodiumNodeInfo,
   TestSavedEndpointInput,
   UpdateEndpointInput,
 } from "../types";
 import { QrScannerOverlay, isCameraQrScanSupported } from "./QrScannerOverlay";
 import { acquireAppRootInert } from "./modalRootInert";
+
+const MAX_MANIFEST_BYTES = 256 * 1024;
 
 export interface EndpointsModalProps {
   open: boolean;
@@ -44,6 +50,8 @@ export interface EndpointsModalProps {
   onDiscoverTunnels?: (
     signal?: AbortSignal,
   ) => Promise<DiscoverDevTunnelsResponse>;
+  onExportManifest?: () => Promise<FleetManifest>;
+  onImportManifest?: (manifest: FleetManifest) => Promise<ImportFleetResult>;
   onTestCandidate: (input: {
     baseUrl: string;
     apiKey?: string;
@@ -73,6 +81,14 @@ function endpointStatusBadge(
   dotClass: string;
   badgeClass: string;
 } {
+  if (lastErrorCode === "confirmation_required" && status !== "disabled") {
+    return {
+      label: "Confirm key",
+      dotClass: "bg-red-500",
+      badgeClass:
+        "border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/60 dark:text-red-300",
+    };
+  }
   if (lastErrorCode === "endpoint_incompatible" && status !== "disabled") {
     return {
       label: "Incompatible",
@@ -183,6 +199,8 @@ export function EndpointsModal({
   federationAllowed,
   onClose,
   onDiscoverTunnels,
+  onExportManifest,
+  onImportManifest,
   onTestCandidate,
   onTestSaved,
   onCreateEndpoint,
@@ -225,6 +243,10 @@ export function EndpointsModal({
     code?: string;
   } | null>(null);
   const [qrScannerOpen, setQrScannerOpen] = useState(false);
+  const [manifestBusy, setManifestBusy] = useState<"export" | "import" | null>(
+    null,
+  );
+  const manifestInputRef = useRef<HTMLInputElement | null>(null);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -275,6 +297,7 @@ export function EndpointsModal({
       setListNotice(null);
       setListError(null);
       setBusyAction(null);
+      setManifestBusy(null);
       setConfirmDeleteId(null);
       return;
     }
@@ -748,6 +771,102 @@ export function EndpointsModal({
     }
   };
 
+  const handleExportManifest = async () => {
+    if (!onExportManifest || manifestBusy) {
+      return;
+    }
+    setManifestBusy("export");
+    setListError(null);
+    setListNotice(null);
+    try {
+      const manifest = await onExportManifest();
+      const json = `${JSON.stringify(manifest, null, 2)}\n`;
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      try {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "podium-fleet-manifest.json";
+        a.click();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      const sourceOmittedNote =
+        manifest.sourceNode && !manifest.sourceNode.baseUrl
+          ? " Current localhost Primary URL was omitted (not reachable from another computer; open Podium via its Dev Tunnel URL to include it)."
+          : "";
+      setListNotice(
+        `Exported metadata-only manifest (${manifest.endpoints.length} endpoint${manifest.endpoints.length === 1 ? "" : "s"}, no keys).${sourceOmittedNote} For encrypted migration with keys, run "Agent Maestro: Export Podium Fleet Bundle" in VS Code.`,
+      );
+    } catch (err) {
+      setListError(
+        err instanceof Error ? err.message : "Failed to export fleet manifest",
+      );
+    } finally {
+      setManifestBusy(null);
+    }
+  };
+
+  const handleImportManifestFile = async (
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || !onImportManifest || manifestBusy) {
+      return;
+    }
+    setManifestBusy("import");
+    setListError(null);
+    setListNotice(null);
+    try {
+      if (file.size > MAX_MANIFEST_BYTES) {
+        throw new Error(
+          `Fleet manifest exceeds the ${MAX_MANIFEST_BYTES} byte limit.`,
+        );
+      }
+      const text = await file.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error("Selected file is not valid JSON.");
+      }
+      const report = await onImportManifest(parsed as FleetManifest);
+      const skippedNoUrlCount = report.items.filter(
+        (item) => item.outcome === "skipped_no_url",
+      ).length;
+      const summary = [
+        report.needsKeyCount > 0
+          ? `${report.needsKeyCount} imported (enter Admin keys to connect)`
+          : null,
+        report.importedCount > 0 ? `${report.importedCount} imported` : null,
+        report.skippedSelfCount > 0
+          ? `${report.skippedSelfCount} skipped (this host)`
+          : null,
+        report.skippedDuplicateCount > 0
+          ? `${report.skippedDuplicateCount} already saved`
+          : null,
+        skippedNoUrlCount > 0
+          ? `${skippedNoUrlCount} previous Primary omitted (no reachable URL)`
+          : null,
+        report.failedCount > 0 ? `${report.failedCount} failed` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      setListNotice(
+        summary
+          ? `Manifest imported: ${summary}.`
+          : "Manifest imported (no new endpoints to add).",
+      );
+    } catch (err) {
+      setListError(
+        err instanceof Error ? err.message : "Failed to import fleet manifest",
+      );
+    } finally {
+      setManifestBusy(null);
+    }
+  };
+
   const handleDelete = async (ep: EndpointPublicView) => {
     if (busyAction) {
       return;
@@ -904,19 +1023,67 @@ export function EndpointsModal({
 
           {federationAllowed && mode === "list" && (
             <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
                   Remote Endpoints ({endpoints.length})
                 </span>
-                <button
-                  type="button"
-                  data-testid="open-add-endpoint-button"
-                  onClick={startAdd}
-                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Add Endpoint</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {localNode?.authRequired && onExportManifest && (
+                    <button
+                      type="button"
+                      data-testid="export-manifest-button"
+                      disabled={manifestBusy !== null}
+                      onClick={() => void handleExportManifest()}
+                      title="Export metadata-only manifest (no Admin keys)"
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      {manifestBusy === "export" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      <span>Export</span>
+                    </button>
+                  )}
+                  {localNode?.authRequired && onImportManifest && (
+                    <>
+                      <input
+                        ref={manifestInputRef}
+                        type="file"
+                        accept=".json,application/json"
+                        data-testid="import-manifest-input"
+                        tabIndex={-1}
+                        aria-hidden="true"
+                        onChange={(e) => void handleImportManifestFile(e)}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        data-testid="import-manifest-button"
+                        disabled={manifestBusy !== null}
+                        onClick={() => manifestInputRef.current?.click()}
+                        title="Import metadata-only manifest (no Admin keys)"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        {manifestBusy === "import" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Upload className="h-3.5 w-3.5" />
+                        )}
+                        <span>Import</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="open-add-endpoint-button"
+                    onClick={startAdd}
+                    className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add Endpoint</span>
+                  </button>
+                </div>
               </div>
 
               {endpoints.length === 0 ? (

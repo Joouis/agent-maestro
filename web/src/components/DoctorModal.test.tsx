@@ -686,4 +686,793 @@ describe("DoctorModal", () => {
       root.remove();
     }
   });
+
+  it("supports remote Copilot connector actions and upgrade notice on remote tabs, plus Fleet Away Mode hook confirmation in RemoteApprovalModal", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input) => {
+        const url = String(input);
+        if (
+          url.includes("/api/v1/podium/settings?endpointId=peer1") ||
+          url.includes("/api/v1/podium/settings?endpointId=peer2")
+        ) {
+          return new Response(JSON.stringify(makeSettings("not_installed")), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.includes("/api/v1/podium/copilot-extension/install")) {
+          return new Response(
+            JSON.stringify({ status: "installed", connected: 1 }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/v1/podium/fleet/away-mode")) {
+          return new Response(
+            JSON.stringify({
+              awayMode: true,
+              results: [
+                {
+                  endpointId: "local",
+                  name: "Primary",
+                  ok: true,
+                  settings: {
+                    ...makeSettings("installed"),
+                    awayMode: true,
+                    awayModeEffective: true,
+                  },
+                },
+                {
+                  endpointId: "peer1",
+                  name: "Peer One",
+                  ok: true,
+                  hookInstalled: true,
+                  settings: {
+                    ...makeSettings("installed"),
+                    awayMode: true,
+                    awayModeEffective: true,
+                    peerResponderActive: true,
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ message: "Not found" }), {
+          status: 404,
+        });
+      });
+    const origConfirm = window.confirm;
+    window.confirm = vi.fn().mockReturnValue(true);
+
+    try {
+      const localNode = {
+        nodeId: "local-node-1",
+        hostname: "primary-box",
+        version: "3.3.0",
+        platform: "linux",
+        pathSeparator: "/" as const,
+        protocolVersion: 1,
+        authRequired: true,
+        features: ["peer_responder", "remote_copilot_connector"],
+      };
+      const modernPeer = {
+        id: "peer1",
+        name: "Peer One",
+        baseUrl: "https://peer1.devtunnels.ms",
+        enabled: true,
+        hasApiKey: true,
+        status: "connected" as const,
+        nodeId: "peer-node-1",
+        features: ["peer_responder", "remote_copilot_connector"],
+        createdAt: "2026-12-31T00:00:00.000Z",
+        updatedAt: "2026-12-31T00:00:00.000Z",
+      };
+      const legacyPeer = {
+        id: "peer2",
+        name: "Legacy Peer",
+        baseUrl: "https://peer2.devtunnels.ms",
+        enabled: true,
+        hasApiKey: true,
+        status: "connected" as const,
+        nodeId: "peer-node-2",
+        createdAt: "2026-12-31T00:00:00.000Z",
+        updatedAt: "2026-12-31T00:00:00.000Z",
+      };
+      const copilotAbsent = makeAgent({
+        id: "copilot",
+        displayName: "GitHub Copilot",
+        connector: { status: "absent", connected: 0 },
+      });
+      const onRefresh = vi.fn().mockResolvedValue(undefined);
+      const { unmount } = render(
+        <DoctorModal
+          open
+          agents={[copilotAbsent]}
+          localNode={localNode}
+          endpoints={[modernPeer, legacyPeer]}
+          agentsByEndpoint={{
+            peer1: [copilotAbsent],
+            peer2: [copilotAbsent],
+          }}
+          podiumSettings={makeSettings("installed")}
+          onClose={vi.fn()}
+          onRefresh={onRefresh}
+          onOpenRemoteApprovalModal={vi.fn()}
+        />,
+      );
+
+      // Modern peer tab allows remote Install of Copilot connector with ownerNodeId.
+      fireEvent.click(screen.getByRole("tab", { name: "Peer One" }));
+      const installBtn = await screen.findByRole("button", { name: "Install" });
+      fireEvent.click(installBtn);
+      await waitFor(() => {
+        expect(onRefresh).toHaveBeenCalledWith("peer1");
+      });
+      const connectorCall = fetchSpy.mock.calls.find(([u]) =>
+        String(u).includes("/api/v1/podium/copilot-extension/install"),
+      );
+      expect(connectorCall).toBeTruthy();
+      expect(JSON.parse(String(connectorCall?.[1]?.body))).toEqual({
+        endpointId: "peer1",
+        ownerNodeId: "peer-node-1",
+      });
+
+      // Legacy peer without `remote_copilot_connector` feature shows upgrade hint instead of Install.
+      fireEvent.click(screen.getByRole("tab", { name: "Legacy Peer" }));
+      expect(
+        screen.getByText(
+          /Update Agent Maestro on Legacy Peer to manage Copilot connector remotely/i,
+        ),
+      ).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
+      unmount();
+
+      // RemoteApprovalModal Fleet Away Mode shows target-pinned hook install confirmation,
+      // separates Local-only switch from Fleet Away Mode, and styles hookNeedsInstall as amber warning.
+      const onLocalToggle = vi.fn().mockResolvedValue(undefined);
+      const { unmount: unmountModal } = render(
+        <RemoteApprovalModal
+          open
+          settings={makeSettings("installed")}
+          localNode={localNode}
+          endpoints={[modernPeer, legacyPeer]}
+          onClose={vi.fn()}
+          onInstallHook={vi.fn().mockResolvedValue(undefined)}
+          onUninstallHook={vi.fn().mockResolvedValue(undefined)}
+          onToggleAwayMode={onLocalToggle}
+          onLocalSettingsUpdated={vi.fn()}
+        />,
+      );
+      await waitFor(() => {
+        expect(
+          fetchSpy.mock.calls.some(([u]) =>
+            String(u).includes("/api/v1/podium/settings?endpointId=peer1"),
+          ),
+        ).toBe(true);
+      });
+
+      // Local tab switch calls only the single-host callback, NOT fleet/away-mode.
+      const fleetCallsBeforeLocal = fetchSpy.mock.calls.filter(([u]) =>
+        String(u).includes("/api/v1/podium/fleet/away-mode"),
+      ).length;
+      fireEvent.click(screen.getByRole("switch"));
+      await waitFor(() => {
+        expect(onLocalToggle).toHaveBeenCalledWith(true);
+      });
+      expect(
+        fetchSpy.mock.calls.filter(([u]) =>
+          String(u).includes("/api/v1/podium/fleet/away-mode"),
+        ).length,
+      ).toBe(fleetCallsBeforeLocal);
+
+      // Legacy peer tab hides remote hook install button even when its settings loaded as not_installed.
+      await waitFor(() => {
+        expect(
+          fetchSpy.mock.calls.some(([u]) =>
+            String(u).includes("/api/v1/podium/settings?endpointId=peer2"),
+          ),
+        ).toBe(true);
+      });
+      fireEvent.click(screen.getByRole("tab", { name: "Legacy Peer" }));
+      expect(screen.getByText("Not configured")).toBeTruthy();
+      expect(
+        screen.queryByRole("button", { name: /Enable Remote Approvals/i }),
+      ).toBeNull();
+      fireEvent.click(screen.getByRole("tab", { name: "Local" }));
+
+      fireEvent.click(screen.getByTestId("fleet-away-on-button"));
+      await screen.findByTestId("fleet-hook-confirm-panel");
+      fireEvent.click(screen.getByTestId("fleet-confirm-hook-install-button"));
+      await screen.findByTestId("fleet-away-results");
+      const fleetCall = fetchSpy.mock.calls.find(([u]) =>
+        String(u).includes("/api/v1/podium/fleet/away-mode"),
+      );
+      expect(JSON.parse(String(fleetCall?.[1]?.body))).toEqual({
+        awayMode: true,
+        hookInstallTargets: [
+          { endpointId: "peer1", ownerNodeId: "peer-node-1" },
+        ],
+      });
+
+      // Remove Hooks (All Online) requires explicit confirmation showing pinned targets before firing.
+      fireEvent.click(screen.getByTestId("fleet-remove-hooks-button"));
+      await screen.findByTestId("fleet-remove-confirm-panel");
+      unmountModal();
+
+      // initialFleetResults with hookNeedsInstall renders warning tone, not green success.
+      render(
+        <RemoteApprovalModal
+          open
+          settings={makeSettings("installed")}
+          localNode={localNode}
+          endpoints={[modernPeer]}
+          initialFleetResults={[
+            {
+              endpointId: "peer1",
+              name: "Peer One",
+              ok: true,
+              hookNeedsInstall: true,
+              message:
+                'Away Mode is ON on "Peer One", but its Claude hook still needs installation.',
+            },
+          ]}
+          onClose={vi.fn()}
+          onInstallHook={vi.fn().mockResolvedValue(undefined)}
+          onUninstallHook={vi.fn().mockResolvedValue(undefined)}
+          onToggleAwayMode={vi.fn().mockResolvedValue(undefined)}
+        />,
+      );
+      const resultRow = screen
+        .getByTestId("fleet-away-results")
+        .querySelector("li");
+      expect(resultRow?.getAttribute("data-fleet-result-tone")).toBe("warning");
+      expect(resultRow?.textContent).toMatch(
+        /Claude hook still needs installation/i,
+      );
+    } finally {
+      window.confirm = origConfirm;
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("clears loadingPeers when Turn Away OFF invalidates an in-flight peer settings GET", async () => {
+    let resolveDeferredGet: ((res: Response) => void) | undefined;
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((input) => {
+        const url = String(input);
+        if (url.includes("/api/v1/podium/settings?endpointId=peer1")) {
+          return new Promise<Response>((resolve) => {
+            resolveDeferredGet = resolve;
+          });
+        }
+        if (url.includes("/api/v1/podium/fleet/away-mode")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                awayMode: false,
+                results: [
+                  {
+                    endpointId: "local",
+                    name: "Primary",
+                    ok: true,
+                    settings: makeSettings("installed"),
+                  },
+                  {
+                    endpointId: "peer1",
+                    name: "Peer One",
+                    ok: true,
+                    settings: makeSettings("installed"),
+                  },
+                ],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ message: "Not found" }), {
+            status: 404,
+          }),
+        );
+      });
+
+    try {
+      const localNode = {
+        nodeId: "local-node-1",
+        hostname: "primary-box",
+        version: "3.3.0",
+        platform: "linux",
+        pathSeparator: "/" as const,
+        protocolVersion: 1,
+        authRequired: true,
+        features: ["peer_responder", "remote_copilot_connector"],
+      };
+      const modernPeer = {
+        id: "peer1",
+        name: "Peer One",
+        baseUrl: "https://peer1.devtunnels.ms",
+        enabled: true,
+        hasApiKey: true,
+        status: "connected" as const,
+        nodeId: "peer-node-1",
+        features: ["peer_responder", "remote_copilot_connector"],
+        createdAt: "2026-12-31T00:00:00.000Z",
+        updatedAt: "2026-12-31T00:00:00.000Z",
+      };
+
+      render(
+        <RemoteApprovalModal
+          open
+          settings={makeSettings("installed")}
+          localNode={localNode}
+          endpoints={[modernPeer]}
+          onClose={vi.fn()}
+          onInstallHook={vi.fn().mockResolvedValue(undefined)}
+          onUninstallHook={vi.fn().mockResolvedValue(undefined)}
+          onToggleAwayMode={vi.fn().mockResolvedValue(undefined)}
+          onLocalSettingsUpdated={vi.fn()}
+        />,
+      );
+
+      // While peer GET is still pending, ON/Refresh/Remove are disabled, OFF is clickable.
+      await waitFor(() => {
+        expect(resolveDeferredGet).toBeTruthy();
+      });
+      expect(
+        (screen.getByTestId("fleet-away-on-button") as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+
+      fireEvent.click(screen.getByTestId("fleet-away-off-button"));
+      await screen.findByTestId("fleet-away-results");
+
+      // Resolve the superseded GET afterwards; controls must remain enabled.
+      resolveDeferredGet?.(
+        new Response(JSON.stringify(makeSettings("not_installed")), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await waitFor(() => {
+        expect(
+          (screen.getByTestId("fleet-away-on-button") as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+        expect(
+          (
+            screen.getByRole("button", {
+              name: "Refresh fleet status",
+            }) as HTMLButtonElement
+          ).disabled,
+        ).toBe(false);
+        expect(
+          (screen.getByTestId("fleet-remove-hooks-button") as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("turns Away Mode OFF on hosts without hooks and reports skipped keyless peers during Remove Hooks (All Online)", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/api/v1/podium/settings?endpointId=peer1")) {
+          return new Response(
+            JSON.stringify({
+              ...makeSettings("not_installed"),
+              awayMode: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/v1/podium/settings?endpointId=peerKeyless")) {
+          return new Response(
+            JSON.stringify({ ...makeSettings("installed"), awayMode: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/v1/podium/settings") && init?.method === "PUT") {
+          return new Response(
+            JSON.stringify({
+              ...makeSettings("not_installed"),
+              awayMode: false,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ message: "Not found" }), {
+          status: 404,
+        });
+      });
+
+    try {
+      const localNode = {
+        nodeId: "local-node-1",
+        hostname: "primary-box",
+        version: "3.3.0",
+        platform: "linux",
+        pathSeparator: "/" as const,
+        protocolVersion: 1,
+        authRequired: true,
+        features: ["peer_responder", "remote_copilot_connector"],
+      };
+      const peerNoHook = {
+        id: "peer1",
+        name: "Peer NoHook",
+        baseUrl: "https://peer1.devtunnels.ms",
+        enabled: true,
+        hasApiKey: true,
+        status: "connected" as const,
+        nodeId: "peer-node-1",
+        features: ["peer_responder"],
+        createdAt: "2026-12-31T00:00:00.000Z",
+        updatedAt: "2026-12-31T00:00:00.000Z",
+      };
+      const peerKeyless = {
+        id: "peerKeyless",
+        name: "Keyless Peer",
+        baseUrl: "http://192.168.1.20:23333",
+        enabled: true,
+        hasApiKey: false,
+        status: "connected" as const,
+        nodeId: "peer-node-keyless",
+        features: ["peer_responder"],
+        createdAt: "2026-12-31T00:00:00.000Z",
+        updatedAt: "2026-12-31T00:00:00.000Z",
+      };
+      const onToggleAwayMode = vi.fn().mockResolvedValue(undefined);
+      render(
+        <RemoteApprovalModal
+          open
+          settings={{ ...makeSettings("not_installed"), awayMode: true }}
+          localNode={localNode}
+          endpoints={[peerNoHook, peerKeyless]}
+          onClose={vi.fn()}
+          onInstallHook={vi.fn().mockResolvedValue(undefined)}
+          onUninstallHook={vi.fn().mockResolvedValue(undefined)}
+          onToggleAwayMode={onToggleAwayMode}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(
+          (screen.getByTestId("fleet-remove-hooks-button") as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+      });
+
+      fireEvent.click(screen.getByTestId("fleet-remove-hooks-button"));
+      await screen.findByTestId("fleet-remove-confirm-panel");
+      fireEvent.click(screen.getByTestId("fleet-confirm-remove-hooks-button"));
+      const resultsEl = await screen.findByTestId("fleet-away-results");
+
+      expect(onToggleAwayMode).toHaveBeenCalledWith(false);
+      const peerPut = fetchSpy.mock.calls.find(
+        ([u, init]) =>
+          String(u).includes("/api/v1/podium/settings") &&
+          init?.method === "PUT",
+      );
+      expect(peerPut).toBeTruthy();
+      expect(JSON.parse(String(peerPut?.[1]?.body))).toEqual({
+        awayMode: false,
+        endpointId: "peer1",
+        ownerNodeId: "peer-node-1",
+      });
+      expect(resultsEl.textContent).toMatch(
+        /primary-box.*Away Mode turned OFF/i,
+      );
+      expect(resultsEl.textContent).toMatch(
+        /Peer NoHook.*Away Mode turned OFF/i,
+      );
+      expect(resultsEl.textContent).toMatch(
+        /Keyless Peer.*no Admin API Key is saved/i,
+      );
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("reloads peer settings when a sole peer disconnects and reconnects, including across an in-flight mutation", async () => {
+    let settingsGetCount = 0;
+    let resolveFleetOff: ((res: Response) => void) | undefined;
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((input) => {
+        const url = String(input);
+        if (url.includes("/api/v1/podium/settings?endpointId=peer1")) {
+          settingsGetCount += 1;
+          return Promise.resolve(
+            new Response(JSON.stringify(makeSettings("installed")), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        if (url.includes("/api/v1/podium/fleet/away-mode")) {
+          return new Promise<Response>((resolve) => {
+            resolveFleetOff = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ message: "Not found" }), {
+            status: 404,
+          }),
+        );
+      });
+
+    try {
+      const localNode = {
+        nodeId: "local-node-1",
+        hostname: "primary-box",
+        version: "3.3.0",
+        platform: "linux",
+        pathSeparator: "/" as const,
+        protocolVersion: 1,
+        authRequired: true,
+        features: ["peer_responder", "remote_copilot_connector"],
+      };
+      const connectedPeer = {
+        id: "peer1",
+        name: "Peer One",
+        baseUrl: "https://peer1.devtunnels.ms",
+        enabled: true,
+        hasApiKey: true,
+        status: "connected" as const,
+        nodeId: "peer-node-1",
+        features: ["peer_responder"],
+        createdAt: "2026-12-31T00:00:00.000Z",
+        updatedAt: "2026-12-31T00:00:00.000Z",
+      };
+      const offlinePeer = { ...connectedPeer, status: "unreachable" as const };
+
+      const baseProps = {
+        open: true,
+        settings: makeSettings("installed"),
+        localNode,
+        onClose: vi.fn(),
+        onInstallHook: vi.fn().mockResolvedValue(undefined),
+        onUninstallHook: vi.fn().mockResolvedValue(undefined),
+        onToggleAwayMode: vi.fn().mockResolvedValue(undefined),
+        onLocalSettingsUpdated: vi.fn(),
+      };
+
+      const { rerender } = render(
+        <RemoteApprovalModal {...baseProps} endpoints={[connectedPeer]} />,
+      );
+      await waitFor(() => {
+        expect(settingsGetCount).toBe(1);
+      });
+
+      // 1) Idle disconnect -> reconnect must trigger a fresh settings GET.
+      rerender(
+        <RemoteApprovalModal {...baseProps} endpoints={[offlinePeer]} />,
+      );
+      rerender(
+        <RemoteApprovalModal {...baseProps} endpoints={[connectedPeer]} />,
+      );
+      await waitFor(() => {
+        expect(settingsGetCount).toBe(2);
+      });
+
+      // 2) Disconnect -> reconnect while a fleet mutation is in flight must defer
+      //    the GET until the mutation finishes, then reload cleanly.
+      fireEvent.click(screen.getByTestId("fleet-away-off-button"));
+      await waitFor(() => {
+        expect(resolveFleetOff).toBeTruthy();
+      });
+      rerender(
+        <RemoteApprovalModal {...baseProps} endpoints={[offlinePeer]} />,
+      );
+      rerender(
+        <RemoteApprovalModal {...baseProps} endpoints={[connectedPeer]} />,
+      );
+      expect(settingsGetCount).toBe(2);
+
+      resolveFleetOff?.(
+        new Response(
+          JSON.stringify({
+            awayMode: false,
+            results: [
+              {
+                endpointId: "local",
+                name: "Primary",
+                ok: true,
+                settings: makeSettings("installed"),
+              },
+              {
+                endpointId: "peer1",
+                name: "Peer One",
+                ok: true,
+                settings: makeSettings("installed"),
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await waitFor(() => {
+        expect(settingsGetCount).toBe(3);
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("pins Remove Hooks targets at confirmation open, skips peers whose identity changes, renders Away switch when Away Mode is ON without a hook, and does not restart Doctor remote agent scan when settings complete first", async () => {
+    let resolveAgents: (() => void) | undefined;
+    const onRefresh = vi.fn().mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveAgents = resolve;
+        }),
+    );
+    const uninstallCalls: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.includes("/api/v1/podium/settings?endpointId=peer1")) {
+          return new Response(
+            JSON.stringify({ ...makeSettings("installed"), awayMode: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/v1/podium/settings?endpointId=peer2")) {
+          return new Response(
+            JSON.stringify({
+              ...makeSettings("not_installed"),
+              awayMode: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (
+          url.includes("/api/v1/podium/hooks/claude") &&
+          init?.method === "DELETE"
+        ) {
+          uninstallCalls.push({ url });
+          return new Response(JSON.stringify(makeSettings("not_installed")), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ message: "Not found" }), {
+          status: 404,
+        });
+      });
+
+    try {
+      const localNode = {
+        nodeId: "local-node-1",
+        hostname: "primary-box",
+        version: "3.3.0",
+        platform: "linux",
+        pathSeparator: "/" as const,
+        protocolVersion: 1,
+        authRequired: true,
+        features: ["peer_responder", "remote_copilot_connector"],
+      };
+      const peer1 = {
+        id: "peer1",
+        name: "Peer One",
+        baseUrl: "https://peer1.devtunnels.ms",
+        enabled: true,
+        hasApiKey: true,
+        status: "connected" as const,
+        nodeId: "peer-node-1",
+        features: ["peer_responder"],
+        createdAt: "2026-12-31T00:00:00.000Z",
+        updatedAt: "2026-12-31T00:00:00.000Z",
+      };
+      const peer2 = {
+        id: "peer2",
+        name: "Peer Two",
+        baseUrl: "https://peer2.devtunnels.ms",
+        enabled: true,
+        hasApiKey: true,
+        status: "connected" as const,
+        nodeId: "peer-node-2",
+        features: ["peer_responder"],
+        createdAt: "2026-12-31T00:00:00.000Z",
+        updatedAt: "2026-12-31T00:00:00.000Z",
+      };
+
+      // 1) DoctorModal: fast settings GET completing before slow remote agents scan
+      //    must NOT re-invoke onRefresh("peer1").
+      const { unmount: unmountDoctor } = render(
+        <DoctorModal
+          open
+          agents={[]}
+          localNode={localNode}
+          endpoints={[peer1]}
+          agentsByEndpoint={{}}
+          podiumSettings={makeSettings("installed")}
+          onClose={vi.fn()}
+          onRefresh={onRefresh}
+          onOpenRemoteApprovalModal={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByRole("tab", { name: "Peer One" }));
+      await waitFor(() => {
+        expect(
+          fetchSpy.mock.calls.some(([u]) =>
+            String(u).includes("/api/v1/podium/settings?endpointId=peer1"),
+          ),
+        ).toBe(true);
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+      resolveAgents?.();
+      unmountDoctor();
+
+      // 2) RemoteApprovalModal:
+      //    a) Peer Two has not_installed + awayMode: true -> Away switch is visible to turn OFF!
+      //    b) Remove Hooks pins snapshot at confirmation open; if peer1 changes identity and
+      //       peer2 comes online AFTER confirmation opened, peer1 is skipped (identity changed)
+      //       and peer2 is NOT touched without confirmation.
+      const baseProps = {
+        open: true,
+        settings: { ...makeSettings("not_installed"), awayMode: false },
+        localNode,
+        onClose: vi.fn(),
+        onInstallHook: vi.fn().mockResolvedValue(undefined),
+        onUninstallHook: vi.fn().mockResolvedValue(undefined),
+        onToggleAwayMode: vi.fn().mockResolvedValue(undefined),
+        onLocalSettingsUpdated: vi.fn(),
+      };
+      const { rerender } = render(
+        <RemoteApprovalModal
+          {...baseProps}
+          endpoints={[peer1, { ...peer2, status: "unreachable" as const }]}
+        />,
+      );
+      await waitFor(() => {
+        expect(
+          (screen.getByTestId("fleet-remove-hooks-button") as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+      });
+      fireEvent.click(screen.getByTestId("fleet-remove-hooks-button"));
+      const confirmPanel = await screen.findByTestId(
+        "fleet-remove-confirm-panel",
+      );
+      expect(confirmPanel.textContent).toMatch(/Peer One/);
+      expect(confirmPanel.textContent).not.toMatch(/Peer Two/);
+
+      // While confirmation panel is open: peer1 changes identity AND peer2 reconnects!
+      rerender(
+        <RemoteApprovalModal
+          {...baseProps}
+          endpoints={[{ ...peer1, nodeId: "peer-node-1-replaced" }, peer2]}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("fleet-confirm-remove-hooks-button"));
+      const resultsEl = await screen.findByTestId("fleet-away-results");
+      expect(uninstallCalls).toHaveLength(0);
+      expect(resultsEl.textContent).toMatch(
+        /Peer One.*identity changed after confirmation/i,
+      );
+
+      // Select Peer Two (not_installed + awayMode: true): Away switch MUST be rendered.
+      await waitFor(() => {
+        expect(
+          fetchSpy.mock.calls.some(([u]) =>
+            String(u).includes("/api/v1/podium/settings?endpointId=peer2"),
+          ),
+        ).toBe(true);
+      });
+      fireEvent.click(screen.getByRole("tab", { name: "Peer Two" }));
+      const peer2Switch = await screen.findByRole("switch");
+      expect(peer2Switch.getAttribute("aria-checked")).toBe("true");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

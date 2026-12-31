@@ -55,7 +55,7 @@ export interface PeerJsonRequestInput {
   baseUrl: string;
   /** Relative route path starting with `/` (already URI-encoded where needed). */
   path: string;
-  method?: "GET" | "POST" | "PATCH" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   headers?: Record<string, string>;
   body?: unknown;
   timeoutMs: number;

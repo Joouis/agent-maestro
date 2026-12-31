@@ -153,6 +153,9 @@ export class SessionHub {
     new Set<GlobalClientCountListener>();
   private readonly interactiveGlobalClientCountListeners =
     new Set<GlobalClientCountListener>();
+  private readonly peerResponders = new Map<string, boolean>();
+  private readonly peerResponderCountListeners =
+    new Set<GlobalClientCountListener>();
   private readonly sessionListeners = new Map<
     string,
     Set<SessionEventListener>
@@ -326,6 +329,62 @@ export class SessionHub {
       }
     }
     return count;
+  }
+
+  /** Active remote peer hub connections currently signalling an available direct responder. */
+  get peerResponderClientCount(): number {
+    let count = 0;
+    for (const active of this.peerResponders.values()) {
+      if (active) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Registers an authenticated 1-hop peer Global SSE connection as a responder
+   * slot and returns its disposer. Called only for verified peer SSE streams.
+   */
+  registerPeerResponder(connectionId: string, active: boolean): () => void {
+    if (this.disposed) {
+      return () => undefined;
+    }
+    const prev = this.peerResponderClientCount;
+    this.peerResponders.set(connectionId, Boolean(active));
+    this.notifyPeerResponderCountChanged(prev);
+    return () => {
+      const prevCount = this.peerResponderClientCount;
+      const removed = this.peerResponders.delete(connectionId);
+      if (removed && !this.disposed) {
+        this.notifyPeerResponderCountChanged(prevCount);
+      }
+    };
+  }
+
+  /**
+   * Updates an already-registered peer Global SSE connection's responder state.
+   * Returns `false` when the connection is not active (e.g. already closed).
+   */
+  updatePeerResponder(connectionId: string, active: boolean): boolean {
+    if (this.disposed || !this.peerResponders.has(connectionId)) {
+      return false;
+    }
+    const prev = this.peerResponderClientCount;
+    this.peerResponders.set(connectionId, Boolean(active));
+    this.notifyPeerResponderCountChanged(prev);
+    return true;
+  }
+
+  /**
+   * Registers a callback invoked whenever `peerResponderClientCount` changes
+   * during normal operation (not invoked during `dispose()`).
+   */
+  onPeerResponderCountChange(listener: GlobalClientCountListener): () => void {
+    this.peerResponderCountListeners.add(listener);
+    return () => {
+      this.peerResponderCountListeners.delete(listener);
+    };
   }
 
   async probeAgents(options?: ProbeOptions): Promise<AgentInfo[]> {
@@ -1663,6 +1722,8 @@ export class SessionHub {
     this.podiumStateListeners.clear();
     this.globalClientCountListeners.clear();
     this.interactiveGlobalClientCountListeners.clear();
+    this.peerResponders.clear();
+    this.peerResponderCountListeners.clear();
     this.sessionListeners.clear();
     this.externalReplies.dispose();
     this.mutationIdempotency.clear();
@@ -1715,6 +1776,20 @@ export class SessionHub {
             error,
           );
         }
+      }
+    }
+  }
+
+  private notifyPeerResponderCountChanged(prevCount: number): void {
+    const count = this.peerResponderClientCount;
+    if (count === prevCount) {
+      return;
+    }
+    for (const listener of Array.from(this.peerResponderCountListeners)) {
+      try {
+        listener(count);
+      } catch (error) {
+        logger.debug("SessionHub peer responder count listener error:", error);
       }
     }
   }

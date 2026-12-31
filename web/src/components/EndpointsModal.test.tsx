@@ -1165,4 +1165,118 @@ describe("EndpointsModal", () => {
       HTMLMediaElement.prototype.play = origPlay;
     }
   });
+
+  it("exports and imports metadata-only fleet manifests when Admin auth is set and badges confirmation_required peers", async () => {
+    const onExportManifest = vi.fn().mockResolvedValue({
+      format: "agent-maestro-fleet-manifest",
+      version: 1,
+      exportedAt: "2026-12-31T00:00:00.000Z",
+      sourceNode: {
+        nodeId: LOCAL_NODE.nodeId,
+        name: LOCAL_NODE.hostname,
+      },
+      endpoints: [
+        {
+          name: "MacBook Pro",
+          baseUrl: "https://mac-23333.usw2.devtunnels.ms",
+          nodeId: "22222222-2222-4222-8222-222222222222",
+          enabled: true,
+        },
+      ],
+    });
+    const onImportManifest = vi.fn().mockResolvedValue({
+      importedCount: 0,
+      needsKeyCount: 1,
+      skippedSelfCount: 1,
+      skippedDuplicateCount: 0,
+      failedCount: 0,
+      items: [
+        {
+          name: "Old Primary",
+          baseUrl: "",
+          outcome: "skipped_no_url",
+          message:
+            "Previous Primary was exported without a reachable URL; add it manually in Endpoints if needed.",
+        },
+      ],
+    });
+
+    const createObjectURL = vi.fn().mockReturnValue("blob:manifest");
+    const revokeObjectURL = vi.fn();
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = createObjectURL;
+    URL.revokeObjectURL = revokeObjectURL;
+
+    const confirmKeyPeer: EndpointPublicView = {
+      ...REMOTE_ENDPOINT,
+      id: "ep-confirm",
+      name: "Legacy Imported",
+      status: "auth_error",
+      lastErrorCode: "confirmation_required",
+      pendingVerification: true,
+    };
+
+    try {
+      render(
+        <EndpointsModal
+          open
+          localNode={{ ...LOCAL_NODE, authRequired: true }}
+          endpoints={[confirmKeyPeer]}
+          federationAllowed
+          onClose={vi.fn()}
+          onExportManifest={onExportManifest}
+          onImportManifest={onImportManifest}
+          onTestCandidate={vi.fn()}
+          onTestSaved={vi.fn()}
+          onCreateEndpoint={vi.fn()}
+          onUpdateEndpoint={vi.fn()}
+          onDeleteEndpoint={vi.fn()}
+        />,
+      );
+
+      expect(screen.getByText("Confirm key")).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId("export-manifest-button"));
+      await waitFor(() => {
+        expect(onExportManifest).toHaveBeenCalledTimes(1);
+        const text = screen.getByRole("status").textContent ?? "";
+        expect(text).toMatch(/metadata-only manifest/i);
+        expect(text).toMatch(/localhost Primary URL was omitted/i);
+      });
+
+      const manifestInput = screen.getByTestId(
+        "import-manifest-input",
+      ) as HTMLInputElement;
+      expect(manifestInput.tabIndex).toBe(-1);
+      expect(manifestInput.getAttribute("aria-hidden")).toBe("true");
+      const manifestFile = new File(
+        [
+          JSON.stringify({
+            format: "agent-maestro-fleet-manifest",
+            version: 1,
+            exportedAt: "2026-12-31T00:00:00.000Z",
+            endpoints: [
+              {
+                name: "Workstation",
+                baseUrl: "https://ws-23333.usw2.devtunnels.ms",
+              },
+            ],
+          }),
+        ],
+        "fleet.json",
+        { type: "application/json" },
+      );
+      fireEvent.change(manifestInput, { target: { files: [manifestFile] } });
+      await waitFor(() => {
+        expect(onImportManifest).toHaveBeenCalledTimes(1);
+        const text = screen.getByRole("status").textContent ?? "";
+        expect(text).toMatch(/1 imported \(enter Admin keys to connect\)/i);
+        expect(text).toMatch(/1 previous Primary omitted/i);
+      });
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
 });

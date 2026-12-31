@@ -451,7 +451,85 @@ export interface PodiumSettings {
   awayModeEffective: boolean;
   activeClients: number;
   pushResponderActive?: boolean;
+  peerResponderActive?: boolean;
   claudeHook: ClaudeHookStatus;
+}
+
+export interface FleetAwayHookTarget {
+  endpointId: string;
+  ownerNodeId: string;
+  allowPortRepair?: boolean;
+}
+
+export interface FleetAwayModeHostResult {
+  endpointId: string;
+  name: string;
+  nodeId?: string;
+  ok: boolean;
+  skipped?: boolean;
+  settings?: PodiumSettings;
+  hookInstalled?: boolean;
+  hookNeedsInstall?: boolean;
+  upgradeRequired?: boolean;
+  pendingResponder?: boolean;
+  outcomeUnknown?: boolean;
+  code?: string;
+  message?: string;
+}
+
+export interface FleetAwayModeResponse {
+  awayMode: boolean;
+  results: FleetAwayModeHostResult[];
+}
+
+export interface FleetManifestEndpoint {
+  name: string;
+  baseUrl: string;
+  nodeId?: string;
+  enabled?: boolean;
+  privateTunnelId?: string;
+  privateTunnelProvider?: TunnelAuthProvider;
+}
+
+export interface FleetManifest {
+  format: "agent-maestro-fleet-manifest";
+  version: 1;
+  exportedAt: string;
+  sourceNode?: {
+    nodeId: string;
+    name: string;
+    baseUrl?: string;
+    privateTunnelId?: string;
+    privateTunnelProvider?: TunnelAuthProvider;
+  };
+  endpoints: FleetManifestEndpoint[];
+}
+
+export type FleetImportItemOutcome =
+  | "imported"
+  | "imported_needs_key"
+  | "skipped_self"
+  | "skipped_duplicate"
+  | "skipped_no_url"
+  | "failed";
+
+export interface FleetImportItemReport {
+  name: string;
+  baseUrl: string;
+  nodeId?: string;
+  endpointId?: string;
+  outcome: FleetImportItemOutcome;
+  pendingVerification?: boolean;
+  message?: string;
+}
+
+export interface ImportFleetResult {
+  importedCount: number;
+  needsKeyCount: number;
+  skippedSelfCount: number;
+  skippedDuplicateCount: number;
+  failedCount: number;
+  items: FleetImportItemReport[];
 }
 
 export interface PodiumNodeInfo {
@@ -493,6 +571,7 @@ export interface EndpointPublicView {
   platform?: string;
   pathSeparator?: "/" | "\\";
   features?: string[];
+  pendingVerification?: boolean;
   replacedEndpointId?: string;
   createdAt: string;
   updatedAt: string;
@@ -622,6 +701,7 @@ export interface UpdateEndpointInput {
 export interface EndpointStatusEvent {
   privateTunnel?: boolean;
   hasApiKey?: boolean;
+  pendingVerification?: boolean;
   endpointId: string;
   status: EndpointStatus;
   latencyMs?: number;

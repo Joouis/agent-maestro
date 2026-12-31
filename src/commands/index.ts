@@ -4,6 +4,7 @@ import { ProxyServer } from "../server/ProxyServer";
 import { registerAdminApiKeyCommands } from "./adminApiKeyCommands";
 import { registerAntigravityCommands } from "./antigravityCommands";
 import { registerConfiguratorCommands } from "./configuratorCommands";
+import { registerFleetBundleCommands } from "./fleetBundleCommands";
 import { registerLlmApiKeyCommands } from "./llmApiKeyCommands";
 import { registerModelCommands } from "./modelCommands";
 import { registerPodiumSetupCommands } from "./podiumSetupCommands";
@@ -22,6 +23,7 @@ export function registerAllCommands(
   registerAdminApiKeyCommands(proxy, context);
   registerPodiumSetupCommands(proxy, context);
   registerPrivateTunnelCommands(proxy, context);
+  registerFleetBundleCommands(proxy, context);
   registerWebSearchCommands(context);
   context.subscriptions.push(...registerAntigravityCommands(proxy, context));
 }

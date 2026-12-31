@@ -1,5 +1,6 @@
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import type { Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { stream } from "hono/streaming";
 import * as os from "os";
 import * as path from "path";
@@ -41,7 +42,11 @@ import {
   EndpointManager,
   EndpointOperationError,
   MAX_UNIFIED_SESSIONS,
+  PEER_CONNECTION_ID_HEADER,
+  PEER_RESPONDER_FEATURE,
+  PEER_RESPONDER_HEADER,
 } from "../endpoints/endpointManager";
+import { FLEET_BUNDLE_MAX_BYTES } from "../endpoints/fleetBundle";
 import type { PeerSseStreamControls } from "../endpoints/safePeerTransport";
 import { isDirectLocalRequest } from "../middleware/localRequest";
 import { getEffectiveBrowserOrigin } from "../middleware/originMiddleware";
@@ -55,6 +60,9 @@ import {
   AgentInfoSchema,
   ClaudePermissionHookPayloadSchema,
   ClearPushSubscriptionsResponseSchema,
+  ConfigureCopilotConnectorRequestSchema,
+  CopilotConnectorActionParamsSchema,
+  CopilotConnectorStatusSchema,
   CreateEndpointRequestSchema,
   CreateSessionRequestSchema,
   CreateSessionResponseSchema,
@@ -68,8 +76,14 @@ import {
   EndpointsListResponseSchema,
   EnqueueSessionMessageRequestSchema,
   EnqueueSessionMessageResponseSchema,
+  ExportFleetManifestRequestSchema,
+  FleetAwayModeRequestSchema,
+  FleetAwayModeResponseSchema,
+  FleetManifestSchema,
   ForkSessionRequestSchema,
   ForkSessionResponseSchema,
+  ImportFleetResultSchema,
+  InstallClaudeHookRequestSchema,
   InteractionReplyRequestSchema,
   InteractionReplyResponseSchema,
   InterruptTurnResponseSchema,
@@ -79,6 +93,7 @@ import {
   PodiumDirectoriesQuerySchema,
   PodiumDirectoriesResponseSchema,
   PodiumNodeInfoSchema,
+  PodiumSettingsQuerySchema,
   PodiumSettingsSchema,
   PodiumWorkspacesResponseSchema,
   PushSubscriptionPublicViewSchema,
@@ -101,7 +116,10 @@ import {
   TranscriptPageSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
+  UninstallClaudeHookQuerySchema,
   UpdateEndpointRequestSchema,
+  UpdatePeerResponderRequestSchema,
+  UpdatePeerResponderResponseSchema,
   UpdatePodiumSettingsRequestSchema,
   UpdatePushSubscriptionRequestSchema,
   UpdateSessionConfigRequestSchema,
@@ -192,7 +210,9 @@ const FEDERATION_ERROR_RESPONSES = {
 export interface PodiumSettingsController {
   getPodiumSettings(): Promise<PodiumSettings>;
   setAwayMode(awayMode: boolean): Promise<PodiumSettings>;
-  installClaudeHook(): Promise<PodiumSettings>;
+  installClaudeHook(options?: {
+    allowPortRepair?: boolean;
+  }): Promise<PodiumSettings>;
   uninstallClaudeHook(): Promise<PodiumSettings>;
 }
 
@@ -226,9 +246,19 @@ export interface PodiumRoutesOptions {
   /**
    * Strong host-config / host-account gate (Admin API Key set + authenticated +
    * exact same-origin for browser requests or non-cookie bearer auth). Gates
-   * silent OBO Dev Tunnel access and active Dev Tunnel discovery.
+   * silent OBO Dev Tunnel access, active Dev Tunnel discovery, fleet Away Mode,
+   * remote hook/connector mutations, and manifest export/import.
    */
   canMutateHostConfig?: (c: Context) => boolean;
+  /**
+   * Allows managing the local Copilot connector (either via `canMutateHostConfig`
+   * or keyless direct same-origin localhost when no local Admin key is set).
+   */
+  canManageLocalCopilotConnector?: (c: Context) => boolean;
+  /** Installs, repairs, or uninstalls the local Copilot external-replies connector. */
+  configureCopilotConnector?: (
+    action: "install" | "repair" | "uninstall",
+  ) => Promise<z.infer<typeof CopilotConnectorStatusSchema>>;
   /** Local proxy server port used to highlight matching discovered Dev Tunnels. */
   defaultPort?: number;
   setAllowOutsideWorkspaceAccess?: (enabled: boolean) => Promise<void>;
@@ -320,6 +350,64 @@ const wakeOfflineEndpointsRoute = createRoute({
         "application/json": { schema: WakeEndpointsResponseSchema },
       },
       description: "IDs of offline endpoints whose reconnect check was woken",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const exportFleetManifestRoute = createRoute({
+  method: "post",
+  path: "/endpoints/export-manifest",
+  tags: ["Podium"],
+  summary:
+    "Export a metadata-only Podium fleet manifest (no Admin API keys) for migrating to another Primary host",
+  request: {
+    body: {
+      content: {
+        "application/json": { schema: ExportFleetManifestRequestSchema },
+      },
+      required: false,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: FleetManifestSchema },
+      },
+      description: "Metadata-only fleet manifest",
+    },
+    413: {
+      content: { "application/json": { schema: ErrorResponseSchema } },
+      description: "Export request exceeds 256 KiB size limit",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const importFleetManifestRoute = createRoute({
+  method: "post",
+  path: "/endpoints/import-manifest",
+  tags: ["Podium"],
+  summary:
+    "Import a metadata-only Podium fleet manifest (skips self and duplicates; no keys stored)",
+  request: {
+    body: {
+      content: {
+        "application/json": { schema: FleetManifestSchema },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: ImportFleetResultSchema },
+      },
+      description: "Per-entry import report",
+    },
+    413: {
+      content: { "application/json": { schema: ErrorResponseSchema } },
+      description: "Manifest exceeds 256 KiB size limit",
     },
     ...FEDERATION_ERROR_RESPONSES,
   },
@@ -1405,6 +1493,9 @@ const getPodiumSettingsRoute = createRoute({
   path: "/podium/settings",
   tags: ["Podium"],
   summary: "Get Podium Away Mode and Claude remote approval hook status",
+  request: {
+    query: PodiumSettingsQuerySchema,
+  },
   responses: {
     200: {
       content: {
@@ -1414,14 +1505,83 @@ const getPodiumSettingsRoute = createRoute({
       },
       description: "Current Podium settings and Claude hook status",
     },
-    503: {
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const updatePeerResponderRoute = createRoute({
+  method: "put",
+  path: "/podium/peer-responder",
+  tags: ["Podium"],
+  summary:
+    "Update whether an active 1-hop peer Global SSE connection has a live direct responder",
+  request: {
+    body: {
       content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
+        "application/json": { schema: UpdatePeerResponderRequestSchema },
       },
-      description: "Podium settings controller unavailable",
+      required: true,
     },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: UpdatePeerResponderResponseSchema },
+      },
+      description: "Peer responder state updated",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const fleetAwayModeRoute = createRoute({
+  method: "post",
+  path: "/podium/fleet/away-mode",
+  tags: ["Podium"],
+  summary:
+    "Toggle Away Mode across Local and all enabled online peers (with explicit owner-pinned hook install targets)",
+  request: {
+    body: {
+      content: {
+        "application/json": { schema: FleetAwayModeRequestSchema },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: FleetAwayModeResponseSchema },
+      },
+      description: "Per-machine Fleet Away Mode results",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const configureCopilotConnectorRoute = createRoute({
+  method: "post",
+  path: "/podium/copilot-extension/{action}",
+  tags: ["Podium"],
+  summary:
+    "Install, repair, or uninstall the Copilot external-replies connector on Local or an authenticated remote peer",
+  request: {
+    params: CopilotConnectorActionParamsSchema,
+    body: {
+      content: {
+        "application/json": { schema: ConfigureCopilotConnectorRequestSchema },
+      },
+      required: false,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: CopilotConnectorStatusSchema },
+      },
+      description: "Updated Copilot connector status",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -1454,7 +1614,8 @@ const updatePodiumSettingsRoute = createRoute({
   method: "put",
   path: "/podium/settings",
   tags: ["Podium"],
-  summary: "Update Podium Away Mode preference",
+  summary:
+    "Update Podium Away Mode preference on Local or a verified remote host",
   request: {
     body: {
       content: {
@@ -1474,14 +1635,7 @@ const updatePodiumSettingsRoute = createRoute({
       },
       description: "Updated Podium settings",
     },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Podium settings controller unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -1490,6 +1644,16 @@ const installClaudeHookRoute = createRoute({
   path: "/podium/hooks/claude/install",
   tags: ["Podium"],
   summary: "Install or repair the Claude Code PermissionRequest HTTP hook",
+  request: {
+    body: {
+      content: {
+        "application/json": {
+          schema: InstallClaudeHookRequestSchema,
+        },
+      },
+      required: false,
+    },
+  },
   responses: {
     200: {
       content: {
@@ -1499,38 +1663,7 @@ const installClaudeHookRoute = createRoute({
       },
       description: "Hook installed and updated Podium settings returned",
     },
-    400: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unsupported environment or invalid Claude settings.json",
-    },
-    409: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Settings file lock conflict",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Failed to install Claude hook",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "SecretStorage or settings controller unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -1540,6 +1673,9 @@ const uninstallClaudeHookRoute = createRoute({
   tags: ["Podium"],
   summary:
     "Uninstall the Claude Code PermissionRequest HTTP hook and revoke secret",
+  request: {
+    query: UninstallClaudeHookQuerySchema,
+  },
   responses: {
     200: {
       content: {
@@ -1549,38 +1685,7 @@ const uninstallClaudeHookRoute = createRoute({
       },
       description: "Hook removed and updated Podium settings returned",
     },
-    400: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unsupported environment or invalid Claude settings.json",
-    },
-    409: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Settings file lock conflict",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Failed to uninstall Claude hook",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "SecretStorage or settings controller unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -1602,6 +1707,7 @@ function controlErrorStatus(
     case "turn_not_running":
     case "turn_in_progress":
     case "queue_conflict":
+    case "port_mismatch":
       return 409;
     case "delivery_unconfirmed":
     case "runtime_unavailable":
@@ -1714,6 +1820,22 @@ function isPeerHubSubscriber(c: Context): boolean {
   );
 }
 
+/**
+ * Strict 1-hop peer responder check: requires exact `X-AM-Peer-Hop: 1`,
+ * no browser `Origin`/`Cookie`, and strong Admin auth (`canMutateHostConfig`).
+ */
+function isStrictOneHopPeerRequest(
+  c: Context,
+  canMutateHostConfig?: (c: Context) => boolean,
+): boolean {
+  return (
+    c.req.header("x-am-peer-hop")?.trim() === "1" &&
+    c.req.header("origin") === undefined &&
+    c.req.header("cookie") === undefined &&
+    Boolean(canMutateHostConfig?.(c))
+  );
+}
+
 function formatSseFrame(
   eventName: string,
   data: unknown,
@@ -1759,11 +1881,13 @@ function toHookConfigErrorResponse(
   error: unknown,
   logContext: string,
   fallbackMessage: string,
-): { status: 400 | 409 | 500 | 503; body: { message: string; code?: string } } {
+): { status: PodiumErrorStatus; body: { message: string; code?: string } } {
+  if (error instanceof EndpointOperationError) {
+    return toEndpointErrorResponse(error);
+  }
   if (error instanceof AgentControlError) {
-    const status = controlErrorStatus(error.code);
     return {
-      status: status === 403 || status === 404 || status === 504 ? 500 : status,
+      status: controlErrorStatus(error.code),
       body: { message: error.message, code: error.code },
     };
   }
@@ -1771,11 +1895,20 @@ function toHookConfigErrorResponse(
     switch (error.code) {
       case "unsupported":
       case "invalid_settings":
-        return { status: 400, body: { message: error.message } };
+        return {
+          status: 400,
+          body: { message: error.message, code: error.code },
+        };
       case "lock_timeout":
-        return { status: 409, body: { message: error.message } };
+        return {
+          status: 409,
+          body: { message: error.message, code: error.code },
+        };
       default:
-        return { status: 500, body: { message: error.message } };
+        return {
+          status: 500,
+          body: { message: error.message, code: error.code },
+        };
     }
   }
   logger.error(`${logContext}:`, error);
@@ -2283,7 +2416,23 @@ export function registerPodiumRoutes(
     }
     await next();
   };
+  const fleetManifestBodyLimit = bodyLimit({
+    maxSize: FLEET_BUNDLE_MAX_BYTES,
+    onError: (c) =>
+      c.json(
+        {
+          message: `Fleet manifest request exceeds ${FLEET_BUNDLE_MAX_BYTES} bytes.`,
+          code: "manifest_too_large",
+        },
+        413,
+      ),
+  });
   app.use("/endpoints/:id/test", normalizeOptionalJsonBody);
+  app.use("/endpoints/export-manifest", fleetManifestBodyLimit);
+  app.use("/endpoints/export-manifest", normalizeOptionalJsonBody);
+  app.use("/endpoints/import-manifest", fleetManifestBodyLimit);
+  app.use("/podium/hooks/claude/install", normalizeOptionalJsonBody);
+  app.use("/podium/copilot-extension/:action", normalizeOptionalJsonBody);
   app.use("/sessions/:id/fork", normalizeOptionalJsonBody);
   app.use("/sessions/:id/queue/resume", normalizeOptionalJsonBody);
 
@@ -2328,6 +2477,106 @@ export function registerPodiumRoutes(
         error,
         "Failed to wake offline endpoints",
         "Failed to wake offline endpoints",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(exportFleetManifestRoute, async (c) => {
+    c.header("Cache-Control", "no-store");
+    try {
+      const manager = requireEndpointManagementAccess(c);
+      if (!canUseSilentTunnelObo(c)) {
+        return c.json(
+          {
+            message:
+              "Set a local Admin API Key in VS Code and sign in on this Podium host to export the fleet manifest.",
+            code: "admin_key_required",
+          },
+          403,
+        );
+      }
+      const body = c.req.valid("json") ?? {};
+      const manifest = await manager.exportFleetManifest({
+        includeSourceNode: body.includeSourceNode,
+        sourceBaseUrl: body.sourceBaseUrl,
+        sourceName: body.sourceName,
+        signal: c.req.raw.signal,
+      });
+      return c.json(manifest, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to export fleet manifest",
+        "Failed to export fleet manifest",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(importFleetManifestRoute, async (c) => {
+    c.header("Cache-Control", "no-store");
+    try {
+      const manager = requireEndpointManagementAccess(c);
+      if (!canUseSilentTunnelObo(c)) {
+        return c.json(
+          {
+            message:
+              "Set a local Admin API Key in VS Code and sign in on this Podium host to import a fleet manifest.",
+            code: "admin_key_required",
+          },
+          403,
+        );
+      }
+      const manifest = c.req.valid("json");
+      const localNodeId = manager.getLocalNodeInfo().nodeId;
+      const skippedSourceNoUrl =
+        manifest.sourceNode &&
+        !manifest.sourceNode.baseUrl &&
+        manifest.sourceNode.nodeId !== localNodeId
+          ? {
+              name: manifest.sourceNode.name,
+              baseUrl: "",
+              nodeId: manifest.sourceNode.nodeId,
+              outcome: "skipped_no_url" as const,
+              message:
+                "Previous Primary was exported without a reachable URL; add it manually in Endpoints if needed.",
+            }
+          : undefined;
+      const entries = [
+        ...(manifest.sourceNode?.baseUrl
+          ? [
+              {
+                name: manifest.sourceNode.name,
+                baseUrl: manifest.sourceNode.baseUrl,
+                nodeId: manifest.sourceNode.nodeId,
+                privateTunnelId: manifest.sourceNode.privateTunnelId,
+                privateTunnelProvider:
+                  manifest.sourceNode.privateTunnelProvider,
+              },
+            ]
+          : []),
+        ...manifest.endpoints,
+      ];
+      const report = await manager.importFleetEntries(entries, {
+        allowSecrets: false,
+        signal: c.req.raw.signal,
+      });
+      if (skippedSourceNoUrl) {
+        return c.json(
+          {
+            ...report,
+            items: [skippedSourceNoUrl, ...report.items],
+          },
+          200,
+        );
+      }
+      return c.json(report, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to import fleet manifest",
+        "Failed to import fleet manifest",
       );
       return c.json(err.body, err.status);
     }
@@ -3506,6 +3755,7 @@ export function registerPodiumRoutes(
       let writeChain: Promise<void> = Promise.resolve();
       let unsubscribePodiumState: (() => void) | undefined;
       let unsubscribeGlobal: (() => void) | undefined;
+      let unregisterPeerResponder: (() => void) | undefined;
       let unsubscribePins: (() => void) | undefined;
       let unsubscribeEndpoints: (() => void) | undefined;
       let unregisterClientCloser: (() => void) | undefined;
@@ -3546,6 +3796,8 @@ export function registerPodiumRoutes(
         unsubscribePodiumState = undefined;
         unsubscribeGlobal?.();
         unsubscribeGlobal = undefined;
+        unregisterPeerResponder?.();
+        unregisterPeerResponder = undefined;
         unsubscribePins?.();
         unsubscribePins = undefined;
         unsubscribeEndpoints?.();
@@ -3640,6 +3892,25 @@ export function registerPodiumRoutes(
           },
           { isPeer },
         );
+
+        // Register a responder slot strictly for authenticated 1-hop peer Global
+        // SSE connections carrying a valid connection ID header.
+        const peerConnectionId = c.req
+          .header(PEER_CONNECTION_ID_HEADER.toLowerCase())
+          ?.trim();
+        if (
+          isPeer &&
+          peerConnectionId &&
+          peerConnectionId.length <= 128 &&
+          isStrictOneHopPeerRequest(c, options.canMutateHostConfig)
+        ) {
+          const initialPeerResponder =
+            c.req.header(PEER_RESPONDER_HEADER.toLowerCase())?.trim() === "1";
+          unregisterPeerResponder = hub.registerPeerResponder(
+            peerConnectionId,
+            initialPeerResponder,
+          );
+        }
 
         // Send initial comment so proxies flush response headers immediately.
         enqueue(isPeer ? PEER_SSE_OPEN : ": connected\n\n");
@@ -5177,11 +5448,460 @@ export function registerPodiumRoutes(
   });
 
   app.openapi(getPodiumSettingsRoute, async (c) => {
+    const { endpointId } = c.req.valid("query");
+    try {
+      const target = resolveRemoteEndpointParam(c, endpointId);
+      if (target.scope === "remote") {
+        const settings = await target.manager.proxyGetPodiumSettings(
+          target.endpointId,
+        );
+        return c.json(settings, 200);
+      }
+      if (!settingsController) {
+        return c.json(
+          { message: "Podium settings controller unavailable" },
+          503,
+        );
+      }
+      const settings = await settingsController.getPodiumSettings();
+      return c.json(settings, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to load Podium settings",
+        "Failed to load Podium settings",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(updatePeerResponderRoute, (c) => {
+    if (!isStrictOneHopPeerRequest(c, options.canMutateHostConfig)) {
+      return c.json(
+        {
+          code: "peer_responder_forbidden",
+          message:
+            "Peer responder updates require an authenticated 1-hop peer request.",
+        },
+        403,
+      );
+    }
+    const { connectionId, active } = c.req.valid("json");
+    const hub = resolveHub();
+    if (!hub.updatePeerResponder(connectionId, active)) {
+      return c.json(
+        {
+          code: "connection_not_found",
+          message: "Peer SSE connection is not active.",
+        },
+        404,
+      );
+    }
+    return c.json({ ok: true as const, active }, 200);
+  });
+
+  let fleetAwayModeQueue: Promise<void> = Promise.resolve();
+  app.openapi(fleetAwayModeRoute, async (c) => {
+    c.header("Cache-Control", "no-store");
+    if (isPeerScopedRequest(c)) {
+      return c.json(
+        {
+          code: "peer_hop_forbidden",
+          message: "Fleet Away Mode cannot be invoked on peer-scoped requests.",
+        },
+        400,
+      );
+    }
+    if (!options.canMutateHostConfig?.(c)) {
+      return c.json(
+        {
+          code: "admin_key_required",
+          message:
+            "Set a local Admin API Key in VS Code and sign in on this Podium host to run Fleet Away Mode.",
+        },
+        403,
+      );
+    }
     if (!settingsController) {
       return c.json({ message: "Podium settings controller unavailable" }, 503);
     }
-    const settings = await settingsController.getPodiumSettings();
-    return c.json(settings, 200);
+
+    const { awayMode, hookInstallTargets = [] } = c.req.valid("json");
+    const hookTargetByEndpoint = new Map(
+      hookInstallTargets.map((t) => [t.endpointId, t]),
+    );
+
+    const runFleet = async () => {
+      const localNode = endpointManager?.getLocalNodeInfo();
+      const localHostName = localNode?.hostname || "Local";
+      const localNodeId = localNode?.nodeId;
+
+      type FleetResult = z.infer<
+        typeof FleetAwayModeResponseSchema
+      >["results"][number];
+
+      const runLocal = async (): Promise<FleetResult> => {
+        let hookInstalled = false;
+        let hookNeedsInstall = false;
+        const localHookTarget = hookTargetByEndpoint.get("local");
+        try {
+          if (awayMode && localHookTarget) {
+            if (localNodeId && localHookTarget.ownerNodeId !== localNodeId) {
+              return {
+                endpointId: "local",
+                name: localHostName,
+                ...(localNodeId ? { nodeId: localNodeId } : {}),
+                ok: false,
+                code: "endpoint_modified",
+                message: "Local host identity changed. Refresh and try again.",
+              };
+            }
+            await settingsController.installClaudeHook({
+              allowPortRepair: localHookTarget.allowPortRepair,
+            });
+            hookInstalled = true;
+          }
+          const settings = await settingsController.setAwayMode(awayMode);
+          if (awayMode && settings.claudeHook.state !== "installed") {
+            hookNeedsInstall = true;
+          }
+          const pendingResponder = awayMode && !settings.awayModeEffective;
+          const message = pendingResponder
+            ? hookNeedsInstall
+              ? "Away Mode saved ON — Claude hook still needs installation, and approvals activate when a Podium tab or verified push device is active."
+              : "Away Mode saved ON; activates when a Podium tab or verified push device is active."
+            : hookNeedsInstall
+              ? `Away Mode is ON on "${localHostName}", but its Claude hook still needs installation.`
+              : undefined;
+          return {
+            endpointId: "local",
+            name: localHostName,
+            ...(localNodeId ? { nodeId: localNodeId } : {}),
+            ok: true,
+            settings,
+            ...(hookInstalled ? { hookInstalled: true } : {}),
+            ...(hookNeedsInstall ? { hookNeedsInstall: true } : {}),
+            ...(pendingResponder ? { pendingResponder: true } : {}),
+            ...(message ? { message } : {}),
+          };
+        } catch (error) {
+          const err = toHookConfigErrorResponse(
+            error,
+            "Failed to update local Fleet Away Mode",
+            "Failed to update local Away Mode",
+          );
+          return {
+            endpointId: "local",
+            name: localHostName,
+            ...(localNodeId ? { nodeId: localNodeId } : {}),
+            ok: false,
+            code: err.body.code,
+            message: err.body.message,
+          };
+        }
+      };
+
+      const allEndpoints = endpointManager?.multiEndpointEnabled
+        ? endpointManager.listPublicEndpoints()
+        : [];
+      const endpointsById = new Map(allEndpoints.map((ep) => [ep.id, ep]));
+      const peers = allEndpoints.filter(
+        (ep) => ep.enabled && ep.status === "connected",
+      );
+      const onlinePeerIds = new Set(peers.map((ep) => ep.id));
+
+      const runPeer = async (
+        peer: ReturnType<EndpointManager["listPublicEndpoints"]>[number],
+      ): Promise<FleetResult> => {
+        const manager = endpointManager!;
+        const peerNodeId = peer.nodeId;
+        const supportsPeerResponder = Boolean(
+          peer.features?.includes(PEER_RESPONDER_FEATURE),
+        );
+        if (!peerNodeId) {
+          return {
+            endpointId: peer.id,
+            name: peer.name,
+            ok: false,
+            skipped: true,
+            code: "endpoint_unverified",
+            message: `Skipped "${peer.name}" because its machine identity is not yet verified.`,
+          };
+        }
+
+        let hookInstalled = false;
+        let hookNeedsInstall = false;
+        let hookWarningMessage: string | undefined;
+        const hookTarget = hookTargetByEndpoint.get(peer.id);
+
+        if (awayMode && hookTarget) {
+          if (hookTarget.ownerNodeId !== peerNodeId) {
+            return {
+              endpointId: peer.id,
+              name: peer.name,
+              nodeId: peerNodeId,
+              ok: false,
+              skipped: true,
+              code: "endpoint_modified",
+              message: `Skipped hook install on "${peer.name}" because its identity changed.`,
+            };
+          }
+          if (!supportsPeerResponder) {
+            hookNeedsInstall = true;
+            hookWarningMessage = `Update Agent Maestro on "${peer.name}" before installing its Claude hook remotely.`;
+          } else {
+            try {
+              await manager.proxyInstallClaudeHook(peer.id, {
+                ownerNodeId: hookTarget.ownerNodeId,
+                allowPortRepair: hookTarget.allowPortRepair,
+              });
+              hookInstalled = true;
+            } catch (error) {
+              if (
+                error instanceof EndpointOperationError &&
+                error.code === "endpoint_outcome_unknown"
+              ) {
+                const refreshed = await manager
+                  .proxyGetPodiumSettings(peer.id)
+                  .catch(() => undefined);
+                return {
+                  endpointId: peer.id,
+                  name: peer.name,
+                  nodeId: peerNodeId,
+                  ok: false,
+                  outcomeUnknown: true,
+                  ...(refreshed ? { settings: refreshed } : {}),
+                  code: error.code,
+                  message: error.message,
+                };
+              }
+              const err = toControlErrorResponse(
+                error,
+                `Failed to install Claude hook on peer ${peer.id}`,
+                `Failed to install Claude hook on "${peer.name}"`,
+              );
+              return {
+                endpointId: peer.id,
+                name: peer.name,
+                nodeId: peerNodeId,
+                ok: false,
+                code: err.body.code,
+                message: err.body.message,
+              };
+            }
+          }
+        }
+
+        try {
+          const settings = await manager.proxySetAwayMode(peer.id, {
+            awayMode,
+            ownerNodeId: peerNodeId,
+          });
+          // Re-read capabilities after proxySetAwayMode's forced handshake so a
+          // peer downgraded since the initial listPublicEndpoints() snapshot is
+          // accurately flagged as upgradeRequired.
+          const refreshedPeer = manager
+            .listPublicEndpoints()
+            .find((ep) => ep.id === peer.id);
+          const freshSupportsPeerResponder = Boolean(
+            (refreshedPeer ?? peer).features?.includes(PEER_RESPONDER_FEATURE),
+          );
+          if (awayMode && settings.claudeHook.state !== "installed") {
+            hookNeedsInstall = true;
+          }
+          const upgradeRequired = awayMode && !freshSupportsPeerResponder;
+          const pendingResponder =
+            awayMode &&
+            freshSupportsPeerResponder &&
+            !settings.awayModeEffective;
+          const message = upgradeRequired
+            ? `Update Agent Maestro on "${peer.name}" so remote approvals route through Primary.`
+            : pendingResponder
+              ? hookNeedsInstall
+                ? `Away Mode is ON on "${peer.name}" — Claude hook still needs installation, and approvals are waiting for Primary responder link.`
+                : `Away Mode is ON on "${peer.name}", waiting for Primary responder link.`
+              : (hookWarningMessage ??
+                (hookNeedsInstall
+                  ? `Away Mode is ON on "${peer.name}", but its Claude hook still needs installation.`
+                  : undefined));
+          return {
+            endpointId: peer.id,
+            name: peer.name,
+            nodeId: peerNodeId,
+            ok: true,
+            settings,
+            ...(hookInstalled ? { hookInstalled: true } : {}),
+            ...(hookNeedsInstall ? { hookNeedsInstall: true } : {}),
+            ...(upgradeRequired ? { upgradeRequired: true } : {}),
+            ...(pendingResponder ? { pendingResponder: true } : {}),
+            ...(message ? { message } : {}),
+          };
+        } catch (error) {
+          if (
+            error instanceof EndpointOperationError &&
+            error.code === "endpoint_outcome_unknown"
+          ) {
+            const refreshed = await manager
+              .proxyGetPodiumSettings(peer.id)
+              .catch(() => undefined);
+            return {
+              endpointId: peer.id,
+              name: peer.name,
+              nodeId: peerNodeId,
+              ok: false,
+              outcomeUnknown: true,
+              ...(refreshed ? { settings: refreshed } : {}),
+              code: error.code,
+              message: error.message,
+            };
+          }
+          const err = toControlErrorResponse(
+            error,
+            `Failed to update Fleet Away Mode on peer ${peer.id}`,
+            `Failed to update Away Mode on "${peer.name}"`,
+          );
+          return {
+            endpointId: peer.id,
+            name: peer.name,
+            nodeId: peerNodeId,
+            ok: false,
+            code: err.body.code,
+            message: err.body.message,
+          };
+        }
+      };
+
+      const offlineTargetResults: FleetResult[] = [];
+      if (awayMode) {
+        for (const target of hookTargetByEndpoint.values()) {
+          if (target.endpointId === "local") {
+            continue;
+          }
+          if (onlinePeerIds.has(target.endpointId)) {
+            continue;
+          }
+          const known = endpointsById.get(target.endpointId);
+          offlineTargetResults.push({
+            endpointId: target.endpointId,
+            name: known?.name ?? target.endpointId,
+            ...(known?.nodeId ? { nodeId: known.nodeId } : {}),
+            ok: false,
+            skipped: true,
+            code: known ? "endpoint_offline" : "endpoint_not_found",
+            message: known
+              ? `Skipped "${known.name}" because it went offline before hook installation ran.`
+              : `Skipped unknown endpoint "${target.endpointId}".`,
+          });
+        }
+      }
+
+      const results = [
+        ...(await Promise.all([
+          runLocal(),
+          ...peers.map((peer) => runPeer(peer)),
+        ])),
+        ...offlineTargetResults,
+      ];
+      return { awayMode, results };
+    };
+
+    const queued = fleetAwayModeQueue.then(runFleet, runFleet);
+    fleetAwayModeQueue = queued.then(
+      () => undefined,
+      () => undefined,
+    );
+    const payload = await queued;
+    return c.json(payload, 200);
+  });
+
+  app.openapi(configureCopilotConnectorRoute, async (c) => {
+    c.header("Cache-Control", "no-store");
+    const { action } = c.req.valid("param");
+    const body = c.req.valid("json") ?? {};
+    try {
+      const target = resolveRemoteEndpointParam(c, body.endpointId);
+      if (target.scope === "remote") {
+        if (!options.canMutateHostConfig?.(c)) {
+          return c.json(
+            {
+              code: "workspace_forbidden",
+              message:
+                "Sign in to Podium on this host with an Admin key to manage a remote Copilot connector.",
+            },
+            403,
+          );
+        }
+        if (!body.ownerNodeId) {
+          return c.json(
+            {
+              code: "invalid_request",
+              message:
+                "ownerNodeId is required when managing a remote Copilot connector.",
+            },
+            400,
+          );
+        }
+        const result = await target.manager.proxyConfigureCopilotConnector(
+          target.endpointId,
+          action,
+          { ownerNodeId: body.ownerNodeId },
+        );
+        return c.json(result, 200);
+      }
+
+      const allowedLocal =
+        options.canManageLocalCopilotConnector?.(c) ??
+        options.canMutateHostConfig?.(c) ??
+        false;
+      if (!allowedLocal) {
+        return c.json(
+          {
+            code: "workspace_forbidden",
+            message:
+              "Sign in with an Admin key or manage the extension from a local Podium window.",
+          },
+          403,
+        );
+      }
+      if (
+        body.ownerNodeId &&
+        endpointManager &&
+        endpointManager.getLocalNodeInfo().nodeId !== body.ownerNodeId
+      ) {
+        return c.json(
+          {
+            code: "endpoint_modified",
+            message: "The target computer changed. Refresh and try again.",
+          },
+          409,
+        );
+      }
+      if (!options.configureCopilotConnector) {
+        return c.json(
+          { message: "Copilot connector management is unavailable." },
+          503,
+        );
+      }
+      try {
+        const result = await options.configureCopilotConnector(action);
+        return c.json(result, 200);
+      } catch {
+        return c.json(
+          {
+            message:
+              "Cannot update the Copilot extension. Check the Copilot home, permissions and any existing files.",
+          },
+          409,
+        );
+      }
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to ${action} Copilot connector`,
+        "Failed to update the Copilot extension",
+      );
+      return c.json(err.body, err.status);
+    }
   });
 
   let updatingWorkspaceAccess = false;
@@ -5280,20 +6000,123 @@ export function registerPodiumRoutes(
   });
 
   app.openapi(updatePodiumSettingsRoute, async (c) => {
-    if (!settingsController) {
-      return c.json({ message: "Podium settings controller unavailable" }, 503);
+    const { awayMode, endpointId, ownerNodeId } = c.req.valid("json");
+    try {
+      const target = resolveRemoteEndpointParam(c, endpointId);
+      if (target.scope === "remote") {
+        if (!options.canMutateHostConfig?.(c)) {
+          return c.json(
+            {
+              code: "admin_key_required",
+              message:
+                "Set a local Admin API Key in VS Code and sign in on this Podium host to change remote Away Mode.",
+            },
+            403,
+          );
+        }
+        if (!ownerNodeId) {
+          return c.json(
+            {
+              code: "invalid_request",
+              message:
+                "ownerNodeId is required when updating remote Away Mode.",
+            },
+            400,
+          );
+        }
+        const settings = await target.manager.proxySetAwayMode(
+          target.endpointId,
+          { awayMode, ownerNodeId },
+        );
+        return c.json(settings, 200);
+      }
+      if (!settingsController) {
+        return c.json(
+          { message: "Podium settings controller unavailable" },
+          503,
+        );
+      }
+      if (
+        ownerNodeId &&
+        endpointManager &&
+        endpointManager.getLocalNodeInfo().nodeId !== ownerNodeId
+      ) {
+        return c.json(
+          {
+            code: "endpoint_modified",
+            message: "The target computer changed. Refresh and try again.",
+          },
+          409,
+        );
+      }
+      const settings = await settingsController.setAwayMode(awayMode);
+      return c.json(settings, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to update Podium settings",
+        "Failed to update Podium settings",
+      );
+      return c.json(err.body, err.status);
     }
-    const { awayMode } = c.req.valid("json");
-    const settings = await settingsController.setAwayMode(awayMode);
-    return c.json(settings, 200);
   });
 
   app.openapi(installClaudeHookRoute, async (c) => {
-    if (!settingsController) {
-      return c.json({ message: "Podium settings controller unavailable" }, 503);
-    }
+    const body = c.req.valid("json") ?? {};
     try {
-      const settings = await settingsController.installClaudeHook();
+      const target = resolveRemoteEndpointParam(c, body.endpointId);
+      if (target.scope === "remote") {
+        if (!options.canMutateHostConfig?.(c)) {
+          return c.json(
+            {
+              code: "admin_key_required",
+              message:
+                "Set a local Admin API Key in VS Code and sign in on this Podium host to install a remote Claude hook.",
+            },
+            403,
+          );
+        }
+        if (!body.ownerNodeId) {
+          return c.json(
+            {
+              code: "invalid_request",
+              message:
+                "ownerNodeId is required when installing a remote Claude hook.",
+            },
+            400,
+          );
+        }
+        const settings = await target.manager.proxyInstallClaudeHook(
+          target.endpointId,
+          {
+            ownerNodeId: body.ownerNodeId,
+            allowPortRepair: body.allowPortRepair,
+          },
+        );
+        return c.json(settings, 200);
+      }
+      if (!settingsController) {
+        return c.json(
+          { message: "Podium settings controller unavailable" },
+          503,
+        );
+      }
+      if (
+        body.ownerNodeId &&
+        endpointManager &&
+        endpointManager.getLocalNodeInfo().nodeId !== body.ownerNodeId
+      ) {
+        return c.json(
+          {
+            code: "endpoint_modified",
+            message: "The target computer changed. Refresh and try again.",
+          },
+          409,
+        );
+      }
+      const settings = await settingsController.installClaudeHook({
+        allowPortRepair: body.allowPortRepair,
+      });
       return c.json(settings, 200);
     } catch (error) {
       const err = toHookConfigErrorResponse(
@@ -5306,10 +6129,55 @@ export function registerPodiumRoutes(
   });
 
   app.openapi(uninstallClaudeHookRoute, async (c) => {
-    if (!settingsController) {
-      return c.json({ message: "Podium settings controller unavailable" }, 503);
-    }
+    const { endpointId, ownerNodeId } = c.req.valid("query");
     try {
+      const target = resolveRemoteEndpointParam(c, endpointId);
+      if (target.scope === "remote") {
+        if (!options.canMutateHostConfig?.(c)) {
+          return c.json(
+            {
+              code: "admin_key_required",
+              message:
+                "Set a local Admin API Key in VS Code and sign in on this Podium host to remove a remote Claude hook.",
+            },
+            403,
+          );
+        }
+        if (!ownerNodeId) {
+          return c.json(
+            {
+              code: "invalid_request",
+              message:
+                "ownerNodeId is required when removing a remote Claude hook.",
+            },
+            400,
+          );
+        }
+        const settings = await target.manager.proxyUninstallClaudeHook(
+          target.endpointId,
+          { ownerNodeId },
+        );
+        return c.json(settings, 200);
+      }
+      if (!settingsController) {
+        return c.json(
+          { message: "Podium settings controller unavailable" },
+          503,
+        );
+      }
+      if (
+        ownerNodeId &&
+        endpointManager &&
+        endpointManager.getLocalNodeInfo().nodeId !== ownerNodeId
+      ) {
+        return c.json(
+          {
+            code: "endpoint_modified",
+            message: "The target computer changed. Refresh and try again.",
+          },
+          409,
+        );
+      }
       const settings = await settingsController.uninstallClaudeHook();
       return c.json(settings, 200);
     } catch (error) {
