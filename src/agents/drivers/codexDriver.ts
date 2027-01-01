@@ -972,7 +972,7 @@ function isBoilerplateUserMessage(text: string): boolean {
 }
 
 interface CodexCollabStateUpdate {
-  state?: SessionTaskState;
+  state: SessionTaskState;
   resultSummary?: string;
 }
 
@@ -987,7 +987,13 @@ function parseCodexCollabAgentState(
     if (lower === "completed" || lower === "shutdown") {
       return { state: "completed" };
     }
-    if (lower === "errored" || lower === "failed" || lower === "error") {
+    if (
+      lower === "errored" ||
+      lower === "failed" ||
+      lower === "error" ||
+      lower === "not_found" ||
+      lower === "notfound"
+    ) {
       return { state: "failed" };
     }
     if (
@@ -1005,8 +1011,8 @@ function parseCodexCollabAgentState(
   }
   // Tagged enum forms written by Codex v1 rollouts:
   // `{ completed: "text" | null }`, `{ errored: "msg" }`, `{ failed: "msg" }`,
-  // `{ interrupted: ... }`, `{ shutdown: ... }`, or camelCase app-server shape
-  // `{ status: "completed", message: "text" }`.
+  // `{ not_found: ... }`, `{ interrupted: ... }`, `{ shutdown: ... }`, or
+  // camelCase app-server shape `{ status: "completed", message: "text" }`.
   const statusStr = asString(rec.status)?.trim().toLowerCase();
   if (statusStr) {
     const base = parseCodexCollabAgentState(statusStr);
@@ -1025,11 +1031,19 @@ function parseCodexCollabAgentState(
       ...(msg ? { resultSummary: truncateTaskMultiline(msg, 2000) } : {}),
     };
   }
-  if ("errored" in rec || "failed" in rec || "error" in rec) {
+  if (
+    "errored" in rec ||
+    "failed" in rec ||
+    "error" in rec ||
+    "not_found" in rec ||
+    "notFound" in rec
+  ) {
     const msg = (
       asString(rec.errored) ??
       asString(rec.failed) ??
-      asString(rec.error)
+      asString(rec.error) ??
+      asString(rec.not_found) ??
+      asString(rec.notFound)
     )?.trim();
     return {
       state: "failed",
@@ -1090,6 +1104,27 @@ function parseCodexSubagentNotification(
 function isCodexCollabSpawnTool(tool: string | undefined): boolean {
   const lower = tool?.trim().toLowerCase();
   return lower === "spawn_agent" || lower === "spawnagent" || lower === "spawn";
+}
+
+function isCodexCollabResumeTool(tool: string | undefined): boolean {
+  const lower = tool?.trim().toLowerCase();
+  return (
+    lower === "send_input" ||
+    lower === "sendinput" ||
+    lower === "resume_agent" ||
+    lower === "resumeagent"
+  );
+}
+
+function isCodexCollabCloseTool(tool: string | undefined): boolean {
+  const lower = tool?.trim().toLowerCase();
+  return lower === "close_agent" || lower === "closeagent" || lower === "close";
+}
+
+function isCodexCollabTerminalState(
+  state: SessionTaskState | undefined,
+): state is "completed" | "failed" | "cancelled" {
+  return state === "completed" || state === "failed" || state === "cancelled";
 }
 
 function extractCodexCollabReceiverInfo(item: Record<string, unknown>): {
@@ -2391,11 +2426,13 @@ export class CodexRolloutNormalizer {
 
       case "CollabAgentToolCall": {
         // Codex CLI's `multi_agent_v1` writes `CollabAgentToolCall` items
-        // instead of `SubAgentActivity`. Project spawn/wait/close updates into
-        // `diskTasks` and bind `spawnCallToChildThread` so inline subagent cards
-        // expose `Open` and disk-only rollouts preserve task state.
+        // instead of `SubAgentActivity`. Project spawn/resume/wait/close
+        // updates into `diskTasks` and bind `spawnCallToChildThread` so inline
+        // subagent cards expose `Open` and disk-only rollouts preserve task state.
         const toolName = asString(item.tool);
         const isSpawn = isCodexCollabSpawnTool(toolName);
+        const isResume = isCodexCollabResumeTool(toolName);
+        const isClose = isCodexCollabCloseTool(toolName);
         const { receiverIds, nicknames } = extractCodexCollabReceiverInfo(item);
         if (receiverIds.length === 0) {
           return [];
@@ -2405,6 +2442,7 @@ export class CodexRolloutNormalizer {
         const model = asString(item.model)?.trim();
         const startedIso = isoFromEpochMs(payload.started_at_ms) ?? ts;
         const completedIso = isoFromEpochMs(payload.completed_at_ms) ?? ts;
+        const collabTerminalKey = itemId ? `collab:${itemId}` : undefined;
 
         if (isSpawn && itemId && receiverIds.length === 1) {
           this.spawnCallToChildThread.set(itemId, receiverIds[0]);
@@ -2421,47 +2459,101 @@ export class CodexRolloutNormalizer {
           const stateUpdate = agentsStates
             ? parseCodexCollabAgentState(agentsStates[childThreadId])
             : undefined;
-          const isTerminalState =
-            stateUpdate?.state === "completed" ||
-            stateUpdate?.state === "failed" ||
-            stateUpdate?.state === "cancelled";
+          const parsedState = stateUpdate?.state;
+          const isTerminalState = isCodexCollabTerminalState(parsedState);
+          const isActiveState = parsedState === "unknown";
+          const existingIsTerminal = isCodexCollabTerminalState(
+            existing?.state,
+          );
+          // Reopen a completed child when a new invocation (`send_input` /
+          // `resume_agent`) or an active `running` / `pending_init` observation
+          // starts another run on the same thread.
+          const isReopen =
+            !isSpawn &&
+            (isActiveState || (isResume && !isTerminalState)) &&
+            Boolean(existing ? existingIsTerminal : isResume);
 
-          if (!isSpawn && !existing && !isTerminalState) {
+          if (
+            !isSpawn &&
+            !isResume &&
+            !existing &&
+            !isTerminalState &&
+            !isActiveState
+          ) {
             continue;
           }
 
           const label =
             nickname || existing?.label || spawnInfo?.label || "Subagent";
           const detail =
+            (isResume && prompt
+              ? truncateTaskSingleLine(prompt, 240)
+              : undefined) ||
             existing?.detail ||
             spawnInfo?.detail ||
             (prompt ? truncateTaskSingleLine(prompt, 240) : undefined) ||
             model;
           const startedAt = isSpawn
             ? (spawnInfo?.startedAt ?? startedIso)
-            : (existing?.startedAt ?? startedIso);
+            : isReopen || (isResume && isTerminalState)
+              ? startedIso
+              : (existing?.startedAt ?? startedIso);
           let nextState: SessionTaskState = existing?.state ?? "unknown";
           let endedAt = existing?.endedAt;
           let durationMs = existing?.durationMs;
           let resultSummary = existing?.resultSummary;
+          let lastTerminalItemId = existing?.lastTerminalItemId;
 
           if (isSpawn) {
-            nextState = stateUpdate?.state ?? "unknown";
+            nextState = parsedState ?? "unknown";
             if (!isTerminalState) {
               endedAt = undefined;
               durationMs = undefined;
               resultSummary = undefined;
+              lastTerminalItemId = undefined;
             } else {
               endedAt = completedIso;
-              if (stateUpdate?.resultSummary) {
-                resultSummary = stateUpdate.resultSummary;
-              }
+              resultSummary = stateUpdate?.resultSummary;
+              lastTerminalItemId = collabTerminalKey;
             }
-          } else if (isTerminalState) {
-            nextState = stateUpdate!.state!;
-            endedAt = existing?.endedAt ?? completedIso;
-            if (stateUpdate?.resultSummary) {
-              resultSummary = stateUpdate.resultSummary;
+          } else if (isReopen) {
+            nextState = "unknown";
+            endedAt = undefined;
+            durationMs = undefined;
+            resultSummary = undefined;
+            lastTerminalItemId = undefined;
+          } else if (isTerminalState && stateUpdate) {
+            // `close_agent` tears down an already-finished child (often
+            // reporting bare `shutdown` without the earlier result/error):
+            // preserve the prior terminal outcome and summary.
+            if (isClose && existingIsTerminal && !stateUpdate.resultSummary) {
+              nextState = existing!.state;
+              endedAt = existing?.endedAt ?? completedIso;
+            } else {
+              // `wait` / `close_agent` snapshots repeat the same completion state
+              // for an already-finished run: keep the recorded `endedAt` and
+              // `resultSummary` when the observed state/summary did not change,
+              // while replacing stale fields if a new outcome arrives (e.g. a
+              // `send_input`/`resume_agent` run or a distinct outcome).
+              const isSameRunWaitObservation =
+                existingIsTerminal &&
+                !isResume &&
+                existing?.state === parsedState &&
+                (!stateUpdate.resultSummary ||
+                  !existing?.resultSummary ||
+                  existing.resultSummary === stateUpdate.resultSummary);
+              nextState = parsedState;
+              if (isSameRunWaitObservation) {
+                endedAt = existing?.endedAt ?? completedIso;
+                if (stateUpdate.resultSummary && !resultSummary) {
+                  resultSummary = stateUpdate.resultSummary;
+                }
+              } else {
+                endedAt = completedIso;
+                durationMs = undefined;
+                resultSummary = stateUpdate.resultSummary;
+                lastTerminalItemId = collabTerminalKey;
+              }
             }
           }
           if (endedAt && startedAt) {
@@ -2482,9 +2574,7 @@ export class CodexRolloutNormalizer {
               : existing?.originCallId
                 ? { originCallId: existing.originCallId }
                 : {}),
-            ...(existing?.lastTerminalItemId
-              ? { lastTerminalItemId: existing.lastTerminalItemId }
-              : {}),
+            ...(lastTerminalItemId ? { lastTerminalItemId } : {}),
             childSessionId,
             ...(existing?.agentPath ? { agentPath: existing.agentPath } : {}),
             state: nextState,
@@ -2823,28 +2913,56 @@ export class CodexRolloutNormalizer {
         const taskId = sanitizeTaskId("sub", subNotif.childId);
         const existing = this.diskTasks.get(taskId);
         const nextState = subNotif.update.state;
-        const isTerminal =
-          nextState === "completed" ||
-          nextState === "failed" ||
-          nextState === "cancelled";
-        if (existing && isTerminal) {
-          const endedAt = ts;
-          let durationMs = existing.durationMs;
-          if (existing.startedAt && endedAt) {
+        const notifId = asString(payload.id);
+        const notifKey = `notif:${notifId ?? ts}`;
+        if (existing && isCodexCollabTerminalState(nextState)) {
+          // Each `<subagent_notification>` represents a child turn finishing.
+          // Preserve timing/summary only when the notification duplicates an
+          // identical notification or mirrors a `wait` `CollabAgentToolCall`
+          // for the same run; otherwise drop stale timing/summary from earlier
+          // runs instead of inheriting them.
+          const isPriorRunTerminal = isCodexCollabTerminalState(existing.state);
+          const isDuplicateNotif =
+            isPriorRunTerminal && existing.lastTerminalItemId === notifKey;
+          const isMirrorOfWait =
+            isPriorRunTerminal &&
+            Boolean(existing.lastTerminalItemId?.startsWith("collab:")) &&
+            existing.state === nextState &&
+            (!subNotif.update.resultSummary ||
+              !existing.resultSummary ||
+              existing.resultSummary === subNotif.update.resultSummary);
+          const endedAt =
+            isDuplicateNotif || isMirrorOfWait ? (existing.endedAt ?? ts) : ts;
+          let durationMs: number | undefined;
+          if (!isPriorRunTerminal && existing.startedAt && endedAt) {
             const delta = Date.parse(endedAt) - Date.parse(existing.startedAt);
             if (Number.isFinite(delta) && delta >= 0) {
               durationMs = Math.round(delta);
             }
+          } else if (isDuplicateNotif || isMirrorOfWait) {
+            durationMs = existing.durationMs;
           }
-          this.diskTasks.set(taskId, {
+          const resultSummary =
+            isDuplicateNotif || isMirrorOfWait
+              ? (subNotif.update.resultSummary ?? existing.resultSummary)
+              : subNotif.update.resultSummary;
+          const nextTask: CodexDiskTaskProjection = {
             ...existing,
             state: nextState,
             endedAt,
-            ...(durationMs !== undefined ? { durationMs } : {}),
-            ...(subNotif.update.resultSummary
-              ? { resultSummary: subNotif.update.resultSummary }
-              : {}),
-          });
+            lastTerminalItemId: notifKey,
+          };
+          if (durationMs !== undefined) {
+            nextTask.durationMs = durationMs;
+          } else {
+            delete nextTask.durationMs;
+          }
+          if (resultSummary) {
+            nextTask.resultSummary = resultSummary;
+          } else {
+            delete nextTask.resultSummary;
+          }
+          this.diskTasks.set(taskId, nextTask);
         }
         return [];
       }
@@ -3383,11 +3501,11 @@ async function scanRolloutMetadata(
                   const subNotif = parseCodexSubagentNotification(text);
                   if (
                     subNotif &&
-                    (subNotif.update.state === "completed" ||
-                      subNotif.update.state === "failed" ||
-                      subNotif.update.state === "cancelled")
+                    isCodexCollabTerminalState(subNotif.update.state)
                   ) {
                     unknownSubagents.delete(subNotif.childId);
+                  } else if (subNotif && subNotif.update.state === "unknown") {
+                    unknownSubagents.add(subNotif.childId);
                   }
                 }
                 continue;
@@ -3418,7 +3536,9 @@ async function scanRolloutMetadata(
                   unknownSubagents.delete(childId);
                 }
               } else if (item?.type === "CollabAgentToolCall") {
-                const isSpawn = isCodexCollabSpawnTool(asString(item.tool));
+                const toolName = asString(item.tool);
+                const isSpawn = isCodexCollabSpawnTool(toolName);
+                const isResume = isCodexCollabResumeTool(toolName);
                 const { receiverIds } = extractCodexCollabReceiverInfo(item);
                 const agentsStates = asRecord(
                   item.agents_states ?? item.agentsStates,
@@ -3428,13 +3548,9 @@ async function scanRolloutMetadata(
                     ? parseCodexCollabAgentState(agentsStates[childId])
                     : undefined;
                   const state = stateUpdate?.state;
-                  if (
-                    state === "completed" ||
-                    state === "failed" ||
-                    state === "cancelled"
-                  ) {
+                  if (isCodexCollabTerminalState(state)) {
                     unknownSubagents.delete(childId);
-                  } else if (isSpawn) {
+                  } else if (isSpawn || isResume || state === "unknown") {
                     unknownSubagents.add(childId);
                   }
                 }

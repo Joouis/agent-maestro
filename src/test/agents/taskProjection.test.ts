@@ -775,6 +775,200 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
       assert.equal(waitTasks[0].state, "failed");
       assert.equal(waitTasks[0].resultSummary, "CHILD_FAILED_REASON");
       assert.equal(waitTasks[0].originCallId, spawnCallId);
+
+      // Verify `not_found` maps to `failed` in both normalizer and cold scan.
+      const notFoundWaitRecord = {
+        timestamp: "2027-01-01T12:06:39.000Z",
+        ordinal: 26,
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          thread_id: parentId,
+          turn_id: "turn_v1_3",
+          item: {
+            type: "CollabAgentToolCall",
+            id: "call_v1_wait_not_found",
+            tool: "wait",
+            status: "completed",
+            sender_thread_id: parentId,
+            receiver_thread_ids: [childId],
+            agents_states: {
+              [childId]: "not_found",
+            },
+          },
+          started_at_ms: 1798805199000,
+          completed_at_ms: 1798805199050,
+        },
+      };
+      const normalizerNotFound = new CodexRolloutNormalizer(
+        parentId,
+        "2027-01-01T12:06:32.000Z",
+      );
+      for (const rec of [...spawnRecords, notFoundWaitRecord]) {
+        normalizerNotFound.feedLine(JSON.stringify(rec));
+      }
+      const notFoundTasks = normalizerNotFound.getProjectedDiskTasks();
+      assert.equal(notFoundTasks.length, 1);
+      assert.equal(notFoundTasks[0].state, "failed");
+      await withTempDir("podium-codex-v1-notfound-", async (codexHome) => {
+        await writeCodexRollout(codexHome, parentId, {
+          cwd: "/workspace/demo",
+          includeTurn: false,
+          extraRecords: [...spawnRecords, notFoundWaitRecord] as Record<
+            string,
+            unknown
+          >[],
+        });
+        const { driver } = makeCodexDriver(codexHome);
+        try {
+          const sessions = await driver.listSessions();
+          const parent = sessions.find((s) => s.nativeId === parentId);
+          assert.ok(parent);
+          assert.equal(parent.activity?.unknown ?? 0, 0);
+        } finally {
+          driver.dispose();
+        }
+      });
+
+      // Verify `send_input` after completion reopens the task, clears stale
+      // timing/summary, re-adds the child to cold scan `unknown`, and records
+      // fresh timing + summary (or absence of summary) on the subsequent run.
+      const sendInputRecord = {
+        timestamp: "2027-01-01T12:06:40.000Z",
+        ordinal: 30,
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          thread_id: parentId,
+          turn_id: "turn_v1_4",
+          item: {
+            type: "CollabAgentToolCall",
+            id: "call_v1_send_input_01",
+            tool: "send_input",
+            status: "completed",
+            sender_thread_id: parentId,
+            receiver_thread_ids: [childId],
+            prompt: "Follow up on LICENSE file",
+            agents_states: {
+              [childId]: "running",
+            },
+          },
+          started_at_ms: 1798805200000,
+          completed_at_ms: 1798805200050,
+        },
+      };
+      normalizer.feedLine(JSON.stringify(sendInputRecord));
+      const reopenedTasks = normalizer.getProjectedDiskTasks();
+      assert.equal(reopenedTasks.length, 1);
+      assert.equal(reopenedTasks[0].state, "unknown");
+      assert.equal(reopenedTasks[0].endedAt, undefined);
+      assert.equal(reopenedTasks[0].durationMs, undefined);
+      assert.equal(reopenedTasks[0].resultSummary, undefined);
+      assert.equal(reopenedTasks[0].startedAt, "2027-01-01T12:06:40.000Z");
+
+      // Cold listSessions must count the resumed active child as unknown: 1.
+      await withTempDir("podium-codex-v1-resumed-", async (codexHome) => {
+        await writeCodexRollout(codexHome, parentId, {
+          cwd: "/workspace/demo",
+          includeTurn: false,
+          extraRecords: [
+            ...spawnRecords,
+            notifRecord,
+            sendInputRecord,
+          ] as Record<string, unknown>[],
+        });
+        const { driver } = makeCodexDriver(codexHome);
+        try {
+          const sessions = await driver.listSessions();
+          const parent = sessions.find((s) => s.nativeId === parentId);
+          assert.ok(parent);
+          assert.equal(parent.activity?.unknown, 1);
+        } finally {
+          driver.dispose();
+        }
+      });
+
+      // Second completion without text must NOT inherit the first run's summary
+      // and must compute duration relative to the reopened run's start time.
+      const secondNotifNoText = {
+        timestamp: "2027-01-01T12:06:42.500Z",
+        ordinal: 35,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "msg_v1_subnotif_2",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: `<subagent_notification>\n${JSON.stringify({
+                agent_path: childId,
+                status: { completed: null },
+              })}\n</subagent_notification>`,
+            },
+          ],
+        },
+      };
+      normalizer.feedLine(JSON.stringify(secondNotifNoText));
+      const secondDoneTasks = normalizer.getProjectedDiskTasks();
+      assert.equal(secondDoneTasks.length, 1);
+      assert.equal(secondDoneTasks[0].state, "completed");
+      assert.equal(secondDoneTasks[0].resultSummary, undefined);
+      assert.equal(secondDoneTasks[0].endedAt, "2027-01-01T12:06:42.500Z");
+      assert.equal(secondDoneTasks[0].durationMs, 2_500);
+
+      // A subsequent distinct `<subagent_notification>` without an intervening
+      // `CollabAgentToolCall` (e.g. second completion directly on disk) must
+      // also drop any prior summary/duration instead of retaining stale values.
+      const thirdNotifWithSummary = {
+        timestamp: "2027-01-01T12:06:45.000Z",
+        ordinal: 36,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "msg_v1_subnotif_3",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: `<subagent_notification>\n${JSON.stringify({
+                agent_path: childId,
+                status: { completed: "THIRD_SUMMARY" },
+              })}\n</subagent_notification>`,
+            },
+          ],
+        },
+      };
+      const fourthNotifNoSummary = {
+        timestamp: "2027-01-01T12:06:47.000Z",
+        ordinal: 37,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "msg_v1_subnotif_4",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: `<subagent_notification>\n${JSON.stringify({
+                agent_path: childId,
+                status: "completed",
+              })}\n</subagent_notification>`,
+            },
+          ],
+        },
+      };
+      normalizer.feedLine(JSON.stringify(thirdNotifWithSummary));
+      assert.equal(
+        normalizer.getProjectedDiskTasks()[0].resultSummary,
+        "THIRD_SUMMARY",
+      );
+      normalizer.feedLine(JSON.stringify(fourthNotifNoSummary));
+      const fourthDoneTasks = normalizer.getProjectedDiskTasks();
+      assert.equal(fourthDoneTasks[0].state, "completed");
+      assert.equal(fourthDoneTasks[0].resultSummary, undefined);
+      assert.equal(fourthDoneTasks[0].durationMs, undefined);
+      assert.equal(fourthDoneTasks[0].endedAt, "2027-01-01T12:06:47.000Z");
     });
 
     test("overlays live thread/backgroundTerminals/list, degrades gracefully on -32601, and downgrades on runtime close", async () => {
