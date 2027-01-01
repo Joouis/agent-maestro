@@ -661,6 +661,8 @@ interface ThreadRuntimeState {
   taskOutputBuffers: Map<string, BoundedTaskOutputBuffer>;
   /** Canonical shell `SessionTask.id`s confirmed as background shells (via live `backgroundTerminals/list` or background `item/completed`), retained alongside `taskOutputBuffers` until evicted so a final log refresh right after retirement never 404s before disk projection catches up. */
   confirmedBgShellTaskIds: Set<string>;
+  /** Canonical shell `SessionTask.id`s whose live `taskOutputBuffers` entry was evicted due to capacity, so `readTaskOutput` does not misreport an evicted non-empty log as an empty silent shell. */
+  evictedTaskOutputBufferIds: Set<string>;
   /** Set when `thread/backgroundTerminals/list` returns JSON-RPC `-32601` (unsupported). */
   bgTerminalsListUnsupported?: boolean;
   /** Set when `thread/backgroundTerminals/terminate` returns JSON-RPC `-32601` (unsupported). */
@@ -4200,15 +4202,15 @@ export class CodexDriver implements AgentDriver {
     );
   }
 
-  private appendCodexTaskOutput(
+  private ensureCodexTaskOutputBuffer(
     runtime: ThreadRuntimeState,
     taskId: string,
-    delta: string,
-  ): void {
+  ): BoundedTaskOutputBuffer {
     let buf = runtime.taskOutputBuffers.get(taskId);
     if (!buf) {
       buf = new BoundedTaskOutputBuffer();
       runtime.taskOutputBuffers.set(taskId, buf);
+      runtime.evictedTaskOutputBufferIds.delete(taskId);
       if (runtime.taskOutputBuffers.size > CODEX_MAX_TASK_OUTPUT_BUFFERS) {
         const activeLiveTaskIds = new Set<string>();
         for (const liveShell of runtime.liveBgTerminals.values()) {
@@ -4221,20 +4223,49 @@ export class CodexDriver implements AgentDriver {
           if (key === taskId || activeLiveTaskIds.has(key)) {
             continue;
           }
+          const evicted = runtime.taskOutputBuffers.get(key);
           runtime.taskOutputBuffers.delete(key);
           runtime.confirmedBgShellTaskIds.delete(key);
+          if (evicted && evicted.totalBytes > 0) {
+            runtime.evictedTaskOutputBufferIds.add(key);
+          }
         }
         while (runtime.taskOutputBuffers.size > CODEX_MAX_TASK_OUTPUT_BUFFERS) {
           const oldest = runtime.taskOutputBuffers.keys().next().value;
           if (!oldest || oldest === taskId) {
             break;
           }
+          const evicted = runtime.taskOutputBuffers.get(oldest);
           runtime.taskOutputBuffers.delete(oldest);
           runtime.confirmedBgShellTaskIds.delete(oldest);
+          if (evicted && evicted.totalBytes > 0) {
+            runtime.evictedTaskOutputBufferIds.add(oldest);
+          }
         }
       }
     }
+    return buf;
+  }
+
+  private appendCodexTaskOutput(
+    runtime: ThreadRuntimeState,
+    taskId: string,
+    delta: string,
+  ): void {
+    const buf = this.ensureCodexTaskOutputBuffer(runtime, taskId);
     buf.append(delta);
+  }
+
+  private reconcileCodexCompletedOutput(
+    runtime: ThreadRuntimeState,
+    taskId: string,
+    completedOutput: string,
+  ): void {
+    if (!completedOutput) {
+      return;
+    }
+    const buf = this.ensureCodexTaskOutputBuffer(runtime, taskId);
+    buf.reconcileCompletedOutput(completedOutput);
   }
 
   async readTaskOutput(
@@ -4272,15 +4303,26 @@ export class CodexDriver implements AgentDriver {
       isKnownLiveShell || isProjectedShell || isConfirmedBgShell
         ? runtime?.taskOutputBuffers.get(taskId)
         : undefined;
+    const diskBuf = activeTail?.normalizer.getDiskShellOutput(taskId);
+    if (liveBuf && diskBuf) {
+      // Prefer whichever buffer observed more bytes so a partial post-resume
+      // live delta buffer never shadows a fuller disk-persisted output, while
+      // an active/fuller live buffer still wins over a truncated disk summary.
+      return (
+        diskBuf.totalBytes > liveBuf.totalBytes ? diskBuf : liveBuf
+      ).readTail(options?.tailBytes);
+    }
     if (liveBuf) {
       return liveBuf.readTail(options?.tailBytes);
     }
-    if (isKnownLiveShell) {
-      return { content: "", truncated: false, totalBytes: 0 };
-    }
-    const diskBuf = activeTail?.normalizer.getDiskShellOutput(taskId);
     if (diskBuf) {
       return diskBuf.readTail(options?.tailBytes);
+    }
+    const wasEvictedNonEmpty = Boolean(
+      runtime?.evictedTaskOutputBufferIds.has(taskId),
+    );
+    if ((isKnownLiveShell || isConfirmedBgShell) && !wasEvictedNonEmpty) {
+      return { content: "", truncated: false, totalBytes: 0 };
     }
     if (!match) {
       throw new AgentControlError("task_not_found", "Task not found");
@@ -6510,6 +6552,7 @@ export class CodexDriver implements AgentDriver {
         liveBgTerminals: new Map(),
         taskOutputBuffers: new Map(),
         confirmedBgShellTaskIds: new Set(),
+        evictedTaskOutputBufferIds: new Set(),
         fileChangePathsByItemId: new Map(),
       };
       this.ephemeralClients.delete(client);
@@ -11477,6 +11520,7 @@ export class CodexDriver implements AgentDriver {
       liveBgTerminals: new Map(),
       taskOutputBuffers: new Map(),
       confirmedBgShellTaskIds: new Set(),
+      evictedTaskOutputBufferIds: new Set(),
       fileChangePathsByItemId: new Map(),
     };
     this.runtimes.set(nativeId, runtime);
@@ -11611,6 +11655,7 @@ export class CodexDriver implements AgentDriver {
         liveBgTerminals: new Map(),
         taskOutputBuffers: new Map(),
         confirmedBgShellTaskIds: new Set(),
+        evictedTaskOutputBufferIds: new Set(),
         fileChangePathsByItemId: new Map(),
       };
       this.runtimes.set(nativeId, runtime);
@@ -12017,8 +12062,12 @@ export class CodexDriver implements AgentDriver {
               item?.background === true;
             if (isBgShell) {
               runtime.confirmedBgShellTaskIds.add(taskId);
-              if (completedOutput && !runtime.taskOutputBuffers.has(taskId)) {
-                this.appendCodexTaskOutput(runtime, taskId, completedOutput);
+              if (completedOutput) {
+                this.reconcileCodexCompletedOutput(
+                  runtime,
+                  taskId,
+                  completedOutput,
+                );
               }
             } else {
               // Discard transient outputDelta buffers for ordinary foreground commands.
@@ -12414,11 +12463,8 @@ export class CodexDriver implements AgentDriver {
               item?.background === true;
             if (isBgShell) {
               parentRuntime.confirmedBgShellTaskIds.add(taskId);
-              if (
-                completedOutput &&
-                !parentRuntime.taskOutputBuffers.has(taskId)
-              ) {
-                this.appendCodexTaskOutput(
+              if (completedOutput) {
+                this.reconcileCodexCompletedOutput(
                   parentRuntime,
                   taskId,
                   completedOutput,

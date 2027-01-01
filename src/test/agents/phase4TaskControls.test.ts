@@ -161,6 +161,26 @@ suite(
         const bounded = decodeBoundedUtf8Tail(invalidBuf, 100, false, 30);
         assert.equal(bounded.truncated, true);
         assert.ok(Buffer.byteLength(bounded.content, "utf8") <= 30);
+
+        // Sustained 1-byte writes stay O(1) in a fixed-size circular byte ring without
+        // chunk-array explosion, and reconcileCompletedOutput fills missing pre-resume
+        // prefix bytes while preserving fuller live buffers over truncated aggregates.
+        const tiny = new BoundedTaskOutputBuffer(64);
+        for (let i = 0; i < 10_000; i++) {
+          tiny.append(String.fromCharCode(65 + (i % 26)));
+        }
+        assert.equal(tiny.totalBytes, 10_000);
+        const tinyTail = tiny.readTail(16);
+        assert.equal(tinyTail.truncated, true);
+        assert.equal(tinyTail.content.length, 16);
+
+        const resumed = new BoundedTaskOutputBuffer(64);
+        resumed.append("post-resume\n");
+        resumed.reconcileCompletedOutput("pre-resume\npost-resume\n");
+        assert.equal(resumed.readTail(64).content, "pre-resume\npost-resume\n");
+        // Truncated final aggregate must NOT overwrite a fuller streamed buffer.
+        resumed.reconcileCompletedOutput("short");
+        assert.equal(resumed.readTail(64).content, "pre-resume\npost-resume\n");
       });
 
       test("readSafeBoundedTailFile reads tail, trims split UTF-8, and rejects traversal/symlinks/hard-links/binary/foreign-uid/writable-root/no-ino", async () => {
@@ -772,6 +792,11 @@ suite(
               processId: "proc-bg-2",
               command: "npm test",
             },
+            {
+              itemId: "item-silent-3",
+              processId: "proc-silent-3",
+              command: "sleep 1",
+            },
           ];
           let terminateCalled = 0;
           const { driver, transports } = makeCodexDriver(codexHome, {
@@ -816,9 +841,10 @@ suite(
             );
             assert.equal(terminateCalled, 0);
 
-            // 2. Confirmed bg shell receives outputDelta, is retired FIRST by a `list` poll
-            // (making liveBgTerminals empty) and THEN receives `item/completed` without
-            // `isBackground` flag — retained buffer must NOT be discarded!
+            // 2. Confirmed bg shell receives partial post-resume outputDelta, is retired
+            // FIRST by a `list` poll (making liveBgTerminals empty) and THEN receives
+            // `item/completed` with fuller `aggregatedOutput` — retained buffer must NOT
+            // be discarded AND fuller aggregate replaces partial post-resume delta!
             transports[0].emitNotification(
               "item/commandExecution/outputDelta",
               {
@@ -840,6 +866,7 @@ suite(
                 id: "item-bg-2",
                 type: "commandExecution",
                 command: "npm test",
+                aggregatedOutput: "pre-resume-header\ntest-pass-final\n",
                 exitCode: 0,
               },
             });
@@ -847,7 +874,22 @@ suite(
               threadId,
               "shell-item-bg-2",
             );
-            assert.equal(finalLog.content, "test-pass-final\n");
+            assert.equal(
+              finalLog.content,
+              "pre-resume-header\ntest-pass-final\n",
+            );
+
+            // 3. Silent confirmed bg shell (zero output while running) retired by list poll
+            // MUST still return empty `{ content: "", totalBytes: 0 }` on final refresh!
+            const silentFinal = await driver.readTaskOutput(
+              threadId,
+              "shell-item-silent-3",
+            );
+            assert.deepEqual(silentFinal, {
+              content: "",
+              truncated: false,
+              totalBytes: 0,
+            });
           } finally {
             driver.dispose();
           }
