@@ -2304,6 +2304,11 @@ export function normalizeCopilotChildEventLine(
     const ts = asString(record.timestamp) ?? new Date().toISOString();
     if (type === "subagent.started") {
       if (recordToolCallId) {
+        if (target.completedCallIds?.has(recordToolCallId)) {
+          // Ignore delayed start for an already-completed invocation so it
+          // cannot revive an idle child or clobber a newer `activeCallId`.
+          return [];
+        }
         target.activeCallId = recordToolCallId;
       }
       state.turnRunning = true;

@@ -1704,6 +1704,22 @@ suite("Phase 3 Subagent Child Drill-Down & Show Subagents", () => {
           [],
           "delayed completion for superseded call-sub-1 must be ignored while call-sub-2 is running",
         );
+        const staleStart1 = normalizeCopilotChildEventLine(
+          JSON.stringify({
+            type: "subagent.started",
+            id: "sa-start-1-delayed",
+            timestamp: TS,
+            agentId: "agent-alpha",
+            data: { toolCallId: "call-sub-1" },
+          }),
+          childState,
+          dynamicTarget,
+        );
+        assert.deepEqual(
+          staleStart1,
+          [],
+          "delayed start for already-completed call-sub-1 must not overwrite active call-sub-2",
+        );
         assert.equal(childState.turnRunning, true);
         const done2 = normalizeCopilotChildEventLine(
           JSON.stringify({
@@ -1719,6 +1735,23 @@ suite("Phase 3 Subagent Child Drill-Down & Show Subagents", () => {
         assert.equal(done2.length, 1);
         assert.equal(done2[0]?.type, "turn_status");
         assert.equal(done2[0]?.status, "idle");
+        assert.equal(childState.turnRunning, false);
+        const staleStart2AfterIdle = normalizeCopilotChildEventLine(
+          JSON.stringify({
+            type: "subagent.started",
+            id: "sa-start-2-delayed",
+            timestamp: TS,
+            agentId: "agent-alpha",
+            data: { toolCallId: "call-sub-2" },
+          }),
+          childState,
+          dynamicTarget,
+        );
+        assert.deepEqual(
+          staleStart2AfterIdle,
+          [],
+          "delayed start for completed call-sub-2 must not revive idle child",
+        );
         assert.equal(childState.turnRunning, false);
 
         const driver = new CopilotDriver({
