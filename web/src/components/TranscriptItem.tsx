@@ -1925,6 +1925,7 @@ function groupTools(
         step.kind === "tool" &&
         (!previous || previous.has(step.seq) || step.orphan) &&
         step.status !== "error" &&
+        task?.state !== "failed" &&
         !isSubagentStep(step, task) &&
         !isUnresolvedBackgroundTask(step, task, superseded) &&
         !(step.status === "done" && step.unavailable)
@@ -1979,6 +1980,7 @@ function groupTools(
       step.kind === "tool" &&
       (!previous || previous.has(step.seq)) &&
       step.status !== "error" &&
+      task?.state !== "failed" &&
       !step.unavailable &&
       !isUnresolvedBackgroundTask(step, task, superseded) &&
       !step.orphan

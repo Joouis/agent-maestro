@@ -540,6 +540,11 @@ interface AgyNormalizerState {
       startedAt: string;
     }
   >;
+  /** Pending `send_message` wake-ups awaiting a `DONE` GENERIC result before resetting subagent outcome. */
+  pendingSubagentWakeByCallId?: Map<
+    string,
+    { canonicalSubId: string; ts: string }
+  >;
   /** Disk-projected shell, subagent, and timer tasks keyed by canonical task ID. */
   diskTasks?: Map<string, AgyDiskTaskState>;
   firstUserText?: string;
@@ -1232,15 +1237,10 @@ export function normalizeAgyTranscriptLine(
             const recipient = asString(args?.Recipient);
             if (recipient) {
               const canonicalSubId = sanitizeTaskId("sub", recipient);
-              const existingSub = state.diskTasks?.get(canonicalSubId);
-              if (existingSub) {
-                existingSub.state = "unknown";
-                existingSub.stateEvidence = "transcript";
-                existingSub.startedAt = ts;
-                existingSub.endedAt = undefined;
-                existingSub.durationMs = undefined;
-                existingSub.resultSummary = undefined;
-              }
+              (state.pendingSubagentWakeByCallId ??= new Map()).set(callId, {
+                canonicalSubId,
+                ts,
+              });
             }
           }
           push({
@@ -1318,6 +1318,7 @@ export function normalizeAgyTranscriptLine(
           : "agy-result-" + stepIndex);
       const rawContent = typeof entry.content === "string" ? entry.content : "";
       const launchMeta = state.taskLaunchMetaByCallId?.get(callId);
+      const pendingWake = state.pendingSubagentWakeByCallId?.get(callId);
       let taskRef: ToolTaskRef | undefined;
       if (status === "RUNNING") {
         const taskMatch = AGY_RUNNING_TASK_ID_PATTERN.exec(rawContent);
@@ -1452,9 +1453,20 @@ export function normalizeAgyTranscriptLine(
               originCallId: callId,
             });
             taskRef = { taskId: canonicalTimerId, kind: "timer" };
+          } else if (pendingWake) {
+            const existingSub = diskTasks.get(pendingWake.canonicalSubId);
+            if (existingSub) {
+              existingSub.state = "unknown";
+              existingSub.stateEvidence = "transcript";
+              existingSub.startedAt = pendingWake.ts;
+              existingSub.endedAt = undefined;
+              existingSub.durationMs = undefined;
+              existingSub.resultSummary = undefined;
+            }
           }
         }
         state.taskLaunchMetaByCallId?.delete(callId);
+        state.pendingSubagentWakeByCallId?.delete(callId);
       }
       const cleaned = rawContent
         .replace(TRANSCRIPT_TIMESTAMP_HEADER_PATTERN, "")

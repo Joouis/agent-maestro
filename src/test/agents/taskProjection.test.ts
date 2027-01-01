@@ -2681,6 +2681,119 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
       assert.equal(reusedShell.exitCode, undefined);
       assert.equal(reusedShell.endedAt, undefined);
 
+      // Delayed disk `shell_completed` whose `startedAt` predates the new launch
+      // (`call-sh-2`, started at 12:01:00Z) MUST still emit `agent_notice` while
+      // leaving `shell-0` untouched (`unknown`, `originCallId: "call-sh-2"`).
+      const staleShellEvents = normalizeCopilotEventLine(
+        JSON.stringify({
+          type: "system.notification",
+          id: "sh1-n-delayed",
+          timestamp: "2026-12-31T12:01:05Z",
+          data: {
+            content: "Run 1 late exit",
+            kind: {
+              type: "shell_completed",
+              shellId: "0",
+              exitCode: 1,
+              startedAt: Date.parse("2026-12-31T12:00:00Z"),
+            },
+          },
+        }),
+        state,
+      );
+      assert.equal(
+        staleShellEvents.some((e) => e.type === "agent_notice"),
+        true,
+        "stale shell_completed must still preserve historical agent_notice",
+      );
+      assert.equal(
+        reusedShell.state,
+        "unknown",
+        "delayed disk shell_completed predating new launch must not overwrite shell-0",
+      );
+      assert.equal(reusedShell.originCallId, "call-sh-2");
+      assert.equal(reusedShell.exitCode, undefined);
+
+      // Delayed root `tool.execution_complete` for a superseded subagent call (`call-old`)
+      // MUST retain its `tool_result` event while NOT overwriting `call-new`'s task!
+      const delayedRootLines: unknown[] = [
+        {
+          type: "tool.execution_start",
+          id: "sub-old-s",
+          timestamp: "2026-12-31T12:02:00Z",
+          data: {
+            toolCallId: "call-sub-old",
+            toolName: "task",
+            arguments: { agent_type: "explore", description: "Old pass" },
+          },
+        },
+        {
+          type: "subagent.started",
+          id: "sub-old-st",
+          timestamp: "2026-12-31T12:02:01Z",
+          agentId: "agent-reuse-root",
+          data: { toolCallId: "call-sub-old", agentDisplayName: "Reuse Root" },
+        },
+        {
+          type: "tool.execution_start",
+          id: "sub-new-s",
+          timestamp: "2026-12-31T12:02:10Z",
+          data: {
+            toolCallId: "call-sub-new",
+            toolName: "task",
+            arguments: { agent_type: "explore", description: "New pass" },
+          },
+        },
+        {
+          type: "subagent.started",
+          id: "sub-new-st",
+          timestamp: "2026-12-31T12:02:11Z",
+          agentId: "agent-reuse-root",
+          data: { toolCallId: "call-sub-new", agentDisplayName: "Reuse Root" },
+        },
+      ];
+      for (const line of delayedRootLines) {
+        normalizeCopilotEventLine(JSON.stringify(line), state);
+      }
+      const delayedRootCompleteEvents = normalizeCopilotEventLine(
+        JSON.stringify({
+          type: "tool.execution_complete",
+          id: "sub-old-c",
+          timestamp: "2026-12-31T12:02:15Z",
+          data: {
+            toolCallId: "call-sub-old",
+            success: false,
+            result: { content: "Old run timed out" },
+          },
+        }),
+        state,
+      );
+      assert.equal(
+        delayedRootCompleteEvents.some(
+          (e) => e.type === "tool_result" && e.callId === "call-sub-old",
+        ),
+        true,
+        "delayed root tool.execution_complete must still emit its tool_result",
+      );
+      const reuseRootTask = (
+        state as {
+          diskTasks?: Map<
+            string,
+            { id: string; originCallId?: string; state: string }
+          >;
+        }
+      ).diskTasks?.get("sub-agent-reuse-root");
+      assert.equal(
+        reuseRootTask?.originCallId,
+        "call-sub-new",
+        "delayed root tool.execution_complete for superseded call must not overwrite originCallId",
+      );
+      assert.equal(
+        reuseRootTask?.state,
+        "unknown",
+        "delayed root tool.execution_complete for superseded call must not mark newer run failed",
+      );
+
       // 2. Out-of-order ghost `sub-call-*` cleanup + `fileReplaced` replay stays `unknown`/`transcript`.
       await withTempDir("podium-p1-copilot-r1-", async (tmpDir) => {
         const copilotHome = path.join(tmpDir, "copilot");
@@ -3213,6 +3326,75 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
           );
           assert.equal(replayedReusedShell.stateEvidence, "transcript");
           assert.equal(replayedReusedShell.exitCode, undefined);
+
+          // Live runtime guard: launch a fresh live `shell-0` at 12:08:00Z, then
+          // deliver a delayed `shell_completed` whose `startedAt` is 12:07:01Z ->
+          // MUST keep `shell-0` running in both liveTaskMeta and backgroundTasks!
+          await fs.appendFile(
+            eventsPath,
+            jsonl(
+              {
+                type: "tool.execution_start",
+                id: "live-sh-new-1",
+                timestamp: "2026-12-31T12:08:00Z",
+                data: {
+                  toolCallId: "call-live-sh-new",
+                  toolName: "bash",
+                  arguments: { command: "sleep 300", mode: "async" },
+                },
+              },
+              {
+                type: "tool.execution_complete",
+                id: "live-sh-new-2",
+                timestamp: "2026-12-31T12:08:01Z",
+                data: {
+                  toolCallId: "call-live-sh-new",
+                  success: true,
+                  result: { content: "Started async shell (shellId: 0)" },
+                },
+              },
+            ),
+            "utf8",
+          );
+          const snapLiveShell = await driver.refreshTaskSnapshot(sid);
+          assert.equal(
+            snapLiveShell?.tasks.find((t) => t.id === "shell-0")?.state,
+            "running",
+          );
+          assert.equal(snapLiveShell?.counts.backgroundRunning, 1);
+
+          transport.emit({
+            jsonrpc: "2.0",
+            method: "github.com/copilot/sessionEvent",
+            params: {
+              sessionId: sid,
+              type: "system.notification",
+              timestamp: "2026-12-31T12:08:05Z",
+              data: {
+                kind: {
+                  type: "shell_completed",
+                  shellId: "0",
+                  exitCode: 0,
+                  startedAt: Date.parse("2026-12-31T12:07:01Z"),
+                },
+              },
+            },
+          });
+          await sleep(25);
+          const snapAfterStaleLiveShell = driver.getCachedTaskSnapshot(sid);
+          const liveShellAfterStale = snapAfterStaleLiveShell?.tasks.find(
+            (t) => t.id === "shell-0",
+          );
+          assert.equal(
+            liveShellAfterStale?.state,
+            "running",
+            "delayed live shell_completed predating current shell launch must not mark it completed",
+          );
+          assert.equal(
+            snapAfterStaleLiveShell?.counts.backgroundRunning,
+            1,
+            "delayed live shell_completed must not remove active shell from tracker",
+          );
         } finally {
           driver.dispose();
         }
@@ -3393,16 +3575,24 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
               args: {
                 Recipient:
                   ANTIGRAVITY_BACKGROUND_TASK_FIXTURES.childConversationId,
-                Message: "Do a follow-up pass",
+                Message: "Failed delivery attempt",
               },
             },
           ],
+        },
+        {
+          step_index: 20,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "ERROR",
+          created_at: "2026-12-31T11:17:01Z",
+          content: "Child conversation unreachable",
         },
       ];
       for (const rec of extraRecords) {
         normalizeAgyTranscriptLine(JSON.stringify(rec), state);
       }
-      const updatedTasks = Array.from(
+      const afterFailedSendTasks = Array.from(
         (
           state as {
             diskTasks?: Map<
@@ -3418,16 +3608,79 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
           }
         ).diskTasks?.values() ?? [],
       );
-      const runningTimer = updatedTasks.find((t) => t.id === "timer-task-17");
+      const runningTimer = afterFailedSendTasks.find(
+        (t) => t.id === "timer-task-17",
+      );
       assert.ok(runningTimer, "expected timer-task-17");
       assert.equal(runningTimer.kind, "timer");
       assert.equal(runningTimer.state, "completed");
       assert.equal(
-        updatedTasks.some((t) => t.id === "shell-task-17"),
+        afterFailedSendTasks.some((t) => t.id === "shell-task-17"),
         false,
         "must not create duplicate shell-task-17 for scheduled timer notice",
       );
-      const wokenSub = updatedTasks.find(
+      const subAfterFailedSend = afterFailedSendTasks.find(
+        (t) =>
+          t.id ===
+          `sub-${ANTIGRAVITY_BACKGROUND_TASK_FIXTURES.childConversationId}`,
+      );
+      assert.ok(subAfterFailedSend);
+      assert.equal(
+        subAfterFailedSend.state,
+        "completed",
+        "failed send_message must NOT erase prior confirmed subagent completion",
+      );
+      assert.ok(
+        subAfterFailedSend.resultSummary?.includes("AGY_SUB_OK"),
+        "failed send_message must preserve prior subagent resultSummary",
+      );
+
+      // Now a succeeding `send_message` (GENERIC DONE) resets prior terminal outcome.
+      for (const rec of [
+        {
+          step_index: 21,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-31T11:17:10Z",
+          tool_calls: [
+            {
+              name: "send_message",
+              args: {
+                Recipient:
+                  ANTIGRAVITY_BACKGROUND_TASK_FIXTURES.childConversationId,
+                Message: "Do a follow-up pass",
+              },
+            },
+          ],
+        },
+        {
+          step_index: 22,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-31T11:17:11Z",
+          content: "Delivered message to subagent",
+        },
+      ]) {
+        normalizeAgyTranscriptLine(JSON.stringify(rec), state);
+      }
+      const wokenSub = Array.from(
+        (
+          state as {
+            diskTasks?: Map<
+              string,
+              {
+                id: string;
+                kind: string;
+                state: string;
+                endedAt?: string;
+                resultSummary?: string;
+              }
+            >;
+          }
+        ).diskTasks?.values() ?? [],
+      ).find(
         (t) =>
           t.id ===
           `sub-${ANTIGRAVITY_BACKGROUND_TASK_FIXTURES.childConversationId}`,

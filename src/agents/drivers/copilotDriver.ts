@@ -1584,38 +1584,49 @@ export function normalizeCopilotEventLine(
           typeof kind?.startedAt === "number" && Number.isFinite(kind.startedAt)
             ? kind.startedAt
             : undefined;
-        const startedAt =
-          existing?.startedAt ??
-          (startedAtMs !== undefined
-            ? new Date(startedAtMs).toISOString()
-            : undefined);
         const endedMs = Date.parse(ts);
-        const startMs = startedAt ? Date.parse(startedAt) : Number.NaN;
-        const durationMs =
-          Number.isFinite(endedMs) &&
-          Number.isFinite(startMs) &&
-          endedMs >= startMs
-            ? endedMs - startMs
-            : undefined;
-        const label =
-          existing?.label ??
-          truncateTaskSingleLine(asString(kind?.description), 160) ??
-          `Shell ${rawShellId}`;
-        diskTasks.set(canonicalId, {
-          ...(existing ?? {
-            id: canonicalId,
-            kind: "shell",
-            nativeTaskId: rawShellId,
+        const existingStartMs = existing?.startedAt
+          ? Date.parse(existing.startedAt)
+          : Number.NaN;
+        const isStaleShellNotice = Boolean(
+          existing &&
+          Number.isFinite(existingStartMs) &&
+          ((startedAtMs !== undefined && startedAtMs < existingStartMs) ||
+            (Number.isFinite(endedMs) && endedMs < existingStartMs)),
+        );
+        if (!isStaleShellNotice) {
+          const startedAt =
+            existing?.startedAt ??
+            (startedAtMs !== undefined
+              ? new Date(startedAtMs).toISOString()
+              : undefined);
+          const startMs = startedAt ? Date.parse(startedAt) : Number.NaN;
+          const durationMs =
+            Number.isFinite(endedMs) &&
+            Number.isFinite(startMs) &&
+            endedMs >= startMs
+              ? endedMs - startMs
+              : undefined;
+          const label =
+            existing?.label ??
+            truncateTaskSingleLine(asString(kind?.description), 160) ??
+            `Shell ${rawShellId}`;
+          diskTasks.set(canonicalId, {
+            ...(existing ?? {
+              id: canonicalId,
+              kind: "shell",
+              nativeTaskId: rawShellId,
+              label,
+            }),
             label,
-          }),
-          label,
-          state: notice.status,
-          stateEvidence: "transcript",
-          ...(startedAt ? { startedAt } : {}),
-          endedAt: ts,
-          ...(durationMs !== undefined ? { durationMs } : {}),
-          ...(exitCode !== undefined ? { exitCode } : {}),
-        });
+            state: notice.status,
+            stateEvidence: "transcript",
+            ...(startedAt ? { startedAt } : {}),
+            endedAt: ts,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(exitCode !== undefined ? { exitCode } : {}),
+          });
+        }
       }
     } else if (
       kindType === "agent_idle" ||
@@ -1997,7 +2008,11 @@ export function normalizeCopilotEventLine(
         if (mappedTaskId) {
           taskRef = { taskId: mappedTaskId, kind: "subagent" };
           const subTask = state.diskTasks?.get(mappedTaskId);
-          if (subTask) {
+          const isStaleCall = Boolean(
+            state.supersededSubagentCallIds?.has(callId) ||
+            (subTask?.originCallId && subTask.originCallId !== callId),
+          );
+          if (subTask && !isStaleCall) {
             subTask.originCallId = callId;
             if (isError && subTask.state === "unknown") {
               subTask.state = "failed";
@@ -8646,22 +8661,33 @@ export class CopilotDriver implements AgentDriver {
         return false;
       }
       const canonicalId = sanitizeTaskId("shell", rawShellId);
-      state.unverifiedReplayIds.delete(canonicalId);
       const prevMeta = state.liveTaskMeta.get(canonicalId);
-      const exitCode =
-        typeof kind?.exitCode === "number" ? kind.exitCode : undefined;
-      const shellState: "completed" | "failed" =
-        exitCode === undefined || exitCode === 0 ? "completed" : "failed";
       const startedAtMs =
         typeof kind?.startedAt === "number" && Number.isFinite(kind.startedAt)
           ? kind.startedAt
           : undefined;
+      const endedMs = timestamp ? Date.parse(timestamp) : Number.NaN;
+      const prevStartMs = prevMeta?.startedAt
+        ? Date.parse(prevMeta.startedAt)
+        : Number.NaN;
+      if (
+        prevMeta &&
+        Number.isFinite(prevStartMs) &&
+        ((startedAtMs !== undefined && startedAtMs < prevStartMs) ||
+          (Number.isFinite(endedMs) && endedMs < prevStartMs))
+      ) {
+        return false;
+      }
+      state.unverifiedReplayIds.delete(canonicalId);
+      const exitCode =
+        typeof kind?.exitCode === "number" ? kind.exitCode : undefined;
+      const shellState: "completed" | "failed" =
+        exitCode === undefined || exitCode === 0 ? "completed" : "failed";
       const startedAt =
         prevMeta?.startedAt ??
         (startedAtMs !== undefined
           ? new Date(startedAtMs).toISOString()
           : undefined);
-      const endedMs = timestamp ? Date.parse(timestamp) : Number.NaN;
       const startMs = startedAt ? Date.parse(startedAt) : Number.NaN;
       const durationMs =
         Number.isFinite(endedMs) &&

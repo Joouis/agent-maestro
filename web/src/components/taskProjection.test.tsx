@@ -1957,4 +1957,255 @@ describe("Phase 1 task projection & inline presentation", () => {
       );
     });
   });
+
+  it("keeps failed background shells outside collapsed tool groups in both standard and Antigravity batch paths", () => {
+    const events: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: TS,
+        turnId: "t1",
+        type: "user_message",
+        id: "u1",
+        text: "Run commands",
+      },
+      {
+        seq: 2,
+        ts: TS,
+        turnId: "t1",
+        type: "tool_call",
+        callId: "call-ok-1",
+        name: "Bash",
+        kind: "command",
+        summary: "echo ok",
+        status: "running",
+      },
+      {
+        seq: 3,
+        ts: TS,
+        turnId: "t1",
+        type: "tool_result",
+        callId: "call-ok-1",
+        output: "ok",
+      },
+      {
+        seq: 4,
+        ts: TS,
+        turnId: "t1",
+        type: "tool_call",
+        callId: "call-bg-fail",
+        name: "Bash",
+        kind: "command",
+        summary: "false",
+        status: "running",
+      },
+      {
+        seq: 5,
+        ts: TS,
+        turnId: "t1",
+        type: "tool_result",
+        callId: "call-bg-fail",
+        output: "Started in background",
+        backgrounded: true,
+        task: { taskId: "shell-fail-1", kind: "shell" },
+      },
+      {
+        seq: 6,
+        ts: TS,
+        turnId: "t1",
+        type: "tool_call",
+        callId: "call-ok-2",
+        name: "Bash",
+        kind: "command",
+        summary: "echo ok2",
+        status: "running",
+      },
+      {
+        seq: 7,
+        ts: TS,
+        turnId: "t1",
+        type: "tool_result",
+        callId: "call-ok-2",
+        output: "ok2",
+      },
+      {
+        seq: 8,
+        ts: TS,
+        turnId: "t1",
+        type: "assistant_text",
+        id: "a1",
+        phase: "final",
+        text: "Done.",
+      },
+      {
+        seq: 9,
+        ts: TS,
+        turnId: "t1",
+        type: "turn_status",
+        status: "idle",
+        completion: { outcome: "completed", durationMs: 500 },
+      },
+    ];
+    const snap = makeSnapshot([
+      makeTask({
+        id: "shell-fail-1",
+        kind: "shell",
+        originCallId: "call-bg-fail",
+        label: "false",
+        state: "failed",
+        stateEvidence: "transcript",
+        exitCode: 2,
+      }),
+    ]);
+    const blocks = buildTranscriptBlocks(
+      events,
+      false,
+      "claude",
+      [],
+      indexTurns(events, "claude", false, [], { taskSnapshot: snap }),
+    );
+    const taskLookup = buildTaskLookup(snap);
+    const { container } = render(
+      <>
+        {blocks.map((block) => (
+          <TranscriptBlockView
+            key={block.kind === "work_log" ? block.key : block.seq}
+            block={block}
+            taskLookup={taskLookup}
+          />
+        ))}
+      </>,
+    );
+    // The failed background shell must NOT be hidden inside a collapsed "Ran 3 commands" tool group!
+    expect(
+      screen.queryByRole("button", { name: /Ran 3 commands/i }),
+    ).toBeNull();
+    expect(
+      container.querySelector('[data-reading-step="tool:call-bg-fail"]'),
+    ).toBeTruthy();
+    expect(screen.getByText(/Failed in background · exit 2/)).toBeTruthy();
+
+    // Also verify the Antigravity parallel batch path (`agy-step-*`) excludes failed background shells!
+    const agyEvents: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: TS,
+        turnId: "t1",
+        type: "user_message",
+        id: "u1",
+        text: "Run parallel commands",
+      },
+      {
+        seq: 2,
+        ts: TS,
+        turnId: "t1",
+        type: "tool_call",
+        callId: "agy-step-10-0",
+        name: "run_command",
+        kind: "command",
+        summary: "echo a",
+        status: "running",
+      },
+      {
+        seq: 3,
+        ts: TS,
+        turnId: "t1",
+        type: "tool_call",
+        callId: "agy-step-10-1",
+        name: "run_command",
+        kind: "command",
+        summary: "bg fail",
+        status: "running",
+      },
+      {
+        seq: 4,
+        ts: TS,
+        turnId: "t1",
+        type: "tool_call",
+        callId: "agy-step-10-2",
+        name: "run_command",
+        kind: "command",
+        summary: "echo c",
+        status: "running",
+      },
+      {
+        seq: 5,
+        ts: TS,
+        turnId: "t1",
+        type: "tool_result",
+        callId: "agy-step-10-0",
+        output: "a",
+      },
+      {
+        seq: 6,
+        ts: TS,
+        turnId: "t1",
+        type: "tool_result",
+        callId: "agy-step-10-1",
+        output: "Running in background",
+        backgrounded: true,
+        task: { taskId: "shell-task-11", kind: "shell" },
+      },
+      {
+        seq: 7,
+        ts: TS,
+        turnId: "t1",
+        type: "tool_result",
+        callId: "agy-step-10-2",
+        output: "c",
+      },
+      {
+        seq: 8,
+        ts: TS,
+        turnId: "t1",
+        type: "assistant_text",
+        id: "a1",
+        phase: "final",
+        text: "Done.",
+      },
+      {
+        seq: 9,
+        ts: TS,
+        turnId: "t1",
+        type: "turn_status",
+        status: "idle",
+        completion: { outcome: "completed", durationMs: 500 },
+      },
+    ];
+    const agySnap = makeSnapshot([
+      makeTask({
+        id: "shell-task-11",
+        kind: "shell",
+        originCallId: "agy-step-10-1",
+        label: "bg fail",
+        state: "failed",
+        stateEvidence: "transcript",
+        exitCode: 7,
+      }),
+    ]);
+    const agyBlocks = buildTranscriptBlocks(
+      agyEvents,
+      false,
+      "antigravity",
+      [],
+      indexTurns(agyEvents, "antigravity", false, [], {
+        taskSnapshot: agySnap,
+      }),
+    );
+    const agyLookup = buildTaskLookup(agySnap);
+    const agyRender = render(
+      <>
+        {agyBlocks.map((block) => (
+          <TranscriptBlockView
+            key={block.kind === "work_log" ? block.key : block.seq}
+            block={block}
+            taskLookup={agyLookup}
+          />
+        ))}
+      </>,
+    );
+    expect(
+      agyRender.queryByRole("button", { name: /Ran 3 commands/i }),
+    ).toBeNull();
+    expect(agyRender.getByText(/Failed in background · exit 7/)).toBeTruthy();
+  });
 });
