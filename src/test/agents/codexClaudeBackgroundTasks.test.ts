@@ -221,7 +221,7 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
             const pending: PendingInteraction = interactionEv.event.interaction;
             assert.strictEqual(pending.sessionId, `codex:${parentId}`);
             assert.deepStrictEqual(pending.origin, {
-              taskId: childId,
+              taskId: `sub-${childId}`,
               childSessionId: `codex:${childId}`,
               label: "Hypatia (/root/write_file)",
             });
@@ -274,7 +274,7 @@ suite("Phase 0b Codex & Claude background tasks and subagents", () => {
             assert.strictEqual(pendingList.length, 1);
             assert.strictEqual(pendingList[0].kind, "user_input");
             assert.strictEqual(pendingList[0].actions, undefined);
-            assert.strictEqual(pendingList[0].origin?.taskId, childId);
+            assert.strictEqual(pendingList[0].origin?.taskId, `sub-${childId}`);
 
             transport.emitNotification("serverRequest/resolved", {
               threadId: childId,

@@ -46,6 +46,8 @@ import {
   type InteractionReply,
   MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
+  type PendingInteractionOrigin,
+  type ReadTaskOutputOptions,
   type SendMessageInput,
   type SendMessageResult,
   type SessionActivitySummary,
@@ -62,6 +64,9 @@ import {
   type SessionTaskSnapshot,
   type SessionTaskState,
   type SessionTaskUsage,
+  type StopTaskInput,
+  type StopTaskResult,
+  type TaskOutputResult,
   type ToolKind,
   type ToolTaskRef,
   type TurnFinishOutcome,
@@ -111,6 +116,7 @@ import {
   openSafeRegularFile,
   parseSerializedCwdIdentity,
   probePidLiveness,
+  readSafeBoundedTailFile,
   reverifyDirIdentity,
   serializeCwdIdentity,
   unlinkOwnedStagingFile,
@@ -420,6 +426,10 @@ export interface ClaudeDriverOptions {
   isTrustedWorkspacePath?: (canonicalCwd: string) => Promise<boolean>;
   /** Override `os.homedir()` for deterministic profile/trust tests. */
   getHomedir?: () => string;
+  /** Override `/tmp` root directory for deterministic Linux task log tests. */
+  getTmpDir?: () => string;
+  /** Override `process.getuid()` for deterministic Linux task log ownership tests. */
+  getUid?: () => number | undefined;
   /** Override background-task inactivity ceiling (default 30 min; for unit tests). */
   backgroundIdleMaxMs?: number;
   /** Override task log file stat probe (for unit tests). */
@@ -467,6 +477,10 @@ interface ClaudeLiveTaskMeta {
   id: string;
   nativeTaskId: string;
   kind: SessionTaskKind;
+  /** Raw `task_type` reported by Claude Code (`local_bash`, `local_agent`, etc.). */
+  nativeTaskType?: string;
+  /** Snapshot `revision` at which this live invocation was launched/relaunched (used to reject stale Stop clicks targeting a reused task ID from an earlier invocation). */
+  launchedAtRevision?: number;
   label?: string;
   detail?: string;
   resultSummary?: string;
@@ -567,6 +581,8 @@ interface ClaudeRuntimeState {
   unstampedBgSnapshotDiskTimestampFloorMs?: number;
   /** Consecutive idle-release transcript refresh failures (bounded retry before releasing an unverified runtime). */
   idleTailErrorCount?: number;
+  /** Latched to `true` if this Claude CLI version rejects `stop_task` as unsupported. */
+  stopTaskUnsupported?: boolean;
   activityEmitTimer?: NodeJS.Timeout;
   lastEmittedActivity?: SessionActivitySummary;
 }
@@ -3245,6 +3261,8 @@ export class ClaudeDriver implements AgentDriver {
     canonicalCwd: string,
   ) => Promise<boolean>;
   private readonly getHomedirFn: () => string;
+  private readonly getTmpDirFn: () => string;
+  private readonly getUidFn: () => number | undefined;
   private readonly backgroundIdleMaxMs: number;
   private readonly probeTaskLogActivityFn?: ManagedBackgroundTaskTrackerOptions["probeLogActivity"];
 
@@ -3394,6 +3412,8 @@ export class ClaudeDriver implements AgentDriver {
       options.createStreamClient ?? ((opts) => new ClaudeStreamClient(opts));
     this.isTrustedWorkspacePathFn = options.isTrustedWorkspacePath;
     this.getHomedirFn = options.getHomedir ?? os.homedir;
+    this.getTmpDirFn = options.getTmpDir ?? (() => "/tmp");
+    this.getUidFn = options.getUid ?? (() => process.getuid?.());
     this.backgroundIdleMaxMs =
       options.backgroundIdleMaxMs ?? DEFAULT_BACKGROUND_IDLE_MAX_MS;
     this.probeTaskLogActivityFn =
@@ -3646,6 +3666,12 @@ export class ClaudeDriver implements AgentDriver {
             });
             activeCanonicalIds.add(cid);
             const isRelaunch = Boolean(prev && prev.state !== "running");
+            const prevRev =
+              this.taskProjection.getCached(nativeId)?.revision ?? 0;
+            const nextLaunchRevision =
+              !prev || isRelaunch
+                ? prevRev + 1
+                : (prev.launchedAtRevision ?? prevRev);
             const hasConfirmedNewerStart = Boolean(
               isRelaunch &&
               explicitStartMs !== undefined &&
@@ -3669,6 +3695,12 @@ export class ClaudeDriver implements AgentDriver {
                     state: "running" as const,
                   })),
               kind,
+              launchedAtRevision: nextLaunchRevision,
+              ...(taskType
+                ? { nativeTaskType: taskType }
+                : isRelaunch
+                  ? { nativeTaskType: undefined }
+                  : {}),
               ...(desc ? { label: desc } : {}),
               ...((isRelaunch || !prev?.detail) && subType
                 ? { detail: subType }
@@ -3795,12 +3827,40 @@ export class ClaudeDriver implements AgentDriver {
                 }
                 return;
               }
-              const isRelaunch = Boolean(
+              if (
                 toolUseId &&
-                prev?.originCallId &&
-                prev.originCallId !== toolUseId,
+                prev &&
+                prev.state !== "running" &&
+                prev.originCallId === toolUseId
+              ) {
+                runtime.liveTaskMeta.set(cid, {
+                  ...prev,
+                  ...(label ? { label } : {}),
+                  ...(subType && !prev.detail ? { detail: subType } : {}),
+                  ...(!prev.startedAt && startedAtMs !== undefined
+                    ? { startedAt: new Date(startedAtMs).toISOString() }
+                    : {}),
+                });
+                this.publishTaskSnapshot(nativeId);
+                return;
+              }
+              const isRelaunch = Boolean(
+                (toolUseId &&
+                  prev?.originCallId &&
+                  prev.originCallId !== toolUseId) ||
+                (prev && prev.state !== "running"),
               );
-              if (isRelaunch && prev?.originCallId) {
+              const prevRev =
+                this.taskProjection.getCached(nativeId)?.revision ?? 0;
+              const nextLaunchRevision =
+                !prev || isRelaunch
+                  ? prevRev + 1
+                  : (prev.launchedAtRevision ?? prevRev);
+              if (
+                isRelaunch &&
+                prev?.originCallId &&
+                prev.originCallId !== toolUseId
+              ) {
                 runtime.supersededTaskCallIds.add(prev.originCallId);
               }
               const changed = runtime.backgroundTasks.upsertTask({
@@ -3825,6 +3885,12 @@ export class ClaudeDriver implements AgentDriver {
                       state: "running" as const,
                     })),
                 kind,
+                launchedAtRevision: nextLaunchRevision,
+                ...(taskType
+                  ? { nativeTaskType: taskType }
+                  : isRelaunch
+                    ? { nativeTaskType: undefined }
+                    : {}),
                 ...(label ? { label } : {}),
                 ...(subType && (isRelaunch || !prev?.detail)
                   ? { detail: subType }
@@ -4205,12 +4271,31 @@ export class ClaudeDriver implements AgentDriver {
             if (toolUseId && runtime.completedTaskCallIds.has(toolUseId)) {
               return;
             }
-            const isRelaunch = Boolean(
+            if (
               toolUseId &&
-              prev?.originCallId &&
-              prev.originCallId !== toolUseId,
+              prev &&
+              prev.state !== "running" &&
+              prev.originCallId === toolUseId
+            ) {
+              return;
+            }
+            const isRelaunch = Boolean(
+              (toolUseId &&
+                prev?.originCallId &&
+                prev.originCallId !== toolUseId) ||
+              (prev && prev.state !== "running"),
             );
-            if (isRelaunch && prev?.originCallId) {
+            const prevRev =
+              this.taskProjection.getCached(nativeId)?.revision ?? 0;
+            const nextLaunchRevision =
+              !prev || isRelaunch
+                ? prevRev + 1
+                : (prev.launchedAtRevision ?? prevRev);
+            if (
+              isRelaunch &&
+              prev?.originCallId &&
+              prev.originCallId !== toolUseId
+            ) {
               runtime.supersededTaskCallIds.add(prev.originCallId);
             }
             const changed = runtime.backgroundTasks.upsertTask({
@@ -4235,6 +4320,10 @@ export class ClaudeDriver implements AgentDriver {
                     state: "running" as const,
                   })),
               kind,
+              launchedAtRevision: nextLaunchRevision,
+              ...(kind === "shell" && (isRelaunch || !prev?.nativeTaskType)
+                ? { nativeTaskType: "local_bash" }
+                : {}),
               ...(toolUseId ? { originCallId: toolUseId } : {}),
               state: "running",
               startedAt:
@@ -4559,6 +4648,14 @@ export class ClaudeDriver implements AgentDriver {
     };
   }
 
+  private canReadClaudeShellLog(nativeTaskId: string): boolean {
+    return (
+      this.platform === "linux" &&
+      !this.isCrossOsMountCached() &&
+      /^b[0-9a-z]+$/i.test(nativeTaskId)
+    );
+  }
+
   private collectProjectedTasks(nativeId: string): {
     tasks: SessionTask[];
     extraRunningSubagents: number;
@@ -4567,6 +4664,15 @@ export class ClaudeDriver implements AgentDriver {
     const diskById = new Map<string, ClaudeDiskTaskProjection>();
     const metaByAgent = this.subagentMetaCache.get(nativeId);
     const activeTail = this.activeTails.get(nativeId);
+    const pendingByTaskId = new Map<string, string[]>();
+    for (const entry of this.pendingInteractions.values()) {
+      const originTaskId = entry.pending.origin?.taskId;
+      if (entry.nativeId === nativeId && originTaskId) {
+        const list = pendingByTaskId.get(originTaskId) ?? [];
+        list.push(entry.pending.requestId);
+        pendingByTaskId.set(originTaskId, list);
+      }
+    }
     if (activeTail) {
       for (const disk of activeTail.normalizer.getProjectedDiskTasks()) {
         diskById.set(disk.id, disk);
@@ -4583,6 +4689,7 @@ export class ClaudeDriver implements AgentDriver {
           (meta?.model && meta?.agentType
             ? `${meta.agentType} · ${meta.model}`
             : meta?.model || meta?.agentType);
+        const pendingIds = pendingByTaskId.get(disk.id);
         byId.set(disk.id, {
           id: disk.id,
           kind: disk.kind,
@@ -4599,9 +4706,16 @@ export class ClaudeDriver implements AgentDriver {
             ? { durationMs: disk.durationMs }
             : {}),
           ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
+          ...(pendingIds && pendingIds.length > 0
+            ? { pendingInteractionIds: pendingIds }
+            : {}),
           capabilities: {
             ...PHASE1_TASK_CAPABILITIES,
             ...(disk.kind === "subagent" ? { openTranscript: true } : {}),
+            ...(disk.kind === "shell" &&
+            this.canReadClaudeShellLog(disk.nativeTaskId)
+              ? { readOutput: true }
+              : {}),
           },
         });
       }
@@ -4671,9 +4785,20 @@ export class ClaudeDriver implements AgentDriver {
         const resolvedOriginCallId =
           live.originCallId ??
           (!isDifferentInvocation ? existing?.originCallId : undefined);
+        const resolvedKind = existing?.kind ?? live.kind;
+        const pendingIds = pendingByTaskId.get(live.id);
+        const canStopLiveShell = Boolean(
+          runtime.client.isOpen &&
+          !runtime.stopTaskUnsupported &&
+          resolvedKind === "shell" &&
+          live.nativeTaskType === "local_bash" &&
+          resolvedState === "running" &&
+          stateEvidence === "runtime" &&
+          runtime.backgroundTasks.hasTask(live.nativeTaskId),
+        );
         byId.set(live.id, {
           id: live.id,
-          kind: existing?.kind ?? live.kind,
+          kind: resolvedKind,
           nativeTaskId: live.nativeTaskId,
           label,
           ...(detail ? { detail } : {}),
@@ -4709,11 +4834,17 @@ export class ClaudeDriver implements AgentDriver {
               ? { exitCode: existing.exitCode }
               : {}),
           ...(live.usage ? { usage: live.usage } : {}),
+          ...(pendingIds && pendingIds.length > 0
+            ? { pendingInteractionIds: pendingIds }
+            : {}),
           capabilities: {
             ...PHASE1_TASK_CAPABILITIES,
-            ...((existing?.kind ?? live.kind) === "subagent"
-              ? { openTranscript: true }
+            ...(resolvedKind === "subagent" ? { openTranscript: true } : {}),
+            ...(resolvedKind === "shell" &&
+            this.canReadClaudeShellLog(live.nativeTaskId)
+              ? { readOutput: true }
               : {}),
+            ...(canStopLiveShell ? { stop: true } : {}),
           },
         });
       }
@@ -4765,10 +4896,220 @@ export class ClaudeDriver implements AgentDriver {
       emit: options?.emit ?? true,
       rotateGeneration: options?.rotateGeneration,
     });
+    if (options?.rotateGeneration && runtime) {
+      // Rebase surviving live launch revisions to the rotated generation's
+      // initial revision (1) so Stop requests using the new generation/revision
+      // are never rejected against a stale higher revision from before rotation.
+      for (const meta of runtime.liveTaskMeta.values()) {
+        if (meta.launchedAtRevision !== undefined) {
+          meta.launchedAtRevision = snapshot.revision;
+        }
+      }
+    }
     if (options?.emit !== false) {
       this.scheduleActivitySessionEmitForThread(nativeId);
     }
     return snapshot;
+  }
+
+  async readTaskOutput(
+    nativeId: string,
+    taskId: string,
+    options?: ReadTaskOutputOptions,
+  ): Promise<TaskOutputResult> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Claude driver has been disposed",
+      );
+    }
+    if (!this.isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (this.platform !== "linux" || (await this.isCrossOsMountCanonical())) {
+      throw new AgentControlError(
+        "unsupported",
+        "Claude Code background shell log viewing is only supported on local Linux hosts",
+      );
+    }
+    let activeTail = this.activeTails.get(nativeId);
+    if (!activeTail) {
+      activeTail = await this.ensureActiveTail(nativeId, {
+        emitInitial: false,
+      });
+    }
+    const { tasks } = this.collectProjectedTasks(nativeId);
+    const match = tasks.find((t) => t.id === taskId);
+    if (!match) {
+      throw new AgentControlError("task_not_found", "Task not found");
+    }
+    if (match.kind !== "shell" || !/^b[0-9a-z]+$/i.test(match.nativeTaskId)) {
+      throw new AgentControlError(
+        "unsupported",
+        "Output log viewing is only supported for Claude Code background bash tasks",
+      );
+    }
+    const uid = this.getUidFn();
+    if (uid === undefined) {
+      throw new AgentControlError(
+        "unsupported",
+        "Unable to determine local user UID for Claude Code task logs",
+      );
+    }
+    const parentFilePath =
+      activeTail?.filePath ?? (await this.resolveFilePath(nativeId));
+    if (!parentFilePath) {
+      throw new AgentControlError("task_not_found", "Task log file not found");
+    }
+    const configuredProjectsRoot = this.getProjectsRoot();
+    let canonicalProjectsRoot: string;
+    try {
+      canonicalProjectsRoot = await fsPromises.realpath(configuredProjectsRoot);
+    } catch {
+      throw new AgentControlError("task_not_found", "Task log file not found");
+    }
+    const mappedParentPath = mapDescendantToCanonicalRoot(
+      configuredProjectsRoot,
+      canonicalProjectsRoot,
+      parentFilePath,
+      this.platform,
+    );
+    const projectDir = path.dirname(mappedParentPath);
+    await assertSafeDescendantDir(
+      canonicalProjectsRoot,
+      projectDir,
+      this.platform,
+    );
+    const encodedProjectDir = path.basename(projectDir);
+    if (
+      !encodedProjectDir ||
+      encodedProjectDir === "." ||
+      encodedProjectDir === ".." ||
+      encodedProjectDir.includes("/") ||
+      encodedProjectDir.includes("\\") ||
+      encodedProjectDir.includes("\0") ||
+      path.dirname(projectDir) !== canonicalProjectsRoot
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        "Invalid Claude Code project storage directory",
+      );
+    }
+    const claudeTmpRoot = path.posix.join(this.getTmpDirFn(), `claude-${uid}`);
+    return readSafeBoundedTailFile(
+      claudeTmpRoot,
+      [encodedProjectDir, nativeId, "tasks", `${match.nativeTaskId}.output`],
+      options?.tailBytes,
+      {
+        platform: this.platform,
+        requireNonGroupWorldWritable: true,
+        getuid: this.getUidFn,
+      },
+    );
+  }
+
+  async stopTask(
+    nativeId: string,
+    taskId: string,
+    input: StopTaskInput,
+  ): Promise<StopTaskResult> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Claude driver has been disposed",
+      );
+    }
+    const runtime = this.runtimes.get(nativeId);
+    if (!runtime) {
+      throw new AgentControlError(
+        "unsupported",
+        "Stopping background tasks requires a Podium-managed Claude Code runtime",
+      );
+    }
+    if (!runtime.client.isOpen) {
+      throw new AgentControlError(
+        "task_conflict",
+        "Managed Claude Code runtime is no longer open; refresh and try again",
+      );
+    }
+    if (runtime.stopTaskUnsupported) {
+      throw new AgentControlError(
+        "unsupported",
+        "This Claude Code version does not support stopping background tasks",
+      );
+    }
+    const cached = this.taskProjection.getCached(nativeId);
+    if (!cached || cached.generation !== input.generation) {
+      throw new AgentControlError(
+        "task_conflict",
+        "Task state has changed; refresh and try again",
+      );
+    }
+    const target = cached.tasks.find((t) => t.id === taskId);
+    if (!target) {
+      throw new AgentControlError("task_not_found", "Task not found");
+    }
+    if (target.kind !== "shell") {
+      throw new AgentControlError(
+        "unsupported",
+        "Stopping Claude Code tasks is only supported for running background shells",
+      );
+    }
+    const liveMeta = runtime.liveTaskMeta.get(taskId);
+    if (liveMeta && liveMeta.nativeTaskType !== "local_bash") {
+      throw new AgentControlError(
+        "unsupported",
+        "Stopping Claude Code tasks is only verified for local_bash background shells",
+      );
+    }
+    if (
+      !liveMeta ||
+      liveMeta.state !== "running" ||
+      !runtime.backgroundTasks.hasTask(target.nativeTaskId) ||
+      (liveMeta.launchedAtRevision !== undefined &&
+        input.revision < liveMeta.launchedAtRevision)
+    ) {
+      throw new AgentControlError(
+        "task_conflict",
+        "Background task is no longer running",
+      );
+    }
+
+    try {
+      await runtime.client.stopTask(target.nativeTaskId);
+    } catch (error) {
+      if (error instanceof ClaudeStreamError && error.code === "rpc_error") {
+        // Classify unsupported-method responses BEFORE task-not-found checks so
+        // messages like "RPC error -32601: Method not found" degrade Stop cleanly.
+        if (
+          /(?:unknown|unsupported|invalid)\s+(?:control\s+)?(?:subtype|method|request|command)|stop_task.*(?:unsupported|not supported|unknown)|method not found|-32601|\bunsupported\b|\bnot supported\b/i.test(
+            error.message,
+          )
+        ) {
+          runtime.stopTaskUnsupported = true;
+          this.publishTaskSnapshot(nativeId);
+          throw new AgentControlError(
+            "unsupported",
+            "This Claude Code version does not support stopping background tasks",
+          );
+        }
+        if (
+          /(?:unknown|no such|missing)\s+task|task\b.*\bnot found|\bnot running\b|already\s+(?:stopped|completed|finished|exited)/i.test(
+            error.message,
+          )
+        ) {
+          throw new AgentControlError(
+            "task_conflict",
+            "Background task is no longer running",
+          );
+        }
+      }
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Failed to stop Claude background task: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    return { stopped: true, action: "stopped" };
   }
 
   hasActiveManagedTurn(nativeId: string): boolean {
@@ -4785,7 +5126,7 @@ export class ClaudeDriver implements AgentDriver {
     }
     return (
       runtime.status === "running" ||
-      this.getPendingInteractions(nativeId).length > 0
+      this.getForegroundPendingInteractions(nativeId).length > 0
     );
   }
 
@@ -5179,6 +5520,7 @@ export class ClaudeDriver implements AgentDriver {
   ): UnifiedSession {
     const runtime = this.runtimes.get(base.nativeId);
     const pending = this.getPendingInteractions(base.nativeId);
+    const foregroundPending = pending.filter((p) => !p.origin);
     const hasHookPending =
       !runtime && this.hasPendingHookInteraction(base.nativeId);
     const isExternallyLocked = Boolean(externalOwner) || hasHookPending;
@@ -5207,12 +5549,15 @@ export class ClaudeDriver implements AgentDriver {
           );
 
     const observedRequestId =
-      !runtime && !pending.length && status === "running"
+      !runtime && !foregroundPending.length && status === "running"
         ? base.observedRequestId
         : undefined;
-    if (observedRequestId || pending.some((p) => p.kind === "user_input")) {
+    if (
+      observedRequestId ||
+      foregroundPending.some((p) => p.kind === "user_input")
+    ) {
       status = "waiting_question";
-    } else if (pending.length > 0) {
+    } else if (foregroundPending.length > 0) {
       status = "waiting_approval";
     }
 
@@ -5226,7 +5571,7 @@ export class ClaudeDriver implements AgentDriver {
       status === "waiting_approval" ||
       status === "waiting_question" ||
       (runtime !== undefined && runtime.status === "running") ||
-      pending.length > 0;
+      foregroundPending.length > 0;
     const canDelete =
       !crossOsMount &&
       !isBusyOrActive &&
@@ -5251,7 +5596,8 @@ export class ClaudeDriver implements AgentDriver {
         capabilities = {
           ...READ_ONLY_CLAUDE_CAPABILITIES,
           forkSession: canFork,
-          interruptTurn: runtime.status === "running",
+          interruptTurn:
+            runtime.status === "running" || foregroundPending.length > 0,
           approveInteraction: pending.length > 0,
           deleteSession: false,
         };
@@ -5267,10 +5613,10 @@ export class ClaudeDriver implements AgentDriver {
           renameSession:
             runtime.status !== "running" &&
             !runtime.dispatching &&
-            pending.length === 0,
+            foregroundPending.length === 0,
           configureSession:
             !isConfigTransitioning &&
-            pending.length === 0 &&
+            foregroundPending.length === 0 &&
             status !== "waiting_approval" &&
             status !== "waiting_question",
           deleteSession: canDelete && !runtime.dispatching,
@@ -5292,7 +5638,7 @@ export class ClaudeDriver implements AgentDriver {
         forkSession: canFork,
         configureSession:
           !isConfigTransitioning &&
-          pending.length === 0 &&
+          foregroundPending.length === 0 &&
           status !== "running" &&
           status !== "waiting_approval" &&
           status !== "waiting_question",
@@ -6236,6 +6582,27 @@ export class ClaudeDriver implements AgentDriver {
       }
     }
     return out;
+  }
+
+  private getForegroundPendingInteractions(
+    nativeId: string,
+  ): PendingInteraction[] {
+    const out: PendingInteraction[] = [];
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.nativeId === nativeId && !entry.pending.origin) {
+        out.push(entry.pending);
+      }
+    }
+    return out;
+  }
+
+  private hasChildPendingInteractions(nativeId: string): boolean {
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.nativeId === nativeId && entry.pending.origin) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -7428,7 +7795,7 @@ export class ClaudeDriver implements AgentDriver {
       if (
         runtime.status === "running" ||
         runtime.dispatching ||
-        this.getPendingInteractions(nativeId).length > 0
+        this.getForegroundPendingInteractions(nativeId).length > 0
       ) {
         throw new AgentControlError(
           "turn_in_progress",
@@ -7458,7 +7825,7 @@ export class ClaudeDriver implements AgentDriver {
       if (
         currentRuntime.status === "running" ||
         currentRuntime.dispatching ||
-        this.getPendingInteractions(nativeId).length > 0
+        this.getForegroundPendingInteractions(nativeId).length > 0
       ) {
         throw new AgentControlError(
           "turn_in_progress",
@@ -7583,7 +7950,7 @@ export class ClaudeDriver implements AgentDriver {
         }
         if (
           refreshedRuntime.status === "running" ||
-          this.getPendingInteractions(nativeId).length > 0
+          this.getForegroundPendingInteractions(nativeId).length > 0
         ) {
           throw new AgentControlError(
             "turn_in_progress",
@@ -7679,7 +8046,7 @@ export class ClaudeDriver implements AgentDriver {
 
     const pending = this.getPendingEntriesForSession(nativeId).filter(
       (entry): entry is PendingManagedInteractionEntry =>
-        entry.source === "managed",
+        entry.source === "managed" && !entry.pending.origin,
     );
     if (runtime.status !== "running" && pending.length === 0) {
       throw new AgentControlError("turn_not_running", "Turn is not running");
@@ -7807,6 +8174,17 @@ export class ClaudeDriver implements AgentDriver {
     let outcome: InteractionOutcome;
     let markInterrupted = false;
 
+    if (
+      entry.pending.origin &&
+      (reply.kind === "cancel" ||
+        (reply.kind === "approval" && reply.decision === "cancel"))
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        "Session-wide cancel is not available for background subagent interactions",
+      );
+    }
+
     if (reply.kind === "cancel") {
       wireResponse = {
         behavior: "deny",
@@ -7885,6 +8263,9 @@ export class ClaudeDriver implements AgentDriver {
     } catch (error) {
       this.pendingInteractions.delete(requestId);
       this.emitInteractionResolved(nativeId, requestId, "expired");
+      if (entry.pending.origin) {
+        this.publishTaskSnapshot(nativeId);
+      }
       void this.emitSessionUpdateForThread(nativeId);
       throw new AgentControlError(
         "runtime_unavailable",
@@ -7906,6 +8287,9 @@ export class ClaudeDriver implements AgentDriver {
       }
     }
     this.emitInteractionResolved(nativeId, requestId, outcome);
+    if (entry.pending.origin) {
+      this.publishTaskSnapshot(nativeId);
+    }
     void this.emitSessionUpdateForThread(nativeId);
   }
 
@@ -7978,7 +8362,8 @@ export class ClaudeDriver implements AgentDriver {
       throw new AgentControlError("session_busy", ATTACHED_LOCK_REASON);
     }
     const runtime = this.runtimes.get(nativeId);
-    const hasPending = this.getPendingInteractions(nativeId).length > 0;
+    const hasPending =
+      this.getForegroundPendingInteractions(nativeId).length > 0;
     if (
       hasPending ||
       runtime?.dispatching ||
@@ -9407,7 +9792,7 @@ export class ClaudeDriver implements AgentDriver {
         runtime.status === "running" ||
         runtime.dispatching ||
         (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
-        this.getPendingInteractions(nativeId).length > 0
+        this.getForegroundPendingInteractions(nativeId).length > 0
       ) {
         throw new AgentControlError(
           "turn_in_progress",
@@ -9438,7 +9823,7 @@ export class ClaudeDriver implements AgentDriver {
         refreshedRuntime.status === "running" ||
         refreshedRuntime.dispatching ||
         (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
-        this.getPendingInteractions(nativeId).length > 0
+        this.getForegroundPendingInteractions(nativeId).length > 0
       ) {
         throw new AgentControlError(
           "turn_in_progress",
@@ -9456,7 +9841,8 @@ export class ClaudeDriver implements AgentDriver {
         );
       }
       if (
-        runtime.backgroundTasks.hasActiveWork() &&
+        (runtime.backgroundTasks.hasActiveWork() ||
+          this.hasChildPendingInteractions(nativeId)) &&
         !options?.confirmBackgroundStop
       ) {
         this.scheduleActivitySessionEmit(runtime, { immediate: true });
@@ -9468,6 +9854,16 @@ export class ClaudeDriver implements AgentDriver {
       runtimeReleased = true;
       this.clearIdleTimer(runtime);
       this.clearActivityEmitTimer(runtime);
+      for (const [reqId, entry] of Array.from(this.pendingInteractions)) {
+        if (
+          entry.nativeId === nativeId &&
+          entry.source === "managed" &&
+          entry.client === runtime.client
+        ) {
+          this.pendingInteractions.delete(reqId);
+          this.emitInteractionResolved(nativeId, reqId, "expired");
+        }
+      }
       runtime.backgroundTasks.clear();
       runtime.liveTaskMeta.clear();
       runtime.lastEmittedActivity = undefined;
@@ -10245,6 +10641,7 @@ export class ClaudeDriver implements AgentDriver {
               this.runtimes.get(nativeId) === runtime &&
               (runtime.status === "running" ||
                 runtime.backgroundTasks.hasActiveWork() ||
+                this.getPendingInteractions(nativeId).length > 0 ||
                 (!tailOk &&
                   (await this.resolveFilePath(nativeId)) !== undefined));
             if (preserveForBgWork) {
@@ -10309,6 +10706,7 @@ export class ClaudeDriver implements AgentDriver {
             this.runtimes.get(nativeId) === runtime &&
             (runtime.status === "running" ||
               runtime.backgroundTasks.hasActiveWork() ||
+              this.getPendingInteractions(nativeId).length > 0 ||
               (!tailOk &&
                 (await this.resolveFilePath(nativeId)) !== undefined));
           if (preserveForBgWork) {
@@ -10965,6 +11363,9 @@ export class ClaudeDriver implements AgentDriver {
     }
     this.pendingInteractions.delete(requestId);
     this.emitInteractionResolved(nativeId, requestId, "cancelled");
+    if (entry.pending.origin) {
+      this.publishTaskSnapshot(nativeId);
+    }
     const runtime = this.runtimes.get(nativeId);
     if (
       runtime &&
@@ -11010,6 +11411,27 @@ export class ClaudeDriver implements AgentDriver {
     const sessionId = makeSessionId("claude", nativeId);
     const ts = new Date(this.now()).toISOString();
 
+    const rawAgentId = asString(req.rawRequest.agent_id)?.trim();
+    let origin: PendingInteractionOrigin | undefined;
+    if (rawAgentId && this.isSafeNativeId(rawAgentId)) {
+      const originTaskId = claudeCanonicalTaskId("subagent", rawAgentId);
+      const liveMeta = runtime.liveTaskMeta.get(originTaskId);
+      const cachedMeta = this.subagentMetaCache.get(nativeId)?.get(rawAgentId);
+      const diskTask = this.activeTails
+        .get(nativeId)
+        ?.normalizer.getProjectedDiskTasks()
+        .find((t) => t.id === originTaskId);
+      const originLabel =
+        liveMeta?.label ??
+        cachedMeta?.description ??
+        cachedMeta?.agentType ??
+        diskTask?.label;
+      origin = {
+        taskId: originTaskId,
+        ...(originLabel ? { label: originLabel } : {}),
+      };
+    }
+
     if (toolName === "AskUserQuestion") {
       const { questions, questionTextById } = parseAskUserQuestions(
         originalInput.questions,
@@ -11020,8 +11442,9 @@ export class ClaudeDriver implements AgentDriver {
         ts,
         kind: "user_input",
         title: questions[0]?.header || "Input requested",
-        actions: ["cancel"],
+        actions: origin ? [] : ["cancel"],
         questions,
+        ...(origin ? { origin } : {}),
       };
       this.pendingInteractions.set(requestId, {
         source: "managed",
@@ -11038,6 +11461,9 @@ export class ClaudeDriver implements AgentDriver {
         kind: "interaction_request",
         interaction: pending,
       });
+      if (origin) {
+        this.publishTaskSnapshot(nativeId);
+      }
       void this.emitSessionUpdateForThread(nativeId);
       return;
     }
@@ -11049,8 +11475,12 @@ export class ClaudeDriver implements AgentDriver {
       summarizeSessionSuggestions(sessionSuggestions);
     const actions: ApprovalAction[] =
       sessionSuggestions.length > 0
-        ? ["accept", "accept_session", "decline", "cancel"]
-        : ["accept", "decline", "cancel"];
+        ? origin
+          ? ["accept", "accept_session", "decline"]
+          : ["accept", "accept_session", "decline", "cancel"]
+        : origin
+          ? ["accept", "decline"]
+          : ["accept", "decline", "cancel"];
 
     const kind = classifyApprovalKind(toolName);
     const details = extractApprovalDetails(
@@ -11071,6 +11501,7 @@ export class ClaudeDriver implements AgentDriver {
       ...(sessionScopeSummary ? { sessionScopeSummary } : {}),
       ...(sessionScopeRules ? { sessionScopeRules } : {}),
       ...(runtime?.cwd ? { cwd: runtime.cwd } : {}),
+      ...(origin ? { origin } : {}),
       actions,
     };
 
@@ -11089,6 +11520,9 @@ export class ClaudeDriver implements AgentDriver {
       kind: "interaction_request",
       interaction: pending,
     });
+    if (origin) {
+      this.publishTaskSnapshot(nativeId);
+    }
     void this.emitSessionUpdateForThread(nativeId);
   }
 
@@ -11329,6 +11763,18 @@ export class ClaudeDriver implements AgentDriver {
   ): void {
     const affectedThreads = new Set<string>();
     const finishedEvents: TurnFinishedEvent[] = [];
+
+    for (const [reqId, entry] of Array.from(
+      this.pendingInteractions.entries(),
+    )) {
+      if (entry.source === "managed" && entry.client === client) {
+        this.pendingInteractions.delete(reqId);
+        this.emitInteractionResolved(entry.nativeId, reqId, "expired");
+        this.retainClosingClient(entry.nativeId, client);
+        affectedThreads.add(entry.nativeId);
+      }
+    }
+
     for (const [nativeId, runtime] of this.runtimes) {
       if (runtime.client === client) {
         this.clearIdleTimer(runtime);
@@ -11376,17 +11822,6 @@ export class ClaudeDriver implements AgentDriver {
             `Claude stream-json client closed for session ${nativeId} (${reason ?? "normal"})`,
           );
         }
-      }
-    }
-
-    for (const [reqId, entry] of Array.from(
-      this.pendingInteractions.entries(),
-    )) {
-      if (entry.source === "managed" && entry.client === client) {
-        this.pendingInteractions.delete(reqId);
-        this.emitInteractionResolved(entry.nativeId, reqId, "expired");
-        this.retainClosingClient(entry.nativeId, client);
-        affectedThreads.add(entry.nativeId);
       }
     }
 

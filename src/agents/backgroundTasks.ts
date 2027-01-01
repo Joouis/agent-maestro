@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import {
+  DEFAULT_TASK_OUTPUT_BYTES,
+  MAX_TASK_OUTPUT_BYTES,
+  decodeBoundedUtf8Tail,
+} from "./drivers/pathSafety";
+import {
   type AgentCapabilities,
   SAFE_TASK_ID_PATTERN,
   type SessionActivitySummary,
@@ -8,6 +13,7 @@ import {
   type SessionTaskCapabilities,
   type SessionTaskSnapshot,
   type SessionTaskUsage,
+  type TaskOutputResult,
   type UnifiedEvent,
   type UnifiedSession,
 } from "./types";
@@ -1332,5 +1338,152 @@ export class SessionTaskProjectionStore {
 
   clear(): void {
     this.entries.clear();
+  }
+}
+
+/**
+ * Slices a plain-text string down to its final `tailBytes` UTF-8 bytes
+ * (clamped to `[1, MAX_TASK_OUTPUT_BYTES]`), rejecting NUL binary bytes and
+ * trimming any split leading UTF-8 continuation bytes.
+ */
+export function sliceTextOutputTail(
+  text: string,
+  tailBytes = DEFAULT_TASK_OUTPUT_BYTES,
+): TaskOutputResult {
+  const full = Buffer.from(text, "utf8");
+  const totalBytes = full.length;
+  if (totalBytes === 0) {
+    return { content: "", truncated: false, totalBytes: 0 };
+  }
+  const clampedTail = Math.min(
+    MAX_TASK_OUTPUT_BYTES,
+    Math.max(1, Math.floor(tailBytes)),
+  );
+  const start = Math.max(0, totalBytes - clampedTail);
+  return decodeBoundedUtf8Tail(
+    full.subarray(start),
+    totalBytes,
+    start > 0,
+    clampedTail,
+  );
+}
+
+/**
+ * Bounded per-task UTF-8 ring buffer for live streamed background shell output
+ * (Codex `item/commandExecution/outputDelta`, Copilot `tool.shell_output`).
+ * Hard-capped at `MAX_TASK_OUTPUT_BYTES` (256 KiB) in memory while tracking
+ * cumulative `totalBytes` observed across the task's lifetime.
+ */
+export class BoundedTaskOutputBuffer {
+  private readonly maxBytes: number;
+  private chunks: Buffer[] = [];
+  private storedBytes = 0;
+  private totalBytesObserved = 0;
+
+  constructor(maxBytes = MAX_TASK_OUTPUT_BYTES) {
+    this.maxBytes = Math.min(
+      MAX_TASK_OUTPUT_BYTES,
+      Math.max(1, Math.floor(maxBytes)),
+    );
+  }
+
+  get totalBytes(): number {
+    return this.totalBytesObserved;
+  }
+
+  append(text: string): void {
+    if (!text) {
+      return;
+    }
+    const buf = Buffer.from(text, "utf8");
+    if (buf.length === 0) {
+      return;
+    }
+    this.appendRaw(buf);
+  }
+
+  private appendRaw(buf: Buffer): void {
+    if (buf.length === 0) {
+      return;
+    }
+    this.totalBytesObserved += buf.length;
+    if (buf.length >= this.maxBytes) {
+      this.chunks = [Buffer.from(buf.subarray(buf.length - this.maxBytes))];
+      this.storedBytes = this.maxBytes;
+      return;
+    }
+    this.chunks.push(buf);
+    this.storedBytes += buf.length;
+    let excess = this.storedBytes - this.maxBytes;
+    while (excess > 0 && this.chunks.length > 0) {
+      const head = this.chunks[0];
+      if (head.length <= excess) {
+        this.chunks.shift();
+        this.storedBytes -= head.length;
+        excess -= head.length;
+      } else {
+        this.chunks[0] = Buffer.from(head.subarray(excess));
+        this.storedBytes -= excess;
+        excess = 0;
+      }
+    }
+  }
+
+  /**
+   * Prepends raw buffered bytes and cumulative byte counts from an earlier
+   * buffer (e.g. migrating placeholder `callId` output ahead of `shellId`
+   * output) without UTF-8 decoding or NUL-byte exceptions.
+   */
+  prependBuffer(earlier: BoundedTaskOutputBuffer): void {
+    if (earlier.totalBytesObserved === 0) {
+      return;
+    }
+    const combinedTotal = earlier.totalBytesObserved + this.totalBytesObserved;
+    const combinedChunks: Buffer[] = [
+      ...earlier.chunks.map((c) => Buffer.from(c)),
+      ...this.chunks,
+    ];
+    let combinedStored = earlier.storedBytes + this.storedBytes;
+    let excess = combinedStored - this.maxBytes;
+    while (excess > 0 && combinedChunks.length > 0) {
+      const head = combinedChunks[0];
+      if (head.length <= excess) {
+        combinedChunks.shift();
+        combinedStored -= head.length;
+        excess -= head.length;
+      } else {
+        combinedChunks[0] = Buffer.from(head.subarray(excess));
+        combinedStored -= excess;
+        excess = 0;
+      }
+    }
+    this.chunks = combinedChunks;
+    this.storedBytes = combinedStored;
+    this.totalBytesObserved = combinedTotal;
+  }
+
+  readTail(tailBytes = DEFAULT_TASK_OUTPUT_BYTES): TaskOutputResult {
+    if (this.totalBytesObserved === 0 || this.storedBytes === 0) {
+      return {
+        content: "",
+        truncated: this.totalBytesObserved > 0,
+        totalBytes: this.totalBytesObserved,
+      };
+    }
+    const clampedTail = Math.min(
+      this.maxBytes,
+      Math.max(1, Math.floor(tailBytes)),
+    );
+    const merged =
+      this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks);
+    const start = Math.max(0, merged.length - clampedTail);
+    const slice = merged.subarray(start);
+    const truncated = this.totalBytesObserved > slice.length;
+    return decodeBoundedUtf8Tail(
+      slice,
+      this.totalBytesObserved,
+      truncated,
+      clampedTail,
+    );
   }
 }

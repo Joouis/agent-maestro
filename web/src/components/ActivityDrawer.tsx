@@ -6,8 +6,10 @@ import {
   ChevronRight,
   Clock,
   CornerDownRight,
+  FileText,
   HelpCircle,
   Layers,
+  Loader2,
   MessageCircleQuestion,
   ShieldCheck,
   Square,
@@ -235,6 +237,11 @@ export interface ActivityDrawerProps {
   onJumpToCall: (callId: string) => void;
   onJumpToInteraction: (requestId: string) => void;
   onOpenTaskTranscript?: (target: TaskTranscriptTarget) => void;
+  onOpenTaskOutput?: (task: SessionTask) => void;
+  onStopTask?: (
+    task: SessionTask,
+    snapshot: SessionTaskSnapshot,
+  ) => Promise<void>;
 }
 
 export function ActivityDrawer({
@@ -251,6 +258,8 @@ export function ActivityDrawer({
   onJumpToCall,
   onJumpToInteraction,
   onOpenTaskTranscript,
+  onOpenTaskOutput,
+  onStopTask,
 }: ActivityDrawerProps) {
   const mode = useActivityDrawerSurfaceMode();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -262,6 +271,19 @@ export function ActivityDrawer({
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const suppressRestoreOnCloseRef = useRef(false);
   const [finishedOpen, setFinishedOpen] = useState(false);
+  const [stoppingTaskKeys, setStoppingTaskKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [stopErrorsByTaskKey, setStopErrorsByTaskKey] = useState<
+    Record<string, string>
+  >({});
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Reset collapsed Finished section when switching sessions or child views.
   useEffect(() => {
@@ -272,6 +294,7 @@ export function ActivityDrawer({
     taskSnapshot && (isChildView || taskSnapshot.sessionId === session.id)
       ? taskSnapshot
       : null;
+  const stopScopePrefix = `${effectiveSnapshot?.sessionId ?? session.id}:`;
 
   const {
     runningTasks,
@@ -564,6 +587,54 @@ export function ActivityDrawer({
       ? "inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
       : "inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800";
 
+  const stopButtonClass =
+    mode === "sheet"
+      ? "inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/70 px-3 py-2 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300 dark:hover:bg-red-950/70"
+      : "inline-flex min-h-8 items-center gap-1 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300 dark:hover:bg-red-950/70";
+
+  const openTaskOutputFromDrawer = (task: SessionTask) => {
+    if (!onOpenTaskOutput || !task.capabilities.readOutput) return;
+    runCloseBeforeNavigate(() => onOpenTaskOutput(task));
+  };
+
+  const handleStopTaskClick = async (task: SessionTask) => {
+    if (!onStopTask || !effectiveSnapshot) {
+      return;
+    }
+    const stopKey = `${effectiveSnapshot.sessionId}:${task.id}`;
+    if (stoppingTaskKeys.has(stopKey)) {
+      return;
+    }
+    setStoppingTaskKeys((prev) => {
+      const next = new Set(prev);
+      next.add(stopKey);
+      return next;
+    });
+    setStopErrorsByTaskKey((prev) => {
+      if (!(stopKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[stopKey];
+      return next;
+    });
+    try {
+      await onStopTask(task, effectiveSnapshot);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : "Could not stop this task.";
+      setStopErrorsByTaskKey((prev) => ({ ...prev, [stopKey]: message }));
+    } finally {
+      if (!mountedRef.current) return;
+      setStoppingTaskKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(stopKey);
+        return next;
+      });
+    }
+  };
+
   const openTaskFromDrawer = (task: SessionTask) => {
     if (!onOpenTaskTranscript || !task.capabilities.openTranscript) return;
     runCloseBeforeNavigate(() =>
@@ -717,6 +788,19 @@ export function ActivityDrawer({
               const canOpen = Boolean(
                 onOpenTaskTranscript && task.capabilities.openTranscript,
               );
+              const canReadOutput = Boolean(
+                onOpenTaskOutput && task.capabilities.readOutput,
+              );
+              const canStop = Boolean(
+                onStopTask &&
+                effectiveSnapshot &&
+                runtimeLive &&
+                task.capabilities.stop &&
+                (task.kind !== "subagent" || Boolean(task.activeChildTurnId)),
+              );
+              const stopKey = `${stopScopePrefix}${task.id}`;
+              const isStopping = stoppingTaskKeys.has(stopKey);
+              const stopError = stopErrorsByTaskKey[stopKey];
               return (
                 <li
                   key={task.id}
@@ -743,7 +827,16 @@ export function ActivityDrawer({
                           {durationText}
                         </span>
                       </div>
-                      {(canOpen || canJump) && (
+                      {stopError && (
+                        <p
+                          role="alert"
+                          data-testid="activity-stop-error"
+                          className="mt-1.5 text-xs text-red-700 wrap-anywhere dark:text-red-300"
+                        >
+                          {stopError}
+                        </p>
+                      )}
+                      {(canOpen || canReadOutput || canStop || canJump) && (
                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
                           {canOpen && (
                             <button
@@ -757,6 +850,43 @@ export function ActivityDrawer({
                                 aria-hidden="true"
                                 className="size-3.5"
                               />
+                            </button>
+                          )}
+                          {canReadOutput && (
+                            <button
+                              type="button"
+                              data-testid="activity-view-log"
+                              onClick={() => openTaskOutputFromDrawer(task)}
+                              className={touchButtonClass}
+                            >
+                              <FileText
+                                aria-hidden="true"
+                                className="size-3.5"
+                              />
+                              <span>View log</span>
+                            </button>
+                          )}
+                          {canStop && (
+                            <button
+                              type="button"
+                              data-testid="activity-stop-task"
+                              disabled={isStopping}
+                              onClick={() => void handleStopTaskClick(task)}
+                              className={stopButtonClass}
+                            >
+                              {isStopping ? (
+                                <Loader2
+                                  aria-hidden="true"
+                                  className="size-3.5 motion-safe:animate-spin"
+                                />
+                              ) : (
+                                <Square aria-hidden="true" className="size-3" />
+                              )}
+                              <span>
+                                {task.kind === "subagent"
+                                  ? "Interrupt turn"
+                                  : "Stop"}
+                              </span>
                             </button>
                           )}
                           {canJump && (
@@ -839,6 +969,9 @@ export function ActivityDrawer({
               const canOpen = Boolean(
                 onOpenTaskTranscript && task.capabilities.openTranscript,
               );
+              const canReadOutput = Boolean(
+                onOpenTaskOutput && task.capabilities.readOutput,
+              );
               return (
                 <li
                   key={task.id}
@@ -860,7 +993,7 @@ export function ActivityDrawer({
                         <HelpCircle aria-hidden="true" className="size-3.5" />
                         <span>No completion recorded</span>
                       </div>
-                      {(canOpen || canJump) && (
+                      {(canOpen || canReadOutput || canJump) && (
                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
                           {canOpen && (
                             <button
@@ -874,6 +1007,20 @@ export function ActivityDrawer({
                                 aria-hidden="true"
                                 className="size-3.5"
                               />
+                            </button>
+                          )}
+                          {canReadOutput && (
+                            <button
+                              type="button"
+                              data-testid="activity-view-log"
+                              onClick={() => openTaskOutputFromDrawer(task)}
+                              className={touchButtonClass}
+                            >
+                              <FileText
+                                aria-hidden="true"
+                                className="size-3.5"
+                              />
+                              <span>View log</span>
                             </button>
                           )}
                           {canJump && (
@@ -982,6 +1129,9 @@ export function ActivityDrawer({
                 const canOpen = Boolean(
                   onOpenTaskTranscript && task.capabilities.openTranscript,
                 );
+                const canReadOutput = Boolean(
+                  onOpenTaskOutput && task.capabilities.readOutput,
+                );
                 const metaParts: string[] = [];
                 if (task.exitCode !== undefined) {
                   metaParts.push(`exit ${task.exitCode}`);
@@ -1027,7 +1177,7 @@ export function ActivityDrawer({
                             {task.resultSummary}
                           </p>
                         )}
-                        {(canOpen || canJump) && (
+                        {(canOpen || canReadOutput || canJump) && (
                           <div className="mt-2 flex flex-wrap items-center gap-1.5">
                             {canOpen && (
                               <button
@@ -1041,6 +1191,20 @@ export function ActivityDrawer({
                                   aria-hidden="true"
                                   className="size-3.5"
                                 />
+                              </button>
+                            )}
+                            {canReadOutput && (
+                              <button
+                                type="button"
+                                data-testid="activity-view-log"
+                                onClick={() => openTaskOutputFromDrawer(task)}
+                                className={touchButtonClass}
+                              >
+                                <FileText
+                                  aria-hidden="true"
+                                  className="size-3.5"
+                                />
+                                <span>View log</span>
                               </button>
                             )}
                             {canJump && (

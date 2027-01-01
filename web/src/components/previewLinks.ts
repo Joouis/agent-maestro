@@ -4,6 +4,13 @@ export type PreviewLink =
   | { kind: "localServer"; address: string }
   | { kind: "visualization"; path: string; messageId: string }
   | {
+      kind: "taskOutput";
+      sessionId?: string;
+      taskId: string;
+      label: string;
+      running?: boolean;
+    }
+  | {
       kind: "file";
       path: string;
       anchor?: string;

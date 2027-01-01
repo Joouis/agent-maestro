@@ -267,6 +267,8 @@ export type InteractionReply =
 
 export type AgentControlErrorCode =
   | "session_not_found"
+  | "task_not_found"
+  | "task_conflict"
   | "unsupported"
   | "invalid_cwd"
   | "workspace_forbidden"
@@ -403,6 +405,28 @@ export interface SessionTaskSnapshot {
   truncatedUnknown?: number;
   /** Count of older finished tasks omitted. */
   truncatedFinished?: number;
+}
+
+export interface ReadTaskOutputOptions {
+  /** Requested UTF-8 tail size in bytes (default 64 KiB, hard max 256 KiB). */
+  tailBytes?: number;
+}
+
+export interface TaskOutputResult {
+  content: string;
+  truncated: boolean;
+  totalBytes: number;
+}
+
+export interface StopTaskInput {
+  generation: string;
+  revision: number;
+  expectedTurnId?: string;
+}
+
+export interface StopTaskResult {
+  stopped: boolean;
+  action: "stopped" | "interrupted";
 }
 
 export type AgentNoticeOrigin = "background_task" | "subagent" | "system";

@@ -28,6 +28,7 @@ import {
   type PendingInteraction,
   type PodiumSettings,
   type QueuedMessageItem,
+  type ReadTaskOutputOptions,
   type ReplyLookup,
   type ReplyStatus,
   type ResumeSessionQueueInput,
@@ -40,6 +41,9 @@ import {
   type SessionQueueSnapshot,
   type SessionStreamEvent,
   type SessionTaskSnapshot,
+  type StopTaskInput,
+  type StopTaskResult,
+  type TaskOutputResult,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
@@ -1220,6 +1224,69 @@ export class SessionHub {
         );
       }
       return await driver.respondInteraction(nativeId, requestId, reply);
+    } finally {
+      releaseMutation();
+    }
+  }
+
+  async readTaskOutput(
+    sessionId: string,
+    taskId: string,
+    options?: ReadTaskOutputOptions,
+  ): Promise<TaskOutputResult> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Session hub has been disposed",
+      );
+    }
+    if (!SAFE_TASK_ID_PATTERN.test(taskId)) {
+      throw new AgentControlError("task_not_found", "Task not found");
+    }
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const driver = this.drivers.get(parsed.agentId);
+    if (!driver) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const session = await driver.getSession(parsed.nativeId);
+    if (!session) {
+      const hasChildOwner = driver.hasTaskOutputOwner
+        ? await driver.hasTaskOutputOwner(parsed.nativeId)
+        : false;
+      if (!hasChildOwner) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+    }
+    if (!driver.readTaskOutput) {
+      throw new AgentControlError(
+        "unsupported",
+        `Agent "${driver.id}" does not support reading task output`,
+      );
+    }
+    return driver.readTaskOutput(parsed.nativeId, taskId, options);
+  }
+
+  async stopTask(
+    sessionId: string,
+    taskId: string,
+    input: StopTaskInput,
+  ): Promise<StopTaskResult> {
+    if (!SAFE_TASK_ID_PATTERN.test(taskId)) {
+      throw new AgentControlError("task_not_found", "Task not found");
+    }
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (!driver.stopTask) {
+        throw new AgentControlError(
+          "unsupported",
+          `Agent "${driver.id}" does not support stopping background tasks`,
+        );
+      }
+      return await driver.stopTask(nativeId, taskId, input);
     } finally {
       releaseMutation();
     }

@@ -9,6 +9,7 @@ import {
   isTurnOpener,
   reboundTaskSnapshotToByteCeiling,
 } from "../../agents/backgroundTasks";
+import { MAX_TASK_OUTPUT_BYTES } from "../../agents/drivers/pathSafety";
 import { notificationRequests } from "../../agents/interactionSignals";
 import {
   type AgentId,
@@ -76,6 +77,8 @@ import {
   PodiumNodeInfoSchema,
   PodiumSettingsSchema,
   PodiumWorkspacesResponseSchema,
+  type ReadTaskOutputRequest,
+  ReadTaskOutputResponseSchema,
   ReplyStatusSchema,
   SendMessageResponseSchema,
   SessionConfigOptionsSchema,
@@ -86,6 +89,8 @@ import {
   SessionQueueMutationResponseSchema,
   SessionQueueSnapshotSchema,
   SessionTaskSnapshotSchema,
+  type StopTaskRequest,
+  StopTaskResponseSchema,
   TranscriptPageSchema,
   TurnOutcomeSchema,
   UnifiedEventSchema,
@@ -171,11 +176,13 @@ export const PEER_RESPONDER_FEATURE = "peer_responder";
 export const REMOTE_COPILOT_CONNECTOR_FEATURE = "remote_copilot_connector";
 export const BACKGROUND_TASKS_V1_FEATURE = "background_tasks_v1";
 export const SUBAGENT_TRANSCRIPTS_V1_FEATURE = "subagent_transcripts_v1";
+export const TASK_CONTROLS_V1_FEATURE = "task_controls_v1";
 export const LOCAL_PODIUM_NODE_FEATURES: readonly string[] = [
   PEER_RESPONDER_FEATURE,
   REMOTE_COPILOT_CONNECTOR_FEATURE,
   BACKGROUND_TASKS_V1_FEATURE,
   SUBAGENT_TRANSCRIPTS_V1_FEATURE,
+  TASK_CONTROLS_V1_FEATURE,
 ];
 export const PEER_CONNECTION_ID_HEADER = "X-AM-Peer-Connection-Id";
 export const PEER_RESPONDER_HEADER = "X-AM-Peer-Responder";
@@ -5825,6 +5832,75 @@ export class EndpointManager {
       );
     }
     return result;
+  }
+
+  async proxyReadTaskOutput(
+    endpointId: string,
+    remoteSessionId: string,
+    taskId: string,
+    input: ReadTaskOutputRequest,
+    signal: AbortSignal,
+  ) {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const peerLabel = state.record.name;
+    if (!this.matchesVerifiedOwner(endpointId, input.ownerNodeId)) {
+      throw new EndpointOperationError(
+        409,
+        "endpoint_modified",
+        "The session owner changed. Refresh the session list.",
+      );
+    }
+    const result = await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/tasks/${encodeURIComponent(taskId)}/output`,
+      method: "POST",
+      body: input,
+      schema: ReadTaskOutputResponseSchema,
+      signal,
+      requireAdmin: true,
+      requiredFeature: {
+        feature: TASK_CONTROLS_V1_FEATURE,
+        message: `Remote host "${peerLabel}" does not support task log viewing. Update Agent Maestro on that machine.`,
+      },
+      // Control characters (e.g. ANSI escape sequences) expand up to 6x in JSON (`\u001b`).
+      maxBodyBytes: 6 * MAX_TASK_OUTPUT_BYTES + 64 * 1024,
+    });
+    if (!this.matchesVerifiedOwner(endpointId, input.ownerNodeId)) {
+      throw new EndpointOperationError(
+        409,
+        "endpoint_modified",
+        "The session owner changed. Refresh the session list.",
+      );
+    }
+    return result;
+  }
+
+  async proxyStopTask(
+    endpointId: string,
+    remoteSessionId: string,
+    taskId: string,
+    input: StopTaskRequest,
+  ) {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const peerLabel = state.record.name;
+    if (!this.matchesVerifiedOwner(endpointId, input.ownerNodeId)) {
+      throw new EndpointOperationError(
+        409,
+        "endpoint_modified",
+        "The session owner changed. Refresh the session list.",
+      );
+    }
+    return this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/tasks/${encodeURIComponent(taskId)}/stop`,
+      method: "POST",
+      body: input,
+      schema: StopTaskResponseSchema,
+      requireAdmin: true,
+      isMutation: true,
+      requiredFeature: {
+        feature: TASK_CONTROLS_V1_FEATURE,
+        message: `Remote host "${peerLabel}" does not support stopping background tasks. Update Agent Maestro on that machine.`,
+      },
+    });
   }
 
   async proxyGetSession(

@@ -17,6 +17,8 @@ import {
 export const SAFE_NATIVE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const FORK_SIDECAR_MAX_BYTES = 16 * 1024;
 export const FORK_SOURCE_MAX_BYTES = 128 * 1024 * 1024;
+export const DEFAULT_TASK_OUTPUT_BYTES = 64 * 1024;
+export const MAX_TASK_OUTPUT_BYTES = 256 * 1024;
 export const O_NOFOLLOW_FLAG =
   typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
 export const O_NONBLOCK_FLAG =
@@ -191,7 +193,7 @@ export async function reverifyDirIdentity(
   if (!sameId || current.canonicalDir !== expected.canonicalDir) {
     throw new AgentControlError(
       "runtime_unavailable",
-      "Storage directory changed unexpectedly during fork operation",
+      "Storage directory changed unexpectedly",
     );
   }
 }
@@ -729,4 +731,424 @@ export function isCrossOsMount(
     );
   }
   return false;
+}
+
+export interface SafeTailReadResult {
+  content: string;
+  truncated: boolean;
+  totalBytes: number;
+}
+
+export interface ReadSafeBoundedTailFileOptions {
+  platform?: NodeJS.Platform;
+  /** Require root directory (and traversed intermediate dirs) to be non-group/world-writable on POSIX (mode & 0o022 === 0). */
+  requireNonGroupWorldWritable?: boolean;
+  /** Override `process.getuid()` for deterministic unit tests. */
+  getuid?: () => number | undefined;
+  /** Override `O_NOFOLLOW` flag for testing fail-closed behavior when `O_NOFOLLOW === 0`. */
+  oNofollowFlag?: number;
+  /** Optional `lstat` override for testing inode-0 / race handling. */
+  lstat?: (
+    targetPath: string,
+    opts: { bigint: true },
+  ) => Promise<fs.BigIntStats>;
+  /** Optional `open` override for testing inode-0 / race handling. */
+  open?: (targetPath: string, flags: number) => Promise<fsPromises.FileHandle>;
+}
+
+/**
+ * Decodes a tail slice of UTF-8 bytes, failing closed on binary NUL payloads,
+ * trimming any leading split UTF-8 continuation bytes when sliced mid-stream,
+ * and capping the decoded UTF-8 byte length to `maxBytes` (so invalid byte
+ * sequences expanding to 3-byte U+FFFD replacement chars can never exceed the
+ * bounded response cap).
+ */
+export function decodeBoundedUtf8Tail(
+  slice: Buffer,
+  totalBytes: number,
+  truncated: boolean,
+  maxBytes: number = MAX_TASK_OUTPUT_BYTES,
+): SafeTailReadResult {
+  if (slice.indexOf(0) !== -1) {
+    throw new AgentControlError(
+      "unsupported",
+      "Task log contains binary data and cannot be displayed as plain text",
+    );
+  }
+  let trim = 0;
+  if (truncated) {
+    while (trim < slice.length && trim < 3 && (slice[trim] & 0xc0) === 0x80) {
+      trim += 1;
+    }
+  }
+  let content = slice.subarray(trim).toString("utf8");
+  let effectiveTruncated = truncated;
+  const cap = Math.max(1, Math.floor(maxBytes));
+  if (Buffer.byteLength(content, "utf8") > cap) {
+    effectiveTruncated = true;
+    // Trim leading UTF-16 code units (respecting surrogate pairs) until the
+    // encoded UTF-8 length fits within `cap`.
+    let low = 0;
+    let high = content.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      const candidate = content.slice(mid);
+      if (Buffer.byteLength(candidate, "utf8") <= cap) {
+        high = mid;
+      } else {
+        low = mid + 1;
+      }
+    }
+    let startIdx = low;
+    if (
+      startIdx > 0 &&
+      startIdx < content.length &&
+      content.charCodeAt(startIdx) >= 0xdc00 &&
+      content.charCodeAt(startIdx) <= 0xdfff
+    ) {
+      startIdx += 1;
+    }
+    content = content.slice(startIdx);
+  }
+  return {
+    content,
+    truncated: effectiveTruncated,
+    totalBytes,
+  };
+}
+
+/**
+ * Hardened bounded tail reader for agent-owned task log files.
+ * Defends against path traversal, symlinks, FIFOs/devices (`O_NONBLOCK`),
+ * hard links (`nlink !== 1`), foreign UID ownership, world/group-writable temp
+ * roots, case-mismatch aliases, ancestor swap races, binary NUL payloads, and
+ * unguarded platforms where `O_NOFOLLOW === 0` and `(dev, ino)` is unavailable.
+ */
+export async function readSafeBoundedTailFile(
+  rootDir: string,
+  relativeSegments: readonly string[],
+  tailBytes = DEFAULT_TASK_OUTPUT_BYTES,
+  options: ReadSafeBoundedTailFileOptions = {},
+): Promise<SafeTailReadResult> {
+  const platform = options.platform ?? process.platform;
+  const pathApi = platform === "win32" ? path.win32 : path;
+  const lstatFn = options.lstat ?? fsPromises.lstat;
+  const openFn = options.open ?? fsPromises.open;
+  const nofollowFlag = options.oNofollowFlag ?? O_NOFOLLOW_FLAG;
+
+  if (relativeSegments.length === 0) {
+    throw new AgentControlError(
+      "unsupported",
+      "Task log path must contain at least one relative segment",
+    );
+  }
+  for (const seg of relativeSegments) {
+    if (
+      !seg ||
+      seg === "." ||
+      seg === ".." ||
+      seg.includes("/") ||
+      seg.includes("\\") ||
+      seg.includes("\0")
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        "Task log path contains an invalid path segment",
+      );
+    }
+  }
+
+  const expectedUid =
+    platform !== "win32"
+      ? options.getuid
+        ? options.getuid()
+        : process.getuid?.()
+      : undefined;
+  const expectedUidBigInt =
+    expectedUid !== undefined ? BigInt(expectedUid) : undefined;
+
+  let rootLst: fs.BigIntStats;
+  try {
+    rootLst = await lstatFn(rootDir, { bigint: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new AgentControlError("task_not_found", "Task log file not found");
+    }
+    throw new AgentControlError(
+      "unsupported",
+      "Unable to inspect task log root directory",
+    );
+  }
+  if (rootLst.isSymbolicLink() || !rootLst.isDirectory()) {
+    throw new AgentControlError(
+      "unsupported",
+      "Task log root directory is not a valid local directory",
+    );
+  }
+  if (expectedUidBigInt !== undefined && rootLst.uid !== expectedUidBigInt) {
+    throw new AgentControlError(
+      "unsupported",
+      "Task log root directory is not owned by the current user",
+    );
+  }
+  if (
+    platform !== "win32" &&
+    options.requireNonGroupWorldWritable &&
+    (Number(rootLst.mode) & 0o022) !== 0
+  ) {
+    throw new AgentControlError(
+      "unsupported",
+      "Task log root directory must not be group- or world-writable",
+    );
+  }
+
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = await fsPromises.realpath(rootDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new AgentControlError("task_not_found", "Task log file not found");
+    }
+    throw new AgentControlError(
+      "unsupported",
+      "Unable to canonicalize task log root directory",
+    );
+  }
+
+  let canonicalRootLst: fs.BigIntStats;
+  try {
+    canonicalRootLst = await lstatFn(canonicalRoot, { bigint: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new AgentControlError("task_not_found", "Task log file not found");
+    }
+    throw new AgentControlError(
+      "unsupported",
+      "Unable to verify canonical task log root directory",
+    );
+  }
+  if (
+    canonicalRootLst.isSymbolicLink() ||
+    !canonicalRootLst.isDirectory() ||
+    (rootLst.ino !== 0n &&
+      canonicalRootLst.ino !== 0n &&
+      (rootLst.dev !== canonicalRootLst.dev ||
+        rootLst.ino !== canonicalRootLst.ino))
+  ) {
+    throw new AgentControlError(
+      "runtime_unavailable",
+      "Task log root directory changed while opening",
+    );
+  }
+
+  const intermediateSegments = relativeSegments.slice(0, -1);
+  const leafName = relativeSegments[relativeSegments.length - 1];
+  const parentDir =
+    intermediateSegments.length > 0
+      ? pathApi.join(canonicalRoot, ...intermediateSegments)
+      : canonicalRoot;
+
+  let parentIdentity: { canonicalDir: string; dev: bigint; ino: bigint };
+  try {
+    parentIdentity = await assertSafeDescendantDir(
+      canonicalRoot,
+      parentDir,
+      platform,
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new AgentControlError("task_not_found", "Task log file not found");
+    }
+    if (err instanceof AgentControlError) {
+      throw err;
+    }
+    throw new AgentControlError(
+      "unsupported",
+      "Unable to traverse task log directory",
+    );
+  }
+
+  if (expectedUidBigInt !== undefined) {
+    let cur = canonicalRoot;
+    for (const seg of intermediateSegments) {
+      cur = pathApi.join(cur, seg);
+      let st: fs.BigIntStats;
+      try {
+        st = await lstatFn(cur, { bigint: true });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          throw new AgentControlError(
+            "task_not_found",
+            "Task log file not found",
+          );
+        }
+        throw new AgentControlError(
+          "unsupported",
+          "Unable to verify task log directory ownership",
+        );
+      }
+      if (st.uid !== expectedUidBigInt) {
+        throw new AgentControlError(
+          "unsupported",
+          "Task log directory is not owned by the current user",
+        );
+      }
+      if (
+        options.requireNonGroupWorldWritable &&
+        (Number(st.mode) & 0o002) !== 0
+      ) {
+        throw new AgentControlError(
+          "unsupported",
+          "Task log directory must not be world-writable",
+        );
+      }
+    }
+  }
+
+  let exactMatch: ExactCaseMatchResult;
+  try {
+    exactMatch = await checkExactCaseEntry(
+      parentIdentity.canonicalDir,
+      leafName,
+    );
+  } catch {
+    throw new AgentControlError(
+      "unsupported",
+      "Unable to inspect task log directory entries",
+    );
+  }
+  if (exactMatch !== "exact") {
+    throw new AgentControlError("task_not_found", "Task log file not found");
+  }
+
+  const leafPath = pathApi.join(parentIdentity.canonicalDir, leafName);
+  let lst: fs.BigIntStats;
+  try {
+    lst = await lstatFn(leafPath, { bigint: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new AgentControlError("task_not_found", "Task log file not found");
+    }
+    throw new AgentControlError(
+      "unsupported",
+      "Unable to inspect task log file",
+    );
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new AgentControlError(
+      "unsupported",
+      "Task log target is not a regular local file",
+    );
+  }
+
+  let fh: fsPromises.FileHandle;
+  try {
+    fh = await openFn(
+      leafPath,
+      fs.constants.O_RDONLY | nofollowFlag | O_NONBLOCK_FLAG,
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      throw new AgentControlError("task_not_found", "Task log file not found");
+    }
+    if (code === "ELOOP" || code === "ENXIO" || code === "ENOTDIR") {
+      throw new AgentControlError(
+        "unsupported",
+        "Task log target is not a readable regular file",
+      );
+    }
+    throw new AgentControlError("unsupported", "Unable to open task log file");
+  }
+
+  try {
+    const fst = await fh.stat({ bigint: true });
+    if (!fst.isFile()) {
+      throw new AgentControlError(
+        "unsupported",
+        "Task log target is not a regular file",
+      );
+    }
+    if (fst.nlink !== 1n) {
+      throw new AgentControlError(
+        "unsupported",
+        "Refusing to read hard-linked task log file",
+      );
+    }
+    if (expectedUidBigInt !== undefined && fst.uid !== expectedUidBigInt) {
+      throw new AgentControlError(
+        "unsupported",
+        "Task log file is not owned by the current user",
+      );
+    }
+    if (nofollowFlag === 0 && (lst.ino === 0n || fst.ino === 0n)) {
+      throw new AgentControlError(
+        "unsupported",
+        "Cannot safely verify task log file identity on this filesystem",
+      );
+    }
+    if (
+      lst.ino !== 0n &&
+      fst.ino !== 0n &&
+      (lst.dev !== fst.dev || lst.ino !== fst.ino)
+    ) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Task log file changed while opening",
+      );
+    }
+
+    await reverifyDirIdentity(
+      canonicalRoot,
+      parentDir,
+      parentIdentity,
+      platform,
+    );
+
+    const clampedTail = Math.min(
+      MAX_TASK_OUTPUT_BYTES,
+      Math.max(1, Math.floor(tailBytes)),
+    );
+    const totalBytes = Number(fst.size);
+    if (!Number.isSafeInteger(totalBytes) || totalBytes < 0) {
+      throw new AgentControlError(
+        "unsupported",
+        "Task log file size is out of supported range",
+      );
+    }
+    if (totalBytes === 0) {
+      return { content: "", truncated: false, totalBytes: 0 };
+    }
+    const startOffset = Math.max(0, totalBytes - clampedTail);
+    const toReadTotal = totalBytes - startOffset;
+    const buf = Buffer.allocUnsafe(toReadTotal);
+    let bytesCollected = 0;
+    while (bytesCollected < toReadTotal) {
+      const { bytesRead } = await fh.read(
+        buf,
+        bytesCollected,
+        toReadTotal - bytesCollected,
+        startOffset + bytesCollected,
+      );
+      if (bytesRead <= 0) {
+        break;
+      }
+      bytesCollected += bytesRead;
+    }
+    const slice = buf.subarray(0, bytesCollected);
+    return decodeBoundedUtf8Tail(
+      slice,
+      totalBytes,
+      startOffset > 0,
+      clampedTail,
+    );
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
 }

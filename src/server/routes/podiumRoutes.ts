@@ -111,6 +111,8 @@ import {
   PodiumWorkspacesResponseSchema,
   PushSubscriptionPublicViewSchema,
   PushTestResponseSchema,
+  ReadTaskOutputRequestSchema,
+  ReadTaskOutputResponseSchema,
   RenameSessionRequestSchema,
   ReorderSessionQueueRequestSchema,
   ReplyLookupSchema,
@@ -124,6 +126,8 @@ import {
   SessionProjectsSchema,
   SessionQueueMutationResponseSchema,
   SessionQueueSnapshotSchema,
+  StopTaskRequestSchema,
+  StopTaskResponseSchema,
   TestEndpointRequestSchema,
   TestSavedEndpointRequestSchema,
   TranscriptPageSchema,
@@ -950,6 +954,63 @@ const previewSessionRoute = createRoute({
     200: {
       description: "Read-only file preview",
       content: { "application/json": { schema: SessionPreviewSchema } },
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const readTaskOutputRoute = createRoute({
+  method: "post",
+  path: "/sessions/{id}/tasks/{taskId}/output",
+  tags: ["Podium"],
+  summary: "Read bounded plain-text tail output for a background task",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+      taskId: z.string().min(1).max(256),
+    }),
+    body: {
+      required: true,
+      content: {
+        "application/json": { schema: ReadTaskOutputRequestSchema },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: "Bounded plain-text tail output",
+      content: {
+        "application/json": { schema: ReadTaskOutputResponseSchema },
+      },
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const stopTaskRoute = createRoute({
+  method: "post",
+  path: "/sessions/{id}/tasks/{taskId}/stop",
+  tags: ["Podium"],
+  summary:
+    "Stop a managed background task or interrupt a managed subagent turn",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+      taskId: z.string().min(1).max(256),
+    }),
+    body: {
+      required: true,
+      content: {
+        "application/json": { schema: StopTaskRequestSchema },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: "Task stop result",
+      content: {
+        "application/json": { schema: StopTaskResponseSchema },
+      },
     },
     ...FEDERATION_ERROR_RESPONSES,
   },
@@ -1790,6 +1851,7 @@ function controlErrorStatus(
   switch (code) {
     case "session_not_found":
     case "queue_item_not_found":
+    case "task_not_found":
       return 404;
     case "unsupported":
     case "invalid_cwd":
@@ -1803,6 +1865,7 @@ function controlErrorStatus(
     case "turn_not_running":
     case "turn_in_progress":
     case "queue_conflict":
+    case "task_conflict":
     case "port_mismatch":
       return 409;
     case "delivery_unconfirmed":
@@ -3631,6 +3694,103 @@ export function registerPodiumRoutes(
         error,
         "Session file preview failed",
         "Could not load this preview.",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(readTaskOutputRoute, async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    const { id, taskId } = c.req.valid("param");
+    const input = c.req.valid("json");
+    if (!SAFE_TASK_ID_PATTERN.test(taskId)) {
+      return c.json({ message: "Task not found", code: "task_not_found" }, 404);
+    }
+    try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const result = await target.manager.proxyReadTaskOutput(
+          target.endpointId,
+          target.remoteSessionId,
+          taskId,
+          input,
+          c.req.raw.signal,
+        );
+        return c.json(result, 200);
+      }
+      const owner = endpointManager?.getLocalNodeInfo();
+      if (owner?.nodeId !== input.ownerNodeId) {
+        return c.json(
+          {
+            message: "The session owner changed. Refresh the session list.",
+            code: "endpoint_modified",
+          },
+          409,
+        );
+      }
+      const result = await resolveHub().readTaskOutput(
+        target.localSessionId,
+        taskId,
+        input.tailBytes !== undefined
+          ? { tailBytes: input.tailBytes }
+          : undefined,
+      );
+      return c.json(result, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Task output preview failed",
+        "Could not load task output.",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(stopTaskRoute, async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    const { id, taskId } = c.req.valid("param");
+    const input = c.req.valid("json");
+    if (!SAFE_TASK_ID_PATTERN.test(taskId)) {
+      return c.json({ message: "Task not found", code: "task_not_found" }, 404);
+    }
+    try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const result = await target.manager.proxyStopTask(
+          target.endpointId,
+          target.remoteSessionId,
+          taskId,
+          input,
+        );
+        return c.json(result, 200);
+      }
+      const owner = endpointManager?.getLocalNodeInfo();
+      if (owner?.nodeId !== input.ownerNodeId) {
+        return c.json(
+          {
+            message: "The session owner changed. Refresh the session list.",
+            code: "endpoint_modified",
+          },
+          409,
+        );
+      }
+      const result = await resolveHub().stopTask(
+        target.localSessionId,
+        taskId,
+        {
+          generation: input.generation,
+          revision: input.revision,
+          ...(input.expectedTurnId !== undefined
+            ? { expectedTurnId: input.expectedTurnId }
+            : {}),
+        },
+      );
+      return c.json(result, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Stop background task failed",
+        "Could not stop this task.",
       );
       return c.json(err.body, err.status);
     }

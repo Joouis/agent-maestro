@@ -12,6 +12,7 @@ import {
   type InteractionQuestion,
   type InteractionReply,
   type PendingInteraction,
+  type PendingInteractionOrigin,
   type SendMessageInput,
   type SendMessageResult,
   type SessionConfig,
@@ -195,6 +196,23 @@ export interface AcpManagedControllerOptions {
   ) => void;
   /** Optional hook invoked after an idle-time `session/cancel` (no foreground turn in flight) cancels pending interaction(s). */
   onIdleCancel?: (nativeId: string) => void;
+  /**
+   * Optional hook resolving subagent attribution and cancel-button safety for an
+   * incoming ACP `session/request_permission` prompt. Returning `origin` or
+   * `omitCancel: true` omits session-wide `cancel` from actions and prevents
+   * parent `runtime.status` / `interruptTurn` mutation.
+   */
+  resolvePermissionContext?: (
+    nativeId: string,
+    req: AcpPermissionRequest,
+  ) =>
+    | Promise<
+        { origin?: PendingInteractionOrigin; omitCancel?: boolean } | undefined
+      >
+    | { origin?: PendingInteractionOrigin; omitCancel?: boolean }
+    | undefined;
+  /** Optional hook invoked whenever a session's pending interaction set changes (e.g. to refresh `pendingInteractionIds` on task snapshots). */
+  onInteractionChanged?: (nativeId: string) => void;
   /** Optional hook called right after `startPrompt` confirms the prompt frame write succeeded. */
   onPromptDispatched?: (nativeId: string) => void;
   beginTurn?: (
@@ -220,6 +238,7 @@ interface PendingAcpInteractionEntry {
   nativeId: string;
   connSeq: number;
   rpcId: string | number;
+  omitCancel?: boolean;
   allowOnceOptionId?: string;
   allowAlwaysOptionId?: string;
   rejectOnceOptionId?: string;
@@ -234,6 +253,13 @@ interface ManagedTurnFinishState {
   /** Resolves once `onTurnFinishedCb` has run (or been skipped on dispose) for this turn. */
   done: Promise<void>;
   markDone: () => void;
+}
+
+interface ResolvingPermissionEntry {
+  rpcId: string | number;
+  turnSeq: number;
+  wasTurnInFlight: boolean;
+  cancelled?: boolean;
 }
 
 interface ManagedAcpRuntime {
@@ -264,6 +290,8 @@ interface ManagedAcpRuntime {
   pendingIdleReschedule?: { refreshRevision: boolean };
   /** True when a managed background completion requested an idle revision refresh while an idle-time interaction was pending. */
   pendingIdleRevisionRefresh?: boolean;
+  /** Async `resolvePermissionContext` calls currently in flight for this runtime. */
+  resolvingPermissions: Map<string | number, ResolvingPermissionEntry>;
   onIdleRelease?: () => void;
   pollDebounceTimer?: NodeJS.Timeout;
 }
@@ -506,7 +534,8 @@ export class AcpManagedSessionController {
     if (
       rt.turnInFlight ||
       rt.dispatching ||
-      this.getPendingEntriesForSession(nativeId).length > 0
+      this.getPendingEntriesForSession(nativeId).length > 0 ||
+      rt.resolvingPermissions.size > 0
     ) {
       throw new AgentControlError(
         "turn_in_progress",
@@ -545,7 +574,8 @@ export class AcpManagedSessionController {
         !rt.turnInFlight &&
         !rt.dispatching &&
         !rt.completingTurn &&
-        this.getPendingEntriesForSession(nativeId).length > 0
+        (this.getPendingEntriesForSession(nativeId).length > 0 ||
+          rt.resolvingPermissions.size > 0)
       ) {
         // Preserve revision refresh across an idle-time pending subagent
         // approval so resolving the approval still captures our own managed
@@ -572,7 +602,8 @@ export class AcpManagedSessionController {
       rt.dispatching ||
       rt.completingTurn ||
       rt.status === "running" ||
-      this.getPendingEntriesForSession(nativeId).length > 0
+      this.getPendingEntriesForSession(nativeId).length > 0 ||
+      rt.resolvingPermissions.size > 0
     ) {
       return false;
     }
@@ -594,6 +625,8 @@ export class AcpManagedSessionController {
       silent?: boolean;
       preserveFileless?: boolean;
       timeoutMs?: number;
+      /** Allow tearing down an idle runtime that only has child-origin pending approvals (confirmed Delete). */
+      allowChildPending?: boolean;
     },
   ): Promise<boolean> {
     if (this.creatingSessionIds.has(nativeId)) {
@@ -621,11 +654,19 @@ export class AcpManagedSessionController {
     if (!rt) {
       return false;
     }
+    const blockingPending = options?.allowChildPending
+      ? this.getForegroundPendingEntriesForSession(nativeId)
+      : this.getPendingEntriesForSession(nativeId);
+    // Always wait for in-flight permission attribution to settle before release
+    // (even for confirmed Delete) so an unattributed idle foreground permission
+    // cannot be discarded before we know whether it belongs to the parent.
+    const hasBlockingResolving = rt.resolvingPermissions.size > 0;
     if (
       rt.turnInFlight ||
       rt.dispatching ||
       rt.completingTurn ||
-      this.getPendingEntriesForSession(nativeId).length > 0
+      blockingPending.length > 0 ||
+      hasBlockingResolving
     ) {
       throw new AgentControlError(
         "turn_in_progress",
@@ -651,6 +692,10 @@ export class AcpManagedSessionController {
     if (this.runtimes.get(nativeId) === rt) {
       this.runtimes.delete(nativeId);
     }
+    this.cancelResolvingPermissions(rt, {
+      turnOnly: false,
+      sendCancelResponse: !rt.client.isClosed,
+    });
     this.resolvePendingForRuntime(rt, "expired");
 
     const pid = rt.client.pid;
@@ -762,8 +807,8 @@ export class AcpManagedSessionController {
   }
 
   /**
-   * True only while a foreground managed turn is actively running/dispatching/completing,
-   * excluding idle-time pending subagent interactions.
+   * True only while a foreground managed turn or foreground pending interaction
+   * is active, excluding idle-time pending subagent interactions.
    */
   hasForegroundTurn(nativeId: string): boolean {
     if (this.isTransitioning(nativeId)) {
@@ -777,8 +822,21 @@ export class AcpManagedSessionController {
       rt.turnInFlight ||
       Boolean(rt.dispatching) ||
       Boolean(rt.completingTurn) ||
-      rt.status === "running"
+      rt.status === "running" ||
+      this.getForegroundPendingEntriesForSession(nativeId).length > 0
     );
+  }
+
+  hasChildPendingInteractions(nativeId: string): boolean {
+    for (const entry of this.pendingInteractions.values()) {
+      if (
+        entry.nativeId === nativeId &&
+        (entry.pending.origin || entry.omitCancel)
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -812,6 +870,12 @@ export class AcpManagedSessionController {
       }
     }
     return out;
+  }
+
+  getForegroundPendingInteractions(nativeId: string): PendingInteraction[] {
+    return this.getForegroundPendingEntriesForSession(nativeId).map(
+      (entry) => entry.pending,
+    );
   }
 
   hasPendingInteractions(): boolean {
@@ -1039,6 +1103,7 @@ export class AcpManagedSessionController {
         interruptRequested: false,
         idleScheduleSeq: 0,
         turnSeq: 1,
+        resolvingPermissions: new Map(),
       };
       configuring = false;
       runtimeRef = runtime;
@@ -1460,9 +1525,19 @@ export class AcpManagedSessionController {
         runtime.turnInFlight = false;
         runtime.completingTurn = true;
         runtime.interruptRequested = false;
+        if (wasInterrupted) {
+          this.cancelResolvingPermissions(runtime, {
+            turnOnly: false,
+            sendCancelResponse: !runtime.client.isClosed,
+          });
+        }
         this.resolvePendingForRuntime(
           runtime,
           wasInterrupted ? "cancelled" : "expired",
+          {
+            foregroundOnly: !wasInterrupted,
+            sendCancelResponse: wasInterrupted && !runtime.client.isClosed,
+          },
         );
         runtime.status = "idle";
         const turnOutcome: TurnFinishOutcome = wasInterrupted
@@ -1485,7 +1560,14 @@ export class AcpManagedSessionController {
             !runtime.turnInFlight &&
             !runtime.dispatching
           ) {
-            this.scheduleIdleRelease(runtime);
+            if (
+              this.getPendingEntriesForSession(nativeId).length === 0 &&
+              runtime.resolvingPermissions.size === 0
+            ) {
+              this.scheduleIdleRelease(runtime);
+            } else {
+              runtime.pendingIdleRevisionRefresh = true;
+            }
           }
           if (retirementDone) {
             await retirementDone.catch(() => undefined);
@@ -1549,9 +1631,19 @@ export class AcpManagedSessionController {
         runtime.turnInFlight = false;
         runtime.completingTurn = true;
         runtime.interruptRequested = false;
+        if (wasInterrupted) {
+          this.cancelResolvingPermissions(runtime, {
+            turnOnly: false,
+            sendCancelResponse: !runtime.client.isClosed,
+          });
+        }
         this.resolvePendingForRuntime(
           runtime,
           wasInterrupted ? "cancelled" : "expired",
+          {
+            foregroundOnly: !wasInterrupted,
+            sendCancelResponse: wasInterrupted && !runtime.client.isClosed,
+          },
         );
         runtime.status = wasInterrupted ? "idle" : "error";
         const turnOutcome: TurnFinishOutcome = wasInterrupted
@@ -1619,7 +1711,14 @@ export class AcpManagedSessionController {
                   );
                   runtime.teardownPromise = retirementDone;
                 } else {
-                  this.scheduleIdleRelease(runtime);
+                  if (
+                    this.getPendingEntriesForSession(nativeId).length === 0 &&
+                    runtime.resolvingPermissions.size === 0
+                  ) {
+                    this.scheduleIdleRelease(runtime);
+                  } else {
+                    runtime.pendingIdleRevisionRefresh = true;
+                  }
                   shouldEmitSessionChanged = true;
                 }
               }
@@ -1666,8 +1765,9 @@ export class AcpManagedSessionController {
 
   async interruptTurn(nativeId: string): Promise<void> {
     const runtime = this.runtimes.get(nativeId);
-    const pendingForSession = this.getPendingEntriesForSession(nativeId);
-    if (!runtime || (!runtime.turnInFlight && pendingForSession.length === 0)) {
+    const foregroundPending =
+      this.getForegroundPendingEntriesForSession(nativeId);
+    if (!runtime || (!runtime.turnInFlight && foregroundPending.length === 0)) {
       throw new AgentControlError(
         "turn_not_running",
         "No active managed turn is running in this session",
@@ -1677,9 +1777,21 @@ export class AcpManagedSessionController {
     const hadTurnInFlight = runtime.turnInFlight;
     if (hadTurnInFlight) {
       runtime.interruptRequested = true;
+      this.cancelResolvingPermissions(runtime, {
+        turnOnly: false,
+        sendCancelResponse: !runtime.client.isClosed,
+      });
     }
 
-    for (const entry of pendingForSession) {
+    // When stopping an active turn, answer EVERY pending interaction immediately
+    // (including child-origin and uncertain `omitCancel` requests) so a CLI
+    // blocked on a permission response before settling the cancelled prompt
+    // cannot deadlock. When the parent is idle, only foreground entries qualify.
+    const entriesToAnswer = hadTurnInFlight
+      ? this.getPendingEntriesForSession(nativeId)
+      : foregroundPending;
+
+    for (const entry of entriesToAnswer) {
       this.pendingInteractions.delete(entry.pending.requestId);
       try {
         if (entry.form) {
@@ -1694,18 +1806,19 @@ export class AcpManagedSessionController {
       }
       this.emitInteractionResolved(entry, "cancelled");
     }
-    if (pendingForSession.length > 0) {
+    if (entriesToAnswer.length > 0) {
       if (runtime.turnInFlight) {
         runtime.status = "running";
       } else {
         runtime.status = "idle";
-        const refreshRevision = Boolean(runtime.pendingIdleRevisionRefresh);
-        runtime.pendingIdleRevisionRefresh = false;
         if (this.isRuntimeIdleForRelease(runtime)) {
+          const refreshRevision = Boolean(runtime.pendingIdleRevisionRefresh);
+          runtime.pendingIdleRevisionRefresh = false;
           this.scheduleIdleRelease(runtime, refreshRevision);
         }
       }
       this.onPendingChangedCb?.();
+      this.opts.onInteractionChanged?.(nativeId);
     }
 
     try {
@@ -1744,9 +1857,21 @@ export class AcpManagedSessionController {
       this.pendingInteractions.delete(requestId);
       this.emitInteractionResolved(entry, "expired");
       this.onPendingChangedCb?.();
+      this.opts.onInteractionChanged?.(nativeId);
       throw new AgentControlError(
         "interaction_not_found",
         `Pending interaction expired: ${requestId}`,
+      );
+    }
+
+    if (
+      entry.omitCancel &&
+      (reply.kind === "cancel" ||
+        (reply.kind === "approval" && reply.decision === "cancel"))
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        "Session-wide cancel is not available for background subagent interactions",
       );
     }
 
@@ -1837,10 +1962,14 @@ export class AcpManagedSessionController {
     this.pendingInteractions.delete(requestId);
     this.emitInteractionResolved(entry, outcome);
     this.onPendingChangedCb?.();
+    this.opts.onInteractionChanged?.(nativeId);
 
-    const remaining = this.getPendingEntriesForSession(nativeId);
-    if (remaining.length > 0) {
-      runtime.status = remaining.some((e) => e.pending.kind === "user_input")
+    const foregroundRemaining =
+      this.getForegroundPendingEntriesForSession(nativeId);
+    if (foregroundRemaining.length > 0) {
+      runtime.status = foregroundRemaining.some(
+        (e) => e.pending.kind === "user_input",
+      )
         ? "waiting_question"
         : "waiting_approval";
     } else if (runtime.turnInFlight) {
@@ -1851,9 +1980,9 @@ export class AcpManagedSessionController {
       // `idle` and re-arm the idle timer (which may have exited while the
       // interaction was pending).
       runtime.status = "idle";
-      const refreshRevision = Boolean(runtime.pendingIdleRevisionRefresh);
-      runtime.pendingIdleRevisionRefresh = false;
       if (this.isRuntimeIdleForRelease(runtime)) {
+        const refreshRevision = Boolean(runtime.pendingIdleRevisionRefresh);
+        runtime.pendingIdleRevisionRefresh = false;
         this.scheduleIdleRelease(runtime, refreshRevision);
       }
     }
@@ -2104,6 +2233,7 @@ export class AcpManagedSessionController {
         interruptRequested: false,
         idleScheduleSeq: 0,
         turnSeq: 0,
+        resolvingPermissions: new Map(),
       };
       configuring = false;
       runtimeRef = runtime;
@@ -2188,53 +2318,152 @@ export class AcpManagedSessionController {
       return;
     }
 
-    const allowOnce = pickPermissionOption(req.options, ["allow_once"]);
-    const allowAlways = pickPermissionOption(req.options, ["allow_always"]);
-    const rejectOnce = pickPermissionOption(req.options, ["reject_once"]);
+    const finalize = (
+      ctx?: { origin?: PendingInteractionOrigin; omitCancel?: boolean },
+      resolvingEntry?: ResolvingPermissionEntry,
+    ): void => {
+      if (resolvingEntry) {
+        runtime.resolvingPermissions.delete(req.rpcId);
+      }
+      const turnInvalidated = Boolean(
+        resolvingEntry &&
+        (resolvingEntry.cancelled ||
+          (resolvingEntry.wasTurnInFlight &&
+            (runtime.interruptRequested ||
+              (!ctx?.origin &&
+                !ctx?.omitCancel &&
+                (!runtime.turnInFlight ||
+                  runtime.turnSeq !== resolvingEntry.turnSeq))))),
+      );
+      if (
+        this.runtimes.get(runtime.nativeId) !== runtime ||
+        this.disposed ||
+        runtime.client.isClosed ||
+        turnInvalidated
+      ) {
+        if (!resolvingEntry?.cancelled && !runtime.client.isClosed) {
+          try {
+            runtime.client.respondPermission(req.rpcId, {
+              outcome: "cancelled",
+            });
+          } catch {
+            // Ignore send errors on closing child.
+          }
+        }
+        if (this.isRuntimeIdleForRelease(runtime)) {
+          const refreshRevision = Boolean(runtime.pendingIdleRevisionRefresh);
+          runtime.pendingIdleRevisionRefresh = false;
+          this.scheduleIdleRelease(runtime, refreshRevision);
+        }
+        return;
+      }
+      const omitCancel = Boolean(ctx?.origin || ctx?.omitCancel);
+      const allowOnce = pickPermissionOption(req.options, ["allow_once"]);
+      const allowAlways = pickPermissionOption(req.options, ["allow_always"]);
+      const rejectOnce = pickPermissionOption(req.options, ["reject_once"]);
 
-    const actions: ApprovalAction[] = [];
-    if (allowOnce) {
-      actions.push("accept");
-    }
-    if (allowAlways) {
-      actions.push("accept_session");
-    }
-    if (rejectOnce) {
-      actions.push("decline");
-    }
-    actions.push("cancel");
+      const actions: ApprovalAction[] = [];
+      if (allowOnce) {
+        actions.push("accept");
+      }
+      if (allowAlways) {
+        actions.push("accept_session");
+      }
+      if (rejectOnce) {
+        actions.push("decline");
+      }
+      if (!omitCancel) {
+        actions.push("cancel");
+      }
 
-    const kind = classifyAcpPermissionKind(req.toolCall);
-    const command = extractCommandText(req.toolCall);
-    const detail = buildPermissionDetail(req.toolCall, command);
-    const toolLabel =
-      req.toolCall?.title ?? req.toolCall?.name ?? "tool action";
-    const title =
-      kind === "file_change_approval"
-        ? `Approve edit: ${toolLabel}`
-        : `Approve ${toolLabel}`;
-    this.registerInteraction(
-      runtime,
-      req.rpcId,
-      {
-        kind,
-        title,
-        ...(command ? { command } : {}),
-        ...(detail ? { detail } : {}),
-        cwd: runtime.cwd,
-        ...(allowAlways
-          ? {
-              sessionScopeSummary: allowAlways.name,
-              sessionScopeRules: [allowAlways.name],
-            }
-          : {}),
-        actions,
-      },
-      {
-        allowOnceOptionId: allowOnce?.optionId,
-        allowAlwaysOptionId: allowAlways?.optionId,
-        rejectOnceOptionId: rejectOnce?.optionId,
-      },
+      const kind = classifyAcpPermissionKind(req.toolCall);
+      const command = extractCommandText(req.toolCall);
+      const detail = buildPermissionDetail(req.toolCall, command);
+      const toolLabel =
+        req.toolCall?.title ?? req.toolCall?.name ?? "tool action";
+      const title =
+        kind === "file_change_approval"
+          ? `Approve edit: ${toolLabel}`
+          : `Approve ${toolLabel}`;
+      this.registerInteraction(
+        runtime,
+        req.rpcId,
+        {
+          kind,
+          title,
+          ...(command ? { command } : {}),
+          ...(detail ? { detail } : {}),
+          cwd: runtime.cwd,
+          ...(allowAlways
+            ? {
+                sessionScopeSummary: allowAlways.name,
+                sessionScopeRules: [allowAlways.name],
+              }
+            : {}),
+          ...(ctx?.origin ? { origin: ctx.origin } : {}),
+          actions,
+        },
+        {
+          omitCancel,
+          allowOnceOptionId: allowOnce?.optionId,
+          allowAlwaysOptionId: allowAlways?.optionId,
+          rejectOnceOptionId: rejectOnce?.optionId,
+        },
+      );
+    };
+
+    if (!this.opts.resolvePermissionContext) {
+      finalize(undefined);
+      return;
+    }
+
+    let resolved:
+      | Promise<
+          | { origin?: PendingInteractionOrigin; omitCancel?: boolean }
+          | undefined
+        >
+      | { origin?: PendingInteractionOrigin; omitCancel?: boolean }
+      | undefined;
+    try {
+      resolved = this.opts.resolvePermissionContext(runtime.nativeId, req);
+    } catch (err) {
+      logger.debug(
+        `[${this.opts.agentId}] resolvePermissionContext failed for ${runtime.nativeId}:`,
+        err,
+      );
+      finalize(undefined);
+      return;
+    }
+
+    if (resolved && typeof (resolved as Promise<unknown>).then === "function") {
+      const resolvingEntry: ResolvingPermissionEntry = {
+        rpcId: req.rpcId,
+        turnSeq: runtime.turnSeq,
+        wasTurnInFlight: runtime.turnInFlight,
+      };
+      runtime.resolvingPermissions.set(req.rpcId, resolvingEntry);
+      void (
+        resolved as Promise<
+          | { origin?: PendingInteractionOrigin; omitCancel?: boolean }
+          | undefined
+        >
+      )
+        .then((ctx) => {
+          finalize(ctx, resolvingEntry);
+        })
+        .catch((err) => {
+          logger.debug(
+            `[${this.opts.agentId}] async resolvePermissionContext failed for ${runtime.nativeId}:`,
+            err,
+          );
+          finalize(undefined, resolvingEntry);
+        });
+      return;
+    }
+
+    finalize(
+      resolved as
+        { origin?: PendingInteractionOrigin; omitCancel?: boolean } | undefined,
     );
   }
 
@@ -2263,15 +2492,21 @@ export class AcpManagedSessionController {
       ...response,
     });
 
-    const active = this.getPendingEntriesForSession(nativeId);
-    runtime.status = active.some((e) => e.pending.kind === "user_input")
-      ? "waiting_question"
-      : "waiting_approval";
+    const activeForeground =
+      this.getForegroundPendingEntriesForSession(nativeId);
+    if (activeForeground.length > 0) {
+      runtime.status = activeForeground.some(
+        (e) => e.pending.kind === "user_input",
+      )
+        ? "waiting_question"
+        : "waiting_approval";
+    }
     this.opts.onStreamEvent(runtime.nativeId, {
       kind: "interaction_request",
       interaction: pending,
     });
     this.onPendingChangedCb?.();
+    this.opts.onInteractionChanged?.(runtime.nativeId);
     void this.opts.onSessionChanged(runtime.nativeId);
   }
 
@@ -2315,7 +2550,8 @@ export class AcpManagedSessionController {
       !runtime.dispatching &&
       !runtime.completingTurn &&
       !this.opts.isSendAdmitted?.(runtime.nativeId) &&
-      this.getPendingEntriesForSession(runtime.nativeId).length === 0
+      this.getPendingEntriesForSession(runtime.nativeId).length === 0 &&
+      runtime.resolvingPermissions.size === 0
     );
   }
 
@@ -2469,6 +2705,10 @@ export class AcpManagedSessionController {
       void this.opts.onPollDisk(runtime.nativeId).catch(() => undefined);
     }
     this.runtimes.delete(runtime.nativeId);
+    this.cancelResolvingPermissions(runtime, {
+      turnOnly: false,
+      sendCancelResponse: false,
+    });
     this.resolvePendingForRuntime(runtime, "expired");
     const nativeId = runtime.nativeId;
     const prevGuard = this.closingRuntimes.get(nativeId);
@@ -2615,6 +2855,10 @@ export class AcpManagedSessionController {
     if (this.runtimes.get(runtime.nativeId) === runtime) {
       this.runtimes.delete(runtime.nativeId);
     }
+    this.cancelResolvingPermissions(runtime, {
+      turnOnly: false,
+      sendCancelResponse: !runtime.client.isClosed,
+    });
     this.resolvePendingForRuntime(runtime, "expired");
     const pid = runtime.client.pid;
     const nativeId = runtime.nativeId;
@@ -2694,9 +2938,50 @@ export class AcpManagedSessionController {
     return out;
   }
 
+  private getForegroundPendingEntriesForSession(
+    nativeId: string,
+  ): PendingAcpInteractionEntry[] {
+    const out: PendingAcpInteractionEntry[] = [];
+    for (const entry of this.pendingInteractions.values()) {
+      if (
+        entry.nativeId === nativeId &&
+        !entry.pending.origin &&
+        !entry.omitCancel
+      ) {
+        out.push(entry);
+      }
+    }
+    return out;
+  }
+
+  private cancelResolvingPermissions(
+    runtime: ManagedAcpRuntime,
+    options: { turnOnly: boolean; sendCancelResponse: boolean },
+  ): void {
+    for (const entry of runtime.resolvingPermissions.values()) {
+      if (options.turnOnly && !entry.wasTurnInFlight) {
+        continue;
+      }
+      if (entry.cancelled) {
+        continue;
+      }
+      entry.cancelled = true;
+      if (options.sendCancelResponse && !runtime.client.isClosed) {
+        try {
+          runtime.client.respondPermission(entry.rpcId, {
+            outcome: "cancelled",
+          });
+        } catch {
+          // Ignore send errors on closing child.
+        }
+      }
+    }
+  }
+
   private resolvePendingForRuntime(
     runtime: ManagedAcpRuntime,
     outcome: InteractionOutcome,
+    options?: { foregroundOnly?: boolean; sendCancelResponse?: boolean },
   ): void {
     let changed = false;
     for (const [reqId, entry] of Array.from(
@@ -2704,15 +2989,31 @@ export class AcpManagedSessionController {
     )) {
       if (
         entry.nativeId === runtime.nativeId &&
-        entry.connSeq === runtime.connSeq
+        entry.connSeq === runtime.connSeq &&
+        (!options?.foregroundOnly ||
+          (!entry.pending.origin && !entry.omitCancel))
       ) {
         this.pendingInteractions.delete(reqId);
+        if (options?.sendCancelResponse && !runtime.client.isClosed) {
+          try {
+            if (entry.form) {
+              runtime.client.respondElicitation(entry.rpcId);
+            } else {
+              runtime.client.respondPermission(entry.rpcId, {
+                outcome: "cancelled",
+              });
+            }
+          } catch {
+            // Ignore send errors on closing child.
+          }
+        }
         this.emitInteractionResolved(entry, outcome);
         changed = true;
       }
     }
     if (changed) {
       this.onPendingChangedCb?.();
+      this.opts.onInteractionChanged?.(runtime.nativeId);
     }
   }
 

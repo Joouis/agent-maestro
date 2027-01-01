@@ -37,6 +37,9 @@ import type {
   SendMessageResult,
   SessionConfigOptions,
   SessionQueueSnapshot,
+  StopTaskInput,
+  StopTaskResult,
+  TaskOutputResult,
   TestSavedEndpointInput,
   TurnOutcome,
   UnifiedEvent,
@@ -888,6 +891,40 @@ export function fetchPreview(
       signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request),
+    },
+  );
+}
+
+export function fetchTaskOutput(
+  sessionId: string,
+  taskId: string,
+  request: { ownerNodeId: string; tailBytes?: number },
+  signal: AbortSignal,
+): Promise<TaskOutputResult> {
+  return requestJson<TaskOutputResult>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}/output`,
+    {
+      method: "POST",
+      cache: "no-store",
+      signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    },
+  );
+}
+
+export function stopSessionTask(
+  sessionId: string,
+  taskId: string,
+  input: StopTaskInput,
+): Promise<StopTaskResult> {
+  return requestJson<StopTaskResult>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}/stop`,
+    {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
     },
   );
 }

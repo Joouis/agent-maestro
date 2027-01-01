@@ -45,6 +45,7 @@ import {
   type DriverForkSessionInput,
   type InteractionReply,
   type PendingInteraction,
+  type ReadTaskOutputOptions,
   type SendMessageInput,
   type SendMessageResult,
   type SessionActivitySummary,
@@ -60,6 +61,7 @@ import {
   type SessionTaskKind,
   type SessionTaskSnapshot,
   type SessionTaskState,
+  type TaskOutputResult,
   type ToolKind,
   type ToolTaskRef,
   type TurnFinishedEvent,
@@ -87,7 +89,9 @@ import {
 import { AcpManagedSessionController } from "./acpManagedController";
 import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
 import {
+  DEFAULT_TASK_OUTPUT_BYTES,
   FORK_SIDECAR_MAX_BYTES,
+  MAX_TASK_OUTPUT_BYTES,
   type SerializedCwdIdentity,
   assertSafeDescendantDir,
   checkExactCaseEntry,
@@ -95,6 +99,7 @@ import {
   isCrossOsStorageHome,
   isSafeNativeId,
   parseSerializedCwdIdentity,
+  readSafeBoundedTailFile,
   readSafeBoundedTextFile,
   serializeCwdIdentity,
   writeSafeAtomicTextFile,
@@ -2820,6 +2825,16 @@ export class AgyDriver implements AgentDriver {
       },
       isSendAdmitted: (nativeId) =>
         (this.sendAdmissions.get(nativeId) ?? 0) > 0,
+      resolvePermissionContext: (nativeId, req) =>
+        this.resolveAgyPermissionContext(nativeId, req),
+      onInteractionChanged: (nativeId) => {
+        if (
+          this.taskProjection.getCached(nativeId) !== undefined ||
+          this.managed.hasChildPendingInteractions(nativeId)
+        ) {
+          this.publishTaskSnapshot(nativeId);
+        }
+      },
       // Watcher-independent idle-release evaluation:
       // 1. External owner always wins (never hold a second writer on the session).
       // 2. Actively poll the transcript even after `stopWatching()`.
@@ -3104,6 +3119,9 @@ export class AgyDriver implements AgentDriver {
             tail.normalizer.knownSubagentIds?.has(disk.nativeTaskId) ||
             descriptors?.has(disk.nativeTaskId),
           );
+        const canReadLog =
+          (disk.kind === "shell" || disk.kind === "timer") &&
+          /^task-\d+$/.test(disk.nativeTaskId);
         tasks.set(disk.id, {
           id: disk.id,
           kind: disk.kind,
@@ -3130,6 +3148,7 @@ export class AgyDriver implements AgentDriver {
           capabilities: {
             ...PHASE1_TASK_CAPABILITIES,
             ...(canOpenChild ? { openTranscript: true } : {}),
+            ...(canReadLog ? { readOutput: true } : {}),
           },
         });
       }
@@ -3167,6 +3186,12 @@ export class AgyDriver implements AgentDriver {
           (tracked.kind === "subagent"
             ? `Subagent ${nativeRaw.slice(0, 8)}`
             : "Background command");
+        const canReadTrackedLog =
+          (existing?.kind === "shell" ||
+            existing?.kind === "timer" ||
+            tracked.kind === "shell" ||
+            tracked.kind === "timer") &&
+          /^task-\d+$/.test(existing?.nativeTaskId ?? nativeRaw);
         tasks.set(canonicalId, {
           ...(existing ?? {
             id: canonicalId,
@@ -3179,6 +3204,7 @@ export class AgyDriver implements AgentDriver {
             capabilities: {
               ...PHASE1_TASK_CAPABILITIES,
               ...(tracked.kind === "subagent" ? { openTranscript: true } : {}),
+              ...(canReadTrackedLog ? { readOutput: true } : {}),
             },
           }),
           label:
@@ -3198,12 +3224,252 @@ export class AgyDriver implements AgentDriver {
           capabilities: {
             ...PHASE1_TASK_CAPABILITIES,
             ...(tracked.kind === "subagent" ? { openTranscript: true } : {}),
+            ...(canReadTrackedLog ? { readOutput: true } : {}),
           },
         });
       }
     }
 
+    const pendingByTaskId = new Map<string, string[]>();
+    for (const p of this.managed.getPendingInteractions(nativeId)) {
+      const originTaskId = p.origin?.taskId;
+      if (!originTaskId) {
+        continue;
+      }
+      const list = pendingByTaskId.get(originTaskId) ?? [];
+      list.push(p.requestId);
+      pendingByTaskId.set(originTaskId, list);
+    }
+    if (pendingByTaskId.size > 0) {
+      for (const [taskId, requestIds] of pendingByTaskId) {
+        const existing = tasks.get(taskId);
+        if (existing) {
+          tasks.set(taskId, {
+            ...existing,
+            pendingInteractionIds: requestIds,
+          });
+        }
+      }
+    }
+
     return Array.from(tasks.values());
+  }
+
+  private resolveAgyPermissionContext(
+    nativeId: string,
+    req: { toolCall?: { toolCallId?: string } },
+  ):
+    | Promise<
+        | {
+            origin?: PendingInteraction["origin"];
+            omitCancel?: boolean;
+          }
+        | undefined
+      >
+    | {
+        origin?: PendingInteraction["origin"];
+        omitCancel?: boolean;
+      }
+    | undefined {
+    const rawToolCallId = asString(req.toolCall?.toolCallId);
+    if (!rawToolCallId) {
+      return undefined;
+    }
+    const colonIdx = rawToolCallId.indexOf(":");
+    if (colonIdx <= 0) {
+      return undefined;
+    }
+    const childId = rawToolCallId.slice(0, colonIdx);
+    if (!isSafeNativeId(childId) || childId === nativeId) {
+      return undefined;
+    }
+    const tail = this.activeTails.get(nativeId);
+    const descriptors = this.subagentDescriptorCache.get(nativeId);
+    const bgState = this.backgroundTrackers.get(nativeId);
+    let label =
+      descriptors?.get(childId)?.role ?? descriptors?.get(childId)?.typeName;
+    if (!label && tail?.normalizer.diskTasks) {
+      const taskId = sanitizeTaskId("sub", childId);
+      const diskTask = tail.normalizer.diskTasks.get(taskId);
+      if (
+        diskTask?.label &&
+        diskTask.label !== "Subagent" &&
+        !diskTask.label.startsWith("Subagent ")
+      ) {
+        label = diskTask.label;
+      }
+    }
+    if (!label && bgState) {
+      const tracked = bgState.tracker
+        .getActiveTasks()
+        .find((t) => t.id === `sub-${childId}`);
+      if (tracked?.label) {
+        label = tracked.label;
+      }
+    }
+    if (label) {
+      return {
+        origin: {
+          taskId: sanitizeTaskId("sub", childId),
+          childSessionId: makeSessionId("antigravity", childId),
+          label,
+        },
+        omitCancel: true,
+      };
+    }
+    return this.resolveAgyPermissionDescriptorAsync(nativeId, childId);
+  }
+
+  private async resolveAgyPermissionDescriptorAsync(
+    nativeId: string,
+    childId: string,
+  ): Promise<{
+    origin: PendingInteraction["origin"];
+    omitCancel: boolean;
+  }> {
+    let label: string | undefined;
+    try {
+      const canonicalRoot = await fsPromises.realpath(this.getAgyHome());
+      const subagentsDir = path.join(
+        canonicalRoot,
+        "brain",
+        nativeId,
+        ".system_generated",
+        "subagents",
+      );
+      await assertSafeDescendantDir(canonicalRoot, subagentsDir, this.platform);
+      const raw = await readSafeBoundedTextFile(
+        path.join(subagentsDir, `${childId}.json`),
+        32 * 1024,
+      );
+      if (raw) {
+        const parsed = asRecord(JSON.parse(raw));
+        const desc = asRecord(parsed?.subagentDescriptor);
+        const role = asString(desc?.role);
+        const typeName = asString(desc?.typeName);
+        if (role || typeName) {
+          const cached =
+            this.subagentDescriptorCache.get(nativeId) ??
+            new Map<string, AgySubagentDescriptorMeta>();
+          cached.set(childId, {
+            ...(role ? { role } : {}),
+            ...(typeName ? { typeName } : {}),
+          });
+          this.subagentDescriptorCache.set(nativeId, cached);
+          label = role ?? typeName;
+        }
+      }
+    } catch {
+      // Best-effort descriptor lookup only.
+    }
+    return {
+      origin: {
+        taskId: sanitizeTaskId("sub", childId),
+        childSessionId: makeSessionId("antigravity", childId),
+        ...(label ? { label } : {}),
+      },
+      omitCancel: true,
+    };
+  }
+
+  async hasTaskOutputOwner(nativeId: string): Promise<boolean> {
+    if (this.disposed || !isSafeNativeId(nativeId)) {
+      return false;
+    }
+    if (this.childTaskTails.has(nativeId)) {
+      return true;
+    }
+    if (!(await this.isIsolatedSubagentConversation(nativeId))) {
+      return false;
+    }
+    return Boolean(await this.resolveTranscript(nativeId));
+  }
+
+  async readTaskOutput(
+    nativeId: string,
+    taskId: string,
+    options?: ReadTaskOutputOptions,
+  ): Promise<TaskOutputResult> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Antigravity driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const tailBytes = Math.min(
+      Math.max(1, Math.trunc(options?.tailBytes ?? DEFAULT_TASK_OUTPUT_BYTES)),
+      MAX_TASK_OUTPUT_BYTES,
+    );
+    let projectedTasks: SessionTask[];
+    const existingChildTail = this.childTaskTails.get(nativeId);
+    if (existingChildTail) {
+      await this.pollChildTaskTail(
+        existingChildTail,
+        existingChildTail.listeners.size > 0,
+      );
+      projectedTasks = this.buildChildProjectedTasks(existingChildTail);
+    } else if (
+      !this.activeTails.has(nativeId) &&
+      (await this.isIsolatedSubagentConversation(nativeId))
+    ) {
+      const transcript = await this.resolveTranscript(nativeId);
+      if (!transcript) {
+        throw new AgentControlError("task_not_found", "Task not found");
+      }
+      const tempTail = this.createAgyChildTaskTail(
+        nativeId,
+        transcript.filePath,
+        transcript.stat,
+      );
+      await this.pollChildTaskTail(tempTail, false);
+      projectedTasks = this.buildChildProjectedTasks(tempTail);
+    } else {
+      const tail = await this.ensureTail(nativeId);
+      if (tail) {
+        await this.pollTail(tail, false);
+      }
+      await this.enrichAgySubagentDescriptorsBestEffort(nativeId);
+      projectedTasks = this.buildProjectedTasks(nativeId);
+    }
+    const task = projectedTasks.find((t) => t.id === taskId);
+    if (!task) {
+      throw new AgentControlError("task_not_found", "Task not found");
+    }
+    if (
+      (task.kind !== "shell" && task.kind !== "timer") ||
+      !/^task-\d+$/.test(task.nativeTaskId)
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        "Task log preview is not supported for this Antigravity task",
+      );
+    }
+    const logFilename = `${task.nativeTaskId}.log`;
+    if (!AGY_TASK_LOG_NAME_PATTERN.test(logFilename)) {
+      throw new AgentControlError(
+        "unsupported",
+        "Task log preview is not supported for this Antigravity task",
+      );
+    }
+    const agyHome = this.getAgyHome();
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = await fsPromises.realpath(agyHome);
+    } catch {
+      throw new AgentControlError(
+        "task_not_found",
+        "Antigravity home directory is unavailable",
+      );
+    }
+    return readSafeBoundedTailFile(
+      canonicalRoot,
+      ["brain", nativeId, ".system_generated", "tasks", logFilename],
+      tailBytes,
+      { platform: this.platform },
+    );
   }
 
   private publishTaskSnapshot(
@@ -3251,7 +3517,7 @@ export class AgyDriver implements AgentDriver {
   }
 
   hasActiveManagedTurn(nativeId: string): boolean {
-    return this.managed.hasActiveTurn(nativeId);
+    return this.managed.hasForegroundTurn(nativeId);
   }
 
   hasPendingQuestion(nativeId: string): boolean {
@@ -3808,6 +4074,9 @@ export class AgyDriver implements AgentDriver {
       const canOpenChild =
         disk.kind === "subagent" &&
         Boolean(tail.normalizer.knownSubagentIds?.has(disk.nativeTaskId));
+      const canReadLog =
+        (disk.kind === "shell" || disk.kind === "timer") &&
+        /^task-\d+$/.test(disk.nativeTaskId);
       out.push({
         id: disk.id,
         kind: disk.kind,
@@ -3830,6 +4099,7 @@ export class AgyDriver implements AgentDriver {
         capabilities: {
           ...PHASE1_TASK_CAPABILITIES,
           ...(canOpenChild ? { openTranscript: true } : {}),
+          ...(canReadLog ? { readOutput: true } : {}),
         },
       });
     }
@@ -5413,8 +5683,8 @@ export class AgyDriver implements AgentDriver {
     }
     if (
       (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
-      this.managed.hasActiveTurn(nativeId) ||
-      this.managed.getPendingInteractions(nativeId).length > 0
+      this.managed.hasForegroundTurn(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).some((p) => !p.origin)
     ) {
       throw new AgentControlError(
         "turn_in_progress",
@@ -5482,8 +5752,8 @@ export class AgyDriver implements AgentDriver {
       }
       if (
         (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
-        this.managed.hasActiveTurn(nativeId) ||
-        this.managed.getPendingInteractions(nativeId).length > 0
+        this.managed.hasForegroundTurn(nativeId) ||
+        this.managed.getPendingInteractions(nativeId).some((p) => !p.origin)
       ) {
         throw new AgentControlError(
           "turn_in_progress",
@@ -5507,8 +5777,8 @@ export class AgyDriver implements AgentDriver {
       }
       if (
         (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
-        this.managed.hasActiveTurn(nativeId) ||
-        this.managed.getPendingInteractions(nativeId).length > 0
+        this.managed.hasForegroundTurn(nativeId) ||
+        this.managed.getPendingInteractions(nativeId).some((p) => !p.origin)
       ) {
         throw new AgentControlError(
           "turn_in_progress",
@@ -5540,6 +5810,7 @@ export class AgyDriver implements AgentDriver {
 
     const released = await this.managed.releaseIdleRuntime(nativeId, "delete", {
       silent: true,
+      allowChildPending: Boolean(options?.confirmBackgroundStop),
     });
     const runtimeReleased = hadRuntime || released;
     const postOpts = runtimeReleased ? { runtimeReleased: true } : undefined;
@@ -5553,8 +5824,8 @@ export class AgyDriver implements AgentDriver {
     }
     if (
       (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
-      this.managed.hasActiveTurn(nativeId) ||
-      this.managed.getPendingInteractions(nativeId).length > 0
+      this.managed.hasForegroundTurn(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).some((p) => !p.origin)
     ) {
       throw new AgentControlError(
         "turn_in_progress",
@@ -8296,6 +8567,9 @@ export class AgyDriver implements AgentDriver {
       Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
     const runtime = this.managed.getRuntime(nativeId);
     const pendingInteractions = this.managed.getPendingInteractions(nativeId);
+    const foregroundPending =
+      this.managed.getForegroundPendingInteractions(nativeId);
+    const hasForegroundTurn = this.managed.hasForegroundTurn(nativeId);
     const lastError = this.lastErrorBySession.get(nativeId);
     // `agy acp --stdio` acquires `presence/<id>.lock` while running our own
     // turn (and releases it when idle). Never classify a running/transitioning
@@ -8303,12 +8577,12 @@ export class AgyDriver implements AgentDriver {
     // with a fresh check so our own just-finished turn's cached lock never
     // marks the session busy.
     let externallyLocked = false;
-    if (!this.managed.hasActiveTurn(nativeId)) {
+    if (!hasForegroundTurn) {
       let locked = await this.checkPresenceLocked(nativeId, freshLockCheck);
       if (locked && !freshLockCheck) {
         locked = await this.checkPresenceLocked(nativeId, true);
       }
-      externallyLocked = locked && !this.managed.hasActiveTurn(nativeId);
+      externallyLocked = locked && !this.managed.hasForegroundTurn(nativeId);
     }
 
     const controlMode: SessionControlMode = runtime ? "managed" : "discovered";
@@ -8316,7 +8590,7 @@ export class AgyDriver implements AgentDriver {
     let status: SessionStatus;
     if (runtime) {
       status =
-        pendingInteractions.length > 0 ? "waiting_approval" : runtime.status;
+        foregroundPending.length > 0 ? "waiting_approval" : runtime.status;
     } else if (lastError) {
       status = "error";
     } else if (externallyLocked) {
@@ -8356,8 +8630,8 @@ export class AgyDriver implements AgentDriver {
       status === "running" ||
       status === "waiting_approval" ||
       status === "waiting_question" ||
-      this.managed.hasActiveTurn(nativeId) ||
-      pendingInteractions.length > 0;
+      hasForegroundTurn ||
+      foregroundPending.length > 0;
     const canDelete =
       !crossOs && cliAvailable && homeFlags.isDefault && !isBusyOrActive;
 
@@ -8368,7 +8642,7 @@ export class AgyDriver implements AgentDriver {
         capabilities = {
           ...READ_ONLY_AGY_CAPABILITIES,
           forkSession: canFork,
-          interruptTurn: this.managed.hasActiveTurn(nativeId),
+          interruptTurn: hasForegroundTurn,
           approveInteraction: pendingInteractions.length > 0,
           deleteSession: false,
         };
@@ -8501,7 +8775,7 @@ export class AgyDriver implements AgentDriver {
     );
     const sessionConfig =
       externallyLocked &&
-      !this.managed.hasActiveTurn(nativeId) &&
+      !this.managed.hasForegroundTurn(nativeId) &&
       rawSessionConfig?.permissionMode === AGY_BYPASS_PERMISSION_MODE
         ? mergeConfigValues({
             model: rawSessionConfig.model,
@@ -8675,7 +8949,7 @@ export class AgyDriver implements AgentDriver {
         hotIds.add(createdId);
       }
       const probeIds = Array.from(hotIds).filter(
-        (id) => !this.managed.hasActiveTurn(id),
+        (id) => !this.managed.hasForegroundTurn(id),
       );
       await this.probePresenceLocksBatch(probeIds, false);
       const [summaryIndex, descriptorChildIds] = await Promise.all([
@@ -9019,6 +9293,9 @@ export class AgyDriver implements AgentDriver {
     if (!this.managed.hasRuntime(nativeId)) {
       return false;
     }
+    if (this.managed.hasChildPendingInteractions(nativeId)) {
+      return true;
+    }
     const state = this.backgroundTrackers.get(nativeId);
     if (!state) {
       return false;
@@ -9045,6 +9322,12 @@ export class AgyDriver implements AgentDriver {
           ? "1 subagent"
           : `${summary.subagentsRunning} subagents`,
       );
+    }
+    if (
+      parts.length === 0 &&
+      this.managed.hasChildPendingInteractions(nativeId)
+    ) {
+      parts.push("a subagent awaiting approval");
     }
     if (parts.length === 0 && this.isActivePostNoticeFollowUp(state)) {
       parts.push("an active background follow-up");
