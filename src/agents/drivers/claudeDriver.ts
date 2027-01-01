@@ -1666,14 +1666,15 @@ export class ClaudeTranscriptNormalizer {
         durationMs = Math.round(delta);
       }
     }
-    const nextState: SessionTaskState =
+    const incomingIsTerminal =
       parsed.status === "completed" ||
       parsed.status === "failed" ||
-      parsed.status === "cancelled"
-        ? parsed.status
-        : isNewerCompletion
-          ? "unknown"
-          : (existing?.state ?? "unknown");
+      parsed.status === "cancelled";
+    const nextState: SessionTaskState = incomingIsTerminal
+      ? (parsed.status as "completed" | "failed" | "cancelled")
+      : isNewerCompletion
+        ? "unknown"
+        : (existing?.state ?? "unknown");
     const isTerminal =
       nextState === "completed" ||
       nextState === "failed" ||
@@ -1681,6 +1682,21 @@ export class ClaudeTranscriptNormalizer {
     if (isTerminal && parsed.toolUseId) {
       this.completedTaskCallIds.add(parsed.toolUseId);
     }
+    const nextEndedAt = incomingIsTerminal
+      ? ts
+      : isNewerCompletion
+        ? undefined
+        : existing?.endedAt;
+    const nextEndedAtProducerMs = incomingIsTerminal
+      ? producerTimestampMs
+      : isNewerCompletion
+        ? undefined
+        : existing?.endedAtProducerMs;
+    const nextDurationMs = incomingIsTerminal
+      ? durationMs
+      : isNewerCompletion
+        ? undefined
+        : existing?.durationMs;
     const nextDetail = isNewerCompletion
       ? callInfo?.detail
       : (existing?.detail ?? callInfo?.detail);
@@ -1712,11 +1728,13 @@ export class ClaudeTranscriptNormalizer {
       ...(nextOriginCallId ? { originCallId: nextOriginCallId } : {}),
       state: nextState,
       ...(startedAt ? { startedAt } : {}),
-      ...(isTerminal ? { endedAt: ts } : {}),
-      ...(isTerminal && producerTimestampMs !== undefined
-        ? { endedAtProducerMs: producerTimestampMs }
+      ...(isTerminal && nextEndedAt ? { endedAt: nextEndedAt } : {}),
+      ...(isTerminal && nextEndedAtProducerMs !== undefined
+        ? { endedAtProducerMs: nextEndedAtProducerMs }
         : {}),
-      ...(isTerminal && durationMs !== undefined ? { durationMs } : {}),
+      ...(isTerminal && nextDurationMs !== undefined
+        ? { durationMs: nextDurationMs }
+        : {}),
       ...(nextExitCode !== undefined ? { exitCode: nextExitCode } : {}),
     });
     return resolvedNotice;
@@ -2092,6 +2110,9 @@ export class ClaudeTranscriptNormalizer {
                 ...(!isRelaunch && existing?.endedAt
                   ? { endedAt: existing.endedAt }
                   : {}),
+                ...(!isRelaunch && existing?.endedAtProducerMs !== undefined
+                  ? { endedAtProducerMs: existing.endedAtProducerMs }
+                  : {}),
                 ...(nextDurationMs !== undefined
                   ? { durationMs: nextDurationMs }
                   : {}),
@@ -2169,6 +2190,9 @@ export class ClaudeTranscriptNormalizer {
                   : (existing?.startedAt ?? launchStartedAt),
                 ...(!isRelaunch && existing?.endedAt
                   ? { endedAt: existing.endedAt }
+                  : {}),
+                ...(!isRelaunch && existing?.endedAtProducerMs !== undefined
+                  ? { endedAtProducerMs: existing.endedAtProducerMs }
                   : {}),
                 ...(nextDurationMs !== undefined
                   ? { durationMs: nextDurationMs }
@@ -2757,7 +2781,16 @@ async function scanClaudeSessionMetadata(
         rawTail.includes("task-notification") ||
         rawTail.includes("task_notification")
       ) {
-        const unknownTasks = new Map<string, string | undefined>();
+        // Mirrors `ClaudeTranscriptNormalizer` task-ID state:
+        // - `state: "unknown"` tracks unresolved launches
+        // - `state: "terminal"` remembers completed IDs (with optional `callId`)
+        //   so a delayed `toolUseResult` after an untagged terminal notification
+        //   does not resurrect a completed task, while a distinct `callId` still
+        //   reopens as a genuine relaunch (and marks the old `callId` superseded).
+        const coldTasks = new Map<
+          string,
+          { state: "unknown" | "terminal"; callId: string | undefined }
+        >();
         const supersededCallIds = new Set<string>();
         const completedCallIds = new Set<string>();
         const toolCallNames = new Map<string, string>();
@@ -2771,11 +2804,17 @@ async function scanClaudeSessionMetadata(
           ) {
             return;
           }
-          const prevCallId = unknownTasks.get(rawId);
-          if (callId && prevCallId && prevCallId !== callId) {
-            supersededCallIds.add(prevCallId);
+          const existing = coldTasks.get(rawId);
+          const isRelaunch = Boolean(
+            callId && existing?.callId && existing.callId !== callId,
+          );
+          if (isRelaunch && existing?.callId) {
+            supersededCallIds.add(existing.callId);
           }
-          unknownTasks.set(rawId, callId);
+          coldTasks.set(rawId, {
+            state: isRelaunch ? "unknown" : (existing?.state ?? "unknown"),
+            callId: callId ?? (isRelaunch ? undefined : existing?.callId),
+          });
         };
         const recordColdTerminal = (
           rawId: string | undefined,
@@ -2784,22 +2823,35 @@ async function scanClaudeSessionMetadata(
           if (!rawId) {
             return;
           }
-          if (noticeCallId && supersededCallIds.has(noticeCallId)) {
-            return;
-          }
-          const activeCallId = unknownTasks.get(rawId);
+          const existing = coldTasks.get(rawId);
+          const existingIsTerminal = existing?.state === "terminal";
           if (
             noticeCallId &&
-            unknownTasks.has(rawId) &&
-            activeCallId &&
-            activeCallId !== noticeCallId
+            (supersededCallIds.has(noticeCallId) ||
+              (existing?.callId &&
+                existing.callId !== noticeCallId &&
+                !existingIsTerminal))
           ) {
             return;
+          }
+          const isNewerCompletion = Boolean(
+            noticeCallId &&
+            existing?.callId &&
+            existing.callId !== noticeCallId &&
+            existingIsTerminal,
+          );
+          if (isNewerCompletion && existing?.callId) {
+            supersededCallIds.add(existing.callId);
           }
           if (noticeCallId) {
             completedCallIds.add(noticeCallId);
           }
-          unknownTasks.delete(rawId);
+          coldTasks.set(rawId, {
+            state: "terminal",
+            callId: isNewerCompletion
+              ? noticeCallId
+              : (existing?.callId ?? noticeCallId),
+          });
         };
         for (const rawLine of tailLines) {
           const trimmed = rawLine.trim();
@@ -2922,8 +2974,14 @@ async function scanClaudeSessionMetadata(
             }
           }
         }
-        if (unknownTasks.size > 0) {
-          meta.diskUnknownCount = unknownTasks.size;
+        let diskUnknownCount = 0;
+        for (const entry of coldTasks.values()) {
+          if (entry.state === "unknown") {
+            diskUnknownCount += 1;
+          }
+        }
+        if (diskUnknownCount > 0) {
+          meta.diskUnknownCount = diskUnknownCount;
         }
       }
     }

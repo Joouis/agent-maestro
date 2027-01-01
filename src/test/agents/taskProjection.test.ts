@@ -1789,6 +1789,133 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
       assert.equal(afterEarlyRun3?.label, "Third pass");
       assert.equal(afterEarlyRun3?.resultSummary, "Run 3 early result");
       assert.equal(afterEarlyRun3?.durationMs, 5_000);
+      assert.equal(
+        afterEarlyRun3?.endedAtProducerMs,
+        Date.parse("2026-12-31T12:08:05.000Z"),
+        "delayed launch toolUseResult must preserve endedAtProducerMs on terminal task",
+      );
+
+      // A later non-terminal (`running`) notice on an already-terminal task must
+      // preserve the original completion timestamps (`endedAt`, `endedAtProducerMs`,
+      // `durationMs`) rather than overwriting them with the later notice's timestamp.
+      normalizer.feedLine(
+        JSON.stringify({
+          type: "user",
+          uuid: "u-sub-3-late-running",
+          timestamp: "2026-12-31T12:09:30.000Z",
+          message: {
+            role: "user",
+            content:
+              "<task-notification><task-id>reused99</task-id><status>running</status><summary>Late progress notice</summary></task-notification>",
+          },
+        }),
+      );
+      const afterLateRunningNotice = normalizer
+        .getProjectedDiskTasks()
+        .find((t) => t.id === "sub-reused99");
+      assert.equal(afterLateRunningNotice?.state, "completed");
+      assert.equal(
+        afterLateRunningNotice?.endedAt,
+        "2026-12-31T12:08:05.000Z",
+        "non-terminal notice must not overwrite endedAt of an already-completed task",
+      );
+      assert.equal(
+        afterLateRunningNotice?.endedAtProducerMs,
+        Date.parse("2026-12-31T12:08:05.000Z"),
+        "non-terminal notice must not overwrite endedAtProducerMs of an already-completed task",
+      );
+      assert.equal(
+        afterLateRunningNotice?.durationMs,
+        5_000,
+        "non-terminal notice must not overwrite durationMs of an already-completed task",
+      );
+
+      // Delayed shell launch toolUseResult after early terminal notice must also
+      // preserve endedAtProducerMs (and clear it on relaunch).
+      normalizer.feedLine(
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a-sh-early",
+          timestamp: "2026-12-31T12:10:00.000Z",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "call_sh_early_1",
+                name: "Bash",
+                input: { command: "echo hi", run_in_background: true },
+              },
+            ],
+          },
+        }),
+      );
+      normalizer.feedLine(
+        JSON.stringify({
+          type: "user",
+          uuid: "u-sh-early-done",
+          timestamp: "2026-12-31T12:10:04.000Z",
+          message: {
+            role: "user",
+            content:
+              "<task-notification><task-id>bsh_early</task-id><tool-use-id>call_sh_early_1</tool-use-id><status>completed</status><summary>echo done</summary></task-notification>",
+          },
+        }),
+      );
+      normalizer.feedLine(
+        JSON.stringify({
+          type: "user",
+          uuid: "u-sh-early-launch-late",
+          timestamp: "2026-12-31T12:10:05.000Z",
+          toolUseResult: { backgroundTaskId: "bsh_early" },
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "call_sh_early_1",
+                content: "launched",
+              },
+            ],
+          },
+        }),
+      );
+      const afterEarlyShell = normalizer
+        .getProjectedDiskTasks()
+        .find((t) => t.id === "shell-bsh_early");
+      assert.equal(afterEarlyShell?.state, "completed");
+      assert.equal(
+        afterEarlyShell?.endedAtProducerMs,
+        Date.parse("2026-12-31T12:10:04.000Z"),
+        "delayed shell launch must preserve endedAtProducerMs",
+      );
+      normalizer.feedLine(
+        JSON.stringify({
+          type: "user",
+          uuid: "u-sh-early-relaunch",
+          timestamp: "2026-12-31T12:11:00.000Z",
+          toolUseResult: { backgroundTaskId: "bsh_early" },
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "call_sh_early_2",
+                content: "relaunched",
+              },
+            ],
+          },
+        }),
+      );
+      const afterShellRelaunch = normalizer
+        .getProjectedDiskTasks()
+        .find((t) => t.id === "shell-bsh_early");
+      assert.equal(afterShellRelaunch?.state, "unknown");
+      assert.equal(
+        afterShellRelaunch?.endedAtProducerMs,
+        undefined,
+        "relaunch must clear endedAtProducerMs",
+      );
 
       // 3. Positive + negative subagent metadata guard (fallback-only "Subagent" label):
       //    (a) works from a normal directory EVEN when `~/.claude` itself is a symlink,
@@ -5120,6 +5247,101 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
               unknown: 3,
               evidence: "transcript",
             });
+
+            // Untargeted (no `<tool-use-id>`) terminal notification followed by
+            // its delayed launch `toolUseResult` must stay completed in cold scan
+            // (no phantom `unknown` increment), while a genuine subsequent relaunch
+            // on a second `callId` must still count as `unknown`.
+            await fs.appendFile(
+              filePath,
+              jsonl(
+                {
+                  type: "user",
+                  uuid: "u-early-notag-done",
+                  sessionId: sid,
+                  timestamp: TS,
+                  message: {
+                    role: "user",
+                    content:
+                      "<task-notification><task-id>aearly01</task-id><status>completed</status><result>Done before toolUseResult</result></task-notification>",
+                  },
+                },
+                {
+                  type: "user",
+                  uuid: "u-early-notag-launch",
+                  sessionId: sid,
+                  timestamp: TS,
+                  toolUseResult: {
+                    status: "async_launched",
+                    agentId: "aearly01",
+                  },
+                  message: {
+                    role: "user",
+                    content: [
+                      {
+                        type: "tool_result",
+                        tool_use_id: "call_early_1",
+                        content: "delayed launch",
+                      },
+                    ],
+                  },
+                },
+              ),
+              "utf8",
+            );
+            const listAfterEarlyNoTag = await driver.listSessions();
+            const rowAfterEarlyNoTag = listAfterEarlyNoTag.find(
+              (s) => s.nativeId === sid,
+            );
+            assert.deepEqual(
+              rowAfterEarlyNoTag?.activity,
+              {
+                backgroundRunning: 0,
+                subagentsRunning: 0,
+                unknown: 3,
+                evidence: "transcript",
+              },
+              "cold scan must not resurrect a task completed by an untagged notice before its delayed toolUseResult",
+            );
+
+            await fs.appendFile(
+              filePath,
+              jsonl({
+                type: "user",
+                uuid: "u-early-notag-relaunch",
+                sessionId: sid,
+                timestamp: TS,
+                toolUseResult: {
+                  status: "async_launched",
+                  agentId: "aearly01",
+                },
+                message: {
+                  role: "user",
+                  content: [
+                    {
+                      type: "tool_result",
+                      tool_use_id: "call_early_2",
+                      content: "relaunch on new callId",
+                    },
+                  ],
+                },
+              }),
+              "utf8",
+            );
+            const listAfterEarlyRelaunch = await driver.listSessions();
+            const rowAfterEarlyRelaunch = listAfterEarlyRelaunch.find(
+              (s) => s.nativeId === sid,
+            );
+            assert.deepEqual(
+              rowAfterEarlyRelaunch?.activity,
+              {
+                backgroundRunning: 0,
+                subagentsRunning: 0,
+                unknown: 4,
+                evidence: "transcript",
+              },
+              "cold scan must still track a genuine relaunch on a distinct callId",
+            );
           } finally {
             await driver.dispose();
           }
