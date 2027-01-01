@@ -10,7 +10,7 @@ import Markdown from "react-markdown";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { version } from "../../package.json";
-import { App } from "./App";
+import { App, downgradeTaskSnapshotOnDisconnect } from "./App";
 import * as api from "./api";
 import type {
   EndpointPublicView,
@@ -3782,6 +3782,119 @@ it("updates an open DeleteSessionDialog live when session_upsert adds active bac
   });
 });
 
+it("opens ActivityDrawer from the header chip, enforces mutual exclusivity with ResourcePreview, and enriches DeleteSessionDialog with active task labels", async () => {
+  vi.spyOn(window, "matchMedia").mockImplementation(
+    (query: string) =>
+      ({
+        media: query,
+        matches: query.includes("width >= 80rem"),
+        onchange: null,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        dispatchEvent: () => true,
+      }) as unknown as MediaQueryList,
+  );
+
+  const view = await renderLiveConversation({
+    mode: "idle",
+    managed: true,
+    deletable: true,
+  });
+
+  // Deliver a transcript assistant reply containing a file link + live task_state snapshot.
+  await act(async () => {
+    view.currentStream().send("event", {
+      seq: 20,
+      ts: "2026-12-31T10:00:00.000Z",
+      type: "assistant_text",
+      id: "a-link",
+      phase: "final",
+      text: "Inspect [README.md](README.md) while dev server runs.",
+    });
+    view.currentStream().send("task_state", {
+      sessionId: view.row.id,
+      generation: "gen-1",
+      revision: 1,
+      counts: {
+        backgroundRunning: 1,
+        subagentsRunning: 0,
+        unknown: 0,
+        evidence: "runtime",
+      },
+      tasks: [
+        {
+          id: "shell-dev",
+          kind: "shell",
+          nativeTaskId: "dev",
+          label: "pnpm dev --port 5173",
+          state: "running",
+          stateEvidence: "runtime",
+          startedAt: "2026-12-31T10:00:00.000Z",
+          capabilities: {
+            stop: false,
+            readOutput: false,
+            openTranscript: false,
+          },
+        },
+      ],
+    });
+    view.currentGlobal().send("session_upsert", {
+      type: "session_upsert",
+      sessionId: view.row.id,
+      session: {
+        ...view.row,
+        activity: {
+          backgroundRunning: 1,
+          subagentsRunning: 0,
+          unknown: 0,
+          evidence: "runtime",
+        },
+      },
+    });
+  });
+
+  // Open ActivityDrawer from the header chip.
+  const chip = await screen.findByTestId("header-activity-chip");
+  expect(chip.textContent).toContain("1 active");
+  fireEvent.click(chip);
+  const drawer = await screen.findByTestId("activity-drawer");
+  expect(drawer.textContent).toContain("pnpm dev --port 5173");
+
+  // Opening a ResourcePreview link closes ActivityDrawer (mutually exclusive).
+  vi.spyOn(api, "fetchPreview").mockResolvedValueOnce({
+    kind: "markdown",
+    path: "/workspace/demo/README.md",
+    content: "# Demo",
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "README.md" }));
+  await waitFor(() => {
+    expect(screen.queryByTestId("activity-drawer")).toBeNull();
+    expect(
+      screen.getByRole("complementary", { name: "Resource preview" }),
+    ).toBeTruthy();
+  });
+
+  // Opening ActivityDrawer closes ResourcePreview and does not lose focus back to the preview link.
+  fireEvent.click(screen.getByTestId("header-activity-chip"));
+  await waitFor(() => {
+    expect(screen.getByTestId("activity-drawer")).toBeTruthy();
+    expect(
+      screen.queryByRole("complementary", { name: "Resource preview" }),
+    ).toBeNull();
+  });
+  expect(document.activeElement).not.toBe(
+    screen.getByRole("button", { name: "README.md" }),
+  );
+
+  // DeleteSessionDialog displays enriched active task labels from taskSnapshot.
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  const taskList = await screen.findByTestId("delete-active-task-list");
+  expect(taskList.textContent).toContain("pnpm dev --port 5173");
+});
+
 it("surfaces the error message when a second 409 background_tasks_running arrives after the warning was already shown, and does not overwrite newer SSE state on refresh", async () => {
   const view = await renderLiveConversation({
     mode: "idle",
@@ -3966,4 +4079,94 @@ it("clears stale downgraded sessionTaskSnapshot on SSE reconnect with afterSeq >
   // back to the clean no-snapshot fallback ("Started in background").
   expect(screen.queryByText("No completion recorded")).toBeNull();
   expect(screen.getByText("Started in background")).toBeTruthy();
+});
+
+it("downgradeTaskSnapshotOnDisconnect moves truncatedActive into truncatedUnknown and clears truncatedActive", () => {
+  const snap: SessionTaskSnapshot = {
+    sessionId: "codex:one",
+    generation: "g1",
+    revision: 2,
+    counts: {
+      backgroundRunning: 1,
+      subagentsRunning: 2,
+      unknown: 1,
+      evidence: "runtime",
+    },
+    truncatedActive: 2,
+    truncatedUnknown: 1,
+    tasks: [
+      {
+        id: "shell-1",
+        kind: "shell",
+        nativeTaskId: "1",
+        label: "dev server",
+        state: "running",
+        stateEvidence: "runtime",
+        capabilities: { stop: true, readOutput: false, openTranscript: false },
+      },
+    ],
+  };
+
+  const downgraded = downgradeTaskSnapshotOnDisconnect(snap);
+  expect(downgraded).not.toBeNull();
+  expect(downgraded!.counts).toEqual({
+    backgroundRunning: 0,
+    subagentsRunning: 0,
+    unknown: 4,
+    evidence: "transcript",
+  });
+  expect(downgraded!.truncatedActive).toBeUndefined();
+  expect(downgraded!.truncatedUnknown).toBe(3);
+  expect(downgraded!.tasks[0].state).toBe("unknown");
+  expect(downgraded!.tasks[0].capabilities.stop).toBe(false);
+});
+
+it("clears ActivityDrawer state on cross-tab sign-out so re-authentication does not reopen a stale drawer", async () => {
+  let signOut!: { onmessage?: () => void };
+  vi.stubGlobal(
+    "BroadcastChannel",
+    class {
+      onmessage?: () => void;
+      constructor(name: string) {
+        if (name === "podium:sign-out") signOut = this;
+      }
+      postMessage() {}
+      close() {}
+    },
+  );
+  const view = await renderLiveConversation({ mode: "idle", managed: true });
+  await act(async () => {
+    view.currentGlobal().send("session_upsert", {
+      type: "session_upsert",
+      sessionId: view.row.id,
+      session: {
+        ...view.row,
+        activity: {
+          backgroundRunning: 1,
+          subagentsRunning: 0,
+          unknown: 0,
+          evidence: "runtime",
+        },
+      },
+    });
+  });
+
+  fireEvent.click(await screen.findByTestId("header-activity-chip"));
+  expect(await screen.findByTestId("activity-drawer")).toBeTruthy();
+
+  vi.spyOn(api, "fetchAuthStatus").mockResolvedValueOnce({
+    authRequired: true,
+    adminKeyConfigured: true,
+    authenticated: false,
+  });
+  await act(async () => {
+    signOut.onmessage?.();
+  });
+  const input = await screen.findByLabelText("Admin API Key");
+  vi.spyOn(api, "loginWithAdminKey").mockResolvedValue({ authenticated: true });
+  fireEvent.change(input, { target: { value: "fixture" } });
+  fireEvent.submit(input.closest("form")!);
+
+  await screen.findByLabelText("Message input");
+  expect(screen.queryByTestId("activity-drawer")).toBeNull();
 });

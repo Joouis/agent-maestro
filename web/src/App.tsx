@@ -61,6 +61,7 @@ import {
   upsertPushSubscription,
   wakeOfflineEndpoints,
 } from "./api";
+import { ActivityDrawer } from "./components/ActivityDrawer";
 // A resumed PWA must be able to open Doctor even after an upgrade removes old chunks.
 import { DoctorModal } from "./components/DoctorModal";
 import { LoginScreen } from "./components/LoginScreen";
@@ -82,7 +83,7 @@ import {
 } from "./components/SessionActionMenu";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { TranscriptPane } from "./components/TranscriptPane";
-import { PreviewLinks } from "./components/previewLinks";
+import { type PreviewLink, PreviewLinks } from "./components/previewLinks";
 import { ReplyDrafts } from "./components/replyDrafts";
 import {
   excludedEndpoints,
@@ -299,19 +300,28 @@ export function downgradeTaskSnapshotOnDisconnect(
   });
   const unverifiedFromCounts =
     prev.counts.backgroundRunning + prev.counts.subagentsRunning;
+  const truncatedActiveToDowngrade = prev.truncatedActive ?? 0;
   const countsNeedDowngrade =
-    unverifiedFromCounts > 0 || prev.counts.evidence === "runtime";
+    unverifiedFromCounts > 0 ||
+    prev.counts.evidence === "runtime" ||
+    truncatedActiveToDowngrade > 0;
   if (!changed && !countsNeedDowngrade) {
     return prev;
   }
+  const nextTruncatedUnknown =
+    (prev.truncatedUnknown ?? 0) + truncatedActiveToDowngrade;
+  const { truncatedActive: _clearedTruncatedActive, ...rest } = prev;
   return {
-    ...prev,
+    ...rest,
     counts: {
       backgroundRunning: 0,
       subagentsRunning: 0,
       unknown: prev.counts.unknown + unverifiedFromCounts,
       evidence: "transcript",
     },
+    ...(nextTruncatedUnknown > 0
+      ? { truncatedUnknown: nextTruncatedUnknown }
+      : {}),
     tasks,
   };
 }
@@ -2510,6 +2520,7 @@ export function App() {
 
   const handleStartNewChat = useCallback(() => {
     setPendingTarget(undefined);
+    setJumpToCallRequest(null);
     // Keep the original form and request ID through a detour into another session.
     if (newChatView !== "closed") {
       if (selectedSessionIdRef.current) {
@@ -2713,6 +2724,113 @@ export function App() {
           selectedSession.id,
         ])
       : undefined,
+  );
+  const [activityDrawer, setActivityDrawer] = useState<{
+    sessionId: string;
+    triggerEl: HTMLElement | null;
+  } | null>(null);
+  const [jumpToCallRequest, setJumpToCallRequest] = useState<{
+    id: number;
+    sessionId: string;
+    callId: string;
+  } | null>(null);
+  const jumpToCallSeqRef = useRef(0);
+  const activityDrawerOpen = Boolean(
+    selectedSession &&
+    activityDrawer &&
+    activityDrawer.sessionId === selectedSession.id &&
+    !preview.current,
+  );
+  useLayoutEffect(() => {
+    setActivityDrawer((prev) =>
+      isAuthorized &&
+      prev &&
+      selectedSession &&
+      prev.sessionId === selectedSession.id
+        ? prev
+        : null,
+    );
+    setJumpToCallRequest((prev) =>
+      isAuthorized &&
+      prev &&
+      selectedSession &&
+      prev.sessionId === selectedSession.id
+        ? prev
+        : null,
+    );
+  }, [selectedSession?.id, isAuthorized]);
+  const openPreviewExclusive = useCallback(
+    (link: PreviewLink, scroll?: number) => {
+      setActivityDrawer(null);
+      preview.open(link, scroll);
+    },
+    [preview.open],
+  );
+  const handleOpenActivityDrawer = useCallback(
+    (triggerEl?: HTMLElement | null) => {
+      if (!selectedSession) return;
+      if (preview.current) {
+        preview.close(false);
+      }
+      setActivityDrawer({
+        sessionId: selectedSession.id,
+        triggerEl: triggerEl ?? null,
+      });
+    },
+    [selectedSession, preview],
+  );
+  const handleToggleActivityDrawer = useCallback(
+    (triggerEl?: HTMLElement | null) => {
+      if (!selectedSession) return;
+      if (
+        activityDrawer &&
+        activityDrawer.sessionId === selectedSession.id &&
+        !preview.current
+      ) {
+        setActivityDrawer(null);
+        return;
+      }
+      handleOpenActivityDrawer(triggerEl);
+    },
+    [
+      selectedSession,
+      activityDrawer,
+      preview.current,
+      handleOpenActivityDrawer,
+    ],
+  );
+  const loadedToolCallIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!selectedSessionId || transcriptReplay?.id !== selectedSessionId) {
+      return ids;
+    }
+    for (const ev of events) {
+      if (ev.type === "tool_call") {
+        ids.add(ev.callId);
+      }
+    }
+    return ids;
+  }, [selectedSessionId, transcriptReplay?.id, events]);
+  const handleJumpToCallFromDrawer = useCallback(
+    (callId: string) => {
+      if (!selectedSessionId) return;
+      setJumpToCallRequest({
+        id: ++jumpToCallSeqRef.current,
+        sessionId: selectedSessionId,
+        callId,
+      });
+    },
+    [selectedSessionId],
+  );
+  const handleJumpToCallHandled = useCallback((id: number) => {
+    setJumpToCallRequest((prev) => (prev?.id === id ? null : prev));
+  }, []);
+  const handleJumpToInteractionFromDrawer = useCallback(
+    (requestId: string) => {
+      if (!selectedSessionId) return;
+      setPendingTarget({ sessionId: selectedSessionId, requestId });
+    },
+    [selectedSessionId],
   );
   const handleBackMobile = useSessionHistory(
     selectedSessionId,
@@ -3444,6 +3562,8 @@ export function App() {
     setForkDialog(null);
     setDeleteDialog(null);
     setForkFallbackError(null);
+    setActivityDrawer(null);
+    setJumpToCallRequest(null);
     // Remove ONLY this browser's Podium-owned push subscription while the session cookie is still valid.
     try {
       let currentDeviceSubId =
@@ -4991,7 +5111,7 @@ export function App() {
             </div>
           )}
           {(newChatView === "closed" || !!selectedSessionId) && (
-            <PreviewLinks.Provider value={preview.open}>
+            <PreviewLinks.Provider value={openPreviewExclusive}>
               <TranscriptPane
                 session={selectedSession}
                 configOptions={
@@ -5160,6 +5280,11 @@ export function App() {
                     ? sessionTaskSnapshot
                     : null
                 }
+                activityDrawerOpen={activityDrawerOpen}
+                onToggleActivityDrawer={handleToggleActivityDrawer}
+                onOpenActivityDrawer={handleOpenActivityDrawer}
+                jumpToCallRequest={jumpToCallRequest}
+                onJumpToCallHandled={handleJumpToCallHandled}
                 onEnqueueMessage={handleEnqueueMessage}
                 onUpdateQueueItem={handleUpdateQueueItem}
                 onDeleteQueueItem={handleDeleteQueueItem}
@@ -5179,6 +5304,32 @@ export function App() {
             </PreviewLinks.Provider>
           )}
         </div>
+        {activityDrawerOpen &&
+          selectedSession &&
+          (() => {
+            const activeTaskSnapshot =
+              sessionTaskSnapshot?.sessionId === selectedSession.id
+                ? sessionTaskSnapshot
+                : null;
+            return (
+              <ActivityDrawer
+                open={activityDrawerOpen}
+                session={selectedSession}
+                taskSnapshot={activeTaskSnapshot}
+                pendingInteractions={currentHistory ? pendingInteractions : []}
+                loadedToolCallIds={loadedToolCallIds}
+                runtimeLive={
+                  ownerReady &&
+                  globalConn === "connected" &&
+                  (activeTaskSnapshot === null || sessionConn === "connected")
+                }
+                returnFocusTo={activityDrawer?.triggerEl}
+                onClose={() => setActivityDrawer(null)}
+                onJumpToCall={handleJumpToCallFromDrawer}
+                onJumpToInteraction={handleJumpToInteractionFromDrawer}
+              />
+            );
+          })()}
         {preview.current && selectedSession && previewOwner?.nodeId && (
           <ResourcePreview
             key={preview.current.id}
@@ -5326,12 +5477,23 @@ export function App() {
           const backgroundWarningVisible =
             Boolean(deleteDialog.backgroundWarningConfirmedByServer) ||
             hasActiveManagedBackgroundWork(liveDeleteSession);
+          const deleteSnapshot =
+            sessionTaskSnapshot?.sessionId === liveDeleteSession.id
+              ? sessionTaskSnapshot
+              : null;
+          const deleteActiveTasks = deleteSnapshot
+            ? deleteSnapshot.tasks.filter(
+                (t) => t.state === "running" && t.stateEvidence === "runtime",
+              )
+            : undefined;
           return (
             <DeleteSessionDialog
               session={liveDeleteSession}
               ownerName={deleteDialog.owner.ownerName}
               hasUnsentDraft={deleteDialog.hasUnsentDraft}
               backgroundWarningVisible={backgroundWarningVisible}
+              activeTasks={deleteActiveTasks}
+              truncatedActiveTasks={deleteSnapshot?.truncatedActive}
               submitting={deleteDialog.submitting}
               hostStatus={getSessionHostStatus(
                 resolveOwnerForSession(deleteDialog.session.id),

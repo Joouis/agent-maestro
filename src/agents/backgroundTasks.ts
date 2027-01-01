@@ -694,6 +694,54 @@ export function activitySummariesEqual(
   );
 }
 
+/**
+ * Derive a normalized `UnifiedSession.activity` summary combining live runtime
+ * counts (when managed) with disk/projected `unknown` counts while enforcing
+ * evidence honesty:
+ * - `evidence: "runtime"` ONLY when `backgroundRunning + subagentsRunning > 0`
+ *   (so finished runtime tasks or disk-only `unknown` tasks never claim
+ *   `"runtime"` evidence on a session row).
+ * - `evidence: "transcript"` when only `unknown > 0`.
+ * - `undefined` when all active and unknown counts are zero.
+ */
+export function deriveSessionActivitySummary(
+  runtimeSummary: SessionActivitySummary | undefined,
+  projectedCounts: SessionActivitySummary | undefined,
+  fallbackDiskUnknown?: number,
+): SessionActivitySummary | undefined {
+  // When a live managed runtime exists, `runtimeSummary` is the authoritative
+  // source for runtime-confirmed active counts (so decrementing a finished
+  // runtime task never lags behind a stale cached `projectedCounts` snapshot);
+  // when `runtimeSummary` is undefined, runtime counts are always 0.
+  const backgroundRunning =
+    runtimeSummary?.evidence === "runtime"
+      ? Math.max(0, Math.floor(runtimeSummary.backgroundRunning))
+      : 0;
+  const subagentsRunning =
+    runtimeSummary?.evidence === "runtime"
+      ? Math.max(0, Math.floor(runtimeSummary.subagentsRunning))
+      : 0;
+  const rawUnknown =
+    projectedCounts !== undefined
+      ? projectedCounts.unknown
+      : backgroundRunning > 0 || subagentsRunning > 0
+        ? (runtimeSummary?.unknown ?? 0)
+        : (fallbackDiskUnknown ?? runtimeSummary?.unknown ?? 0);
+  const unknown = Number.isFinite(rawUnknown)
+    ? Math.max(0, Math.floor(rawUnknown))
+    : 0;
+  if (backgroundRunning === 0 && subagentsRunning === 0 && unknown === 0) {
+    return undefined;
+  }
+  return {
+    backgroundRunning,
+    subagentsRunning,
+    unknown,
+    evidence:
+      backgroundRunning > 0 || subagentsRunning > 0 ? "runtime" : "transcript",
+  };
+}
+
 /** Hard serialized UTF-8 byte ceiling for a `SessionTaskSnapshot` SSE frame. */
 export const MAX_TASK_SNAPSHOT_BYTES = 64 * 1024;
 export const MAX_TASK_LABEL_LENGTH = 160;

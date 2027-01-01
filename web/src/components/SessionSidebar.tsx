@@ -5,12 +5,14 @@ import {
   ArrowUp,
   Bell,
   BellOff,
+  Bot,
   Check,
   ChevronRight,
   Ellipsis,
   Filter,
   FolderClosed,
   History,
+  Layers,
   ListChecks,
   Loader2,
   LogOut,
@@ -60,6 +62,10 @@ import {
   isEndpointOffline,
 } from "../utils/endpointHealth";
 import type { NotificationBellStatus } from "../utils/notifications";
+import {
+  formatCappedCount,
+  formatRuntimeActivityBreakdown,
+} from "./ActivityDrawer";
 import { BrandIcon } from "./BrandIcon";
 import {
   type ResolvedSessionOwner,
@@ -1126,29 +1132,104 @@ export function SessionSidebar({
                     </span>
                   )}
                 </span>
-                {isWaiting ? (
-                  <span
-                    title={
-                      isQuestion ? "Waiting for input" : "Waiting for approval"
+                {(() => {
+                  const rowRuntimeLive =
+                    connectionState === "connected" && !rowHostBlocked;
+                  const runtimeActivity =
+                    rowRuntimeLive && session.activity?.evidence === "runtime"
+                      ? session.activity
+                      : undefined;
+                  const bgRunning = runtimeActivity?.backgroundRunning ?? 0;
+                  const subRunning = runtimeActivity?.subagentsRunning ?? 0;
+                  const totalRuntimeBg = bgRunning + subRunning;
+                  const runtimeBreakdown =
+                    totalRuntimeBg > 0
+                      ? formatRuntimeActivityBreakdown(bgRunning, subRunning)
+                      : "";
+
+                  if (isWaiting) {
+                    return (
+                      <span
+                        title={
+                          isQuestion
+                            ? "Waiting for input"
+                            : "Waiting for approval"
+                        }
+                        className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-podium-status"
+                      >
+                        {isQuestion ? (
+                          <MessageCircleQuestion className="podium-pending-icon size-3.5" />
+                        ) : (
+                          <ShieldCheck className="podium-pending-icon size-3.5" />
+                        )}
+                        {isQuestion ? "Question" : "Approval"}
+                      </span>
+                    );
+                  }
+                  if (isRunning) {
+                    if (totalRuntimeBg > 0) {
+                      return (
+                        <span
+                          data-testid="session-row-running-activity"
+                          title={`Running · ${runtimeBreakdown}`}
+                          className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-[#047857] tabular-nums dark:text-[#54e4b6]"
+                        >
+                          <Loader2
+                            aria-hidden="true"
+                            className="size-4 motion-safe:animate-spin"
+                          />
+                          <span aria-hidden="true">·</span>
+                          <span aria-hidden="true">
+                            {formatCappedCount(totalRuntimeBg)}
+                          </span>
+                          <span className="sr-only">
+                            Running, {runtimeBreakdown}
+                          </span>
+                        </span>
+                      );
                     }
-                    className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-podium-status"
-                  >
-                    {isQuestion ? (
-                      <MessageCircleQuestion className="podium-pending-icon size-3.5" />
-                    ) : (
-                      <ShieldCheck className="podium-pending-icon size-3.5" />
-                    )}
-                    {isQuestion ? "Question" : "Approval"}
-                  </span>
-                ) : isRunning ? (
-                  <span title="Running" className="shrink-0">
-                    <Loader2
-                      aria-hidden="true"
-                      className="size-4 text-[#047857] motion-safe:animate-spin dark:text-[#54e4b6]"
-                    />
-                    <span className="sr-only">Running</span>
-                  </span>
-                ) : null}
+                    return (
+                      <span title="Running" className="shrink-0">
+                        <Loader2
+                          aria-hidden="true"
+                          className="size-4 text-[#047857] motion-safe:animate-spin dark:text-[#54e4b6]"
+                        />
+                        <span className="sr-only">Running</span>
+                      </span>
+                    );
+                  }
+                  if (totalRuntimeBg > 0) {
+                    return (
+                      <span
+                        data-testid="session-row-background-activity"
+                        title={runtimeBreakdown}
+                        className="inline-flex max-w-[36px] shrink-0 items-center gap-0.5 text-xs font-medium text-emerald-700 tabular-nums dark:text-emerald-300"
+                      >
+                        {bgRunning > 0 && subRunning > 0 ? (
+                          <Layers
+                            aria-hidden="true"
+                            className="size-3.5 shrink-0"
+                          />
+                        ) : subRunning > 0 ? (
+                          <Bot
+                            aria-hidden="true"
+                            className="size-3.5 shrink-0"
+                          />
+                        ) : (
+                          <Terminal
+                            aria-hidden="true"
+                            className="size-3.5 shrink-0"
+                          />
+                        )}
+                        <span aria-hidden="true">
+                          {formatCappedCount(totalRuntimeBg)}
+                        </span>
+                        <span className="sr-only">{runtimeBreakdown}</span>
+                      </span>
+                    );
+                  }
+                  return null;
+                })()}
               </div>
             </button>
 

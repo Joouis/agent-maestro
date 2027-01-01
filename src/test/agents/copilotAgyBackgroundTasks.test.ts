@@ -592,9 +592,15 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
 
     try {
       await driver.sendMessage(id, { text: "Start background work" });
-      // Historical lines were NOT imported.
+      // Historical lines were NOT imported into the live runtime tracker (only
+      // reported as transcript-evidence `unknown` counts, never runtime active).
       const before = await driver.getSession(id);
-      assert.strictEqual(before?.activity, undefined);
+      assert.deepStrictEqual(before?.activity, {
+        backgroundRunning: 0,
+        subagentsRunning: 0,
+        unknown: 2,
+        evidence: "transcript",
+      });
 
       // Foreground turn running -> Delete still fails with 409 turn_in_progress.
       await assert.rejects(
@@ -653,7 +659,7 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
       assert.deepStrictEqual(snap?.activity, {
         backgroundRunning: 1,
         subagentsRunning: 1,
-        unknown: 0,
+        unknown: 2,
         evidence: "runtime",
       });
 
@@ -668,7 +674,8 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
       // Runtime was NOT closed on unconfirmed rejection.
       assert.strictEqual(transport.closed, false);
 
-      // Reconcile vendor `subagent.completed` + disk `shell_completed` -> activity clears.
+      // Reconcile vendor `subagent.completed` + disk `shell_completed` -> runtime counts clear
+      // (leaving only the 2 historical pre-runtime transcript `unknown` tasks).
       transport.emit({
         jsonrpc: "2.0",
         ...COPILOT_BACKGROUND_TASK_FIXTURES.acpVendorNotifications[6],
@@ -678,7 +685,12 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
         jsonl(COPILOT_BACKGROUND_TASK_FIXTURES.diskEventsRecords[0]),
       );
       const cleared = await driver.getSession(id);
-      assert.strictEqual(cleared?.activity, undefined);
+      assert.deepStrictEqual(cleared?.activity, {
+        backgroundRunning: 0,
+        subagentsRunning: 0,
+        unknown: 2,
+        evidence: "transcript",
+      });
 
       // Start another live subagent and verify confirmed delete (`confirmBackgroundStop: true`)
       // tears down the runtime and removes `events.jsonl`.
@@ -940,9 +952,15 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
 
     try {
       await driver.sendMessage(id, { text: "Run background command" });
-      // Historical step_index 1 was not imported.
+      // Historical step_index 1 was not imported into the live runtime tracker
+      // (remains transcript-evidence `unknown: 1`, never runtime-confirmed).
       const before = await driver.getSession(id);
-      assert.strictEqual(before?.activity, undefined);
+      assert.deepStrictEqual(before?.activity, {
+        backgroundRunning: 0,
+        subagentsRunning: 0,
+        unknown: 1,
+        evidence: "transcript",
+      });
 
       // Append live background shell (step 2) + subagent (step 11) and finish foreground turn.
       await fs.appendFile(
@@ -981,16 +999,25 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
           ANTIGRAVITY_BACKGROUND_TASK_FIXTURES.transcriptRecords[3],
         ),
       );
-      await waitFor(
-        async () => (await driver.getSession(id))?.activity === undefined,
-        1_000,
-      );
+      await waitFor(async () => {
+        const act = (await driver.getSession(id))?.activity;
+        return (
+          act?.backgroundRunning === 0 &&
+          act?.subagentsRunning === 0 &&
+          act?.evidence === "transcript"
+        );
+      }, 1_000);
       // Immediately after completion is observed, the runtime should remain open
       // for a fresh idle interval before closing.
       assert.strictEqual(transport.closed, false);
       await waitFor(() => transport.closed, 1_500);
       assert.ok(Date.now() - completedAt >= 40);
-      assert.strictEqual((await driver.getSession(id))?.activity, undefined);
+      assert.deepStrictEqual((await driver.getSession(id))?.activity, {
+        backgroundRunning: 0,
+        subagentsRunning: 0,
+        unknown: 1,
+        evidence: "transcript",
+      });
     } finally {
       driver.dispose();
     }
@@ -2130,11 +2157,13 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
 
     try {
       await agyDriver.sendMessage(agyId, { text: "Launch live task" });
-      // Pre-turn poll recovered floor=2 without importing historical step 2.
-      assert.strictEqual(
-        (await agyDriver.getSession(agyId))?.activity,
-        undefined,
-      );
+      // Pre-turn poll recovered floor=2 without importing historical step 2 as runtime work.
+      assert.deepStrictEqual((await agyDriver.getSession(agyId))?.activity, {
+        backgroundRunning: 0,
+        subagentsRunning: 0,
+        unknown: 1,
+        evidence: "transcript",
+      });
 
       // New live task at step 3 IS tracked!
       await fs.appendFile(
@@ -2206,10 +2235,12 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
 
     try {
       await copDriver.sendMessage(copId, { text: "Launch live subagent" });
-      assert.strictEqual(
-        (await copDriver.getSession(copId))?.activity,
-        undefined,
-      );
+      assert.deepStrictEqual((await copDriver.getSession(copId))?.activity, {
+        backgroundRunning: 0,
+        subagentsRunning: 0,
+        unknown: 1,
+        evidence: "transcript",
+      });
 
       await fs.appendFile(
         copEventsPath,

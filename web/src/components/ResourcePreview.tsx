@@ -84,7 +84,10 @@ export function useResourcePreview(scope: string | undefined) {
     if (history.state?.podiumPreview) history.back();
     else pop();
   };
-  const close = () => {
+  const close = (restoreFocus = true) => {
+    if (!restoreFocus) {
+      focus.current = null;
+    }
     setStack([]);
     if (history.state?.podiumPreview) history.back();
   };
@@ -598,7 +601,7 @@ export function ResourcePreview({
           type="button"
           className={control}
           aria-label={nested ? "Back to previous file" : "Back to conversation"}
-          onClick={dismissPreview}
+          onClick={() => dismissPreview()}
         >
           <ArrowLeft className="size-4" />
         </button>
@@ -665,7 +668,7 @@ export function ResourcePreview({
             className={control}
             type="button"
             aria-label="Close preview"
-            onClick={preview.close}
+            onClick={() => preview.close()}
           >
             <X className="size-4" />
           </button>

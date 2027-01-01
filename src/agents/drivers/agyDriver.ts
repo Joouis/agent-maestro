@@ -20,6 +20,7 @@ import {
   PHASE1_TASK_CAPABILITIES,
   SessionTaskProjectionStore,
   activitySummariesEqual,
+  deriveSessionActivitySummary,
   sanitizeTaskId,
   truncateTaskMultiline,
   truncateTaskSingleLine,
@@ -1874,10 +1875,30 @@ export class AgyDriver implements AgentDriver {
     AgyBackgroundRuntimeState
   >();
   private readonly taskProjection = new SessionTaskProjectionStore();
+  /** Per-session coalesced `session_upsert` timers and last emitted activity summaries (covers both managed runtime and disk-only `unknown` transitions). */
+  private readonly activityEmitTimers = new Map<string, NodeJS.Timeout>();
+  private readonly lastEmittedActivityBySession = new Map<
+    string,
+    SessionActivitySummary | undefined
+  >();
   /** Cached descriptor role/typeName read from `.system_generated/subagents/<childId>.json` (never trusts `state`). */
   private readonly subagentDescriptorCache = new Map<
     string,
     Map<string, AgySubagentDescriptorMeta>
+  >();
+  /**
+   * Shell tasks killed by managed `session/cancel` (`interruptTurn` / idle cancel)
+   * when Antigravity does not append a terminal `SYSTEM_MESSAGE`.
+   * Maps `nativeId` -> `Map<canonicalShellTaskId, { cancelledAt, originCallId, startedAt }>`
+   * so projected disk tasks report `cancelled` (`runtime` evidence) only for the
+   * matching shell invocation instead of leaking onto a reused task ID.
+   */
+  private readonly cancelledShellTasksBySession = new Map<
+    string,
+    Map<
+      string,
+      { cancelledAt: string; originCallId?: string; startedAt?: string }
+    >
   >();
   private cliModelsCache?: {
     fetchedAt: number;
@@ -2714,9 +2735,8 @@ export class AgyDriver implements AgentDriver {
         // `pendingShellCancelReconcile` until the next verified idle poll so a
         // late-polled `RUNNING` record cannot revive a killed shell task.
         if (outcome === "interrupted") {
-          const res = bgState.tracker.reconcileTasks([], new Set(["shell"]));
+          const res = this.reconcileKilledAgyShells(nativeId, bgState);
           if (res.changed) {
-            this.scheduleActivityUpdate(nativeId);
             this.publishTaskSnapshot(nativeId);
           }
           bgState.pendingShellCancelReconcile = !pollVerified;
@@ -2727,9 +2747,8 @@ export class AgyDriver implements AgentDriver {
         if (!bgState) {
           return;
         }
-        const res = bgState.tracker.reconcileTasks([], new Set(["shell"]));
+        const res = this.reconcileKilledAgyShells(nativeId, bgState);
         if (res.changed) {
-          this.scheduleActivityUpdate(nativeId);
           this.publishTaskSnapshot(nativeId);
         }
         bgState.pendingShellCancelReconcile = true;
@@ -2964,10 +2983,39 @@ export class AgyDriver implements AgentDriver {
     }
   }
 
+  private doesCancelledShellMatchDisk(
+    entry: { cancelledAt: string; originCallId?: string; startedAt?: string },
+    disk: { originCallId?: string; startedAt?: string },
+    requireAnchor = false,
+  ): boolean {
+    if (
+      entry.originCallId &&
+      disk.originCallId &&
+      entry.originCallId !== disk.originCallId
+    ) {
+      return false;
+    }
+    if (
+      entry.startedAt &&
+      disk.startedAt &&
+      entry.startedAt !== disk.startedAt
+    ) {
+      return false;
+    }
+    if (requireAnchor) {
+      return Boolean(
+        (entry.originCallId && disk.originCallId) ||
+        (entry.startedAt && disk.startedAt),
+      );
+    }
+    return true;
+  }
+
   private buildProjectedTasks(nativeId: string): SessionTask[] {
     const tasks = new Map<string, SessionTask>();
     const tail = this.activeTails.get(nativeId);
     const descriptors = this.subagentDescriptorCache.get(nativeId);
+    const cancelledShells = this.cancelledShellTasksBySession.get(nativeId);
     if (tail?.normalizer.diskTasks) {
       for (const disk of tail.normalizer.diskTasks.values()) {
         let label = disk.label;
@@ -2985,6 +3033,19 @@ export class AgyDriver implements AgentDriver {
             label = desc.typeName;
           }
         }
+        const normalizedState =
+          disk.state === "running" ? "unknown" : disk.state;
+        const cancelledEntry =
+          disk.kind === "shell" && normalizedState === "unknown"
+            ? cancelledShells?.get(disk.id)
+            : undefined;
+        const cancelMatchesInvocation = Boolean(
+          cancelledEntry &&
+          this.doesCancelledShellMatchDisk(cancelledEntry, disk),
+        );
+        const cancelledAt = cancelMatchesInvocation
+          ? cancelledEntry?.cancelledAt
+          : undefined;
         tasks.set(disk.id, {
           id: disk.id,
           kind: disk.kind,
@@ -2996,10 +3057,14 @@ export class AgyDriver implements AgentDriver {
           ...(disk.childSessionId
             ? { childSessionId: disk.childSessionId }
             : {}),
-          state: disk.state === "running" ? "unknown" : disk.state,
-          stateEvidence: disk.stateEvidence,
+          state: cancelledAt ? "cancelled" : normalizedState,
+          stateEvidence: cancelledAt ? "runtime" : disk.stateEvidence,
           ...(disk.startedAt ? { startedAt: disk.startedAt } : {}),
-          ...(disk.endedAt ? { endedAt: disk.endedAt } : {}),
+          ...(disk.endedAt
+            ? { endedAt: disk.endedAt }
+            : cancelledAt
+              ? { endedAt: cancelledAt }
+              : {}),
           ...(disk.durationMs !== undefined
             ? { durationMs: disk.durationMs }
             : {}),
@@ -3089,7 +3154,29 @@ export class AgyDriver implements AgentDriver {
       rotateGeneration: options?.rotateGeneration,
       emit: options?.emit,
     });
+    if (options?.emit !== false) {
+      this.scheduleActivityUpdate(nativeId);
+    }
     return snapshot;
+  }
+
+  private computeSessionActivitySummary(
+    nativeId: string,
+  ): SessionActivitySummary | undefined {
+    const runtime = this.managed.hasRuntime(nativeId);
+    const runtimeSummary = runtime
+      ? this.backgroundTrackers.get(nativeId)?.tracker.toActivitySummary()
+      : undefined;
+    const projectedCounts = this.taskProjection.getCached(nativeId)?.counts;
+    return deriveSessionActivitySummary(runtimeSummary, projectedCounts);
+  }
+
+  private clearSessionActivityEmitTimer(nativeId: string): void {
+    const timer = this.activityEmitTimers.get(nativeId);
+    if (timer) {
+      clearTimeout(timer);
+      this.activityEmitTimers.delete(nativeId);
+    }
   }
 
   setOnTurnFinished(cb: (event: TurnFinishedEvent) => void): void {
@@ -4386,7 +4473,10 @@ export class AgyDriver implements AgentDriver {
     this.activeTails.delete(nativeId);
     this.pendingTails.delete(nativeId);
     this.taskProjection.delete(nativeId);
+    this.clearSessionActivityEmitTimer(nativeId);
+    this.lastEmittedActivityBySession.delete(nativeId);
     this.subagentDescriptorCache.delete(nativeId);
+    this.cancelledShellTasksBySession.delete(nativeId);
     this.viewedNativeIds.delete(nativeId);
     this.lastEmittedState.delete(nativeId);
     this.lockProbeCache.delete(nativeId);
@@ -4855,8 +4945,14 @@ export class AgyDriver implements AgentDriver {
       if (!this.managed.hasRuntime(nativeId)) {
         this.taskProjection.delete(nativeId);
         this.subagentDescriptorCache.delete(nativeId);
+        this.cancelledShellTasksBySession.delete(nativeId);
       }
     }
+    for (const timer of this.activityEmitTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.activityEmitTimers.clear();
+    this.lastEmittedActivityBySession.clear();
     this.activeTails.clear();
     this.lastEmittedState.clear();
   }
@@ -4886,6 +4982,7 @@ export class AgyDriver implements AgentDriver {
     }
     this.taskProjection.clear();
     this.subagentDescriptorCache.clear();
+    this.cancelledShellTasksBySession.clear();
     this.latestAcpCatalog = undefined;
     this.cliModelsCache = undefined;
     this.cliModelsInFlight = undefined;
@@ -6894,6 +6991,27 @@ export class AgyDriver implements AgentDriver {
       tail.fileStat = update.fileStat;
       tail.normalizer = update.normalizer;
       tail.lastMtimeMs = update.mtimeMs;
+      if (update.reset) {
+        const cancelled = this.cancelledShellTasksBySession.get(tail.nativeId);
+        if (cancelled) {
+          const nextDiskTasks = update.normalizer.diskTasks;
+          for (const [taskId, entry] of cancelled) {
+            const disk = nextDiskTasks?.get(taskId);
+            const stillMatches = Boolean(
+              disk &&
+              disk.kind === "shell" &&
+              (disk.state === "running" || disk.state === "unknown") &&
+              this.doesCancelledShellMatchDisk(entry, disk, true),
+            );
+            if (!stillMatches) {
+              cancelled.delete(taskId);
+            }
+          }
+          if (cancelled.size === 0) {
+            this.cancelledShellTasksBySession.delete(tail.nativeId);
+          }
+        }
+      }
       if (update.reset && tail.events.length) {
         tail.rejected = {};
         tail.events = [];
@@ -6968,7 +7086,7 @@ export class AgyDriver implements AgentDriver {
             // Finalize shell-task reconciliation after an interrupted turn or
             // idle `session/cancel` whose initial post-cancel poll was unverified.
             bgState.pendingShellCancelReconcile = false;
-            const res = bgState.tracker.reconcileTasks([], new Set(["shell"]));
+            const res = this.reconcileKilledAgyShells(tail.nativeId, bgState);
             if (res.changed) {
               bgChanged = true;
               this.scheduleActivityUpdate(tail.nativeId);
@@ -7300,9 +7418,7 @@ export class AgyDriver implements AgentDriver {
           })
         : rawSessionConfig;
 
-    const activity = runtime
-      ? this.backgroundTrackers.get(nativeId)?.tracker.toActivitySummary()
-      : undefined;
+    const activity = this.computeSessionActivitySummary(nativeId);
 
     return {
       id: makeSessionId(this.id, nativeId),
@@ -7399,6 +7515,20 @@ export class AgyDriver implements AgentDriver {
       return;
     }
     this.lastEmittedState.set(nativeId, fingerprint);
+    this.lastEmittedActivityBySession.set(
+      nativeId,
+      session.activity ? { ...session.activity } : undefined,
+    );
+    const currentActivity = this.computeSessionActivitySummary(nativeId);
+    if (activitySummariesEqual(session.activity, currentActivity)) {
+      this.clearSessionActivityEmitTimer(nativeId);
+      const bgState = this.backgroundTrackers.get(nativeId);
+      if (bgState) {
+        bgState.lastEmittedActivity = session.activity
+          ? { ...session.activity }
+          : undefined;
+      }
+    }
     // The initial list already includes this request. Only later writes are live alerts.
     if (
       !previous &&
@@ -7705,6 +7835,44 @@ export class AgyDriver implements AgentDriver {
     }
   }
 
+  private reconcileKilledAgyShells(
+    nativeId: string,
+    bgState: AgyBackgroundRuntimeState,
+  ): { changed: boolean; becameEmpty: boolean } {
+    const activeShells = bgState.tracker
+      .getActiveTasks()
+      .filter((t) => t.kind === "shell");
+    const res = bgState.tracker.reconcileTasks([], new Set(["shell"]));
+    if (activeShells.length > 0) {
+      let cancelled = this.cancelledShellTasksBySession.get(nativeId);
+      if (!cancelled) {
+        cancelled = new Map<
+          string,
+          { cancelledAt: string; originCallId?: string; startedAt?: string }
+        >();
+        this.cancelledShellTasksBySession.set(nativeId, cancelled);
+      }
+      const diskTasks = this.activeTails.get(nativeId)?.normalizer.diskTasks;
+      const cancelledAt = new Date(this.now()).toISOString();
+      for (const task of activeShells) {
+        const rawTaskNum = task.id.startsWith("shell-task-")
+          ? task.id.slice("shell-task-".length)
+          : undefined;
+        const canonicalId =
+          rawTaskNum !== undefined
+            ? sanitizeTaskId("shell-task", rawTaskNum)
+            : sanitizeTaskId("shell", task.id);
+        const disk = diskTasks?.get(canonicalId);
+        cancelled.set(canonicalId, {
+          cancelledAt,
+          ...(disk?.originCallId ? { originCallId: disk.originCallId } : {}),
+          ...(disk?.startedAt ? { startedAt: disk.startedAt } : {}),
+        });
+      }
+    }
+    return res;
+  }
+
   private clearBackgroundRuntimeTracker(nativeId: string): void {
     const state = this.backgroundTrackers.get(nativeId);
     if (!state) {
@@ -7766,38 +7934,57 @@ export class AgyDriver implements AgentDriver {
   }
 
   private scheduleActivityUpdate(nativeId: string): void {
-    const state = this.backgroundTrackers.get(nativeId);
-    if (!state || !this.watching || !this.onSessionCb) {
+    if (this.disposed || !this.watching || !this.onSessionCb) {
       return;
     }
-    const next = state.tracker.toActivitySummary();
-    if (activitySummariesEqual(state.lastEmittedActivity, next)) {
+    const next = this.computeSessionActivitySummary(nativeId);
+    if (
+      this.lastEmittedActivityBySession.has(nativeId) &&
+      activitySummariesEqual(
+        this.lastEmittedActivityBySession.get(nativeId),
+        next,
+      )
+    ) {
       return;
     }
-    if (state.activityEmitTimer) {
+    if (this.activityEmitTimers.has(nativeId)) {
       return;
     }
-    state.activityEmitTimer = setTimeout(() => {
-      state.activityEmitTimer = undefined;
+    const timer = setTimeout(() => {
+      this.activityEmitTimers.delete(nativeId);
       this.flushActivityUpdate(nativeId);
     }, ACTIVITY_UPSERT_DEBOUNCE_MS);
-    state.activityEmitTimer.unref();
+    timer.unref();
+    this.activityEmitTimers.set(nativeId, timer);
   }
 
   private flushActivityUpdate(nativeId: string): void {
+    this.clearSessionActivityEmitTimer(nativeId);
     const state = this.backgroundTrackers.get(nativeId);
-    if (!state) {
-      return;
-    }
-    if (state.activityEmitTimer) {
+    if (state?.activityEmitTimer) {
       clearTimeout(state.activityEmitTimer);
       state.activityEmitTimer = undefined;
     }
-    const next = state.tracker.toActivitySummary();
-    if (activitySummariesEqual(state.lastEmittedActivity, next)) {
+    if (this.disposed) {
       return;
     }
-    state.lastEmittedActivity = next ? { ...next } : undefined;
+    const next = this.computeSessionActivitySummary(nativeId);
+    if (
+      this.lastEmittedActivityBySession.has(nativeId) &&
+      activitySummariesEqual(
+        this.lastEmittedActivityBySession.get(nativeId),
+        next,
+      )
+    ) {
+      return;
+    }
+    this.lastEmittedActivityBySession.set(
+      nativeId,
+      next ? { ...next } : undefined,
+    );
+    if (state) {
+      state.lastEmittedActivity = next ? { ...next } : undefined;
+    }
     if (this.watching && this.onSessionCb) {
       void this.emitSessionUpdate(nativeId);
     }
@@ -7900,6 +8087,9 @@ export class AgyDriver implements AgentDriver {
               logPath,
             })
           ) {
+            this.cancelledShellTasksBySession
+              .get(nativeId)
+              ?.delete(sanitizeTaskId("shell-task", taskNum));
             changed = true;
           }
         }
@@ -8082,7 +8272,10 @@ export class AgyDriver implements AgentDriver {
       }
       this.activeTails.delete(tail.nativeId);
       this.taskProjection.delete(tail.nativeId);
+      this.clearSessionActivityEmitTimer(tail.nativeId);
+      this.lastEmittedActivityBySession.delete(tail.nativeId);
       this.subagentDescriptorCache.delete(tail.nativeId);
+      this.cancelledShellTasksBySession.delete(tail.nativeId);
     }
   }
 }

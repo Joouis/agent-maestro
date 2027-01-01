@@ -1,4 +1,5 @@
 import {
+  Activity,
   AlertCircle,
   GitFork,
   List,
@@ -28,6 +29,7 @@ import {
   type EndpointsListResponse,
   MAX_SESSION_TITLE_LENGTH,
   type PodiumNodeInfo,
+  type SessionTask,
   type UnifiedSession,
   deriveForkTitle,
   getEndpointIdFromSessionId,
@@ -309,6 +311,7 @@ export interface SessionActionMenuModel {
   deleteState: SessionDeleteActionState;
   onDelete?: () => void;
   compactTurns?: { onOpen: () => void };
+  compactTasks?: { label: string; onOpen: () => void };
   compactNextPending?: { onNext: () => void };
 }
 
@@ -317,6 +320,7 @@ export function hasAnySessionMenuAction(
 ): boolean {
   return Boolean(
     model.compactTurns ||
+    model.compactTasks ||
     model.compactNextPending ||
     (model.canRename && model.onRename) ||
     (model.showPin && model.onTogglePin) ||
@@ -361,7 +365,7 @@ export function SessionActionMenuSurface({
   } | null>(null);
 
   const hasCompactSection = Boolean(
-    model.compactTurns || model.compactNextPending,
+    model.compactTurns || model.compactTasks || model.compactNextPending,
   );
   const hasPrimaryItems = Boolean(
     (model.canRename && model.onRename) ||
@@ -619,6 +623,19 @@ export function SessionActionMenuSurface({
             >
               <List className={iconClass(false)} />
               <span className="min-w-0 flex-1">Turns</span>
+            </button>
+          )}
+          {model.compactTasks && (
+            <button
+              type="button"
+              role={mode === "popover" ? "menuitem" : undefined}
+              tabIndex={mode === "popover" ? -1 : undefined}
+              data-testid="session-actions-compact-tasks"
+              onClick={() => runAction(model.compactTasks!.onOpen)}
+              className={itemClass(false)}
+            >
+              <Activity className={iconClass(false)} />
+              <span className="min-w-0 flex-1">{model.compactTasks.label}</span>
             </button>
           )}
           {model.compactNextPending && (
@@ -1108,6 +1125,8 @@ export interface DeleteDialogProps {
   ownerName: string;
   hasUnsentDraft: boolean;
   backgroundWarningVisible: boolean;
+  activeTasks?: readonly SessionTask[];
+  truncatedActiveTasks?: number;
   submitting: boolean;
   hostStatus?: SessionMenuHostStatus;
   error: string | null;
@@ -1151,12 +1170,30 @@ export function DeleteSessionDialog({
   ownerName,
   hasUnsentDraft,
   backgroundWarningVisible,
+  activeTasks,
+  truncatedActiveTasks = 0,
   submitting,
   hostStatus,
   error,
   onCancel,
   onConfirm,
 }: DeleteDialogProps) {
+  const MAX_DELETE_DIALOG_TASKS = 5;
+  const visibleActiveTasks = (activeTasks ?? []).slice(
+    0,
+    MAX_DELETE_DIALOG_TASKS,
+  );
+  const authoritativeActiveTotal =
+    session.activity?.evidence === "runtime"
+      ? session.activity.backgroundRunning + session.activity.subagentsRunning
+      : 0;
+  const listedAndTruncatedRemainder =
+    Math.max(0, (activeTasks?.length ?? 0) - visibleActiveTasks.length) +
+    Math.max(0, truncatedActiveTasks);
+  const omittedActiveTasks = Math.max(
+    listedAndTruncatedRemainder,
+    Math.max(0, authoritativeActiveTotal - visibleActiveTasks.length),
+  );
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
@@ -1315,6 +1352,23 @@ export function DeleteSessionDialog({
           />
           <div className="min-w-0 flex-1 space-y-1">
             <p className="font-semibold">{summarizeBackgroundWork(session)}</p>
+            {visibleActiveTasks.length > 0 && (
+              <ul
+                data-testid="delete-active-task-list"
+                className="list-disc space-y-0.5 pl-4 text-[11px]"
+              >
+                {visibleActiveTasks.map((task) => (
+                  <li key={task.id} className="truncate">
+                    {task.label}
+                  </li>
+                ))}
+                {omittedActiveTasks > 0 && (
+                  <li className="list-none pl-0 opacity-85">
+                    +{omittedActiveTasks} more
+                  </li>
+                )}
+              </ul>
+            )}
             <p>
               Deleting permanently closes Podium&apos;s managed CLI runtime to
               stop active tasks. Detached grandchild processes on macOS/Linux
