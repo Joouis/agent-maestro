@@ -1106,19 +1106,24 @@ function isCodexCollabSpawnTool(tool: string | undefined): boolean {
   return lower === "spawn_agent" || lower === "spawnagent" || lower === "spawn";
 }
 
-function isCodexCollabResumeTool(tool: string | undefined): boolean {
+function isCodexCollabSendInputTool(tool: string | undefined): boolean {
   const lower = tool?.trim().toLowerCase();
-  return (
-    lower === "send_input" ||
-    lower === "sendinput" ||
-    lower === "resume_agent" ||
-    lower === "resumeagent"
-  );
+  return lower === "send_input" || lower === "sendinput";
+}
+
+function isCodexCollabResumeAgentTool(tool: string | undefined): boolean {
+  const lower = tool?.trim().toLowerCase();
+  return lower === "resume_agent" || lower === "resumeagent";
 }
 
 function isCodexCollabCloseTool(tool: string | undefined): boolean {
   const lower = tool?.trim().toLowerCase();
   return lower === "close_agent" || lower === "closeagent" || lower === "close";
+}
+
+function isCodexCollabCallSucceeded(item: Record<string, unknown>): boolean {
+  const status = asString(item.status)?.trim().toLowerCase();
+  return status === "completed";
 }
 
 function isCodexCollabTerminalState(
@@ -2431,8 +2436,11 @@ export class CodexRolloutNormalizer {
         // subagent cards expose `Open` and disk-only rollouts preserve task state.
         const toolName = asString(item.tool);
         const isSpawn = isCodexCollabSpawnTool(toolName);
-        const isResume = isCodexCollabResumeTool(toolName);
+        const isSendInput = isCodexCollabSendInputTool(toolName);
+        const isResumeAgent = isCodexCollabResumeAgentTool(toolName);
+        const isResume = isSendInput || isResumeAgent;
         const isClose = isCodexCollabCloseTool(toolName);
+        const callSucceeded = isCodexCollabCallSucceeded(item);
         const { receiverIds, nicknames } = extractCodexCollabReceiverInfo(item);
         if (receiverIds.length === 0) {
           return [];
@@ -2465,17 +2473,85 @@ export class CodexRolloutNormalizer {
           const existingIsTerminal = isCodexCollabTerminalState(
             existing?.state,
           );
-          // Reopen a completed child when a new invocation (`send_input` /
-          // `resume_agent`) or an active `running` / `pending_init` observation
-          // starts another run on the same thread.
+
+          // A successful `close_agent` can report the child's pre-shutdown
+          // state (`running` / `pending_init`). Never reopen or leave it
+          // unresolved: preserve any prior terminal outcome, otherwise cancel.
+          if (isClose) {
+            if (!callSucceeded) {
+              continue;
+            }
+            if (!existing && !isTerminalState && !isActiveState) {
+              continue;
+            }
+            const label = nickname || existing?.label || "Subagent";
+            const detail = existing?.detail || model;
+            const startedAt = existing?.startedAt ?? startedIso;
+            let nextState: SessionTaskState;
+            let endedAt: string;
+            let durationMs = existing?.durationMs;
+            let resultSummary = existing?.resultSummary;
+            let lastTerminalItemId = existing?.lastTerminalItemId;
+
+            if (existingIsTerminal) {
+              nextState = existing!.state;
+              endedAt = existing?.endedAt ?? completedIso;
+              if (stateUpdate?.resultSummary && !resultSummary) {
+                resultSummary = stateUpdate.resultSummary;
+              }
+            } else if (isTerminalState && stateUpdate) {
+              nextState = parsedState;
+              endedAt = completedIso;
+              resultSummary = stateUpdate.resultSummary ?? resultSummary;
+              lastTerminalItemId = collabTerminalKey;
+            } else {
+              nextState = "cancelled";
+              endedAt = completedIso;
+              lastTerminalItemId = collabTerminalKey;
+            }
+            if (endedAt && startedAt) {
+              const delta = Date.parse(endedAt) - Date.parse(startedAt);
+              if (Number.isFinite(delta) && delta >= 0) {
+                durationMs = Math.round(delta);
+              }
+            }
+            this.diskTasks.set(taskId, {
+              id: taskId,
+              kind: "subagent",
+              nativeTaskId: childThreadId,
+              label,
+              ...(detail ? { detail } : {}),
+              ...(resultSummary ? { resultSummary } : {}),
+              ...(existing?.originCallId
+                ? { originCallId: existing.originCallId }
+                : {}),
+              ...(lastTerminalItemId ? { lastTerminalItemId } : {}),
+              childSessionId,
+              ...(existing?.agentPath ? { agentPath: existing.agentPath } : {}),
+              state: nextState,
+              ...(startedAt ? { startedAt } : {}),
+              ...(endedAt ? { endedAt } : {}),
+              ...(durationMs !== undefined ? { durationMs } : {}),
+            });
+            continue;
+          }
+
+          // Reopen a completed child when a successful `send_input` starts a
+          // new turn or a non-close collab call observes an active `running` /
+          // `pending_init` state on the same thread. `resume_agent` only
+          // reopens when it reports an active state (`isActiveState`), since
+          // loading an already-finished child without input does not start a turn.
           const isReopen =
             !isSpawn &&
-            (isActiveState || (isResume && !isTerminalState)) &&
-            Boolean(existing ? existingIsTerminal : isResume);
+            (isActiveState ||
+              (isSendInput && callSucceeded && !isTerminalState)) &&
+            Boolean(
+              existing ? existingIsTerminal : isSendInput && callSucceeded,
+            );
 
           if (
             !isSpawn &&
-            !isResume &&
+            !(isSendInput && callSucceeded) &&
             !existing &&
             !isTerminalState &&
             !isActiveState
@@ -2483,6 +2559,12 @@ export class CodexRolloutNormalizer {
             continue;
           }
 
+          // `resume_agent` returns an already-loaded child's unchanged
+          // terminal status without starting a new turn — treat it like a
+          // terminal observation rather than a new run so original timing and
+          // summary stay intact. Only `send_input` represents a new turn.
+          const isNewRunTerminal =
+            isSendInput && callSucceeded && isTerminalState;
           const label =
             nickname || existing?.label || spawnInfo?.label || "Subagent";
           const detail =
@@ -2495,7 +2577,7 @@ export class CodexRolloutNormalizer {
             model;
           const startedAt = isSpawn
             ? (spawnInfo?.startedAt ?? startedIso)
-            : isReopen || (isResume && isTerminalState)
+            : isReopen || isNewRunTerminal
               ? startedIso
               : (existing?.startedAt ?? startedIso);
           let nextState: SessionTaskState = existing?.state ?? "unknown";
@@ -2523,37 +2605,29 @@ export class CodexRolloutNormalizer {
             resultSummary = undefined;
             lastTerminalItemId = undefined;
           } else if (isTerminalState && stateUpdate) {
-            // `close_agent` tears down an already-finished child (often
-            // reporting bare `shutdown` without the earlier result/error):
-            // preserve the prior terminal outcome and summary.
-            if (isClose && existingIsTerminal && !stateUpdate.resultSummary) {
-              nextState = existing!.state;
+            // `wait` / no-op `resume_agent` snapshots repeat the same
+            // completion state for an already-finished run: keep the recorded
+            // `endedAt` and `resultSummary` when the observed state/summary
+            // did not change, while replacing stale fields if a new outcome
+            // arrives (e.g. a `send_input` run or a distinct outcome).
+            const isSameRunObservation =
+              existingIsTerminal &&
+              !isNewRunTerminal &&
+              existing?.state === parsedState &&
+              (!stateUpdate.resultSummary ||
+                !existing?.resultSummary ||
+                existing.resultSummary === stateUpdate.resultSummary);
+            nextState = parsedState;
+            if (isSameRunObservation) {
               endedAt = existing?.endedAt ?? completedIso;
-            } else {
-              // `wait` / `close_agent` snapshots repeat the same completion state
-              // for an already-finished run: keep the recorded `endedAt` and
-              // `resultSummary` when the observed state/summary did not change,
-              // while replacing stale fields if a new outcome arrives (e.g. a
-              // `send_input`/`resume_agent` run or a distinct outcome).
-              const isSameRunWaitObservation =
-                existingIsTerminal &&
-                !isResume &&
-                existing?.state === parsedState &&
-                (!stateUpdate.resultSummary ||
-                  !existing?.resultSummary ||
-                  existing.resultSummary === stateUpdate.resultSummary);
-              nextState = parsedState;
-              if (isSameRunWaitObservation) {
-                endedAt = existing?.endedAt ?? completedIso;
-                if (stateUpdate.resultSummary && !resultSummary) {
-                  resultSummary = stateUpdate.resultSummary;
-                }
-              } else {
-                endedAt = completedIso;
-                durationMs = undefined;
+              if (stateUpdate.resultSummary && !resultSummary) {
                 resultSummary = stateUpdate.resultSummary;
-                lastTerminalItemId = collabTerminalKey;
               }
+            } else {
+              endedAt = completedIso;
+              durationMs = undefined;
+              resultSummary = stateUpdate.resultSummary;
+              lastTerminalItemId = collabTerminalKey;
             }
           }
           if (endedAt && startedAt) {
@@ -3538,19 +3612,31 @@ async function scanRolloutMetadata(
               } else if (item?.type === "CollabAgentToolCall") {
                 const toolName = asString(item.tool);
                 const isSpawn = isCodexCollabSpawnTool(toolName);
-                const isResume = isCodexCollabResumeTool(toolName);
+                const isSendInput = isCodexCollabSendInputTool(toolName);
+                const isClose = isCodexCollabCloseTool(toolName);
+                const callSucceeded = isCodexCollabCallSucceeded(item);
                 const { receiverIds } = extractCodexCollabReceiverInfo(item);
                 const agentsStates = asRecord(
                   item.agents_states ?? item.agentsStates,
                 );
                 for (const childId of receiverIds) {
+                  if (isClose) {
+                    if (callSucceeded) {
+                      unknownSubagents.delete(childId);
+                    }
+                    continue;
+                  }
                   const stateUpdate = agentsStates
                     ? parseCodexCollabAgentState(agentsStates[childId])
                     : undefined;
                   const state = stateUpdate?.state;
                   if (isCodexCollabTerminalState(state)) {
                     unknownSubagents.delete(childId);
-                  } else if (isSpawn || isResume || state === "unknown") {
+                  } else if (
+                    isSpawn ||
+                    (isSendInput && callSucceeded) ||
+                    state === "unknown"
+                  ) {
                     unknownSubagents.add(childId);
                   }
                 }

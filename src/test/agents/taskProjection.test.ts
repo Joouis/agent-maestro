@@ -969,6 +969,162 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
       assert.equal(fourthDoneTasks[0].resultSummary, undefined);
       assert.equal(fourthDoneTasks[0].durationMs, undefined);
       assert.equal(fourthDoneTasks[0].endedAt, "2027-01-01T12:06:47.000Z");
+
+      // Verify `resume_agent` returning an already-loaded child's unchanged
+      // terminal status preserves the original timing and summary instead of
+      // overwriting `startedAt`/`endedAt` with the resume call's timestamps.
+      const normalizerNoopResume = new CodexRolloutNormalizer(
+        parentId,
+        "2027-01-01T12:06:32.000Z",
+      );
+      for (const rec of [...spawnRecords, notifRecord]) {
+        normalizerNoopResume.feedLine(JSON.stringify(rec));
+      }
+      const beforeNoopResume = normalizerNoopResume.getProjectedDiskTasks()[0];
+      normalizerNoopResume.feedLine(
+        JSON.stringify({
+          timestamp: "2027-01-01T12:07:00.000Z",
+          ordinal: 40,
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            thread_id: parentId,
+            turn_id: "turn_v1_5",
+            item: {
+              type: "CollabAgentToolCall",
+              id: "call_v1_resume_noop",
+              tool: "resume_agent",
+              status: "completed",
+              sender_thread_id: parentId,
+              receiver_thread_ids: [childId],
+              agents_states: {
+                [childId]: { completed: "V1_CHILD_RESULT_OK" },
+              },
+            },
+            started_at_ms: 1798805220000,
+            completed_at_ms: 1798805220050,
+          },
+        }),
+      );
+      const afterNoopResume = normalizerNoopResume.getProjectedDiskTasks()[0];
+      assert.equal(afterNoopResume.state, "completed");
+      assert.equal(afterNoopResume.startedAt, beforeNoopResume.startedAt);
+      assert.equal(afterNoopResume.endedAt, beforeNoopResume.endedAt);
+      assert.equal(afterNoopResume.durationMs, beforeNoopResume.durationMs);
+      assert.equal(afterNoopResume.resultSummary, "V1_CHILD_RESULT_OK");
+
+      // Verify `close_agent` reporting pre-shutdown `running` state:
+      // 1) Failed close leaves active child unresolved (`unknown`).
+      // 2) Successful close cancels active child and removes it from cold scan.
+      // 3) Successful close on an already-finished child preserves its outcome.
+      const failedCloseRecord = {
+        timestamp: "2027-01-01T12:06:34.000Z",
+        ordinal: 18,
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          thread_id: parentId,
+          turn_id: "turn_v1_close_fail",
+          item: {
+            type: "CollabAgentToolCall",
+            id: "call_v1_close_failed",
+            tool: "close_agent",
+            status: "failed",
+            sender_thread_id: parentId,
+            receiver_thread_ids: [childId],
+            agents_states: {
+              [childId]: "running",
+            },
+          },
+          started_at_ms: 1798805194000,
+          completed_at_ms: 1798805194050,
+        },
+      };
+      const successCloseRunningRecord = {
+        timestamp: "2027-01-01T12:06:36.000Z",
+        ordinal: 19,
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          thread_id: parentId,
+          turn_id: "turn_v1_close_ok",
+          item: {
+            type: "CollabAgentToolCall",
+            id: "call_v1_close_ok",
+            tool: "close_agent",
+            status: "completed",
+            sender_thread_id: parentId,
+            receiver_thread_ids: [childId],
+            agents_states: {
+              [childId]: "running",
+            },
+          },
+          started_at_ms: 1798805196000,
+          completed_at_ms: 1798805196050,
+        },
+      };
+      const normalizerClose = new CodexRolloutNormalizer(
+        parentId,
+        "2027-01-01T12:06:32.000Z",
+      );
+      for (const rec of [...spawnRecords, failedCloseRecord]) {
+        normalizerClose.feedLine(JSON.stringify(rec));
+      }
+      assert.equal(normalizerClose.getProjectedDiskTasks()[0].state, "unknown");
+      normalizerClose.feedLine(JSON.stringify(successCloseRunningRecord));
+      assert.equal(
+        normalizerClose.getProjectedDiskTasks()[0].state,
+        "cancelled",
+      );
+
+      // Cold scan keeps failed close as unknown: 1 and clears successful close.
+      await withTempDir("podium-codex-v1-close-", async (codexHome) => {
+        await writeCodexRollout(codexHome, parentId, {
+          cwd: "/workspace/demo",
+          includeTurn: false,
+          extraRecords: [...spawnRecords, failedCloseRecord] as Record<
+            string,
+            unknown
+          >[],
+        });
+        const { driver } = makeCodexDriver(codexHome);
+        try {
+          const sessions = await driver.listSessions();
+          const parent = sessions.find((s) => s.nativeId === parentId);
+          assert.ok(parent);
+          assert.equal(parent.activity?.unknown, 1);
+        } finally {
+          driver.dispose();
+        }
+      });
+      await withTempDir("podium-codex-v1-closed-ok-", async (codexHome) => {
+        await writeCodexRollout(codexHome, parentId, {
+          cwd: "/workspace/demo",
+          includeTurn: false,
+          extraRecords: [...spawnRecords, successCloseRunningRecord] as Record<
+            string,
+            unknown
+          >[],
+        });
+        const { driver } = makeCodexDriver(codexHome);
+        try {
+          const sessions = await driver.listSessions();
+          const parent = sessions.find((s) => s.nativeId === parentId);
+          assert.ok(parent);
+          assert.equal(parent.activity?.unknown ?? 0, 0);
+        } finally {
+          driver.dispose();
+        }
+      });
+
+      // Closing an already-completed child whose `agents_states` reports
+      // `running` or `shutdown` preserves its completed result and timing.
+      normalizerNoopResume.feedLine(JSON.stringify(successCloseRunningRecord));
+      const afterCloseCompleted =
+        normalizerNoopResume.getProjectedDiskTasks()[0];
+      assert.equal(afterCloseCompleted.state, "completed");
+      assert.equal(afterCloseCompleted.resultSummary, "V1_CHILD_RESULT_OK");
+      assert.equal(afterCloseCompleted.endedAt, beforeNoopResume.endedAt);
     });
 
     test("overlays live thread/backgroundTerminals/list, degrades gracefully on -32601, and downgrades on runtime close", async () => {
