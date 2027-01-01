@@ -354,6 +354,54 @@ suite(
             } finally {
               await fs.unlink(fifoPath).catch(() => undefined);
             }
+
+            // Simulate transient ancestor-symlink swap race: `tasks` is swapped
+            // to a symlink pointing outside `rootDir` right before leaf `lstat`
+            // + `open` (so `lst` and `fst` match the outside file!), then restored
+            // right before `reverifyDirIdentity` (so `reverifyDirIdentity` passes).
+            // The post-reverify leaf `(dev, ino)` + `/proc/self/fd` verification
+            // MUST reject the opened outside-root descriptor!
+            const outsideDir = path.join(dir, "outside-ancestor-swap");
+            await fs.mkdir(outsideDir, { recursive: true, mode: 0o700 });
+            const outsideLeaf = path.join(outsideDir, "b1.output");
+            await fs.writeFile(outsideLeaf, "TOP SECRET OUTSIDE\n", "utf8");
+            const backupTasksDir = path.join(dir, "tasks-real-backup");
+            const realOpen = fs.open;
+            let swapped = false;
+            try {
+              await assert.rejects(
+                () =>
+                  readSafeBoundedTailFile(rootDir, ["tasks", "b1.output"], 64, {
+                    lstat: (async (target: string, opts?: unknown) => {
+                      if (!swapped && target.endsWith("b1.output")) {
+                        swapped = true;
+                        await fs.rename(subDir, backupTasksDir);
+                        await fs.symlink(outsideDir, subDir);
+                      }
+                      return fs.lstat(target, opts as never);
+                    }) as typeof fs.lstat,
+                    open: (async (target: string, flags?: unknown) => {
+                      const handle = await realOpen(target, flags as number);
+                      if (swapped) {
+                        // Restore real `tasks` dir immediately after opening
+                        // so `reverifyDirIdentity` sees the original dir.
+                        await fs.unlink(subDir);
+                        await fs.rename(backupTasksDir, subDir);
+                        swapped = false;
+                      }
+                      return handle;
+                    }) as typeof fs.open,
+                  }),
+                (err: unknown) =>
+                  err instanceof AgentControlError &&
+                  err.code === "runtime_unavailable",
+              );
+            } finally {
+              if (swapped) {
+                await fs.unlink(subDir).catch(() => undefined);
+                await fs.rename(backupTasksDir, subDir).catch(() => undefined);
+              }
+            }
           }
 
           // Fail closed when O_NOFOLLOW === 0 and ino === 0n.

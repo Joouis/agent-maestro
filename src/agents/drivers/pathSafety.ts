@@ -1111,6 +1111,59 @@ export async function readSafeBoundedTailFile(
       platform,
     );
 
+    // Post-open identity re-verification against the restored/reverified tree:
+    // if an ancestor directory was transiently swapped to a symlink before
+    // `lstat`/`open` and then restored before `reverifyDirIdentity`, the open
+    // `fh` still points to the outside-root file while `lstat(leafPath)` after
+    // `reverifyDirIdentity` observes either a different `(dev, ino)` or `ENOENT`.
+    // On Linux, also cross-check `/proc/self/fd/<fd>` against `leafPath` so
+    // even a same-path unlink/recreate cannot slip past descriptor verification.
+    let postReverifyLst: fs.BigIntStats;
+    try {
+      postReverifyLst = await lstatFn(leafPath, { bigint: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Task log file changed while opening",
+        );
+      }
+      throw new AgentControlError(
+        "unsupported",
+        "Unable to re-verify task log file identity",
+      );
+    }
+    if (
+      postReverifyLst.isSymbolicLink() ||
+      !postReverifyLst.isFile() ||
+      (fst.ino !== 0n &&
+        postReverifyLst.ino !== 0n &&
+        (postReverifyLst.dev !== fst.dev || postReverifyLst.ino !== fst.ino))
+    ) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Task log file changed while opening",
+      );
+    }
+    if (platform === "linux") {
+      try {
+        const fdTarget = await fsPromises.readlink(`/proc/self/fd/${fh.fd}`);
+        if (fdTarget !== leafPath) {
+          throw new AgentControlError(
+            "runtime_unavailable",
+            "Task log file descriptor escaped verified root",
+          );
+        }
+      } catch (err) {
+        if (err instanceof AgentControlError) {
+          throw err;
+        }
+        // Ignore if `/proc` is unavailable or restricted in a sandboxed container;
+        // the post-reverify `(dev, ino)` check above remains enforced.
+      }
+    }
+
     const clampedTail = Math.min(
       MAX_TASK_OUTPUT_BYTES,
       Math.max(1, Math.floor(tailBytes)),
