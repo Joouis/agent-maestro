@@ -6,6 +6,7 @@ import type { EndpointPublicView, UnifiedSession } from "../types";
 import {
   pinReference,
   pinTarget,
+  sidebarEligible,
   useSessionPins,
   visits,
 } from "./useSessionPins";
@@ -111,6 +112,38 @@ it("lets fast pins resolve past a slow peer and reports errors while learning pr
     get.mockRestore();
     set.mockRestore();
   }
+});
+
+it("sidebarEligible excludes any confirmed subagent across agents and lineage", () => {
+  expect(
+    sidebarEligible({
+      id: "codex:sub1",
+      agentId: "codex",
+      source: "subagent",
+    } as UnifiedSession),
+  ).toBe(false);
+  expect(
+    sidebarEligible({
+      id: "antigravity:sub2",
+      agentId: "antigravity",
+      source: "subagent",
+    } as UnifiedSession),
+  ).toBe(false);
+  expect(
+    sidebarEligible({
+      id: "claude:sub3",
+      agentId: "claude",
+      source: "cli",
+      lineage: { parentSessionId: "claude:p1", relation: "subagent" },
+    } as UnifiedSession),
+  ).toBe(false);
+  expect(
+    sidebarEligible({
+      id: "codex:main",
+      agentId: "codex",
+      source: "cli",
+    } as UnifiedSession),
+  ).toBe(true);
 });
 
 it("pruneDeletedPins removes only explicitly deleted IDs without clearing unrelated unavailable pins", async () => {

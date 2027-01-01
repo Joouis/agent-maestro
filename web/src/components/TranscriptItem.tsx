@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  ArrowRight,
   Bot,
   Check,
   ChevronDown,
@@ -1461,6 +1462,14 @@ function ToolLabel({
   );
 }
 
+export interface TaskTranscriptTarget {
+  taskId: string;
+  label: string;
+  detail?: string;
+  childSessionId?: string;
+  originCallId?: string;
+}
+
 function SubagentStepCard({
   step,
   task,
@@ -1471,6 +1480,7 @@ function SubagentStepCard({
   tools,
   resolvedTheme,
   nowMs,
+  onOpenTaskTranscript,
 }: {
   step: PairedToolStep;
   task?: SessionTask;
@@ -1481,6 +1491,7 @@ function SubagentStepCard({
   tools: ToolChoices;
   resolvedTheme: ResolvedTheme;
   nowMs: number;
+  onOpenTaskTranscript?: (target: TaskTranscriptTarget) => void;
 }) {
   const detailsId = useId();
   const resultId = useId();
@@ -1622,6 +1633,28 @@ function SubagentStepCard({
   const resultSummary = task?.resultSummary?.trim();
   const hasRawDetails =
     step.input !== undefined || !!step.output || step.exitCode !== undefined;
+  const openableTaskId = task?.id ?? step.task?.taskId;
+  const canOpenTranscript = Boolean(
+    onOpenTaskTranscript &&
+    openableTaskId &&
+    (task?.capabilities.openTranscript || step.task?.openTranscript),
+  );
+  const handleOpenTranscript = () => {
+    if (!onOpenTaskTranscript || !openableTaskId) return;
+    onOpenTaskTranscript({
+      taskId: openableTaskId,
+      label: title,
+      ...(liveSnippet || description
+        ? { detail: liveSnippet ?? description }
+        : {}),
+      ...(task?.childSessionId
+        ? { childSessionId: task.childSessionId }
+        : step.task?.childSessionId
+          ? { childSessionId: step.task.childSessionId }
+          : {}),
+      originCallId: task?.originCallId ?? step.callId,
+    });
+  };
 
   return (
     <div
@@ -1681,8 +1714,19 @@ function SubagentStepCard({
         </p>
       )}
 
-      {(resultSummary || hasRawDetails) && (
+      {(resultSummary || hasRawDetails || canOpenTranscript) && (
         <div className="mt-1.5 flex flex-wrap items-center gap-3">
+          {canOpenTranscript && (
+            <button
+              type="button"
+              data-testid="subagent-open-transcript"
+              onClick={handleOpenTranscript}
+              className="inline-flex min-h-7 items-center gap-1 rounded-md border border-indigo-200/90 bg-white px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition-colors hover:bg-indigo-50 pointer-fine:min-h-6 dark:border-indigo-500/35 dark:bg-slate-950/70 dark:text-indigo-300 dark:hover:bg-indigo-500/15"
+            >
+              <span>Open</span>
+              <ArrowRight aria-hidden="true" className="size-3" />
+            </button>
+          )}
           {resultSummary && (
             <button
               type="button"
@@ -2188,6 +2232,7 @@ function InlineActivity({
   taskLookup,
   resolvedTheme,
   nowMs,
+  onOpenTaskTranscript,
 }: {
   block: WorkLogBlock;
   expandedGroups?: GroupChoices;
@@ -2201,6 +2246,7 @@ function InlineActivity({
   taskLookup?: TaskLookup;
   resolvedTheme: ResolvedTheme;
   nowMs: number;
+  onOpenTaskTranscript?: (target: TaskTranscriptTarget) => void;
 }) {
   const first = block.steps[0];
   const prefix = useId();
@@ -2372,6 +2418,7 @@ function InlineActivity({
                 tools={details}
                 resolvedTheme={resolvedTheme}
                 nowMs={nowMs}
+                onOpenTaskTranscript={onOpenTaskTranscript}
               />
             ) : (
               <ToolStepRow
@@ -2619,6 +2666,7 @@ export function TranscriptBlockView({
   taskLookup: providedTaskLookup,
   elapsedNowMs,
   onJumpToCall,
+  onOpenTaskTranscript,
 }: {
   block: TranscriptBlock;
   expandedGroups?: GroupChoices;
@@ -2643,6 +2691,7 @@ export function TranscriptBlockView({
   taskLookup?: TaskLookup;
   elapsedNowMs?: number;
   onJumpToCall?: (callId: string) => void;
+  onOpenTaskTranscript?: (target: TaskTranscriptTarget) => void;
 }) {
   const localTaskLookup = useMemo(
     () => (providedTaskLookup ? undefined : buildTaskLookup(taskSnapshot)),
@@ -2818,6 +2867,7 @@ export function TranscriptBlockView({
           taskLookup={taskLookup}
           resolvedTheme={resolvedTheme}
           nowMs={effectiveNowMs}
+          onOpenTaskTranscript={onOpenTaskTranscript}
         />
       );
 

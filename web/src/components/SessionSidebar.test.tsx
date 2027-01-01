@@ -1672,4 +1672,108 @@ describe("SessionSidebar", () => {
       within(remoteRow).queryByTestId("session-row-background-activity"),
     ).toBeNull();
   });
+
+  it("supports Show subagents toggle with scope hint, desktop indent, mobile flat parent prefix, and excludes subagents from pins/menus/unread/activityGroups", () => {
+    const parent = makeSession({
+      id: "codex:parent-1",
+      nativeId: "parent-1",
+      title: "Refactor proxy",
+      status: "idle",
+    });
+    const child = makeSession({
+      id: "codex:child-1",
+      nativeId: "child-1",
+      title: "Hubble",
+      source: "subagent",
+      controlMode: "discovered",
+      status: "running",
+      capabilities: makeReadOnlyCapabilities(),
+      lineage: {
+        parentSessionId: "codex:parent-1",
+        relation: "subagent",
+        label: "Hubble",
+        depth: 1,
+      },
+    });
+
+    // Subagents are excluded from unread results and pending targets.
+    expect(
+      pendingTargets([
+        {
+          ...child,
+          pendingInteractions: [
+            {
+              requestId: "r1",
+              sessionId: child.id,
+              ts: "2026-12-31T12:00:00Z",
+              kind: "command_approval",
+              title: "cmd",
+              actions: ["accept", "decline"],
+            },
+          ],
+        },
+      ]),
+    ).toEqual([]);
+    const observed = observeResults(
+      { active: new Set([child.id]), unread: new Set() },
+      [{ ...child, status: "idle" }],
+      null,
+      () => false,
+    );
+    expect(observed.unread.size).toBe(0);
+
+    const onToggleShowSubagents = vi.fn();
+    const onSelectSubagentSession = vi.fn();
+
+    // 1. Default OFF: child hidden; filter popover shows toggle + scope hint.
+    const { rerenderWith } = renderSidebar({
+      sessions: [parent, child],
+      showSubagents: false,
+      onToggleShowSubagents,
+      onSelectSubagentSession,
+    });
+    expect(screen.queryByTestId("subagent-row-codex:child-1")).toBeNull();
+    fireEvent.click(screen.getByTitle("Session filters"));
+    const toggle = screen.getByTestId("toggle-show-subagents");
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(
+      screen.getByText("Includes subagents of loaded sessions"),
+    ).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(onToggleShowSubagents).toHaveBeenCalledOnce();
+
+    // 2. Desktop ON: indented child row beneath parent, no Pin/actions menu, clicking calls onSelectSubagentSession.
+    rerenderWith({
+      sessions: [parent, child],
+      showSubagents: true,
+      onToggleShowSubagents,
+      onSelectSubagentSession,
+    });
+    const desktopRow = screen.getByTestId("subagent-row-codex:child-1");
+    const desktopItem = desktopRow.closest("li")!;
+    expect(desktopItem.className).toContain("md:ml-4");
+    expect(desktopRow.textContent).toContain("Hubble");
+    expect(
+      within(desktopItem).queryByRole("button", { name: /Pin|actions/i }),
+    ).toBeNull();
+    fireEvent.click(desktopRow);
+    expect(onSelectSubagentSession).toHaveBeenCalledWith(child);
+
+    // 3. Mobile ON: zero horizontal indent, displays `↳ Parent` prefix on Line 2.
+    cleanup();
+    mockMobileViewport();
+    renderSidebar({
+      sessions: [parent, child],
+      showSubagents: true,
+      onToggleShowSubagents,
+      onSelectSubagentSession,
+    });
+    const mobileRow = screen.getByTestId("subagent-row-codex:child-1");
+    const mobileItem = mobileRow.closest("li")!;
+    expect(mobileRow.textContent).toContain("↳ Refactor proxy");
+    expect(mobileRow.textContent).toContain("Subagent");
+    expect(
+      within(mobileItem).queryByRole("button", { name: /Pin|actions/i }),
+    ).toBeNull();
+  });
 });

@@ -350,6 +350,27 @@ export interface SessionTaskSnapshot {
 
 export type AgentNoticeOrigin = "background_task" | "subagent" | "system";
 
+export interface SessionLineage {
+  parentSessionId?: string;
+  relation: "subagent";
+  taskId?: string;
+  spawnCallId?: string;
+  label?: string;
+  agentPath?: string;
+  depth?: number;
+}
+
+export function isConfirmedSubagentSession(
+  session: Pick<UnifiedSession, "lineage" | "source"> | undefined,
+): boolean {
+  if (!session) {
+    return false;
+  }
+  return (
+    session.lineage?.relation === "subagent" || session.source === "subagent"
+  );
+}
+
 export interface UnifiedSession {
   id: string;
   agentId: AgentId;
@@ -373,6 +394,7 @@ export interface UnifiedSession {
   lockReason?: string;
   lastError?: string;
   forkedFrom?: string;
+  lineage?: SessionLineage;
   pendingInteractions?: PendingInteraction[];
   activity?: SessionActivitySummary;
   /** Native prompt visible in a transcript. Never a control request ID. */

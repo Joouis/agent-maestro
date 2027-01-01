@@ -6,8 +6,8 @@ A session is a native conversation. Podium can discover it, create a new one or 
 
 A local ID is `<agentId>:<nativeId>`. Use the [ID helpers](../../src/agents/types.ts) to build and parse it. A peer adds an [endpoint namespace](endpoints.md#routing-and-identity). Preserve native IDs as given by the agent. Titles, working directories, process IDs and parent references are metadata. Two sessions can share all of them and still need separate rows.
 
-- `GET /api/v1/agents` reports the CLI, storage, warnings and host capabilities. A readable transcript can remain available without a working CLI. `GET /api/v1/sessions` returns a bounded, recency-ordered list. The hub merges driver results and drivers keep the ability to resolve a particular ID outside that list.
-- `GET /api/v1/sessions/{id}` resolves the selected conversation independently. Resolve the actual session before offering actions. [External replies](drivers.md#external-reply-protocol) require a fresh detail request.
+- `GET /api/v1/agents` reports the CLI, storage, warnings and host capabilities. A readable transcript can remain available without a working CLI. `GET /api/v1/sessions` returns a bounded, recency-ordered list of top-level conversations. Pass `includeSubagents=1` to also include a separate, bounded child budget (up to 50 subagent rows scoped to the returned top-level parents, bypassing parent-only peer caches on demand without polluting them). Confirmed subagent rows carry `lineage` (`parentSessionId`, `relation: "subagent"`, optional `label`, `agentPath`, and `depth`) and read-only capabilities; all mutation routes (`send`, `steer`, `interrupt`, `fork`, `rename`, `configure`, `delete`, external replies, and queue operations) and pinning fail closed on confirmed subagents (including orphaned native subagents without `parentSessionId`). The hub merges driver results and drivers keep the ability to resolve a particular ID outside that list.
+- `GET /api/v1/sessions/{id}` resolves the selected conversation independently. Resolve the actual session before offering actions. [External replies](drivers.md#external-reply-protocol) require a fresh detail request and are skipped for confirmed subagents.
 - A driver can use inexpensive directory or index metadata for discovery, then hydrate the selected transcript and working directory on demand. Watch notifications and fallback polling drive incremental refresh. Avoid starting a CLI per list item.
 - Use `session_upsert` to reconcile metadata and `session_removed` for confirmed disappearance. A selection may outlive a list page. Keep a newly created session visible while the first records arrive, even if an older list response omitted it.
 
@@ -33,6 +33,17 @@ A window contains 1–50 requested turns. `beforeSeq` is for earlier JSON pages 
 4. A reset during the read or a cursor beyond the current head invalidates the old history. Send a reset and fresh window, reconstruct outstanding controls and discard older in-flight pages from the previous generation. Preserve unresolved delivery state separately.
 
 A paired endpoint receives the same paging parameters. The primary checks event order and reapplies JSON page bounds for an older peer that returns more history. For an oversized peer page, retry with fewer turns down to one. Failure to transfer one oversized turn should leave live updates usable.
+
+### Subagent child transcripts
+
+`GET /api/v1/sessions/{id}/tasks/{taskId}/events` serves a read-only subagent transcript (JSON array or SSE stream) with the same history paging and replay parameters (`stream=1`, `turnLimit`, `beforeSeq`, `afterSeq`, `includeSeq`, `anchorKey`, `includeNotices`, `includeOutcomes`, `generation`, `outcomeFrom`), skipping Host queue hydration and parent interaction replay. Each driver resolves ownership against the requested parent `{id}` before reading:
+
+- **Codex** tails the child rollout thread and skips inherited parent history before `subagent_history_start_ordinal` when recorded.
+- **Antigravity CLI** reads child transcripts lazily inside isolated child tails without populating top-level session discovery or `activeTails`.
+- **Claude Code** reads `<project>/<parentId>/subagents/agent-<agentId>.jsonl` with sidechain records enabled inside isolated child tails outside `metaCache`/`idToPath`, keeping parent deletion unambiguous.
+- **GitHub Copilot CLI** projects records matching the child's `agentId` (with dynamic binding for `sub-call-*` launches) from the parent `events.jsonl` in an isolated normalizer.
+
+For paired endpoints, the primary routes `GET /api/v1/sessions/{id}/tasks/{taskId}/events` single-hop to the parent's owning peer (requiring `background_tasks_v1`; older peers return HTTP `501 endpoint_feature_unsupported`).
 
 ## New Chat
 

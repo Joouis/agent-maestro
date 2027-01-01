@@ -615,10 +615,15 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
           assert.equal(cold.counts.subagentsRunning, 0);
           assert.equal(
             cold.tasks.every(
+              (t) => !t.capabilities.stop && !t.capabilities.readOutput,
+            ),
+            true,
+          );
+          assert.equal(
+            cold.tasks.every(
               (t) =>
-                !t.capabilities.stop &&
-                !t.capabilities.readOutput &&
-                !t.capabilities.openTranscript,
+                t.capabilities.openTranscript ===
+                (t.kind === "subagent" && Boolean(t.childSessionId)),
             ),
             true,
           );
@@ -1394,6 +1399,7 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
       assert.deepEqual(agentResult?.task, {
         taskId: "sub-a396abf9aa182fd72",
         kind: "subagent",
+        openTranscript: true,
       });
 
       const diskTasks = normalizer.getProjectedDiskTasks();

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import {
+  type AgentCapabilities,
   SAFE_TASK_ID_PATTERN,
   type SessionActivitySummary,
   type SessionTask,
@@ -8,7 +9,45 @@ import {
   type SessionTaskSnapshot,
   type SessionTaskUsage,
   type UnifiedEvent,
+  type UnifiedSession,
 } from "./types";
+
+/** Maximum child subagent rows returned by `GET /api/v1/sessions?includeSubagents=1` (separate from parent `limit`). */
+export const SUBAGENT_LIST_LIMIT = 50;
+
+/** Read-only capabilities advertised for confirmed subagent sessions. */
+export const READ_ONLY_SUBAGENT_CAPABILITIES: Readonly<AgentCapabilities> =
+  Object.freeze({
+    discoverSessions: true,
+    liveTail: true,
+    sendMessage: false,
+    steerTurn: false,
+    queueMessage: false,
+    approveInteraction: false,
+    interruptTurn: false,
+    forkSession: false,
+    renameSession: false,
+    configureSession: false,
+    createSession: false,
+    deleteSession: false,
+  });
+
+/**
+ * True when a session is a confirmed subagent (including orphaned native
+ * subagents without a resolved `lineage.parentSessionId`), which must stay
+ * strictly read-only across all mutation paths and excluded from sidebar pins
+ * and unread-result tracking.
+ */
+export function isConfirmedSubagentSession(
+  session: Pick<UnifiedSession, "lineage" | "source"> | undefined,
+): boolean {
+  if (!session) {
+    return false;
+  }
+  return (
+    session.lineage?.relation === "subagent" || session.source === "subagent"
+  );
+}
 
 /**
  * Identifies transcript events that open a visible conversation turn.

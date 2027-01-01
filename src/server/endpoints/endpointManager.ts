@@ -4,6 +4,8 @@ import type * as vscode from "vscode";
 import { z } from "zod";
 
 import {
+  SUBAGENT_LIST_LIMIT,
+  isConfirmedSubagentSession,
   isTurnOpener,
   reboundTaskSnapshotToByteCeiling,
 } from "../../agents/backgroundTasks";
@@ -34,6 +36,7 @@ import {
   type SendMessageResult,
   type SessionConfigOptions,
   type SessionDelta,
+  type SessionLineage,
   type SessionQueueSnapshot,
   type SessionTask,
   type SessionTaskSnapshot,
@@ -504,11 +507,28 @@ function rewriteTaskSnapshotForFederation(
   return reboundTaskSnapshotToByteCeiling(rewritten);
 }
 
+function rewriteSessionLineageForFederation(
+  endpointId: string,
+  lineage: SessionLineage | undefined,
+): SessionLineage | undefined {
+  if (!lineage) {
+    return undefined;
+  }
+  const { parentSessionId, ...rest } = lineage;
+  if (parentSessionId === undefined) {
+    return rest;
+  }
+  const rewrittenParentId = rewriteLocalSessionId(endpointId, parentSessionId);
+  return rewrittenParentId
+    ? { ...rest, parentSessionId: rewrittenParentId }
+    : rest;
+}
+
 /**
  * Single normative session normalizer for all inbound remote `UnifiedSession`
  * payloads. Enforces 1-hop anti-loop (rejects `ep:` IDs), rewrites `id`,
- * `forkedFrom`, and `pendingInteractions[*].sessionId` (plus
- * `pendingInteractions[*].origin.childSessionId`), and overwrites
+ * `forkedFrom`, `lineage.parentSessionId`, and `pendingInteractions[*].sessionId`
+ * (plus `pendingInteractions[*].origin.childSessionId`), and overwrites
  * `endpointId`/`endpointName` with the local hub's authoritative values.
  */
 export function federateSession(
@@ -543,6 +563,7 @@ export function federateSession(
   const forkedFrom = raw.forkedFrom
     ? rewriteLocalSessionId(endpoint.id, raw.forkedFrom)
     : undefined;
+  const lineage = rewriteSessionLineageForFederation(endpoint.id, raw.lineage);
 
   let pendingInteractions: PendingInteraction[] | undefined;
   if (raw.pendingInteractions !== undefined) {
@@ -571,6 +592,7 @@ export function federateSession(
     ...raw,
     id: federatedId,
     ...(forkedFrom !== undefined ? { forkedFrom } : { forkedFrom: undefined }),
+    ...(lineage !== undefined ? { lineage } : { lineage: undefined }),
     ...(pendingInteractions !== undefined ? { pendingInteractions } : {}),
     endpointId: endpoint.id,
     endpointName: endpoint.name,
@@ -4253,23 +4275,91 @@ export class EndpointManager {
 
   private filterCachedSessions(
     sessions: UnifiedSession[],
-    filter?: { agentId?: AgentId; limit?: number },
+    filter?: { agentId?: AgentId; limit?: number; includeSubagents?: boolean },
   ): UnifiedSession[] {
-    let list = filter?.agentId
+    const byAgent = filter?.agentId
       ? sessions.filter((s) => s.agentId === filter.agentId)
       : sessions;
-    if (filter?.limit !== undefined && filter.limit > 0) {
-      list = list.slice(0, filter.limit);
+    const rawParents = byAgent.filter((s) => !isConfirmedSubagentSession(s));
+    const parents =
+      filter?.limit !== undefined && filter.limit > 0
+        ? rawParents.slice(0, filter.limit)
+        : rawParents;
+    if (!filter?.includeSubagents) {
+      return parents;
     }
-    return list;
+    const parentIds = new Set(parents.map((p) => p.id));
+    const seen = new Set(parentIds);
+    const children: UnifiedSession[] = [];
+    for (const row of byAgent) {
+      if (children.length >= SUBAGENT_LIST_LIMIT) {
+        break;
+      }
+      if (
+        !isConfirmedSubagentSession(row) ||
+        !row.lineage?.parentSessionId ||
+        !parentIds.has(row.lineage.parentSessionId) ||
+        seen.has(row.id)
+      ) {
+        continue;
+      }
+      seen.add(row.id);
+      children.push(row);
+    }
+    return [...parents, ...children];
+  }
+
+  /**
+   * On-demand peer list fetch including opt-in subagent rows. Never writes
+   * child rows into `state.sessionsCache` so default parent-only listings and
+   * SSE snapshots stay free of subagent rows. Peers that do not advertise
+   * `background_tasks_v1` degrade cleanly to parent-only rows.
+   */
+  private async fetchPeerSessionsWithSubagents(
+    state: EndpointRuntimeState,
+    filter?: { agentId?: AgentId; limit?: number },
+  ): Promise<UnifiedSession[]> {
+    const rawSessions = await this.requestPeerJson(state, {
+      path: (features) => {
+        const params = new URLSearchParams({
+          scope: "local",
+          limit: String(
+            Math.max(1, Math.min(filter?.limit ?? 100, MAX_UNIFIED_SESSIONS)),
+          ),
+        });
+        if (filter?.agentId) {
+          params.set("agentId", filter.agentId);
+        }
+        if (features?.includes(BACKGROUND_TASKS_V1_FEATURE)) {
+          params.set("includeSubagents", "1");
+          params.set("includeSubagentInteractions", "1");
+        }
+        return `/api/v1/sessions?${params.toString()}`;
+      },
+      method: "GET",
+      schema: z.array(UnifiedSessionSchema),
+      maxBodyBytes: SESSIONS_LIST_MAX_BYTES,
+    });
+    const federated: UnifiedSession[] = [];
+    for (const raw of rawSessions) {
+      const normalized = federateSession(state.record, raw);
+      if (normalized) {
+        federated.push(normalized);
+      }
+    }
+    return federated;
   }
 
   /** Direct coalesced refresh for a single remote endpoint (`?endpointId=<id>`). */
   async listRemoteEndpointSessions(
     endpointId: string,
-    filter?: { agentId?: AgentId; limit?: number },
+    filter?: { agentId?: AgentId; limit?: number; includeSubagents?: boolean },
   ): Promise<UnifiedSession[]> {
     const state = this.requireEnabledEndpoint(endpointId);
+    if (filter?.includeSubagents) {
+      const all = await this.fetchPeerSessionsWithSubagents(state, filter);
+      return this.filterCachedSessions(all, filter);
+    }
     const all = await this.fetchUnfilteredPeerSessions(state);
     return this.filterCachedSessions(all, filter);
   }
@@ -4278,10 +4368,13 @@ export class EndpointManager {
    * Non-blocking fan-out across all enabled remote endpoints for unified
    * `GET /api/v1/sessions`. Fresh caches return in 0ms; cold/stale peers get a
    * bounded fast probe (`1_500ms`) so sleeping peers never block Local rendering.
+   * When `includeSubagents` is requested, peers advertising `background_tasks_v1`
+   * perform an on-demand fetch without mutating the parent-only `sessionsCache`.
    */
   async listAllRemoteSessionsNonBlocking(filter?: {
     agentId?: AgentId;
     limit?: number;
+    includeSubagents?: boolean;
   }): Promise<UnifiedSession[]> {
     const enabledStates = Array.from(this.endpoints.values()).filter(
       (s) => s.record.enabled,
@@ -4293,6 +4386,45 @@ export class EndpointManager {
     const now = this.now();
     const perPeerResults = await Promise.all(
       enabledStates.map(async (state): Promise<UnifiedSession[]> => {
+        if (filter?.includeSubagents) {
+          // Older peers known not to advertise `background_tasks_v1` can reuse
+          // their fresh parent-only cache without an extra round-trip.
+          const knowsFeatures = state.record.features !== undefined;
+          const peerSupportsSubagents = this.hasPeerFeature(
+            state,
+            BACKGROUND_TASKS_V1_FEATURE,
+          );
+          if (!knowsFeatures || peerSupportsSubagents) {
+            const subagentPromise = this.fetchPeerSessionsWithSubagents(
+              state,
+              filter,
+            ).catch((err) => {
+              logger.debug(
+                `Subagent session fetch failed for endpoint "${state.record.id}":`,
+                err,
+              );
+              return state.sessionsCache;
+            });
+            if (this.fastProbeWaitMs <= 0) {
+              const rows = await subagentPromise;
+              return this.filterCachedSessions(rows, filter);
+            }
+            const timed = await Promise.race([
+              subagentPromise.then((sessions) => ({
+                ready: true as const,
+                sessions,
+              })),
+              sleepMs(this.fastProbeWaitMs).then(() => ({
+                ready: false as const,
+              })),
+            ]);
+            if (timed.ready) {
+              return this.filterCachedSessions(timed.sessions, filter);
+            }
+            return this.filterCachedSessions(state.sessionsCache, filter);
+          }
+        }
+
         const isFresh =
           state.syncedAt !== undefined &&
           !(state.sseConnected && state.status === "unreachable") &&
@@ -5674,6 +5806,50 @@ export class EndpointManager {
     page?: TranscriptWindow,
     options?: { includeNotices?: boolean },
   ): Promise<UnifiedEvent[] | z.infer<typeof TranscriptPageSchema>> {
+    return this.proxyGetEventsSnapshotInternal(
+      endpointId,
+      `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events`,
+      afterSeq,
+      page,
+      options,
+    );
+  }
+
+  async proxyGetTaskEventsSnapshot(
+    endpointId: string,
+    remoteSessionId: string,
+    taskId: string,
+    afterSeq: number,
+    page?: TranscriptWindow,
+    options?: { includeNotices?: boolean },
+  ): Promise<UnifiedEvent[] | z.infer<typeof TranscriptPageSchema>> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const peerLabel = state.record.name;
+    return this.proxyGetEventsSnapshotInternal(
+      endpointId,
+      `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/tasks/${encodeURIComponent(taskId)}/events`,
+      afterSeq,
+      page,
+      {
+        ...options,
+        requiredFeature: {
+          feature: BACKGROUND_TASKS_V1_FEATURE,
+          message: `Remote host "${peerLabel}" does not support subagent transcript drill-down. Update Agent Maestro on that machine.`,
+        },
+      },
+    );
+  }
+
+  private async proxyGetEventsSnapshotInternal(
+    endpointId: string,
+    basePath: string,
+    afterSeq: number,
+    page?: TranscriptWindow,
+    options?: {
+      includeNotices?: boolean;
+      requiredFeature?: { feature: string; message: string };
+    },
+  ): Promise<UnifiedEvent[] | z.infer<typeof TranscriptPageSchema>> {
     const state = this.requireEnabledEndpoint(endpointId);
     const includeNotices = Boolean(options?.includeNotices);
     const params = new URLSearchParams();
@@ -5701,12 +5877,13 @@ export class EndpointManager {
               reqParams.set("includeNotices", "1");
             }
             const query = reqParams.size ? "?" + reqParams.toString() : "";
-            return `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events${query}`;
+            return `${basePath}${query}`;
           },
           method: "GET",
           schema,
           historyPage: !!page,
           maxBodyBytes: SESSION_SNAPSHOT_MAX_BYTES,
+          requiredFeature: options?.requiredFeature,
         });
         if (
           page?.generation &&
@@ -6160,6 +6337,9 @@ export class EndpointManager {
   async prepareRemoteSessionStream(
     endpointId: string,
     remoteSessionId: string,
+    options?: {
+      requiredFeature?: { feature: string; message?: string };
+    },
   ): Promise<{
     state: EndpointRuntimeState;
     normalized: NormalizedEndpointUrl;
@@ -6237,6 +6417,17 @@ export class EndpointManager {
           `Remote endpoint "${state.record.name}" is unavailable`,
         );
       }
+      if (
+        options?.requiredFeature &&
+        !verified.features?.includes(options.requiredFeature.feature)
+      ) {
+        throw new EndpointOperationError(
+          501,
+          "endpoint_feature_unsupported",
+          options.requiredFeature.message ??
+            `Remote host "${state.record.name}" does not support this feature. Update Agent Maestro on that machine.`,
+        );
+      }
     } catch (err) {
       release();
       throw err;
@@ -6309,7 +6500,8 @@ export class EndpointManager {
   }
 
   /**
-   * Streams and sanitizes SSE frames from a remote session into `emitFrame`.
+   * Streams and sanitizes SSE frames from a remote session (or read-only
+   * subagent task child stream when `taskId` is set) into `emitFrame`.
    * Emits a hub-synthesized `peer_error` frame before returning on failure.
    */
   async runRemoteSessionStream(input: {
@@ -6317,6 +6509,7 @@ export class EndpointManager {
       ReturnType<EndpointManager["prepareRemoteSessionStream"]>
     >;
     remoteSessionId: string;
+    taskId?: string;
     afterSeq: number;
     outcomeFrom?: number;
     page?: TranscriptWindow;
@@ -6326,8 +6519,15 @@ export class EndpointManager {
     onOpen?: (controls: PeerSseStreamControls) => void;
     emitFrame: (event: string, data: unknown, id?: string | number) => void;
   }): Promise<void> {
-    const { prepared, remoteSessionId, afterSeq, signal, onOpen, emitFrame } =
-      input;
+    const {
+      prepared,
+      remoteSessionId,
+      taskId,
+      afterSeq,
+      signal,
+      onOpen,
+      emitFrame,
+    } = input;
     const {
       state,
       normalized,
@@ -6370,7 +6570,7 @@ export class EndpointManager {
     if (includeNotices && peerSupportsBackgroundTasks) {
       params.set("includeNotices", "1");
     }
-    if (includeSubagentInteractions && peerSupportsBackgroundTasks) {
+    if (!taskId && includeSubagentInteractions && peerSupportsBackgroundTasks) {
       params.set("includeSubagentInteractions", "1");
     }
     appendTranscriptWindow(params, input.page);
@@ -6379,12 +6579,15 @@ export class EndpointManager {
       prepared.ticket,
       afterSeq > 0 ? { "Last-Event-ID": String(afterSeq) } : undefined,
     );
+    const streamPath = taskId
+      ? `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/tasks/${encodeURIComponent(taskId)}/events?${params.toString()}`
+      : `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events?${params.toString()}`;
 
     const suppressedNoticeOpeners = new Map<number, string>();
     try {
       await this.openPeerStream(state, prepared.ticket, {
         baseUrl: normalized.baseUrl,
-        path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events?${params.toString()}`,
+        path: streamPath,
         headers,
         connectTimeoutMs: this.sseConnectTimeoutMs,
         idleTimeoutMs: this.sseIdleTimeoutMs,
@@ -6401,8 +6604,11 @@ export class EndpointManager {
             emitFrame,
             {
               includeNotices,
-              includeSubagentInteractions,
+              includeSubagentInteractions: taskId
+                ? false
+                : includeSubagentInteractions,
               suppressedNoticeOpeners,
+              taskStream: Boolean(taskId),
             },
           );
         },
@@ -6475,6 +6681,7 @@ export class EndpointManager {
       includeNotices?: boolean;
       includeSubagentInteractions?: boolean;
       suppressedNoticeOpeners?: Map<number, string>;
+      taskStream?: boolean;
     },
   ): void {
     const parsedJson = parseJsonSafe(frame.data);
@@ -6561,6 +6768,9 @@ export class EndpointManager {
         return;
       }
       case "queue_state": {
+        if (options?.taskStream) {
+          return;
+        }
         const parsed = SessionQueueSnapshotSchema.safeParse(parsedJson);
         if (!parsed.success) {
           return;

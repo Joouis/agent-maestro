@@ -6616,4 +6616,70 @@ describe("inline turn disclosure", () => {
       "1?",
     );
   });
+
+  it("preserves unsent parent question drafts when switching to a read-only child view and back (P3-11)", () => {
+    const replyDrafts = new ReplyDrafts();
+    const parentSession = makeSession({
+      id: "codex:q-parent",
+      status: "waiting_question",
+    });
+    const questionRequest = {
+      requestId: "req-q-1",
+      sessionId: parentSession.id,
+      ts: "2026-12-31T10:00:00.000Z",
+      kind: "user_input" as const,
+      title: "Pick a target",
+      questions: [
+        {
+          id: "q1",
+          header: "Target",
+          question: "Which environment?",
+          options: [{ id: "staging", label: "Staging" }],
+          allowCustomAnswer: true,
+        },
+      ],
+    };
+    const { rerender } = renderPane([], {
+      session: parentSession,
+      replyDrafts,
+      pendingInteractions: [questionRequest],
+      replayComplete: true,
+      deliveryReady: true,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Staging/i }));
+
+    // Enter child view (App passes `pendingInteractions={[]}` and `childView={...}` with same `session`).
+    rerender(
+      pane([], {
+        session: parentSession,
+        replyDrafts,
+        pendingInteractions: [],
+        replayComplete: true,
+        deliveryReady: true,
+        childView: {
+          viewKey: "codex:q-parent::task:sub-1:1",
+          parentTitle: parentSession.title,
+          breadcrumbs: [{ label: "Worker", depth: 1 }],
+          label: "Worker",
+          liveStatus: "running",
+          onPopChild: vi.fn(),
+          onPopToDepth: vi.fn(),
+          onReturnToParent: vi.fn(),
+        },
+      }),
+    );
+
+    // Return to parent view: the selected answer must still be preserved!
+    rerender(
+      pane([], {
+        session: parentSession,
+        replyDrafts,
+        pendingInteractions: [questionRequest],
+        replayComplete: true,
+        deliveryReady: true,
+      }),
+    );
+    const stagingBtn = screen.getByRole("button", { name: /Staging/i });
+    expect(stagingBtn.getAttribute("aria-pressed")).toBe("true");
+  });
 });

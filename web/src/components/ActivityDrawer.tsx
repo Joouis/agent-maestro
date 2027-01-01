@@ -1,5 +1,6 @@
 import {
   Activity,
+  ArrowRight,
   Bot,
   CheckCircle2,
   ChevronRight,
@@ -24,6 +25,7 @@ import type {
   SessionTaskSnapshot,
   UnifiedSession,
 } from "../types";
+import type { TaskTranscriptTarget } from "./TranscriptItem";
 import { acquireAppRootInert } from "./modalRootInert";
 import {
   formatCompactTokenCount,
@@ -219,6 +221,10 @@ function finishedOutcomeBadge(task: SessionTask) {
 export interface ActivityDrawerProps {
   open: boolean;
   session: UnifiedSession;
+  /** Optional subtitle override (e.g. active child subagent label). */
+  subtitle?: string;
+  /** When viewing a child transcript, accepts `taskSnapshot` even when its `sessionId` is the child's ID. */
+  isChildView?: boolean;
   taskSnapshot: SessionTaskSnapshot | null;
   pendingInteractions: PendingInteraction[];
   loadedToolCallIds: ReadonlySet<string>;
@@ -228,11 +234,14 @@ export interface ActivityDrawerProps {
   onClose: (restoreFocus?: boolean) => void;
   onJumpToCall: (callId: string) => void;
   onJumpToInteraction: (requestId: string) => void;
+  onOpenTaskTranscript?: (target: TaskTranscriptTarget) => void;
 }
 
 export function ActivityDrawer({
   open,
   session,
+  subtitle,
+  isChildView = false,
   taskSnapshot,
   pendingInteractions,
   loadedToolCallIds,
@@ -241,6 +250,7 @@ export function ActivityDrawer({
   onClose,
   onJumpToCall,
   onJumpToInteraction,
+  onOpenTaskTranscript,
 }: ActivityDrawerProps) {
   const mode = useActivityDrawerSurfaceMode();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -253,13 +263,15 @@ export function ActivityDrawer({
   const suppressRestoreOnCloseRef = useRef(false);
   const [finishedOpen, setFinishedOpen] = useState(false);
 
-  // Reset collapsed Finished section when switching sessions.
+  // Reset collapsed Finished section when switching sessions or child views.
   useEffect(() => {
     setFinishedOpen(false);
-  }, [session.id]);
+  }, [session.id, isChildView, subtitle]);
 
   const effectiveSnapshot =
-    taskSnapshot && taskSnapshot.sessionId === session.id ? taskSnapshot : null;
+    taskSnapshot && (isChildView || taskSnapshot.sessionId === session.id)
+      ? taskSnapshot
+      : null;
 
   const {
     runningTasks,
@@ -288,7 +300,8 @@ export function ActivityDrawer({
         finished.push(task);
       }
     }
-    const counts = effectiveSnapshot?.counts ?? session.activity;
+    const counts =
+      effectiveSnapshot?.counts ?? (isChildView ? undefined : session.activity);
     const rawRuntimeBg =
       counts?.evidence === "runtime" ? counts.backgroundRunning : 0;
     const rawRuntimeSub =
@@ -314,7 +327,13 @@ export function ActivityDrawer({
       extraRuntimeSubagents: extraSub,
       effectiveUnknownTotal: unknownTotal,
     };
-  }, [effectiveSnapshot, pendingInteractions, runtimeLive, session.activity]);
+  }, [
+    effectiveSnapshot,
+    isChildView,
+    pendingInteractions,
+    runtimeLive,
+    session.activity,
+  ]);
 
   const rawTruncatedActive = effectiveSnapshot?.truncatedActive ?? 0;
   const truncatedActive = runtimeLive ? rawTruncatedActive : 0;
@@ -545,6 +564,19 @@ export function ActivityDrawer({
       ? "inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
       : "inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800";
 
+  const openTaskFromDrawer = (task: SessionTask) => {
+    if (!onOpenTaskTranscript || !task.capabilities.openTranscript) return;
+    runCloseBeforeNavigate(() =>
+      onOpenTaskTranscript({
+        taskId: task.id,
+        label: task.label,
+        ...(task.detail ? { detail: task.detail } : {}),
+        ...(task.childSessionId ? { childSessionId: task.childSessionId } : {}),
+        ...(task.originCallId ? { originCallId: task.originCallId } : {}),
+      }),
+    );
+  };
+
   const drawerHeader = (
     <header className="flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/90 px-4 py-2 dark:border-slate-800 dark:bg-slate-900/90">
       <div className="flex min-w-0 items-center gap-2">
@@ -557,7 +589,7 @@ export function ActivityDrawer({
             Activity
           </h2>
           <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
-            {session.title}
+            {subtitle ?? session.title}
           </p>
         </div>
       </div>
@@ -682,6 +714,9 @@ export function ActivityDrawer({
               const canJump = Boolean(
                 task.originCallId && loadedToolCallIds.has(task.originCallId),
               );
+              const canOpen = Boolean(
+                onOpenTaskTranscript && task.capabilities.openTranscript,
+              );
               return (
                 <li
                   key={task.id}
@@ -708,23 +743,39 @@ export function ActivityDrawer({
                           {durationText}
                         </span>
                       </div>
-                      {canJump && (
+                      {(canOpen || canJump) && (
                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              runCloseBeforeNavigate(() =>
-                                onJumpToCall(task.originCallId!),
-                              )
-                            }
-                            className={touchButtonClass}
-                          >
-                            <CornerDownRight
-                              aria-hidden="true"
-                              className="size-3.5"
-                            />
-                            Jump to call
-                          </button>
+                          {canOpen && (
+                            <button
+                              type="button"
+                              data-testid="activity-open-transcript"
+                              onClick={() => openTaskFromDrawer(task)}
+                              className={touchButtonClass}
+                            >
+                              <span>Open transcript</span>
+                              <ArrowRight
+                                aria-hidden="true"
+                                className="size-3.5"
+                              />
+                            </button>
+                          )}
+                          {canJump && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                runCloseBeforeNavigate(() =>
+                                  onJumpToCall(task.originCallId!),
+                                )
+                              }
+                              className={touchButtonClass}
+                            >
+                              <CornerDownRight
+                                aria-hidden="true"
+                                className="size-3.5"
+                              />
+                              Jump to call
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
@@ -785,6 +836,9 @@ export function ActivityDrawer({
               const canJump = Boolean(
                 task.originCallId && loadedToolCallIds.has(task.originCallId),
               );
+              const canOpen = Boolean(
+                onOpenTaskTranscript && task.capabilities.openTranscript,
+              );
               return (
                 <li
                   key={task.id}
@@ -806,23 +860,39 @@ export function ActivityDrawer({
                         <HelpCircle aria-hidden="true" className="size-3.5" />
                         <span>No completion recorded</span>
                       </div>
-                      {canJump && (
+                      {(canOpen || canJump) && (
                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              runCloseBeforeNavigate(() =>
-                                onJumpToCall(task.originCallId!),
-                              )
-                            }
-                            className={touchButtonClass}
-                          >
-                            <CornerDownRight
-                              aria-hidden="true"
-                              className="size-3.5"
-                            />
-                            Jump to call
-                          </button>
+                          {canOpen && (
+                            <button
+                              type="button"
+                              data-testid="activity-open-transcript"
+                              onClick={() => openTaskFromDrawer(task)}
+                              className={touchButtonClass}
+                            >
+                              <span>Open transcript</span>
+                              <ArrowRight
+                                aria-hidden="true"
+                                className="size-3.5"
+                              />
+                            </button>
+                          )}
+                          {canJump && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                runCloseBeforeNavigate(() =>
+                                  onJumpToCall(task.originCallId!),
+                                )
+                              }
+                              className={touchButtonClass}
+                            >
+                              <CornerDownRight
+                                aria-hidden="true"
+                                className="size-3.5"
+                              />
+                              Jump to call
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
@@ -909,6 +979,9 @@ export function ActivityDrawer({
                 const canJump = Boolean(
                   task.originCallId && loadedToolCallIds.has(task.originCallId),
                 );
+                const canOpen = Boolean(
+                  onOpenTaskTranscript && task.capabilities.openTranscript,
+                );
                 const metaParts: string[] = [];
                 if (task.exitCode !== undefined) {
                   metaParts.push(`exit ${task.exitCode}`);
@@ -954,23 +1027,39 @@ export function ActivityDrawer({
                             {task.resultSummary}
                           </p>
                         )}
-                        {canJump && (
+                        {(canOpen || canJump) && (
                           <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                runCloseBeforeNavigate(() =>
-                                  onJumpToCall(task.originCallId!),
-                                )
-                              }
-                              className={touchButtonClass}
-                            >
-                              <CornerDownRight
-                                aria-hidden="true"
-                                className="size-3.5"
-                              />
-                              Jump to call
-                            </button>
+                            {canOpen && (
+                              <button
+                                type="button"
+                                data-testid="activity-open-transcript"
+                                onClick={() => openTaskFromDrawer(task)}
+                                className={touchButtonClass}
+                              >
+                                <span>Open transcript</span>
+                                <ArrowRight
+                                  aria-hidden="true"
+                                  className="size-3.5"
+                                />
+                              </button>
+                            )}
+                            {canJump && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  runCloseBeforeNavigate(() =>
+                                    onJumpToCall(task.originCallId!),
+                                  )
+                                }
+                                className={touchButtonClass}
+                              >
+                                <CornerDownRight
+                                  aria-hidden="true"
+                                  className="size-3.5"
+                                />
+                                Jump to call
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>

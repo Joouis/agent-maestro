@@ -405,6 +405,61 @@ export const AgentNoticeOriginSchema = z.enum([
   "system",
 ]);
 
+export const SessionLineageSchema = z
+  .object({
+    parentSessionId: z.preprocess(
+      (value) =>
+        typeof value === "string" && value.length >= 1 && value.length <= 256
+          ? value
+          : undefined,
+      z.string().min(1).max(256).optional(),
+    ),
+    relation: z.literal("subagent"),
+    taskId: z.preprocess(
+      (value) =>
+        typeof value === "string" && SAFE_TASK_ID_PATTERN.test(value)
+          ? value
+          : undefined,
+      z.string().regex(SAFE_TASK_ID_PATTERN).optional(),
+    ),
+    spawnCallId: z.preprocess(
+      (value) =>
+        typeof value === "string" && value.length >= 1 && value.length <= 256
+          ? value
+          : undefined,
+      z.string().min(1).max(256).optional(),
+    ),
+    label: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.length > 160
+            ? value.slice(0, 160)
+            : value
+          : undefined,
+      z.string().max(160).optional(),
+    ),
+    agentPath: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.length > 256
+            ? value.slice(0, 256)
+            : value
+          : undefined,
+      z.string().max(256).optional(),
+    ),
+    depth: z.preprocess(
+      (value) =>
+        typeof value === "number" &&
+        Number.isInteger(value) &&
+        value >= 1 &&
+        value <= 64
+          ? value
+          : undefined,
+      z.number().int().min(1).max(64).optional(),
+    ),
+  })
+  .openapi("SessionLineage");
+
 export const UnifiedSessionSchema = z
   .object({
     id: z.string(),
@@ -429,6 +484,10 @@ export const UnifiedSessionSchema = z
     lockReason: z.string().optional(),
     lastError: z.string().optional(),
     forkedFrom: z.string().optional(),
+    lineage: z.preprocess(
+      (value) => SessionLineageSchema.safeParse(value).data,
+      SessionLineageSchema.optional(),
+    ),
     activity: z.preprocess(
       (value) => SessionActivitySummarySchema.safeParse(value).data,
       SessionActivitySummarySchema.optional(),

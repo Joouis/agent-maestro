@@ -4170,3 +4170,371 @@ it("clears ActivityDrawer state on cross-tab sign-out so re-authentication does 
   await screen.findByLabelText("Message input");
   expect(screen.queryByTestId("activity-drawer")).toBeNull();
 });
+
+it("drills into a child subagent transcript with a single active SSE stream, preserves parent draft/unread, supports depth-2 nesting, and clears cleanly when parent is deleted", async () => {
+  const view = await renderLiveConversation({ mode: "idle", managed: true });
+  const parentStream = view.currentStream();
+  expect(parentStream.url).toContain("/api/v1/sessions/codex%3Aone/events");
+
+  // Type an unsent draft in the parent composer to verify it survives child drill-down.
+  const composer = await screen.findByLabelText("Message input");
+  fireEvent.change(composer, { target: { value: "Keep my parent draft" } });
+
+  // Emit parent transcript turn + subagent spawn tool call + task_state with `openTranscript: true`.
+  await act(async () => {
+    view.emit({ type: "user_message", id: "u1", text: "Run a subagent" });
+    view.emit({
+      type: "tool_call",
+      id: "tc1",
+      callId: "call-spawn-1",
+      name: "spawn_agent",
+      input: { role: "reviewer", prompt: "Inspect code" },
+      task: { taskId: "sub-child-1", kind: "subagent" },
+    });
+    parentStream.send("task_state", {
+      sessionId: view.row.id,
+      generation: "g-parent",
+      revision: 1,
+      counts: {
+        backgroundRunning: 0,
+        subagentsRunning: 1,
+        unknown: 0,
+        evidence: "runtime",
+      },
+      tasks: [
+        {
+          id: "sub-child-1",
+          kind: "subagent",
+          nativeTaskId: "child-1",
+          label: "Hubble",
+          detail: "Inspect code",
+          originCallId: "call-spawn-1",
+          childSessionId: "codex:child-1",
+          state: "running",
+          stateEvidence: "runtime",
+          capabilities: {
+            stop: false,
+            readOutput: false,
+            openTranscript: true,
+          },
+        },
+      ],
+    });
+  });
+
+  // Click inline `Open ->` on the Subagent card.
+  const openBtn = await screen.findByTestId("subagent-open-transcript");
+  fireEvent.click(openBtn);
+
+  // Single active SSE stream: parent stream closes, child task stream opens.
+  await waitFor(() => {
+    expect(parentStream.close).toHaveBeenCalled();
+    expect(view.currentStream().url).toContain(
+      "/api/v1/sessions/codex%3Aone/tasks/sub-child-1/events",
+    );
+  });
+  const childStream1 = view.currentStream();
+  expect(childStream1.url).not.toContain("includeSubagentInteractions");
+
+  // Read-only footer replaces composer; header shows child breadcrumb.
+  expect(await screen.findByTestId("subagent-readonly-footer")).toBeTruthy();
+  expect(screen.queryByLabelText("Message input")).toBeNull();
+
+  // Emit child transcript events + nested depth-2 subagent task_state.
+  await act(async () => {
+    childStream1.onopen?.();
+    childStream1.send("event", {
+      seq: 1,
+      ts: "2026-12-15T00:00:01Z",
+      type: "user_message",
+      id: "cu1",
+      text: "Inspect auth module carefully",
+    });
+    childStream1.send("event", {
+      seq: 2,
+      ts: "2026-12-15T00:00:02Z",
+      type: "tool_call",
+      id: "ctc1",
+      callId: "call-nested",
+      name: "spawn_agent",
+      input: { role: "helper" },
+      task: { taskId: "sub-child-2", kind: "subagent" },
+    });
+    childStream1.send("task_state", {
+      sessionId: "codex:child-1",
+      generation: "g-child-1",
+      revision: 1,
+      counts: {
+        backgroundRunning: 0,
+        subagentsRunning: 1,
+        unknown: 0,
+        evidence: "runtime",
+      },
+      tasks: [
+        {
+          id: "sub-child-2",
+          kind: "subagent",
+          nativeTaskId: "child-2",
+          label: "Kepler",
+          originCallId: "call-nested",
+          childSessionId: "codex:child-2",
+          state: "running",
+          stateEvidence: "runtime",
+          capabilities: {
+            stop: false,
+            readOutput: false,
+            openTranscript: true,
+          },
+        },
+      ],
+    });
+    childStream1.send("replay_complete", {});
+  });
+  expect(await screen.findByText("Inspect auth module carefully")).toBeTruthy();
+
+  // While viewing the child, a parent run completing over global SSE marks the
+  // parent unread (`viewedSessionId` is null while childStack is non-empty).
+  await act(async () => {
+    view.currentGlobal().send("session_upsert", {
+      type: "session_upsert",
+      sessionId: view.row.id,
+      session: {
+        ...view.row,
+        status: "running",
+        updatedAt: "2026-12-15T00:01:00Z",
+      },
+    });
+    view.currentGlobal().send("session_upsert", {
+      type: "session_upsert",
+      sessionId: view.row.id,
+      session: {
+        ...view.row,
+        status: "idle",
+        updatedAt: "2026-12-15T00:02:00Z",
+      },
+    });
+  });
+  expect(screen.getByText("New results")).toBeTruthy();
+
+  // Drill down to depth 2 via nested subagent card.
+  const nestedOpenBtn = await screen.findByTestId("subagent-open-transcript");
+  fireEvent.click(nestedOpenBtn);
+  await waitFor(() => {
+    expect(childStream1.close).toHaveBeenCalled();
+    expect(view.currentStream().url).toContain(
+      "/api/v1/sessions/codex%3Achild-1/tasks/sub-child-2/events",
+    );
+  });
+  const childStream2 = view.currentStream();
+  await act(async () => {
+    childStream2.onopen?.();
+    childStream2.send("event", {
+      seq: 1,
+      ts: "2026-12-15T00:00:03Z",
+      type: "assistant_text",
+      id: "c2a1",
+      text: "Depth 2 answer",
+    });
+    childStream2.send("replay_complete", {});
+  });
+  expect(await screen.findByText("Depth 2 answer")).toBeTruthy();
+
+  // Return to parent: closes depth-2 child stream, reopens parent stream with afterSeq, restores composer draft.
+  fireEvent.click(screen.getByTestId("return-to-parent-button"));
+  await waitFor(() => {
+    expect(childStream2.close).toHaveBeenCalled();
+    expect(view.currentStream().url).toContain(
+      "/api/v1/sessions/codex%3Aone/events",
+    );
+    expect(view.currentStream().url).toContain("afterSeq=2");
+  });
+  const restoredComposer = (await screen.findByLabelText(
+    "Message input",
+  )) as HTMLTextAreaElement;
+  expect(restoredComposer.value).toBe("Keep my parent draft");
+
+  // Re-open child and confirm deleting the parent clears childStack with clear notice.
+  const reopenedParentStream = view.currentStream();
+  await act(async () => {
+    reopenedParentStream.onopen?.();
+    reopenedParentStream.send("task_state", {
+      sessionId: view.row.id,
+      generation: "g-parent",
+      revision: 2,
+      counts: {
+        backgroundRunning: 0,
+        subagentsRunning: 1,
+        unknown: 0,
+        evidence: "runtime",
+      },
+      tasks: [
+        {
+          id: "sub-child-1",
+          kind: "subagent",
+          nativeTaskId: "child-1",
+          label: "Hubble",
+          detail: "Inspect code",
+          originCallId: "call-spawn-1",
+          childSessionId: "codex:child-1",
+          state: "running",
+          stateEvidence: "runtime",
+          capabilities: {
+            stop: false,
+            readOutput: false,
+            openTranscript: true,
+          },
+        },
+      ],
+    });
+    reopenedParentStream.send("replay_complete", {});
+  });
+  fireEvent.click(await screen.findByTestId("subagent-open-transcript"));
+  await waitFor(() =>
+    expect(view.currentStream().url).toContain("/tasks/sub-child-1/events"),
+  );
+  await act(async () => {
+    view.currentGlobal().send("session_removed", {
+      type: "session_removed",
+      sessionId: view.row.id,
+      deleted: true,
+    });
+  });
+  expect(
+    await screen.findByText("Parent session is no longer available"),
+  ).toBeTruthy();
+  expect(screen.queryByTestId("subagent-readonly-footer")).toBeNull();
+});
+
+it("retires frozen parent running status on child terminal events, avoids false Running on terminal unmatched tool_call, and shows loading when returning to a never-loaded parent opened via Show subagents (P3-13, P3-14)", async () => {
+  const view = await renderLiveConversation({
+    mode: "idle",
+    managed: true,
+  });
+  const parentB: UnifiedSession = {
+    ...view.row,
+    id: "codex:parentB",
+    nativeId: "parentB",
+    title: "Parent B",
+    updatedAt: "2026-12-15T00:00:30Z",
+  };
+  const childOfB: UnifiedSession = {
+    ...parentB,
+    id: "codex:childB",
+    nativeId: "childB",
+    title: "Child of B",
+    source: "subagent",
+    controlMode: "discovered",
+    lineage: {
+      parentSessionId: parentB.id,
+      relation: "subagent",
+      taskId: "sub-childB",
+      label: "Worker B",
+    },
+  };
+
+  // Enable Show subagents and open Child of B (Parent B has never had its SSE loaded).
+  vi.spyOn(api, "fetchSessions").mockResolvedValue([
+    view.row,
+    parentB,
+    childOfB,
+  ]);
+  fireEvent.click(screen.getByTestId("toggle-show-subagents"));
+  const subRow = await screen.findByText("Worker B");
+  fireEvent.click(subRow);
+
+  await waitFor(() =>
+    expect(view.currentStream().url).toContain(
+      "/api/v1/sessions/codex%3AparentB/tasks/sub-childB/events",
+    ),
+  );
+  const childStream = view.currentStream();
+  // Emit a child transcript with an unmatched tool_call on an unknown/terminal task
+  // -> must NOT show "Running" badge (P3-13).
+  await act(async () => {
+    childStream.onopen?.();
+    childStream.send("event", {
+      seq: 1,
+      ts: "2026-12-15T00:00:01Z",
+      type: "tool_call",
+      id: "tc-orphan",
+      callId: "call-orphan",
+      name: "Bash",
+      input: { command: "echo hi" },
+    });
+    childStream.send("event", {
+      seq: 2,
+      ts: "2026-12-15T00:00:02Z",
+      type: "assistant_text",
+      id: "ca-final",
+      phase: "final",
+      text: "Completed work.",
+    });
+    childStream.send("event", {
+      seq: 3,
+      ts: "2026-12-15T00:00:03Z",
+      type: "turn_status",
+      status: "idle",
+      completion: { outcome: "completed" },
+    });
+    childStream.send("replay_complete", {});
+  });
+  expect(await screen.findByText("Completed work.")).toBeTruthy();
+  expect(screen.queryByText("Working")).toBeNull();
+  expect(screen.queryByText("Working…")).toBeNull();
+
+  // Regression (P3-R2-01): when a settled child is resumed live with a follow-up
+  // turn (`user_message` -> `tool_call`, without `turn_status: running`), the
+  // child working / live-tool indicator transitions back to running and clears
+  // again when the follow-up settles.
+  await act(async () => {
+    childStream.send("event", {
+      seq: 4,
+      ts: "2026-12-15T00:00:04Z",
+      type: "user_message",
+      id: "cu-followup",
+      text: "Check the second file too",
+    });
+    childStream.send("event", {
+      seq: 5,
+      ts: "2026-12-15T00:00:05Z",
+      type: "tool_call",
+      id: "tc-followup",
+      callId: "call-followup",
+      name: "Bash",
+      input: { command: "ls" },
+    });
+  });
+  await waitFor(() => {
+    expect(screen.getByText(/Working/)).toBeTruthy();
+  });
+  await act(async () => {
+    childStream.send("event", {
+      seq: 6,
+      ts: "2026-12-15T00:00:06Z",
+      type: "tool_result",
+      id: "tr-followup",
+      callId: "call-followup",
+      output: "ok",
+    });
+    childStream.send("event", {
+      seq: 7,
+      ts: "2026-12-15T00:00:07Z",
+      type: "turn_status",
+      status: "idle",
+      completion: { outcome: "completed" },
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByText(/Working/)).toBeNull();
+  });
+
+  // Return to Parent B: before Parent B's SSE replays, UI must show loading state
+  // (NOT the empty "Waiting for messages" state) (P3-14).
+  fireEvent.click(screen.getByTestId("return-to-parent-button"));
+  await waitFor(() =>
+    expect(view.currentStream().url).toContain(
+      "/api/v1/sessions/codex%3AparentB/events",
+    ),
+  );
+  expect(screen.queryByText(/Waiting for messages/i)).toBeNull();
+});

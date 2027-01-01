@@ -198,7 +198,7 @@ export function fetchAgents(options?: {
 
 export function fetchSessions(
   limit = 50,
-  options?: { endpointId?: string },
+  options?: { endpointId?: string; includeSubagents?: boolean },
 ): Promise<UnifiedSession[]> {
   const params = new URLSearchParams({
     limit: String(limit),
@@ -206,6 +206,9 @@ export function fetchSessions(
   });
   if (options?.endpointId && options.endpointId !== "local") {
     params.set("endpointId", options.endpointId);
+  }
+  if (options?.includeSubagents) {
+    params.set("includeSubagents", "1");
   }
   return requestJson<UnifiedSession[]>(`/api/v1/sessions?${params.toString()}`);
 }
@@ -423,6 +426,28 @@ export function fetchEarlierTurns(
   );
 }
 
+export function fetchEarlierTaskTurns(
+  ownerSessionId: string,
+  taskId: string,
+  beforeSeq: number,
+  signal: AbortSignal,
+  generation?: string,
+) {
+  const encodedId = encodeURIComponent(ownerSessionId);
+  const encodedTaskId = encodeURIComponent(taskId);
+  const extra = generation
+    ? "&includeOutcomes=1&generation=" + encodeURIComponent(generation)
+    : "";
+  return requestJson<
+    | UnifiedEvent[]
+    | { generation: string; events: UnifiedEvent[]; outcomes: TurnOutcome[] }
+  >(
+    `/api/v1/sessions/${encodedId}/tasks/${encodedTaskId}/events?turnLimit=${EARLIER_TURNS}&beforeSeq=${beforeSeq}&includeNotices=1` +
+      extra,
+    { signal },
+  );
+}
+
 export function getGlobalEventsUrl(): string {
   return "/api/v1/events?includeSubagentInteractions=1";
 }
@@ -452,6 +477,33 @@ export function getSessionEventsStreamUrl(
     }
   }
   return `/api/v1/sessions/${encodedId}/events?${params}`;
+}
+
+export function getTaskEventsStreamUrl(
+  ownerSessionId: string,
+  taskId: string,
+  afterSeq: number,
+  includeSeq?: number,
+  anchorKey?: string,
+  outcomeFrom?: number,
+): string {
+  const encodedId = encodeURIComponent(ownerSessionId);
+  const encodedTaskId = encodeURIComponent(taskId);
+  const params = new URLSearchParams({
+    stream: "1",
+    afterSeq: String(afterSeq),
+    includeNotices: "1",
+  });
+  if (afterSeq && outcomeFrom) params.set("outcomeFrom", String(outcomeFrom));
+  if (!afterSeq) {
+    params.set("turnLimit", String(INITIAL_TURNS));
+    if (includeSeq) {
+      params.set("includeSeq", String(includeSeq));
+      const key = anchorKey?.replace(/^tools:/, "tool:");
+      if (key && key.length <= 512) params.set("anchorKey", key);
+    }
+  }
+  return `/api/v1/sessions/${encodedId}/tasks/${encodedTaskId}/events?${params}`;
 }
 
 // Leave time for a peer's 75s mutation deadline. Aborting the wait cannot

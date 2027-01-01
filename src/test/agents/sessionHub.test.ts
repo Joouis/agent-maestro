@@ -598,7 +598,8 @@ suite("Idle external replies", () => {
       await assert.rejects(() => hub.deleteSession("codex:s1"), {
         code: "session_busy",
       });
-      assert.strictEqual(getSessionCalls, callsBeforePre);
+      // Only the single preflight subagent-guard lookup ran; no post-error recovery getSession ran.
+      assert.strictEqual(getSessionCalls, callsBeforePre + 1);
       assert.strictEqual(deltas.length, 1);
       assert.strictEqual(deltas[0].type, "session_upsert");
       if (deltas[0].type === "session_upsert") {

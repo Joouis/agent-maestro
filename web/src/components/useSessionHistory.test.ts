@@ -33,9 +33,11 @@ function setup(mobile: boolean, id: string | null) {
     creating: boolean;
     depth?: number;
     pop?: () => void;
+    childDepth?: number;
+    popChild?: () => void;
   } = { session: id, creating: false };
   const hook = renderHook(
-    ({ session, creating, depth = 0, pop }) =>
+    ({ session, creating, depth = 0, pop, childDepth = 0, popChild }) =>
       useSessionHistory(
         session,
         creating,
@@ -43,6 +45,7 @@ function setup(mobile: boolean, id: string | null) {
         newChat,
         list,
         pop ? { depth, covering: depth > 0, pop } : undefined,
+        popChild ? { depth: childDepth, pop: popChild } : undefined,
       ),
     { initialProps },
   );
@@ -170,4 +173,297 @@ it("returns from nested previews before leaving the conversation without putting
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
   expect(h.list).toHaveBeenCalledOnce();
+});
+
+it("unwinds nested Back strictly in order: preview -> depth 2 child -> depth 1 child -> parent -> list", () => {
+  const id = "codex:one";
+  const h = setup(true, id);
+  const popPreview = vi.fn();
+  const popChild = vi.fn();
+  const parentState = history.state;
+
+  // Open depth 1 child, then depth 2 child, then preview on top of child.
+  h.rerender({
+    session: id,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 1,
+    popChild,
+  });
+  expect(history.state).toEqual({ ...parentState, podiumChild: true });
+  const childState = history.state;
+
+  h.rerender({
+    session: id,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 2,
+    popChild,
+  });
+  expect(history.state).toEqual({ ...parentState, podiumChild: true });
+
+  h.rerender({
+    session: id,
+    creating: false,
+    depth: 1,
+    pop: popPreview,
+    childDepth: 2,
+    popChild,
+  });
+  expect(history.state).toEqual({ ...childState, podiumPreview: true });
+
+  // 1st Back: pops preview ONLY, leaves child stack intact.
+  act(() => {
+    history.replaceState(childState, "", location.href);
+    window.dispatchEvent(new PopStateEvent("popstate", { state: childState }));
+  });
+  expect(popPreview).toHaveBeenCalledTimes(1);
+  expect(popChild).not.toHaveBeenCalled();
+  expect(h.list).not.toHaveBeenCalled();
+
+  h.rerender({
+    session: id,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 2,
+    popChild,
+  });
+
+  // 2nd Back: pops depth-2 child to depth-1 and re-pushes `podiumChild` sentinel.
+  act(() => {
+    history.replaceState(parentState, "", location.href);
+    window.dispatchEvent(new PopStateEvent("popstate", { state: parentState }));
+  });
+  expect(popChild).toHaveBeenCalledTimes(1);
+  expect(h.list).not.toHaveBeenCalled();
+
+  h.rerender({
+    session: id,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 1,
+    popChild,
+  });
+  expect(history.state).toEqual({ ...parentState, podiumChild: true });
+
+  // 3rd Back: pops depth-1 child back to parent conversation.
+  act(() => {
+    history.replaceState(parentState, "", location.href);
+    window.dispatchEvent(new PopStateEvent("popstate", { state: parentState }));
+  });
+  expect(popChild).toHaveBeenCalledTimes(2);
+  expect(h.list).not.toHaveBeenCalled();
+
+  h.rerender({
+    session: id,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 0,
+    popChild,
+  });
+
+  // 4th Back: leaves parent conversation to session list.
+  act(() => {
+    history.replaceState({}, "", "/podium");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+  expect(h.list).toHaveBeenCalledOnce();
+});
+
+it("keeps child view open when closing a covering preview programmatically (popstate lands on podiumChild) and unwinds child entry when switching sessions on mobile", () => {
+  const first = "codex:one";
+  const second = "codex:two";
+  const h = setup(true, first);
+  const popPreview = vi.fn();
+  const popChild = vi.fn();
+  const parentState = history.state;
+  const parentUrl = location.href;
+
+  // Open child, then covering preview over child.
+  h.rerender({
+    session: first,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 1,
+    popChild,
+  });
+  const childState = history.state;
+  h.rerender({
+    session: first,
+    creating: false,
+    depth: 1,
+    pop: popPreview,
+    childDepth: 1,
+    popChild,
+  });
+  expect(history.state).toEqual({ ...childState, podiumPreview: true });
+
+  // Preview close button clears preview depth synchronously before `history.back()`
+  // delivers `popstate` landing back on `podiumChild: true`. Must NOT pop child!
+  h.rerender({
+    session: first,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 1,
+    popChild,
+  });
+  act(() => {
+    history.replaceState(childState, "", parentUrl);
+    window.dispatchEvent(new PopStateEvent("popstate", { state: childState }));
+  });
+  expect(popChild).not.toHaveBeenCalled();
+
+  // Switching directly to another session from a child view on mobile unwinds
+  // the `podiumChild` sentinel via `history.back()` and updates the exposed
+  // `podiumDetail` entry to `second` without bouncing back to `first`.
+  const backCountBefore = h.back.mock.calls.length;
+  h.rerender({
+    session: second,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 0,
+    popChild,
+  });
+  expect(h.back.mock.calls.length).toBe(backCountBefore + 1);
+  act(() => {
+    history.replaceState(parentState, "", parentUrl);
+    window.dispatchEvent(new PopStateEvent("popstate", { state: parentState }));
+  });
+  expect(h.select).not.toHaveBeenCalled();
+  expect(readSelectedSessionFromUrl()).toBe(second);
+  expect(history.state.podiumChild).toBeUndefined();
+  expect(history.state.podiumDetail).toBe(true);
+});
+
+it("unwinds child sentinel across direct cross-parent child-to-child switches and when parent disappears on mobile (P3-R2-02)", () => {
+  const parentA = "codex:parentA";
+  const parentB = "codex:parentB";
+  const h = setup(true, parentA);
+  const popPreview = vi.fn();
+  const popChild = vi.fn();
+  const parentAState = history.state;
+  const parentAUrl = location.href;
+
+  // Open Child A under Parent A.
+  h.rerender({
+    session: parentA,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 1,
+    popChild,
+  });
+  expect(history.state).toEqual({ ...parentAState, podiumChild: true });
+
+  // Switch directly to Child B under Parent B (childDepth stays 1).
+  const backBeforeSwitch = h.back.mock.calls.length;
+  h.rerender({
+    session: parentB,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 1,
+    popChild,
+  });
+  expect(h.back.mock.calls.length).toBe(backBeforeSwitch + 1);
+  // Popstate exposes parentA's detail entry -> hook rewrites it to parentB and pushes fresh podiumChild.
+  act(() => {
+    history.replaceState(parentAState, "", parentAUrl);
+    window.dispatchEvent(
+      new PopStateEvent("popstate", { state: parentAState }),
+    );
+  });
+  expect(h.select).not.toHaveBeenCalled();
+  expect(readSelectedSessionFromUrl()).toBe(parentB);
+  expect(history.state.podiumDetail).toBe(true);
+  expect(history.state.podiumChild).toBe(true);
+  expect(popChild).not.toHaveBeenCalled();
+
+  // Parent B disappears while viewing Child B -> unwinds podiumChild and strips podiumDetail back to list URL.
+  const backBeforeDelete = h.back.mock.calls.length;
+  h.rerender({
+    session: null,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 0,
+    popChild,
+  });
+  expect(h.back.mock.calls.length).toBe(backBeforeDelete + 1);
+  const exposedParentBState = { podiumDetail: true };
+  act(() => {
+    history.replaceState(
+      exposedParentBState,
+      "",
+      `/podium?session=${encodeURIComponent(parentB)}`,
+    );
+    window.dispatchEvent(
+      new PopStateEvent("popstate", { state: exposedParentBState }),
+    );
+  });
+  expect(readSelectedSessionFromUrl()).toBeNull();
+  expect(history.state.podiumChild).toBeUndefined();
+  expect(history.state.podiumDetail).toBeUndefined();
+  expect(h.select).not.toHaveBeenCalled();
+});
+
+it("issues only a single history.back() when starting New Chat from a child view clears childDepth on the next render before popstate (P3-R3-04)", () => {
+  const parent = "codex:parentA";
+  const h = setup(true, parent);
+  const popPreview = vi.fn();
+  const popChild = vi.fn();
+  const parentState = history.state;
+  const parentUrl = location.href;
+
+  // Open child under parent -> pushes `podiumChild: true`.
+  h.rerender({
+    session: parent,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 1,
+    popChild,
+  });
+  expect(history.state).toEqual({ ...parentState, podiumChild: true });
+
+  const backBeforeNewChat = h.back.mock.calls.length;
+  // Render 1: New Chat clears sessionId while childDepth is still 1 before the layout effect clears childStack.
+  h.rerender({
+    session: null,
+    creating: true,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 1,
+    popChild,
+  });
+  expect(h.back.mock.calls.length).toBe(backBeforeNewChat + 1);
+
+  // Render 2 (before async popstate arrives): childDepth drops to 0. Must NOT call history.back() a second time!
+  h.rerender({
+    session: null,
+    creating: true,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 0,
+    popChild,
+  });
+  expect(h.back.mock.calls.length).toBe(backBeforeNewChat + 1);
+
+  // Now async popstate lands on parentState -> hook rewrites exposed entry to /podium keeping podiumDetail for New Chat.
+  act(() => {
+    history.replaceState(parentState, "", parentUrl);
+    window.dispatchEvent(new PopStateEvent("popstate", { state: parentState }));
+  });
+  expect(readSelectedSessionFromUrl()).toBeNull();
+  expect(history.state.podiumDetail).toBe(true);
+  expect(history.state.podiumChild).toBeUndefined();
+  expect(h.list).not.toHaveBeenCalled();
 });
