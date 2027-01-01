@@ -3,7 +3,10 @@ import * as os from "node:os";
 import type * as vscode from "vscode";
 import { z } from "zod";
 
-import { isTurnOpener } from "../../agents/backgroundTasks";
+import {
+  isTurnOpener,
+  reboundTaskSnapshotToByteCeiling,
+} from "../../agents/backgroundTasks";
 import { notificationRequests } from "../../agents/interactionSignals";
 import {
   type AgentId,
@@ -32,7 +35,10 @@ import {
   type SessionConfigOptions,
   type SessionDelta,
   type SessionQueueSnapshot,
+  type SessionTask,
+  type SessionTaskSnapshot,
   type StoredEndpointRecord,
+  type ToolTaskRef,
   type TunnelAuthProvider,
   type UnifiedEvent,
   type UnifiedSession,
@@ -76,6 +82,7 @@ import {
   SessionProjectsSchema,
   SessionQueueMutationResponseSchema,
   SessionQueueSnapshotSchema,
+  SessionTaskSnapshotSchema,
   TranscriptPageSchema,
   TurnOutcomeSchema,
   UnifiedEventSchema,
@@ -429,6 +436,72 @@ function rewriteInteractionOrigin(
   return rewrittenChildId
     ? { ...rest, childSessionId: rewrittenChildId }
     : rest;
+}
+
+function rewriteToolTaskRef(
+  endpointId: string,
+  task: ToolTaskRef | undefined,
+): ToolTaskRef | undefined {
+  if (!task) {
+    return undefined;
+  }
+  const { childSessionId, ...rest } = task;
+  if (childSessionId === undefined) {
+    return rest;
+  }
+  const rewrittenChildId = rewriteLocalSessionId(endpointId, childSessionId);
+  return rewrittenChildId
+    ? { ...rest, childSessionId: rewrittenChildId }
+    : rest;
+}
+
+function rewriteUnifiedEventForFederation(
+  endpointId: string,
+  event: UnifiedEvent,
+): UnifiedEvent {
+  if (
+    (event.type === "tool_call" || event.type === "tool_result") &&
+    event.task
+  ) {
+    const rewrittenTask = rewriteToolTaskRef(endpointId, event.task);
+    return rewrittenTask ? { ...event, task: rewrittenTask } : event;
+  }
+  return event;
+}
+
+function rewriteSessionTaskForFederation(
+  endpointId: string,
+  task: SessionTask,
+): SessionTask {
+  if (task.childSessionId === undefined) {
+    return task;
+  }
+  const { childSessionId, ...rest } = task;
+  const rewrittenChildId = rewriteLocalSessionId(endpointId, childSessionId);
+  return rewrittenChildId
+    ? { ...rest, childSessionId: rewrittenChildId }
+    : rest;
+}
+
+function rewriteTaskSnapshotForFederation(
+  endpointId: string,
+  snapshot: SessionTaskSnapshot,
+): SessionTaskSnapshot | undefined {
+  const rewrittenSessionId = rewriteLocalSessionId(
+    endpointId,
+    snapshot.sessionId,
+  );
+  if (!rewrittenSessionId) {
+    return undefined;
+  }
+  const rewritten: SessionTaskSnapshot = {
+    ...snapshot,
+    sessionId: rewrittenSessionId,
+    tasks: snapshot.tasks.map((task) =>
+      rewriteSessionTaskForFederation(endpointId, task),
+    ),
+  };
+  return reboundTaskSnapshotToByteCeiling(rewritten);
 }
 
 /**
@@ -5654,14 +5727,19 @@ export class EndpointManager {
           : { excludeNotices: true };
         if (Array.isArray(events)) {
           const windowed = transcriptWindow(events, page, windowOptions);
-          return includeNotices
+          const filtered = includeNotices
             ? windowed
             : windowed.filter((e) => e.type !== "agent_notice");
+          return filtered.map((e) =>
+            rewriteUnifiedEventForFederation(endpointId, e),
+          );
         }
         const windowed = transcriptWindow(events.events, page, windowOptions);
-        const rows = includeNotices
-          ? windowed
-          : windowed.filter((e) => e.type !== "agent_notice");
+        const rows = (
+          includeNotices
+            ? windowed
+            : windowed.filter((e) => e.type !== "agent_notice")
+        ).map((e) => rewriteUnifiedEventForFederation(endpointId, e));
         if (!page?.generation) {
           return rows;
         }
@@ -6416,7 +6494,11 @@ export class EndpointManager {
           }
           return;
         }
-        emitFrame("event", ev.data, ev.data.seq);
+        emitFrame(
+          "event",
+          rewriteUnifiedEventForFederation(endpointId, ev.data),
+          ev.data.seq,
+        );
         return;
       }
       case "interaction_request": {
@@ -6494,6 +6576,21 @@ export class EndpointManager {
           ...parsed.data,
           sessionId: rewrittenSessionId,
         });
+        return;
+      }
+      case "task_state": {
+        const parsed = SessionTaskSnapshotSchema.safeParse(parsedJson);
+        if (!parsed.success) {
+          return;
+        }
+        const rewritten = rewriteTaskSnapshotForFederation(
+          endpointId,
+          parsed.data,
+        );
+        if (!rewritten) {
+          return;
+        }
+        emitFrame("task_state", rewritten);
         return;
       }
       case "replay_complete": {

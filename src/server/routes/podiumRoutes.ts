@@ -5,7 +5,10 @@ import { stream } from "hono/streaming";
 import * as os from "os";
 import * as path from "path";
 
-import { isTurnOpener } from "../../agents/backgroundTasks";
+import {
+  isTurnOpener,
+  taskSnapshotsStructurallyEqual,
+} from "../../agents/backgroundTasks";
 import {
   ClaudeDriver,
   type ClaudeExternalPermissionHookPayload,
@@ -35,6 +38,7 @@ import {
   type SessionDelta,
   type SessionQueueSnapshot,
   type SessionStreamEvent,
+  type SessionTaskSnapshot,
   type UnifiedEvent,
   type UnifiedSession,
   isValidEndpointId,
@@ -4783,6 +4787,33 @@ export function registerPodiumRoutes(
       };
 
       const suppressedNoticeOpeners = new Map<number, string>();
+      // Per-stream task_state deduplication keyed by `generation:revision` (cleared
+      // on `reset`) so async `refreshTaskSnapshot` + driver callback never emit the
+      // same revision twice on the same SSE stream.
+      let lastSentTaskKey: string | undefined;
+      let lastSentTaskSnapshot: SessionTaskSnapshot | undefined;
+      const shouldSendTaskState = (snapshot: SessionTaskSnapshot): boolean => {
+        const key = `${snapshot.generation}:${snapshot.revision}`;
+        if (lastSentTaskKey === key) {
+          return false;
+        }
+        if (
+          lastSentTaskSnapshot &&
+          lastSentTaskSnapshot.generation === snapshot.generation &&
+          lastSentTaskSnapshot.revision > snapshot.revision
+        ) {
+          return false;
+        }
+        return true;
+      };
+      const markSentTaskState = (snapshot: SessionTaskSnapshot): void => {
+        lastSentTaskKey = `${snapshot.generation}:${snapshot.revision}`;
+        lastSentTaskSnapshot = snapshot;
+      };
+      const resetSentTaskState = (): void => {
+        lastSentTaskKey = undefined;
+        lastSentTaskSnapshot = undefined;
+      };
       const trackNoticeOpener = (ev: UnifiedEvent) => {
         if (!allowNotices && ev.type === "agent_notice" && ev.opensTurn) {
           suppressedNoticeOpeners.set(ev.seq, ev.id);
@@ -4798,6 +4829,7 @@ export function registerPodiumRoutes(
         if (item.kind === "reset") {
           highestSentSeq = 0;
           suppressedNoticeOpeners.clear();
+          resetSentTaskState();
           enqueue(formatSseFrame("reset", { sessionId: localId }));
           return;
         }
@@ -4823,6 +4855,14 @@ export function registerPodiumRoutes(
         }
         if (item.kind === "queue_state") {
           enqueue(formatSseFrame("queue_state", item.queue));
+          return;
+        }
+        if (item.kind === "task_state") {
+          if (!shouldSendTaskState(item.snapshot)) {
+            return;
+          }
+          markSentTaskState(item.snapshot);
+          enqueue(formatSseFrame("task_state", item.snapshot));
           return;
         }
         if (item.event.seq <= highestSentSeq) {
@@ -4882,14 +4922,13 @@ export function registerPodiumRoutes(
           if (closed) {
             return;
           }
-          // A live revert can replace many MiB in one synchronous burst. Use
-          // the snapshot writer so the reset itself survives queue pressure.
-          if (
-            !snapshotPhase &&
-            item.kind === "reset" &&
-            session.agentId === "codex"
-          ) {
-            pendingResetHead = 0;
+          // Route every live `reset` through `drainBuffer` so post-reset
+          // `task_state` re-emission runs consistently across all drivers
+          // (and Codex reverts continue using the snapshot writer).
+          if (!snapshotPhase && item.kind === "reset") {
+            if (session.agentId === "codex") {
+              pendingResetHead = 0;
+            }
             if (!buffering) {
               sawReset = true;
               buffering = true;
@@ -5127,6 +5166,23 @@ export function registerPodiumRoutes(
           );
         }
 
+        // Replay cached task projection synchronously (never blocking on RPC)
+        // before `replay_complete`. Live RPC / metadata refreshes run
+        // asynchronously after `replay_complete`.
+        const replayedCachedTaskSnapshot = !closed
+          ? hub.getCachedTaskSnapshot(localId)
+          : undefined;
+        if (
+          !closed &&
+          replayedCachedTaskSnapshot &&
+          shouldSendTaskState(replayedCachedTaskSnapshot)
+        ) {
+          markSentTaskState(replayedCachedTaskSnapshot);
+          await writeChunkWithBackpressure(
+            formatSseFrame("task_state", replayedCachedTaskSnapshot),
+          );
+        }
+
         if (!closed) {
           await writeChunkWithBackpressure(
             formatSseFrame("replay_complete", {
@@ -5137,6 +5193,59 @@ export function registerPodiumRoutes(
                 : {}),
             }),
           );
+        }
+
+        const emitOrBufferTaskState = (
+          taskSnapshot: SessionTaskSnapshot,
+        ): void => {
+          if (closed) {
+            return;
+          }
+          const item: SessionStreamEvent = {
+            kind: "task_state",
+            snapshot: taskSnapshot,
+          };
+          if (buffering) {
+            const bytes = estimateStreamItemBytes(item);
+            if (liveBufferBytes + bytes > MAX_LOCAL_LIVE_BUFFER_BYTES) {
+              evictClient("after exceeding live replay buffer limit");
+              return;
+            }
+            liveBuffer.push({ item, bytes });
+            liveBufferBytes += bytes;
+            enforceGlobalSseMemoryBudget();
+          } else {
+            emitStreamEvent(item);
+          }
+        };
+
+        if (!closed) {
+          void hub
+            .refreshTaskSnapshot(localId)
+            .then((freshTasks) => {
+              if (closed || !freshTasks || !shouldSendTaskState(freshTasks)) {
+                return;
+              }
+              if (
+                replayedCachedTaskSnapshot &&
+                replayedCachedTaskSnapshot.generation ===
+                  freshTasks.generation &&
+                replayedCachedTaskSnapshot.revision === freshTasks.revision &&
+                taskSnapshotsStructurallyEqual(
+                  replayedCachedTaskSnapshot,
+                  freshTasks,
+                )
+              ) {
+                return;
+              }
+              emitOrBufferTaskState(freshTasks);
+            })
+            .catch((err) => {
+              logger.debug(
+                `Async task snapshot refresh failed for ${localId}:`,
+                err,
+              );
+            });
         }
 
         if (!closed) {
@@ -5241,6 +5350,7 @@ export function registerPodiumRoutes(
             if (buffered.kind === "reset") {
               highestSentSeq = 0;
               suppressedNoticeOpeners.clear();
+              resetSentTaskState();
               if (
                 !(await writeChunkWithBackpressure(
                   formatSseFrame("reset", { sessionId: localId }),
@@ -5285,6 +5395,45 @@ export function registerPodiumRoutes(
                 }
                 pruneBufferedEventsUpTo(highestSentSeq);
               }
+              if (!closed && !hasQueuedReset()) {
+                const postResetTasks = hub.getCachedTaskSnapshot(localId);
+                if (postResetTasks && shouldSendTaskState(postResetTasks)) {
+                  markSentTaskState(postResetTasks);
+                  if (
+                    !(await writeChunkWithBackpressure(
+                      formatSseFrame("task_state", postResetTasks),
+                    ))
+                  ) {
+                    break;
+                  }
+                }
+                void hub
+                  .refreshTaskSnapshot(localId)
+                  .then((freshTasks) => {
+                    if (
+                      closed ||
+                      !freshTasks ||
+                      !shouldSendTaskState(freshTasks)
+                    ) {
+                      return;
+                    }
+                    if (
+                      postResetTasks &&
+                      postResetTasks.generation === freshTasks.generation &&
+                      postResetTasks.revision === freshTasks.revision &&
+                      taskSnapshotsStructurallyEqual(postResetTasks, freshTasks)
+                    ) {
+                      return;
+                    }
+                    emitOrBufferTaskState(freshTasks);
+                  })
+                  .catch((err) => {
+                    logger.debug(
+                      `Post-reset task snapshot refresh failed for ${localId}:`,
+                      err,
+                    );
+                  });
+              }
             } else if (buffered.kind === "interaction_request") {
               if (!allowSubagentInteractions && buffered.interaction.origin) {
                 continue;
@@ -5322,6 +5471,18 @@ export function registerPodiumRoutes(
               if (
                 !(await writeChunkWithBackpressure(
                   formatSseFrame("queue_state", buffered.queue),
+                ))
+              ) {
+                break;
+              }
+            } else if (buffered.kind === "task_state") {
+              if (!shouldSendTaskState(buffered.snapshot)) {
+                continue;
+              }
+              markSentTaskState(buffered.snapshot);
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("task_state", buffered.snapshot),
                 ))
               ) {
                 break;

@@ -16,7 +16,12 @@ import {
 import { logger } from "../../utils/logger";
 import {
   ManagedBackgroundTaskTracker,
+  PHASE1_TASK_CAPABILITIES,
+  SessionTaskProjectionStore,
   activitySummariesEqual,
+  sanitizeTaskId,
+  truncateTaskMultiline,
+  truncateTaskSingleLine,
 } from "../backgroundTasks";
 import type { CopilotConnector } from "../copilotConnector";
 import { copilotQuestionAnswers, readCopilotForm } from "../copilotQuestions";
@@ -52,8 +57,12 @@ import {
   type SessionLockState,
   type SessionStatus,
   type SessionStreamEvent,
+  type SessionTask,
+  type SessionTaskKind,
+  type SessionTaskSnapshot,
   type SessionTaskState,
   type ToolKind,
+  type ToolTaskRef,
   type TurnFinishedEvent,
   type UnifiedEvent,
   type UnifiedSession,
@@ -373,6 +382,24 @@ interface CopilotWorkspaceMeta {
   forkCwdIno?: string;
 }
 
+interface CopilotDiskTaskState {
+  id: string;
+  kind: "shell" | "subagent";
+  nativeTaskId: string;
+  label: string;
+  detail?: string;
+  resultSummary?: string;
+  originCallId?: string;
+  state: SessionTaskState;
+  stateEvidence: "transcript" | "inferred";
+  startedAt?: string;
+  endedAt?: string;
+  durationMs?: number;
+  exitCode?: number;
+  toolCalls?: number;
+  tokens?: number;
+}
+
 interface CopilotNormalizerState {
   turns?: CopilotTurns;
   seq: number;
@@ -387,6 +414,26 @@ interface CopilotNormalizerState {
   toolNamesByCallId?: Map<string, string>;
   /** Root shell call IDs launched with `mode: "async"`. */
   asyncShellCallIds?: Set<string>;
+  /** Launch metadata for root async shell and subagent tool calls awaiting completion/correlation. */
+  pendingTaskCalls?: Map<
+    string,
+    {
+      kind: "shell" | "subagent";
+      label: string;
+      detail?: string;
+      startedAt: string;
+    }
+  >;
+  /** Disk-projected background shells and inline `agentId` subagents. */
+  diskTasks?: Map<string, CopilotDiskTaskState>;
+  /** Maps subagent `toolCallId` -> canonical task ID (`sub-<agentId>` or `sub-call-<toolCallId>`). */
+  subagentTaskIdByCallId?: Map<string, string>;
+  /** Maps `agentId` -> canonical task ID (`sub-<agentId>`). */
+  subagentTaskIdByAgentId?: Map<string, string>;
+  /** Subagent `toolCallId`s already superseded by a newer invocation of the same `agentId`. */
+  supersededSubagentCallIds?: Set<string>;
+  /** Subagent `toolCallId`s that already recorded a terminal disk event (handles completion-before-start). */
+  completedSubagentCallIds?: Set<string>;
   sawError: boolean;
   /** Root non-memory user prompt count (v2 fork baseline; excludes subagent `user.message`). */
   userTurnCount?: number;
@@ -397,6 +444,22 @@ interface CopilotNormalizerState {
   startTime?: string;
   model?: string;
   effort?: string;
+}
+
+interface CopilotLiveTaskMeta {
+  id: string;
+  kind: "shell" | "subagent";
+  nativeTaskId: string;
+  label?: string;
+  detail?: string;
+  originCallId?: string;
+  startedAt?: string;
+  state: "running" | "completed" | "failed" | "cancelled";
+  endedAt?: string;
+  durationMs?: number;
+  exitCode?: number;
+  toolCalls?: number;
+  tokens?: number;
 }
 
 interface CopilotBackgroundRuntimeState {
@@ -442,7 +505,23 @@ interface CopilotBackgroundRuntimeState {
    */
   activeStartMsByAgentId: Map<string, number>;
   /** Root async shell calls seen on disk awaiting `tool.execution_complete` to learn `shellId`. */
-  asyncShellCalls: Map<string, { label?: string }>;
+  asyncShellCalls: Map<
+    string,
+    {
+      label?: string;
+      detail?: string;
+      startedAt?: string;
+      unverifiedReplay?: boolean;
+    }
+  >;
+  /** True while a `fileReplaced` poll left a buffered partial line in the tailer; propagates `isUnverifiedReplay` to the next poll's first completed line. */
+  pendingPartialReplayLine?: boolean;
+  /** True after a `fileReplaced` truncation leaves the file empty (0 lines); marks the next repopulation poll as unverified replay. */
+  pendingEmptyReplay?: boolean;
+  /** Canonical task IDs upserted during an unverified `fileReplaced` replay (kept in `tracker` conservatively for Delete/idle, never promoted to runtime-confirmed `"running"`). */
+  unverifiedReplayIds: Set<string>;
+  /** Runtime-confirmed task metadata keyed by canonical task ID (`shell-*` / `sub-*`). */
+  liveTaskMeta: Map<string, CopilotLiveTaskMeta>;
   activityEmitTimer?: NodeJS.Timeout;
   lastEmittedActivity?: SessionActivitySummary;
 }
@@ -875,6 +954,10 @@ export function isCopilotSubagentRecord(
   record: Record<string, unknown>,
   data: Record<string, unknown> = asRecord(record.data) ?? {},
 ): boolean {
+  const type = asString(record.type);
+  if (type && type.startsWith("subagent.")) {
+    return true;
+  }
   if (asString(record.agentId)) {
     return true;
   }
@@ -996,20 +1079,10 @@ function summarizeCopilotToolCall(
       typeof args?.shellId === "number"
         ? String(args.shellId)
         : (asString(args?.shellId) ?? asString(args?.shell_id));
-    if (lower.startsWith("read_")) {
-      return rawShellId ? `Read output (shell ${rawShellId})` : "Read output";
-    }
-    if (lower.startsWith("stop_")) {
-      return rawShellId ? `Stopped shell ${rawShellId}` : "Stopped shell";
-    }
-    if (lower.startsWith("write_")) {
-      return rawShellId
-        ? `Sent input to shell ${rawShellId}`
-        : "Sent shell input";
-    }
     if (lower.startsWith("list_")) {
-      return "Listed shells";
+      return undefined;
     }
+    return rawShellId ? `shell ${rawShellId}` : undefined;
   }
   if (!args) {
     return toolTitle;
@@ -1041,6 +1114,408 @@ function createCopilotNormalizerState(): CopilotNormalizerState {
   };
 }
 
+function summarizeCopilotSubagentLabel(
+  data: Record<string, unknown>,
+  fallback?: string,
+): string {
+  const displayName =
+    asString(data.agentDisplayName) ?? asString(data.displayName);
+  const agentName = asString(data.agentName) ?? asString(data.agentType);
+  const description =
+    asString(data.agentDescription) ?? asString(data.description);
+  if (
+    displayName &&
+    agentName &&
+    displayName.toLowerCase() !== agentName.toLowerCase()
+  ) {
+    return (
+      truncateTaskSingleLine(`${displayName} (${agentName})`, 160) ??
+      displayName
+    );
+  }
+  return (
+    truncateTaskSingleLine(
+      displayName ?? description ?? agentName ?? fallback,
+      160,
+    ) ?? "Subagent"
+  );
+}
+
+function recordCopilotSubagentDiskEvent(
+  type: string,
+  record: Record<string, unknown>,
+  data: Record<string, unknown>,
+  state: CopilotNormalizerState,
+): void {
+  const ts = asString(record.timestamp);
+  const agentId = asString(record.agentId) ?? asString(data.agentId);
+  const diskTasks = (state.diskTasks ??= new Map());
+  const byCallId = (state.subagentTaskIdByCallId ??= new Map());
+  const byAgentId = (state.subagentTaskIdByAgentId ??= new Map());
+  const superseded = (state.supersededSubagentCallIds ??= new Set());
+  const completed = (state.completedSubagentCallIds ??= new Set());
+
+  const ensureSubagentTask = (
+    resolvedAgentId: string | undefined,
+    toolCallId: string | undefined,
+    initialLabel?: string,
+    initialDetail?: string,
+  ): CopilotDiskTaskState | undefined => {
+    const canonicalId = resolvedAgentId
+      ? sanitizeTaskId("sub", resolvedAgentId)
+      : toolCallId
+        ? sanitizeTaskId("sub-call", toolCallId)
+        : undefined;
+    if (!canonicalId) {
+      return undefined;
+    }
+    let task =
+      (resolvedAgentId
+        ? diskTasks.get(byAgentId.get(resolvedAgentId) ?? canonicalId)
+        : undefined) ??
+      (toolCallId
+        ? diskTasks.get(byCallId.get(toolCallId) ?? canonicalId)
+        : undefined);
+
+    // Reconcile a placeholder `sub-call-<toolCallId>` onto canonical `sub-<agentId>`.
+    if (resolvedAgentId && toolCallId) {
+      const prevCallTaskId = byCallId.get(toolCallId);
+      const placeholder =
+        prevCallTaskId && prevCallTaskId !== canonicalId
+          ? diskTasks.get(prevCallTaskId)
+          : undefined;
+      if (placeholder) {
+        const existingCanonical = diskTasks.get(canonicalId);
+        if (existingCanonical && existingCanonical !== placeholder) {
+          if (
+            !existingCanonical.originCallId ||
+            existingCanonical.originCallId === toolCallId
+          ) {
+            existingCanonical.originCallId = toolCallId;
+            if (!existingCanonical.detail && placeholder.detail) {
+              existingCanonical.detail = placeholder.detail;
+            }
+            if (!existingCanonical.startedAt && placeholder.startedAt) {
+              existingCanonical.startedAt = placeholder.startedAt;
+            }
+          }
+          diskTasks.delete(prevCallTaskId);
+          task = existingCanonical;
+        } else {
+          diskTasks.delete(prevCallTaskId);
+          placeholder.id = canonicalId;
+          placeholder.nativeTaskId = resolvedAgentId;
+          diskTasks.set(canonicalId, placeholder);
+          task = placeholder;
+        }
+      }
+    }
+
+    if (!task) {
+      const pendingCall = toolCallId
+        ? state.pendingTaskCalls?.get(toolCallId)
+        : undefined;
+      task = {
+        id: canonicalId,
+        kind: "subagent",
+        nativeTaskId: resolvedAgentId ?? toolCallId ?? canonicalId,
+        label: initialLabel ?? pendingCall?.label ?? "Subagent",
+        ...((initialDetail ?? pendingCall?.detail)
+          ? { detail: initialDetail ?? pendingCall?.detail }
+          : {}),
+        ...(toolCallId ? { originCallId: toolCallId } : {}),
+        state: "unknown",
+        stateEvidence: "transcript",
+        ...((
+          type === "subagent.started"
+            ? (ts ?? pendingCall?.startedAt)
+            : pendingCall?.startedAt
+        )
+          ? {
+              startedAt:
+                type === "subagent.started"
+                  ? (ts ?? pendingCall?.startedAt)
+                  : pendingCall?.startedAt,
+            }
+          : {}),
+      };
+      diskTasks.set(canonicalId, task);
+    }
+
+    if (resolvedAgentId) {
+      byAgentId.set(resolvedAgentId, task.id);
+    }
+    if (toolCallId) {
+      byCallId.set(toolCallId, task.id);
+      if (!task.originCallId) {
+        task.originCallId = toolCallId;
+      }
+    }
+    return task;
+  };
+
+  if (type === "subagent.started") {
+    const toolCallId = asString(data.toolCallId);
+    if (toolCallId && superseded.has(toolCallId)) {
+      const stalePlaceholderId = byCallId.get(toolCallId);
+      const canonicalId = agentId ? sanitizeTaskId("sub", agentId) : undefined;
+      if (stalePlaceholderId && stalePlaceholderId !== canonicalId) {
+        diskTasks.delete(stalePlaceholderId);
+      }
+      return;
+    }
+    const pendingCall = toolCallId
+      ? state.pendingTaskCalls?.get(toolCallId)
+      : undefined;
+    const label = summarizeCopilotSubagentLabel(data, pendingCall?.label);
+    const detail = truncateTaskSingleLine(
+      asString(data.agentDescription) ?? pendingCall?.detail,
+      240,
+    );
+    const canonicalId = agentId ? sanitizeTaskId("sub", agentId) : undefined;
+    const existingCanonical = agentId
+      ? diskTasks.get(byAgentId.get(agentId) ?? canonicalId!)
+      : undefined;
+    const prevPlaceholderId = toolCallId ? byCallId.get(toolCallId) : undefined;
+    const prevPlaceholder =
+      prevPlaceholderId && prevPlaceholderId !== canonicalId
+        ? diskTasks.get(prevPlaceholderId)
+        : undefined;
+    const alreadyCompleted = Boolean(toolCallId && completed.has(toolCallId));
+    if (alreadyCompleted) {
+      // Completion-before-start for `toolCallId`: reconcile placeholder onto
+      // canonical `sub-<agentId>` and enrich missing metadata without wiping
+      // its recorded terminal outcome/timing/usage.
+      if (
+        existingCanonical &&
+        existingCanonical.originCallId &&
+        existingCanonical.originCallId !== toolCallId
+      ) {
+        if (prevPlaceholder) {
+          superseded.add(existingCanonical.originCallId);
+          diskTasks.delete(prevPlaceholderId!);
+          prevPlaceholder.id = canonicalId!;
+          prevPlaceholder.nativeTaskId = agentId!;
+          if (label && label !== "Subagent") {
+            prevPlaceholder.label = label;
+          }
+          if (detail && !prevPlaceholder.detail) {
+            prevPlaceholder.detail = detail;
+          }
+          if (ts) {
+            prevPlaceholder.startedAt = ts;
+          }
+          diskTasks.set(canonicalId!, prevPlaceholder);
+          byAgentId.set(agentId!, canonicalId!);
+          byCallId.set(toolCallId!, canonicalId!);
+        }
+        return;
+      }
+      const task = ensureSubagentTask(agentId, toolCallId, label, detail);
+      if (!task) {
+        return;
+      }
+      if (label && label !== "Subagent") {
+        task.label = label;
+      }
+      if (detail && !task.detail) {
+        task.detail = detail;
+      }
+      if (ts) {
+        task.startedAt = ts;
+      }
+      return;
+    }
+    const task = ensureSubagentTask(agentId, toolCallId, label, detail);
+    if (!task) {
+      return;
+    }
+    if (toolCallId && task.originCallId && task.originCallId !== toolCallId) {
+      superseded.add(task.originCallId);
+    }
+    task.label = label;
+    if (detail) {
+      task.detail = detail;
+    }
+    if (toolCallId) {
+      task.originCallId = toolCallId;
+    }
+    // A resumable Copilot subagent can be re-invoked with a new `toolCallId`:
+    // reset terminal fields so the new run starts cleanly without inheriting
+    // an earlier run's exit status.
+    task.state = "unknown";
+    task.stateEvidence = "transcript";
+    task.startedAt = ts ?? task.startedAt;
+    task.endedAt = undefined;
+    task.durationMs = undefined;
+    task.resultSummary = undefined;
+    task.toolCalls = 0;
+    task.tokens = undefined;
+    return;
+  }
+
+  if (type === "subagent.configured") {
+    const toolCallId = asString(data.toolCallId);
+    if (toolCallId && superseded.has(toolCallId)) {
+      return;
+    }
+    const existingCanonical = agentId
+      ? diskTasks.get(byAgentId.get(agentId) ?? sanitizeTaskId("sub", agentId))
+      : undefined;
+    if (
+      toolCallId &&
+      existingCanonical?.originCallId &&
+      existingCanonical.originCallId !== toolCallId
+    ) {
+      return;
+    }
+    const task = ensureSubagentTask(agentId, toolCallId);
+    if (!task) {
+      return;
+    }
+    const label = summarizeCopilotSubagentLabel(data);
+    if (label && label !== "Subagent") {
+      task.label = label;
+    }
+    const desc = truncateTaskSingleLine(asString(data.agentDescription), 240);
+    if (desc) {
+      task.detail = desc;
+    }
+    return;
+  }
+
+  if (type === "tool.execution_start") {
+    if (!agentId) {
+      return;
+    }
+    const task = ensureSubagentTask(agentId, undefined);
+    if (!task) {
+      return;
+    }
+    task.toolCalls = (task.toolCalls ?? 0) + 1;
+    const toolName = asString(data.toolName) ?? "tool";
+    const summary = summarizeCopilotToolCall(
+      toolName,
+      asRecord(data.arguments),
+      asString(data.toolTitle),
+    );
+    const snippet = truncateTaskSingleLine(summary ?? toolName, 240);
+    if (snippet) {
+      task.detail = snippet;
+    }
+    return;
+  }
+
+  if (type === "assistant.message") {
+    if (!agentId) {
+      return;
+    }
+    const content = typeof data.content === "string" ? data.content.trim() : "";
+    if (!content) {
+      return;
+    }
+    const task = ensureSubagentTask(agentId, undefined);
+    if (!task) {
+      return;
+    }
+    const hasTools =
+      Array.isArray(data.toolRequests) && data.toolRequests.length > 0;
+    if (data.phase === "final_answer" || !hasTools || !task.resultSummary) {
+      task.resultSummary = truncateTaskMultiline(content, 2_000);
+    }
+    return;
+  }
+
+  if (type === "subagent.completed" || type === "subagent.failed") {
+    const toolCallId = asString(data.toolCallId);
+    const canonicalId = agentId ? sanitizeTaskId("sub", agentId) : undefined;
+    const existingCanonical = agentId
+      ? diskTasks.get(byAgentId.get(agentId) ?? canonicalId!)
+      : undefined;
+    const existingIsTerminal = Boolean(
+      existingCanonical &&
+      (existingCanonical.state === "completed" ||
+        existingCanonical.state === "failed" ||
+        existingCanonical.state === "cancelled"),
+    );
+    const isStaleInvocation = Boolean(
+      toolCallId &&
+      (superseded.has(toolCallId) ||
+        (existingCanonical?.originCallId &&
+          existingCanonical.originCallId !== toolCallId &&
+          !existingIsTerminal)),
+    );
+    if (isStaleInvocation) {
+      const stalePlaceholderId = byCallId.get(toolCallId!);
+      if (stalePlaceholderId && stalePlaceholderId !== canonicalId) {
+        diskTasks.delete(stalePlaceholderId);
+      }
+      return;
+    }
+    const isNewerCompletion = Boolean(
+      toolCallId &&
+      existingCanonical?.originCallId &&
+      existingCanonical.originCallId !== toolCallId &&
+      existingIsTerminal,
+    );
+    if (isNewerCompletion && existingCanonical?.originCallId) {
+      superseded.add(existingCanonical.originCallId);
+      existingCanonical.originCallId = toolCallId;
+      existingCanonical.resultSummary = undefined;
+      existingCanonical.durationMs = undefined;
+      existingCanonical.toolCalls = undefined;
+      existingCanonical.tokens = undefined;
+      existingCanonical.startedAt = undefined;
+      existingCanonical.endedAt = undefined;
+      existingCanonical.detail = undefined;
+    }
+    const task = ensureSubagentTask(agentId, toolCallId);
+    if (!task) {
+      return;
+    }
+    if (toolCallId) {
+      completed.add(toolCallId);
+    }
+    const label = summarizeCopilotSubagentLabel(
+      data,
+      isNewerCompletion ? undefined : task.label,
+    );
+    if (label && label !== "Subagent") {
+      task.label = label;
+    }
+    task.state = type === "subagent.failed" ? "failed" : "completed";
+    task.stateEvidence = "transcript";
+    if (ts) {
+      task.endedAt = ts;
+    }
+    if (
+      typeof data.durationMs === "number" &&
+      Number.isFinite(data.durationMs)
+    ) {
+      task.durationMs = Math.max(0, Math.round(data.durationMs));
+    }
+    if (
+      typeof data.totalToolCalls === "number" &&
+      Number.isFinite(data.totalToolCalls)
+    ) {
+      task.toolCalls = Math.max(0, Math.floor(data.totalToolCalls));
+    }
+    if (
+      typeof data.totalTokens === "number" &&
+      Number.isFinite(data.totalTokens)
+    ) {
+      task.tokens = Math.max(0, Math.floor(data.totalTokens));
+    }
+    if (type === "subagent.failed") {
+      const errText =
+        extractCopilotErrorMessage(data.error) ?? asString(data.reason);
+      if (errText) {
+        task.resultSummary = truncateTaskMultiline(errText, 2_000);
+      }
+    }
+  }
+}
+
 /**
  * Normalizes a single line from Copilot CLI's `events.jsonl` into zero or more
  * Podium `UnifiedEvent` records, mutating `state` incrementally.
@@ -1068,7 +1543,8 @@ export function normalizeCopilotEventLine(
 
   // Track legacy pre-v2 user turn counts (which previously counted subagent
   // `user.message` records) so pre-v2 forks remain upgrade-compatible, then
-  // isolate all subagent records BEFORE mutating `CopilotTurns` or parent state.
+  // isolate all subagent records BEFORE mutating `CopilotTurns` or parent state
+  // while projecting their inline summary into `state.diskTasks`.
   if (isCopilotSubagentRecord(record, data)) {
     if (
       type === "user.message" &&
@@ -1077,6 +1553,7 @@ export function normalizeCopilotEventLine(
     ) {
       state.legacyUserTurnCount = (state.legacyUserTurnCount ?? 0) + 1;
     }
+    recordCopilotSubagentDiskEvent(type, record, data, state);
     return [];
   }
 
@@ -1086,6 +1563,107 @@ export function normalizeCopilotEventLine(
     const notice = parseCopilotSystemNotification(data);
     if (!notice) {
       return [];
+    }
+    const kind = asRecord(data.kind);
+    const kindType = asString(kind?.type);
+    const diskTasks = (state.diskTasks ??= new Map());
+    if (
+      kindType === "shell_completed" ||
+      kindType === "shell_detached_completed"
+    ) {
+      const rawShellId =
+        typeof kind?.shellId === "number"
+          ? String(kind.shellId)
+          : asString(kind?.shellId);
+      if (rawShellId) {
+        const canonicalId = sanitizeTaskId("shell", rawShellId);
+        const existing = diskTasks.get(canonicalId);
+        const exitCode =
+          typeof kind?.exitCode === "number" ? kind.exitCode : undefined;
+        const startedAtMs =
+          typeof kind?.startedAt === "number" && Number.isFinite(kind.startedAt)
+            ? kind.startedAt
+            : undefined;
+        const endedMs = Date.parse(ts);
+        const existingStartMs = existing?.startedAt
+          ? Date.parse(existing.startedAt)
+          : Number.NaN;
+        const isStaleShellNotice = Boolean(
+          existing &&
+          Number.isFinite(existingStartMs) &&
+          ((startedAtMs !== undefined && startedAtMs < existingStartMs) ||
+            (Number.isFinite(endedMs) && endedMs < existingStartMs)),
+        );
+        if (!isStaleShellNotice) {
+          const startedAt =
+            existing?.startedAt ??
+            (startedAtMs !== undefined
+              ? new Date(startedAtMs).toISOString()
+              : undefined);
+          const startMs = startedAt ? Date.parse(startedAt) : Number.NaN;
+          const durationMs =
+            Number.isFinite(endedMs) &&
+            Number.isFinite(startMs) &&
+            endedMs >= startMs
+              ? endedMs - startMs
+              : undefined;
+          const label =
+            existing?.label ??
+            truncateTaskSingleLine(asString(kind?.description), 160) ??
+            `Shell ${rawShellId}`;
+          diskTasks.set(canonicalId, {
+            ...(existing ?? {
+              id: canonicalId,
+              kind: "shell",
+              nativeTaskId: rawShellId,
+              label,
+            }),
+            label,
+            state: notice.status,
+            stateEvidence: "transcript",
+            ...(startedAt ? { startedAt } : {}),
+            endedAt: ts,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(exitCode !== undefined ? { exitCode } : {}),
+          });
+        }
+      }
+    } else if (
+      kindType === "agent_idle" ||
+      kindType === "agent_completed" ||
+      kindType === "agent_failed"
+    ) {
+      const agentId = asString(kind?.agentId);
+      if (agentId) {
+        const canonicalId = sanitizeTaskId("sub", agentId);
+        const existing = diskTasks.get(canonicalId);
+        const label = summarizeCopilotSubagentLabel(
+          kind ?? {},
+          existing?.label,
+        );
+        const detail =
+          existing?.detail ??
+          truncateTaskSingleLine(asString(kind?.description), 240);
+        diskTasks.set(canonicalId, {
+          ...(existing ?? {
+            id: canonicalId,
+            kind: "subagent",
+            nativeTaskId: agentId,
+            label,
+          }),
+          label:
+            existing?.label && existing.label !== "Subagent"
+              ? existing.label
+              : label,
+          ...(detail ? { detail } : {}),
+          // Preserve a prior failed state from `subagent.failed` if a later
+          // `agent_idle` notification arrives.
+          state: existing?.state === "failed" ? "failed" : notice.status,
+          stateEvidence: "transcript",
+          endedAt: existing?.endedAt ?? ts,
+        });
+        (state.subagentTaskIdByAgentId ??= new Map()).set(agentId, canonicalId);
+      }
     }
     state.seq += 1;
     // Passive `agent_notice` (`opensTurn` omitted): deliberately skip
@@ -1277,12 +1855,50 @@ export function normalizeCopilotEventLine(
         asString(args?.mode)?.toLowerCase() === "async"
       ) {
         (state.asyncShellCallIds ??= new Set()).add(callId);
+        const label =
+          truncateTaskSingleLine(
+            asString(args?.description) ??
+              asString(args?.command) ??
+              asString(args?.cmd) ??
+              toolTitle,
+            160,
+          ) ?? "Background command";
+        const detail = truncateTaskSingleLine(
+          asString(args?.command) ?? asString(args?.cmd),
+          240,
+        );
+        (state.pendingTaskCalls ??= new Map()).set(callId, {
+          kind: "shell",
+          label,
+          ...(detail && detail !== label ? { detail } : {}),
+          startedAt: ts,
+        });
       }
       if (!mcpServerName && readQuestions("copilot", toolName, args)) {
         state.questionId = callId;
         state.questionTurnId = turnId;
       }
       const kind = classifyCopilotToolKind(toolName, mcpServerName);
+      if (kind === "subagent") {
+        const label =
+          truncateTaskSingleLine(
+            asString(args?.name) ??
+              asString(args?.description) ??
+              asString(args?.agent_type) ??
+              toolTitle,
+            160,
+          ) ?? "Subagent";
+        const detail = truncateTaskSingleLine(
+          asString(args?.description) ?? asString(args?.prompt),
+          240,
+        );
+        (state.pendingTaskCalls ??= new Map()).set(callId, {
+          kind: "subagent",
+          label,
+          ...(detail && detail !== label ? { detail } : {}),
+          startedAt: ts,
+        });
+      }
       const summary = summarizeCopilotToolCall(toolName, args, toolTitle);
       push({
         ts,
@@ -1354,6 +1970,71 @@ export function normalizeCopilotEventLine(
       const backgrounded =
         wasAsyncShell && data.success !== false && exitCode === undefined;
 
+      const pendingCall = state.pendingTaskCalls?.get(callId);
+      state.pendingTaskCalls?.delete(callId);
+      let taskRef: ToolTaskRef | undefined;
+      if (backgrounded) {
+        const rawShellId =
+          extractCopilotShellIdFromResult(data, rawContent) ?? callId;
+        const canonicalId = sanitizeTaskId("shell", rawShellId);
+        const diskTasks = (state.diskTasks ??= new Map());
+        const existing = diskTasks.get(canonicalId);
+        const isRelaunch =
+          Boolean(existing?.originCallId) && existing!.originCallId !== callId;
+        diskTasks.set(canonicalId, {
+          ...(existing && !isRelaunch
+            ? existing
+            : {
+                id: canonicalId,
+                kind: "shell",
+                nativeTaskId: rawShellId,
+                label: pendingCall?.label ?? `Shell ${rawShellId}`,
+                ...(pendingCall?.detail ? { detail: pendingCall.detail } : {}),
+                state: "unknown",
+                stateEvidence: "transcript",
+                startedAt: pendingCall?.startedAt ?? ts,
+              }),
+          originCallId: callId,
+          label: pendingCall?.label ?? existing?.label ?? `Shell ${rawShellId}`,
+          ...(pendingCall?.detail
+            ? { detail: pendingCall.detail }
+            : !isRelaunch && existing?.detail
+              ? { detail: existing.detail }
+              : {}),
+        });
+        taskRef = { taskId: canonicalId, kind: "shell" };
+      } else if (pendingCall?.kind === "subagent") {
+        const mappedTaskId = state.subagentTaskIdByCallId?.get(callId);
+        if (mappedTaskId) {
+          taskRef = { taskId: mappedTaskId, kind: "subagent" };
+          const subTask = state.diskTasks?.get(mappedTaskId);
+          const isStaleCall = Boolean(
+            state.supersededSubagentCallIds?.has(callId) ||
+            (subTask?.originCallId && subTask.originCallId !== callId),
+          );
+          if (subTask && !isStaleCall) {
+            subTask.originCallId = callId;
+            if (isError && subTask.state === "unknown") {
+              subTask.state = "failed";
+              subTask.endedAt = subTask.endedAt ?? ts;
+            } else if (
+              !isError &&
+              subTask.state === "unknown" &&
+              rawContent &&
+              !rawContent.toLowerCase().includes("running in background")
+            ) {
+              // Synchronous subagent return whose `subagent.completed` wasn't logged.
+              if (!subTask.resultSummary) {
+                subTask.resultSummary = truncateTaskMultiline(
+                  rawContent,
+                  2_000,
+                );
+              }
+            }
+          }
+        }
+      }
+
       push({
         ts,
         ...(turnId ? { turnId } : {}),
@@ -1362,6 +2043,7 @@ export function normalizeCopilotEventLine(
         output,
         ...(recordedAnswers ? { questionAnswers: recordedAnswers } : {}),
         ...(backgrounded ? { backgrounded: true } : {}),
+        ...(taskRef ? { task: taskRef } : {}),
         isError,
         ...(exitCode !== undefined ? { exitCode } : {}),
       });
@@ -1623,6 +2305,7 @@ export class CopilotDriver implements AgentDriver {
     string,
     CopilotBackgroundRuntimeState
   >();
+  private readonly taskProjection = new SessionTaskProjectionStore();
   private disposed = false;
 
   private cliAvailableCache?: { value: boolean; checkedAt: number };
@@ -2415,6 +3098,7 @@ export class CopilotDriver implements AgentDriver {
       },
       onRuntimeClosed: async (nativeId, _pid, terminalError, closeOpts) => {
         this.clearBackgroundRuntimeTracker(nativeId);
+        this.publishTaskSnapshot(nativeId);
         const confirmedPerm = this.confirmedLivePermission.get(nativeId);
         this.confirmedLivePermission.delete(nativeId);
         const replayed = this.unconfirmedReplayConfig.get(nativeId);
@@ -2498,6 +3182,260 @@ export class CopilotDriver implements AgentDriver {
 
   setOnPendingInteractionsChanged(cb: (() => void) | undefined): void {
     this.managed.setOnPendingInteractionsChanged(cb);
+  }
+
+  setOnTaskStateChanged(
+    cb: ((nativeId: string, snapshot: SessionTaskSnapshot) => void) | undefined,
+  ): void {
+    this.taskProjection.setOnChanged(cb);
+  }
+
+  getCachedTaskSnapshot(nativeId: string): SessionTaskSnapshot | undefined {
+    if (!isSafeNativeId(nativeId)) {
+      return undefined;
+    }
+    const existing = this.taskProjection.getCached(nativeId);
+    if (existing) {
+      return existing;
+    }
+    if (
+      !this.activeTails.has(nativeId) &&
+      !this.backgroundTrackers.has(nativeId)
+    ) {
+      return undefined;
+    }
+    return this.publishTaskSnapshot(nativeId, { emit: false });
+  }
+
+  async refreshTaskSnapshot(
+    nativeId: string,
+  ): Promise<SessionTaskSnapshot | undefined> {
+    if (!isSafeNativeId(nativeId) || this.disposed) {
+      return undefined;
+    }
+    const tail = await this.ensureTail(nativeId);
+    if (tail) {
+      await this.pollTail(tail, false);
+    } else if (!this.backgroundTrackers.has(nativeId)) {
+      return undefined;
+    }
+    return this.publishTaskSnapshot(nativeId, { emit: true });
+  }
+
+  private buildProjectedTasks(nativeId: string): SessionTask[] {
+    const tasks = new Map<string, SessionTask>();
+    const tail = this.activeTails.get(nativeId);
+    if (tail?.normalizer.diskTasks) {
+      for (const disk of tail.normalizer.diskTasks.values()) {
+        tasks.set(disk.id, {
+          id: disk.id,
+          kind: disk.kind,
+          nativeTaskId: disk.nativeTaskId,
+          label: disk.label,
+          ...(disk.detail ? { detail: disk.detail } : {}),
+          ...(disk.resultSummary ? { resultSummary: disk.resultSummary } : {}),
+          ...(disk.originCallId ? { originCallId: disk.originCallId } : {}),
+          state: disk.state === "running" ? "unknown" : disk.state,
+          stateEvidence: disk.stateEvidence,
+          ...(disk.startedAt ? { startedAt: disk.startedAt } : {}),
+          ...(disk.endedAt ? { endedAt: disk.endedAt } : {}),
+          ...(disk.durationMs !== undefined
+            ? { durationMs: disk.durationMs }
+            : {}),
+          ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
+          ...(disk.toolCalls !== undefined || disk.tokens !== undefined
+            ? {
+                usage: {
+                  ...(disk.toolCalls !== undefined
+                    ? { toolCalls: disk.toolCalls }
+                    : {}),
+                  ...(disk.tokens !== undefined ? { tokens: disk.tokens } : {}),
+                },
+              }
+            : {}),
+          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+        });
+      }
+    }
+
+    const bgState = this.managed.hasRuntime(nativeId)
+      ? this.backgroundTrackers.get(nativeId)
+      : undefined;
+    if (bgState) {
+      const canonicalizeTrackedId = (tracked: {
+        id: string;
+        kind: SessionTaskKind;
+      }): string =>
+        tracked.id.startsWith("shell-")
+          ? sanitizeTaskId("shell", tracked.id.slice("shell-".length))
+          : tracked.id.startsWith("sub-call-")
+            ? sanitizeTaskId("sub-call", tracked.id.slice("sub-call-".length))
+            : tracked.id.startsWith("sub-")
+              ? sanitizeTaskId("sub", tracked.id.slice("sub-".length))
+              : sanitizeTaskId(tracked.kind, tracked.id);
+      const verifiedActiveByCanonicalId = new Map<
+        string,
+        { id: string; kind: SessionTaskKind; label?: string; startedAt: number }
+      >();
+      for (const tracked of bgState.tracker.getActiveTasks()) {
+        const canonicalId = canonicalizeTrackedId(tracked);
+        if (bgState.unverifiedReplayIds.has(canonicalId)) {
+          continue;
+        }
+        verifiedActiveByCanonicalId.set(canonicalId, tracked);
+      }
+      // First apply live vendor/disk metadata (which may include live running
+      // tasks whose disk lines haven't flushed yet, or live terminal fields).
+      for (const live of bgState.liveTaskMeta.values()) {
+        const existing = tasks.get(live.id);
+        const isTrackedActive = verifiedActiveByCanonicalId.has(live.id);
+        const resolvedState: SessionTaskState = isTrackedActive
+          ? "running"
+          : live.state === "running"
+            ? existing && existing.state !== "unknown"
+              ? existing.state
+              : "unknown"
+            : live.state;
+        const resolvedEvidence =
+          resolvedState === "running" || live.state !== "running"
+            ? "runtime"
+            : (existing?.stateEvidence ?? "transcript");
+        const diskMatchesInvocation =
+          !live.originCallId ||
+          !existing?.originCallId ||
+          existing.originCallId === live.originCallId;
+        const usageToolCalls =
+          live.toolCalls ??
+          (diskMatchesInvocation ? existing?.usage?.toolCalls : undefined);
+        const usageTokens =
+          live.tokens ??
+          (diskMatchesInvocation ? existing?.usage?.tokens : undefined);
+        tasks.set(live.id, {
+          id: live.id,
+          kind: live.kind,
+          nativeTaskId: existing?.nativeTaskId ?? live.nativeTaskId,
+          label:
+            live.label ??
+            existing?.label ??
+            (live.kind === "subagent" ? "Subagent" : "Background command"),
+          ...((live.detail ??
+          (diskMatchesInvocation ? existing?.detail : undefined))
+            ? {
+                detail:
+                  live.detail ??
+                  (diskMatchesInvocation ? existing?.detail : undefined),
+              }
+            : {}),
+          ...(diskMatchesInvocation && existing?.resultSummary
+            ? { resultSummary: existing.resultSummary }
+            : {}),
+          ...((live.originCallId ?? existing?.originCallId)
+            ? { originCallId: live.originCallId ?? existing?.originCallId }
+            : {}),
+          state: resolvedState,
+          stateEvidence: resolvedEvidence,
+          ...((live.startedAt ??
+          (diskMatchesInvocation ? existing?.startedAt : undefined))
+            ? {
+                startedAt:
+                  live.startedAt ??
+                  (diskMatchesInvocation ? existing?.startedAt : undefined),
+              }
+            : {}),
+          ...(resolvedState !== "running" &&
+          (live.endedAt ??
+            (diskMatchesInvocation ? existing?.endedAt : undefined))
+            ? {
+                endedAt:
+                  live.endedAt ??
+                  (diskMatchesInvocation ? existing?.endedAt : undefined),
+              }
+            : {}),
+          ...(resolvedState !== "running" &&
+          (live.durationMs ??
+            (diskMatchesInvocation ? existing?.durationMs : undefined)) !==
+            undefined
+            ? {
+                durationMs:
+                  live.durationMs ??
+                  (diskMatchesInvocation ? existing?.durationMs : undefined),
+              }
+            : {}),
+          ...(resolvedState !== "running" &&
+          (live.exitCode ??
+            (diskMatchesInvocation ? existing?.exitCode : undefined)) !==
+            undefined
+            ? {
+                exitCode:
+                  live.exitCode ??
+                  (diskMatchesInvocation ? existing?.exitCode : undefined),
+              }
+            : {}),
+          ...(usageToolCalls !== undefined || usageTokens !== undefined
+            ? {
+                usage: {
+                  ...(usageToolCalls !== undefined
+                    ? { toolCalls: usageToolCalls }
+                    : {}),
+                  ...(usageTokens !== undefined ? { tokens: usageTokens } : {}),
+                },
+              }
+            : {}),
+          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+        });
+      }
+
+      // Ensure every verified active tracker entry promotes matching disk task
+      // to runtime-confirmed `"running"` (or creates one if no disk entry exists yet).
+      for (const [canonicalId, tracked] of verifiedActiveByCanonicalId) {
+        const existing = tasks.get(canonicalId);
+        tasks.set(canonicalId, {
+          ...(existing ?? {
+            id: canonicalId,
+            kind: tracked.kind,
+            nativeTaskId: tracked.id.replace(/^(?:shell|sub-call|sub)-/, ""),
+            label:
+              tracked.label ??
+              (tracked.kind === "subagent" ? "Subagent" : "Background command"),
+            capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          }),
+          label:
+            existing?.label &&
+            existing.label !== "Subagent" &&
+            existing.label !== "Background command"
+              ? existing.label
+              : (tracked.label ?? existing?.label ?? "Background command"),
+          state: "running",
+          stateEvidence: "runtime",
+          startedAt:
+            existing?.startedAt ?? new Date(tracked.startedAt).toISOString(),
+          endedAt: undefined,
+          durationMs: undefined,
+          exitCode: undefined,
+          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+        });
+      }
+    }
+
+    return Array.from(tasks.values());
+  }
+
+  private publishTaskSnapshot(
+    nativeId: string,
+    options?: { rotateGeneration?: boolean; emit?: boolean },
+  ): SessionTaskSnapshot | undefined {
+    const tasks = this.buildProjectedTasks(nativeId);
+    const hadCached = this.taskProjection.getCached(nativeId) !== undefined;
+    if (tasks.length === 0 && !hadCached) {
+      return undefined;
+    }
+    const { snapshot } = this.taskProjection.publish(nativeId, {
+      sessionId: makeSessionId("copilot", nativeId),
+      tasks,
+      rotateGeneration: options?.rotateGeneration,
+      emit: options?.emit,
+    });
+    return snapshot;
   }
 
   setOnTurnFinished(cb: (event: TurnFinishedEvent) => void): void {
@@ -4767,6 +5705,7 @@ export class CopilotDriver implements AgentDriver {
     );
     this.activeTails.delete(nativeId);
     this.pendingTails.delete(nativeId);
+    this.taskProjection.delete(nativeId);
     this.viewedNativeIds.delete(nativeId);
     this.lastEmittedState.delete(nativeId);
     this.createdSessions.delete(nativeId);
@@ -5162,6 +6101,11 @@ export class CopilotDriver implements AgentDriver {
       clearInterval(this.pollTimer);
       this.pollTimer = undefined;
     }
+    for (const nativeId of Array.from(this.activeTails.keys())) {
+      if (!this.managed.hasRuntime(nativeId)) {
+        this.taskProjection.delete(nativeId);
+      }
+    }
     this.activeTails.clear();
     this.lastEmittedState.clear();
   }
@@ -5192,6 +6136,7 @@ export class CopilotDriver implements AgentDriver {
     for (const id of Array.from(this.backgroundTrackers.keys())) {
       this.clearBackgroundRuntimeTracker(id);
     }
+    this.taskProjection.clear();
     this.latestAcpCatalog = undefined;
     this.stopWatching();
   }
@@ -6400,6 +7345,8 @@ export class CopilotDriver implements AgentDriver {
               currentFileId.ino !== bgState.lastObservedFileId.ino)));
       if (bgState && fileReplaced) {
         bgState.asyncShellCalls.clear();
+        bgState.pendingPartialReplayLine = false;
+        bgState.pendingEmptyReplay = false;
         // When `events.jsonl` is truncated or replaced mid-runtime, we cannot
         // tell which lines in the rewritten file predate this runtime vs were
         // emitted by it; fail closed on unconfirmed Delete while still
@@ -6407,12 +7354,31 @@ export class CopilotDriver implements AgentDriver {
         bgState.baselineUnverified = true;
         bgState.lastObservedLineCount = 0;
       }
+      const isRepopulatedAfterEmptyTruncate = Boolean(
+        bgState?.pendingEmptyReplay && result.lines.length > 0,
+      );
+      if (isRepopulatedAfterEmptyTruncate && bgState) {
+        bgState.pendingEmptyReplay = false;
+      }
+      const isBatchUnverifiedReplay =
+        fileReplaced || isRepopulatedAfterEmptyTruncate;
       let bgActivityChanged = false;
-      for (const line of result.lines) {
+      for (let lineIdx = 0; lineIdx < result.lines.length; lineIdx++) {
+        const line = result.lines[lineIdx];
         tail.lineCount += 1;
         if (bgState && tail.lineCount > bgState.lastObservedLineCount) {
           bgState.lastObservedLineCount = tail.lineCount;
-          if (this.observeCopilotDiskLineForBackgroundTasks(bgState, line)) {
+          const lineFromUnverifiedReplay =
+            isBatchUnverifiedReplay ||
+            (lineIdx === 0 && Boolean(bgState.pendingPartialReplayLine));
+          if (lineIdx === 0 && bgState.pendingPartialReplayLine) {
+            bgState.pendingPartialReplayLine = false;
+          }
+          if (
+            this.observeCopilotDiskLineForBackgroundTasks(bgState, line, {
+              isUnverifiedReplay: lineFromUnverifiedReplay,
+            })
+          ) {
             bgActivityChanged = true;
           }
         }
@@ -6427,6 +7393,12 @@ export class CopilotDriver implements AgentDriver {
             this.onEventCb?.(tail.nativeId, { kind: "event", event: ev });
           }
         }
+      }
+      if (bgState && isBatchUnverifiedReplay && tail.tailer.hasPartialLine) {
+        bgState.pendingPartialReplayLine = true;
+      }
+      if (bgState && fileReplaced && result.lines.length === 0) {
+        bgState.pendingEmptyReplay = true;
       }
       verified =
         result.mtimeMs > 0 &&
@@ -6457,6 +7429,12 @@ export class CopilotDriver implements AgentDriver {
         }
       }
       tail.journal.reconcile(this.id, tail.events, tail.tailer.hasPartialLine);
+      if (didReset || result.lines.length > 0 || bgActivityChanged) {
+        this.publishTaskSnapshot(tail.nativeId, {
+          rotateGeneration: didReset,
+          emit: shouldEmit || bgActivityChanged,
+        });
+      }
     };
     tail.polling = run().finally(() => {
       tail.polling = undefined;
@@ -6918,6 +7896,8 @@ export class CopilotDriver implements AgentDriver {
       seenAgentNotificationKeys: new Set(),
       activeStartMsByAgentId: new Map(),
       asyncShellCalls: new Map(),
+      unverifiedReplayIds: new Set(),
+      liveTaskMeta: new Map(),
     });
   }
 
@@ -6931,6 +7911,8 @@ export class CopilotDriver implements AgentDriver {
       state.activityEmitTimer = undefined;
     }
     state.tracker.clear();
+    state.unverifiedReplayIds.clear();
+    state.liveTaskMeta.clear();
     this.backgroundTrackers.delete(nativeId);
   }
 
@@ -7044,7 +8026,13 @@ export class CopilotDriver implements AgentDriver {
       eventType === "subagent.completed" ||
       eventType === "subagent.failed"
     ) {
-      changed = this.recordCopilotSubagentTerminal(state, data, agentId);
+      changed = this.recordCopilotSubagentTerminal(
+        state,
+        data,
+        agentId,
+        eventType === "subagent.failed" ? "failed" : "completed",
+        timestamp,
+      );
     } else if (eventType === "system.notification") {
       changed = this.recordCopilotSystemNotificationCompletion(
         state,
@@ -7055,6 +8043,7 @@ export class CopilotDriver implements AgentDriver {
     }
     if (changed) {
       this.scheduleActivityUpdate(nativeId);
+      this.publishTaskSnapshot(nativeId);
     }
   }
 
@@ -7063,6 +8052,7 @@ export class CopilotDriver implements AgentDriver {
     data: Record<string, unknown>,
     agentId?: string,
     timestamp?: string,
+    options?: { isUnverifiedReplay?: boolean },
   ): boolean {
     if (asString(data.executionMode)?.toLowerCase() === "foreground") {
       return false;
@@ -7076,11 +8066,121 @@ export class CopilotDriver implements AgentDriver {
       ? `sub-${resolvedAgentId}`
       : `sub-call-${toolCallId}`;
     const callKey = toolCallId ? `sub-call-${toolCallId}` : undefined;
+    const toLiveMetaId = (key: string): string =>
+      key.startsWith("sub-call-")
+        ? sanitizeTaskId("sub-call", key.slice("sub-call-".length))
+        : key.startsWith("sub-")
+          ? sanitizeTaskId("sub", key.slice("sub-".length))
+          : sanitizeTaskId("sub", key);
+    const retirePlaceholderMeta = (
+      placeholderKey: string,
+      targetCanonicalId: string | undefined,
+      preserveTerminalIfNew?: { agentId: string; isNewerOwnerActive: boolean },
+    ): boolean => {
+      const placeholderMetaId = toLiveMetaId(placeholderKey);
+      const placeholderMeta = state.liveTaskMeta.get(placeholderMetaId);
+      const deleted = state.liveTaskMeta.delete(placeholderMetaId);
+      state.unverifiedReplayIds.delete(placeholderMetaId);
+      if (
+        placeholderMeta &&
+        targetCanonicalId &&
+        targetCanonicalId !== placeholderMetaId &&
+        !preserveTerminalIfNew?.isNewerOwnerActive
+      ) {
+        const targetMeta = state.liveTaskMeta.get(targetCanonicalId);
+        const migratedOriginCallId = toolCallId ?? placeholderMeta.originCallId;
+        const isNewerInvocation = Boolean(
+          targetMeta &&
+          migratedOriginCallId &&
+          targetMeta.originCallId &&
+          targetMeta.originCallId !== migratedOriginCallId,
+        );
+        if (targetMeta && !isNewerInvocation) {
+          const placeholderIsTerminal = placeholderMeta.state !== "running";
+          const targetIsTerminal = targetMeta.state !== "running";
+          const nextState =
+            targetMeta.state === "failed" || placeholderMeta.state === "failed"
+              ? "failed"
+              : targetIsTerminal
+                ? targetMeta.state
+                : placeholderIsTerminal
+                  ? placeholderMeta.state
+                  : targetMeta.state;
+          state.liveTaskMeta.set(targetCanonicalId, {
+            ...targetMeta,
+            state: nextState,
+            ...(migratedOriginCallId && !targetMeta.originCallId
+              ? { originCallId: migratedOriginCallId }
+              : {}),
+            ...(targetMeta.label === undefined && placeholderMeta.label
+              ? { label: placeholderMeta.label }
+              : {}),
+            ...(targetMeta.detail === undefined && placeholderMeta.detail
+              ? { detail: placeholderMeta.detail }
+              : {}),
+            ...(targetMeta.startedAt === undefined && placeholderMeta.startedAt
+              ? { startedAt: placeholderMeta.startedAt }
+              : {}),
+            ...(targetMeta.endedAt === undefined && placeholderMeta.endedAt
+              ? { endedAt: placeholderMeta.endedAt }
+              : {}),
+            ...(targetMeta.durationMs === undefined &&
+            placeholderMeta.durationMs !== undefined
+              ? { durationMs: placeholderMeta.durationMs }
+              : {}),
+            ...(targetMeta.toolCalls === undefined &&
+            placeholderMeta.toolCalls !== undefined
+              ? { toolCalls: placeholderMeta.toolCalls }
+              : {}),
+            ...(targetMeta.tokens === undefined &&
+            placeholderMeta.tokens !== undefined
+              ? { tokens: placeholderMeta.tokens }
+              : {}),
+          });
+        } else if (preserveTerminalIfNew) {
+          // Vendor completion arrived before disk `subagent.started` correlated
+          // `toolCallId <-> agentId` (either first run or a fast resumed rerun
+          // with a new `originCallId`): replace the canonical terminal entry so
+          // the newer invocation's outcome, timestamps, and usage never inherit
+          // the previous run's state.
+          const migratedState =
+            placeholderMeta.state === "running"
+              ? "completed"
+              : placeholderMeta.state;
+          const descDetail = truncateTaskSingleLine(
+            asString(data.agentDescription),
+            240,
+          );
+          state.liveTaskMeta.set(targetCanonicalId, {
+            ...placeholderMeta,
+            id: targetCanonicalId,
+            nativeTaskId: preserveTerminalIfNew.agentId,
+            state: migratedState,
+            ...(migratedOriginCallId
+              ? { originCallId: migratedOriginCallId }
+              : {}),
+            ...(placeholderMeta.label
+              ? {}
+              : summarizeCopilotSubagentLabel(data)
+                ? { label: summarizeCopilotSubagentLabel(data) }
+                : {}),
+            ...(!placeholderMeta.detail && descDetail
+              ? { detail: descDetail }
+              : {}),
+            ...(timestamp && !placeholderMeta.startedAt
+              ? { startedAt: timestamp }
+              : {}),
+          });
+        }
+      }
+      return deleted;
+    };
 
     // 1. Invocation-scoped completion: this exact `toolCallId` already finished.
     if (toolCallId && state.completedSubagentCallIds.has(toolCallId)) {
       let cleanedOrphan = false;
       if (resolvedAgentId) {
+        const canonicalMetaId = sanitizeTaskId("sub", resolvedAgentId);
         // If an agent-only terminal (e.g. `agent_idle(agentA)`) also arrived
         // before disk `subagent.started` revealed `callId <-> agentId`,
         // reconcile and drop that duplicate unmatched completion token now so
@@ -7101,24 +8201,37 @@ export class CopilotDriver implements AgentDriver {
         // currently running; only update `toolCallIdByAgentId` when no newer
         // active invocation owns `resolvedAgentId`.
         const activeOwner = state.activeCallIdByAgentId.get(resolvedAgentId);
+        const isNewerOwnerActive = Boolean(
+          activeOwner && activeOwner !== toolCallId,
+        );
         if (!activeOwner || activeOwner === toolCallId) {
           state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
           state.activeCallIdByAgentId.delete(resolvedAgentId);
         }
-        if (
-          callKey &&
-          state.tracker.completeTask(callKey, { kind: "subagent" }).removed
-        ) {
-          cleanedOrphan = true;
+        const migrateOpts = {
+          agentId: resolvedAgentId,
+          isNewerOwnerActive,
+        };
+        if (callKey) {
+          if (
+            state.tracker.completeTask(callKey, { kind: "subagent" }).removed
+          ) {
+            cleanedOrphan = true;
+          }
+          if (retirePlaceholderMeta(callKey, canonicalMetaId, migrateOpts)) {
+            cleanedOrphan = true;
+          }
         }
         const prevKey = state.subagentKeyByToolCallId.get(toolCallId);
-        if (
-          prevKey &&
-          prevKey !== canonicalKey &&
-          prevKey !== callKey &&
-          state.tracker.completeTask(prevKey, { kind: "subagent" }).removed
-        ) {
-          cleanedOrphan = true;
+        if (prevKey && prevKey !== canonicalKey && prevKey !== callKey) {
+          if (
+            state.tracker.completeTask(prevKey, { kind: "subagent" }).removed
+          ) {
+            cleanedOrphan = true;
+          }
+          if (retirePlaceholderMeta(prevKey, canonicalMetaId, migrateOpts)) {
+            cleanedOrphan = true;
+          }
         }
         state.subagentKeyByToolCallId.set(toolCallId, canonicalKey);
       }
@@ -7134,6 +8247,7 @@ export class CopilotDriver implements AgentDriver {
       ? (state.unmatchedCompletedAgentIds.get(resolvedAgentId) ?? 0)
       : 0;
     if (resolvedAgentId && unmatchedCount > 0) {
+      const canonicalMetaId = sanitizeTaskId("sub", resolvedAgentId);
       if (unmatchedCount === 1) {
         state.unmatchedCompletedAgentIds.delete(resolvedAgentId);
       } else {
@@ -7146,24 +8260,37 @@ export class CopilotDriver implements AgentDriver {
       if (toolCallId) {
         state.completedSubagentCallIds.add(toolCallId);
         const activeOwner = state.activeCallIdByAgentId.get(resolvedAgentId);
+        const isNewerOwnerActive = Boolean(
+          activeOwner && activeOwner !== toolCallId,
+        );
         if (!activeOwner || activeOwner === toolCallId) {
           state.toolCallIdByAgentId.set(resolvedAgentId, toolCallId);
           state.activeCallIdByAgentId.delete(resolvedAgentId);
         }
-        if (
-          callKey &&
-          state.tracker.completeTask(callKey, { kind: "subagent" }).removed
-        ) {
-          cleanedOrphan = true;
+        const migrateOpts = {
+          agentId: resolvedAgentId,
+          isNewerOwnerActive,
+        };
+        if (callKey) {
+          if (
+            state.tracker.completeTask(callKey, { kind: "subagent" }).removed
+          ) {
+            cleanedOrphan = true;
+          }
+          if (retirePlaceholderMeta(callKey, canonicalMetaId, migrateOpts)) {
+            cleanedOrphan = true;
+          }
         }
         const prevKey = state.subagentKeyByToolCallId.get(toolCallId);
-        if (
-          prevKey &&
-          prevKey !== canonicalKey &&
-          prevKey !== callKey &&
-          state.tracker.completeTask(prevKey, { kind: "subagent" }).removed
-        ) {
-          cleanedOrphan = true;
+        if (prevKey && prevKey !== canonicalKey && prevKey !== callKey) {
+          if (
+            state.tracker.completeTask(prevKey, { kind: "subagent" }).removed
+          ) {
+            cleanedOrphan = true;
+          }
+          if (retirePlaceholderMeta(prevKey, canonicalMetaId, migrateOpts)) {
+            cleanedOrphan = true;
+          }
         }
         state.subagentKeyByToolCallId.set(toolCallId, canonicalKey);
       }
@@ -7189,6 +8316,7 @@ export class CopilotDriver implements AgentDriver {
         // Reconcile the temporary vendor-notification `sub-call-<toolCallId>` key
         // onto the canonical disk `sub-<agentId>` key without double-counting.
         state.tracker.completeTask(prevKey, { kind: "subagent" });
+        retirePlaceholderMeta(prevKey, undefined);
         changed = true;
       }
       state.subagentKeyByToolCallId.set(toolCallId, canonicalKey);
@@ -7201,6 +8329,32 @@ export class CopilotDriver implements AgentDriver {
     } else if (toolCallId) {
       const existingKey = state.subagentKeyByToolCallId.get(toolCallId);
       if (existingKey && existingKey !== canonicalKey) {
+        const metaId = toLiveMetaId(existingKey);
+        if (options?.isUnverifiedReplay) {
+          if (!state.tracker.hasTask(existingKey)) {
+            state.unverifiedReplayIds.add(metaId);
+          }
+        } else {
+          state.unverifiedReplayIds.delete(metaId);
+          const prevMeta = state.liveTaskMeta.get(metaId);
+          state.liveTaskMeta.set(metaId, {
+            id: metaId,
+            kind: "subagent",
+            nativeTaskId: prevMeta?.nativeTaskId ?? toolCallId,
+            label: summarizeCopilotSubagentLabel(data, prevMeta?.label),
+            ...((asString(data.agentDescription) ?? prevMeta?.detail)
+              ? {
+                  detail: truncateTaskSingleLine(
+                    asString(data.agentDescription) ?? prevMeta?.detail,
+                    240,
+                  ),
+                }
+              : {}),
+            originCallId: toolCallId,
+            startedAt: timestamp ?? prevMeta?.startedAt,
+            state: "running",
+          });
+        }
         return state.tracker.upsertTask({
           id: existingKey,
           kind: "subagent",
@@ -7208,6 +8362,45 @@ export class CopilotDriver implements AgentDriver {
         });
       }
       state.subagentKeyByToolCallId.set(toolCallId, canonicalKey);
+    }
+    const metaId = resolvedAgentId
+      ? sanitizeTaskId("sub", resolvedAgentId)
+      : sanitizeTaskId("sub-call", toolCallId!);
+    if (options?.isUnverifiedReplay) {
+      if (!state.tracker.hasTask(canonicalKey)) {
+        state.unverifiedReplayIds.add(metaId);
+      }
+    } else {
+      state.unverifiedReplayIds.delete(metaId);
+      const prevMeta = state.liveTaskMeta.get(metaId);
+      const isRelaunch = Boolean(
+        toolCallId &&
+        prevMeta?.originCallId &&
+        prevMeta.originCallId !== toolCallId,
+      );
+      const descDetail = truncateTaskSingleLine(
+        asString(data.agentDescription) ??
+          (isRelaunch ? undefined : prevMeta?.detail),
+        240,
+      );
+      state.liveTaskMeta.set(metaId, {
+        id: metaId,
+        kind: "subagent",
+        nativeTaskId: resolvedAgentId ?? toolCallId ?? metaId,
+        label: summarizeCopilotSubagentLabel(
+          data,
+          isRelaunch ? undefined : prevMeta?.label,
+        ),
+        ...(descDetail ? { detail: descDetail } : {}),
+        ...((toolCallId ?? (isRelaunch ? undefined : prevMeta?.originCallId))
+          ? {
+              originCallId:
+                toolCallId ?? (isRelaunch ? undefined : prevMeta?.originCallId),
+            }
+          : {}),
+        startedAt: timestamp ?? (isRelaunch ? undefined : prevMeta?.startedAt),
+        state: "running",
+      });
     }
     if (
       state.tracker.upsertTask({
@@ -7225,20 +8418,27 @@ export class CopilotDriver implements AgentDriver {
     state: CopilotBackgroundRuntimeState,
     data: Record<string, unknown>,
     agentId?: string,
+    terminalState: "completed" | "failed" = "completed",
+    timestamp?: string,
   ): boolean {
     const toolCallId = asString(data.toolCallId);
     const resolvedAgentId = agentId ?? asString(data.agentId);
     const keys = new Set<string>();
+    const metadataKeys = new Set<string>();
     let matchedCallId = toolCallId;
 
     if (toolCallId) {
-      // Deduplicate repeated completions for an already-completed invocation
-      // (e.g. disk `subagent.completed(call1)` already ran, `call2` resumed the
-      // same `agentId`, and a delayed vendor `subagent.completed(call1)` arrives):
-      // never let a stale completion touch the newer invocation's `sub-<agentId>`.
+      // Deduplicate repeated tracker completions for an already-completed
+      // invocation (e.g. disk `subagent.completed(call1)` already ran, `call2`
+      // resumed the same `agentId`, and a delayed vendor `subagent.completed(call1)`
+      // arrives): never let a stale completion touch a newer invocation's
+      // `sub-<agentId>`, while still allowing a richer terminal correction
+      // (e.g. `subagent.failed` arriving after `agent_idle`) to update metadata
+      // when `sub-<agentId>` still belongs to `toolCallId`.
       const alreadyCompleted = state.completedSubagentCallIds.has(toolCallId);
       state.completedSubagentCallIds.add(toolCallId);
       keys.add(`sub-call-${toolCallId}`);
+      metadataKeys.add(`sub-call-${toolCallId}`);
       const mappedKey = state.subagentKeyByToolCallId.get(toolCallId);
       const canonicalAgentId =
         resolvedAgentId ??
@@ -7258,18 +8458,20 @@ export class CopilotDriver implements AgentDriver {
           state.toolCallIdByAgentId.set(canonicalAgentId, toolCallId);
         }
       }
-      if (
-        !alreadyCompleted &&
-        canonicalAgentId &&
-        (!activeOwner || activeOwner === toolCallId)
-      ) {
-        keys.add(`sub-${canonicalAgentId}`);
+      if (canonicalAgentId && (!activeOwner || activeOwner === toolCallId)) {
+        metadataKeys.add(`sub-${canonicalAgentId}`);
+        if (!alreadyCompleted) {
+          keys.add(`sub-${canonicalAgentId}`);
+        }
       } else if (
         mappedKey &&
         mappedKey !== `sub-call-${toolCallId}` &&
         (!canonicalAgentId || !activeOwner || activeOwner === toolCallId)
       ) {
-        keys.add(mappedKey);
+        metadataKeys.add(mappedKey);
+        if (!alreadyCompleted) {
+          keys.add(mappedKey);
+        }
       }
       if (canonicalAgentId && activeOwner === toolCallId) {
         state.activeCallIdByAgentId.delete(canonicalAgentId);
@@ -7283,9 +8485,12 @@ export class CopilotDriver implements AgentDriver {
         state.activeCallIdByAgentId.delete(resolvedAgentId);
         keys.add(`sub-${resolvedAgentId}`);
         keys.add(`sub-call-${activeOwner}`);
+        metadataKeys.add(`sub-${resolvedAgentId}`);
+        metadataKeys.add(`sub-call-${activeOwner}`);
         const mappedKey = state.subagentKeyByToolCallId.get(activeOwner);
         if (mappedKey) {
           keys.add(mappedKey);
+          metadataKeys.add(mappedKey);
         }
       } else if (
         lastKnownCall &&
@@ -7298,15 +8503,20 @@ export class CopilotDriver implements AgentDriver {
         matchedCallId = lastKnownCall;
         keys.add(`sub-${resolvedAgentId}`);
         keys.add(`sub-call-${lastKnownCall}`);
+        metadataKeys.add(`sub-${resolvedAgentId}`);
+        metadataKeys.add(`sub-call-${lastKnownCall}`);
       } else {
         keys.add(`sub-${resolvedAgentId}`);
+        metadataKeys.add(`sub-${resolvedAgentId}`);
         if (lastKnownCall) {
           matchedCallId = lastKnownCall;
           state.completedSubagentCallIds.add(lastKnownCall);
           keys.add(`sub-call-${lastKnownCall}`);
+          metadataKeys.add(`sub-call-${lastKnownCall}`);
           const mappedKey = state.subagentKeyByToolCallId.get(lastKnownCall);
           if (mappedKey) {
             keys.add(mappedKey);
+            metadataKeys.add(mappedKey);
           }
         }
       }
@@ -7318,17 +8528,114 @@ export class CopilotDriver implements AgentDriver {
         changed = true;
       }
     }
+    let metadataChanged = false;
+    for (const key of metadataKeys) {
+      const metaId = key.startsWith("sub-call-")
+        ? sanitizeTaskId("sub-call", key.slice("sub-call-".length))
+        : key.startsWith("sub-")
+          ? sanitizeTaskId("sub", key.slice("sub-".length))
+          : sanitizeTaskId("sub", key);
+      state.unverifiedReplayIds.delete(metaId);
+      const prevMeta = state.liveTaskMeta.get(metaId);
+      if (prevMeta) {
+        // Never allow a delayed terminal event for an older invocation to
+        // overwrite canonical metadata that already belongs to a newer callId.
+        if (
+          matchedCallId &&
+          prevMeta.originCallId &&
+          prevMeta.originCallId !== matchedCallId
+        ) {
+          continue;
+        }
+        const nextState =
+          prevMeta.state === "failed" ? "failed" : terminalState;
+        const nextEndedAt = timestamp ?? prevMeta.endedAt;
+        const nextDuration =
+          typeof data.durationMs === "number" &&
+          Number.isFinite(data.durationMs)
+            ? Math.max(0, Math.round(data.durationMs))
+            : prevMeta.durationMs;
+        const nextToolCalls =
+          typeof data.totalToolCalls === "number" &&
+          Number.isFinite(data.totalToolCalls)
+            ? Math.max(0, Math.floor(data.totalToolCalls))
+            : prevMeta.toolCalls;
+        const nextTokens =
+          typeof data.totalTokens === "number" &&
+          Number.isFinite(data.totalTokens)
+            ? Math.max(0, Math.floor(data.totalTokens))
+            : prevMeta.tokens;
+        if (
+          nextState !== prevMeta.state ||
+          nextEndedAt !== prevMeta.endedAt ||
+          nextDuration !== prevMeta.durationMs ||
+          nextToolCalls !== prevMeta.toolCalls ||
+          nextTokens !== prevMeta.tokens
+        ) {
+          metadataChanged = true;
+        }
+        state.liveTaskMeta.set(metaId, {
+          ...prevMeta,
+          state: nextState,
+          endedAt: nextEndedAt,
+          ...(nextDuration !== undefined ? { durationMs: nextDuration } : {}),
+          ...(nextToolCalls !== undefined ? { toolCalls: nextToolCalls } : {}),
+          ...(nextTokens !== undefined ? { tokens: nextTokens } : {}),
+        });
+      }
+    }
     // If this terminal arrived with only `agentId` (no known `toolCallId` yet
     // and no active tracker entry removed), remember a single unmatched
     // completion so a delayed disk `subagent.started` for that invocation does
-    // not revive it (or clean up its orphaned `sub-call-<toolCallId>`).
+    // not revive it (or clean up its orphaned `sub-call-<toolCallId>`), and
+    // record canonical terminal metadata so a prior `agent_idle`/`agent_failed`
+    // survives placeholder retirement.
     if (resolvedAgentId && !matchedCallId && !changed) {
       state.unmatchedCompletedAgentIds.set(
         resolvedAgentId,
         (state.unmatchedCompletedAgentIds.get(resolvedAgentId) ?? 0) + 1,
       );
+      const canonicalMetaId = sanitizeTaskId("sub", resolvedAgentId);
+      const existingCanonical = state.liveTaskMeta.get(canonicalMetaId);
+      const activeOwner = state.activeCallIdByAgentId.get(resolvedAgentId);
+      if (
+        !activeOwner &&
+        (!existingCanonical || existingCanonical.state !== "running")
+      ) {
+        const nextDuration =
+          typeof data.durationMs === "number" &&
+          Number.isFinite(data.durationMs)
+            ? Math.max(0, Math.round(data.durationMs))
+            : existingCanonical?.durationMs;
+        const nextToolCalls =
+          typeof data.totalToolCalls === "number" &&
+          Number.isFinite(data.totalToolCalls)
+            ? Math.max(0, Math.floor(data.totalToolCalls))
+            : existingCanonical?.toolCalls;
+        const nextTokens =
+          typeof data.totalTokens === "number" &&
+          Number.isFinite(data.totalTokens)
+            ? Math.max(0, Math.floor(data.totalTokens))
+            : existingCanonical?.tokens;
+        state.liveTaskMeta.set(canonicalMetaId, {
+          ...(existingCanonical ?? {
+            id: canonicalMetaId,
+            kind: "subagent",
+            nativeTaskId: resolvedAgentId,
+          }),
+          state:
+            existingCanonical?.state === "failed" ? "failed" : terminalState,
+          ...((timestamp ?? existingCanonical?.endedAt)
+            ? { endedAt: timestamp ?? existingCanonical?.endedAt }
+            : {}),
+          ...(nextDuration !== undefined ? { durationMs: nextDuration } : {}),
+          ...(nextToolCalls !== undefined ? { toolCalls: nextToolCalls } : {}),
+          ...(nextTokens !== undefined ? { tokens: nextTokens } : {}),
+        });
+        metadataChanged = true;
+      }
     }
-    return changed;
+    return changed || metadataChanged;
   }
 
   private recordCopilotSystemNotificationCompletion(
@@ -7353,6 +8660,57 @@ export class CopilotDriver implements AgentDriver {
       if (!rawShellId) {
         return false;
       }
+      const canonicalId = sanitizeTaskId("shell", rawShellId);
+      const prevMeta = state.liveTaskMeta.get(canonicalId);
+      const startedAtMs =
+        typeof kind?.startedAt === "number" && Number.isFinite(kind.startedAt)
+          ? kind.startedAt
+          : undefined;
+      const endedMs = timestamp ? Date.parse(timestamp) : Number.NaN;
+      const prevStartMs = prevMeta?.startedAt
+        ? Date.parse(prevMeta.startedAt)
+        : Number.NaN;
+      if (
+        prevMeta &&
+        Number.isFinite(prevStartMs) &&
+        ((startedAtMs !== undefined && startedAtMs < prevStartMs) ||
+          (Number.isFinite(endedMs) && endedMs < prevStartMs))
+      ) {
+        return false;
+      }
+      state.unverifiedReplayIds.delete(canonicalId);
+      const exitCode =
+        typeof kind?.exitCode === "number" ? kind.exitCode : undefined;
+      const shellState: "completed" | "failed" =
+        exitCode === undefined || exitCode === 0 ? "completed" : "failed";
+      const startedAt =
+        prevMeta?.startedAt ??
+        (startedAtMs !== undefined
+          ? new Date(startedAtMs).toISOString()
+          : undefined);
+      const startMs = startedAt ? Date.parse(startedAt) : Number.NaN;
+      const durationMs =
+        Number.isFinite(endedMs) &&
+        Number.isFinite(startMs) &&
+        endedMs >= startMs
+          ? endedMs - startMs
+          : prevMeta?.durationMs;
+      state.liveTaskMeta.set(canonicalId, {
+        ...(prevMeta ?? {
+          id: canonicalId,
+          kind: "shell",
+          nativeTaskId: rawShellId,
+        }),
+        label:
+          prevMeta?.label ??
+          truncateTaskSingleLine(asString(kind?.description), 160) ??
+          `Shell ${rawShellId}`,
+        state: shellState,
+        ...(startedAt ? { startedAt } : {}),
+        ...(timestamp ? { endedAt: timestamp } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+      });
       return state.tracker.completeTask(`shell-${rawShellId}`, {
         kind: "shell",
       }).removed;
@@ -7391,7 +8749,13 @@ export class CopilotDriver implements AgentDriver {
       ) {
         return false;
       }
-      return this.recordCopilotSubagentTerminal(state, {}, agentId);
+      return this.recordCopilotSubagentTerminal(
+        state,
+        {},
+        agentId,
+        kindType === "agent_failed" ? "failed" : "completed",
+        timestamp,
+      );
     }
     return false;
   }
@@ -7399,6 +8763,7 @@ export class CopilotDriver implements AgentDriver {
   private observeCopilotDiskLineForBackgroundTasks(
     state: CopilotBackgroundRuntimeState,
     rawLine: string,
+    options?: { isUnverifiedReplay?: boolean },
   ): boolean {
     let parsed: unknown;
     try {
@@ -7424,10 +8789,22 @@ export class CopilotDriver implements AgentDriver {
       return false;
     }
     if (type === "subagent.started") {
-      return this.recordCopilotSubagentStarted(state, data, agentId, timestamp);
+      return this.recordCopilotSubagentStarted(
+        state,
+        data,
+        agentId,
+        timestamp,
+        options,
+      );
     }
     if (type === "subagent.completed" || type === "subagent.failed") {
-      return this.recordCopilotSubagentTerminal(state, data, agentId);
+      return this.recordCopilotSubagentTerminal(
+        state,
+        data,
+        agentId,
+        type === "subagent.failed" ? "failed" : "completed",
+        timestamp,
+      );
     }
     if (type === "system.notification") {
       return this.recordCopilotSystemNotificationCompletion(
@@ -7455,8 +8832,14 @@ export class CopilotDriver implements AgentDriver {
           asString(args?.description) ??
           asString(args?.command) ??
           asString(args?.cmd);
+        const detail = asString(args?.command) ?? asString(args?.cmd);
         state.asyncShellCalls.set(callId, {
           ...(label ? { label: truncateTitle(label) } : {}),
+          ...(detail && detail !== label
+            ? { detail: truncateTaskSingleLine(detail, 240) }
+            : {}),
+          ...(timestamp ? { startedAt: timestamp } : {}),
+          ...(options?.isUnverifiedReplay ? { unverifiedReplay: true } : {}),
         });
       }
       return false;
@@ -7489,8 +8872,36 @@ export class CopilotDriver implements AgentDriver {
       }
       const shellId =
         extractCopilotShellIdFromResult(data, rawContent) ?? callId;
+      const canonicalId = sanitizeTaskId("shell", shellId);
+      const trackerKey = `shell-${shellId}`;
+      const isReplayShell = Boolean(
+        options?.isUnverifiedReplay || pendingShell.unverifiedReplay,
+      );
+      if (isReplayShell) {
+        // Retire any stale terminal runtime metadata for a reused shell ID so
+        // an unverified historical launch cannot inherit an earlier replayed
+        // `shell_completed` record as if this newer invocation finished.
+        state.liveTaskMeta.delete(canonicalId);
+        if (!state.tracker.hasTask(trackerKey)) {
+          state.unverifiedReplayIds.add(canonicalId);
+        }
+      } else {
+        state.unverifiedReplayIds.delete(canonicalId);
+        state.liveTaskMeta.set(canonicalId, {
+          id: canonicalId,
+          kind: "shell",
+          nativeTaskId: shellId,
+          ...(pendingShell.label ? { label: pendingShell.label } : {}),
+          ...(pendingShell.detail ? { detail: pendingShell.detail } : {}),
+          originCallId: callId,
+          ...((pendingShell.startedAt ?? timestamp)
+            ? { startedAt: pendingShell.startedAt ?? timestamp }
+            : {}),
+          state: "running",
+        });
+      }
       return state.tracker.upsertTask({
-        id: `shell-${shellId}`,
+        id: trackerKey,
         kind: "shell",
         ...(pendingShell.label ? { label: pendingShell.label } : {}),
       });
@@ -7519,6 +8930,7 @@ export class CopilotDriver implements AgentDriver {
         continue;
       }
       this.activeTails.delete(tail.nativeId);
+      this.taskProjection.delete(tail.nativeId);
     }
   }
 }

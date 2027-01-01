@@ -12,7 +12,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { version } from "../../package.json";
 import { App } from "./App";
 import * as api from "./api";
-import type { EndpointPublicView, UnifiedSession } from "./types";
+import type {
+  EndpointPublicView,
+  SessionTaskSnapshot,
+  UnifiedSession,
+} from "./types";
 import { mergeEndpointSnapshot } from "./utils/endpointSnapshot";
 
 vi.mock("react-markdown", { spy: true });
@@ -3867,4 +3871,99 @@ it("surfaces the error message when a second 409 background_tasks_running arrive
 
   expect(screen.queryByText("Stale HTTP Title")).toBeNull();
   expect(screen.getAllByText("Fresh SSE Title").length).toBeGreaterThan(0);
+});
+
+it("clears stale downgraded sessionTaskSnapshot on SSE reconnect with afterSeq > 0 when replay_complete arrives without task_state", async () => {
+  const view = await renderLiveConversation({
+    agentId: "copilot",
+    mode: "running",
+    managed: true,
+  });
+
+  // Stream initial tool call + backgrounded result + live running task_state.
+  await act(async () => {
+    view.emit({
+      type: "user_message",
+      id: "u1",
+      turnId: "t1",
+      text: "Run bg job",
+    });
+    view.emit({
+      type: "tool_call",
+      turnId: "t1",
+      callId: "call-bg-1",
+      name: "bash",
+      kind: "command",
+      status: "running",
+      input: { command: "sleep 60" },
+    });
+    view.emit({
+      type: "tool_result",
+      turnId: "t1",
+      callId: "call-bg-1",
+      output: "Started shell 0",
+      backgrounded: true,
+      task: { taskId: "shell-0", kind: "shell" },
+    });
+    view.currentStream().send("task_state", {
+      sessionId: view.row.id,
+      generation: "g-old",
+      revision: 1,
+      tasks: [
+        {
+          id: "shell-0",
+          kind: "shell",
+          nativeTaskId: "0",
+          label: "sleep 60",
+          originCallId: "call-bg-1",
+          state: "running",
+          stateEvidence: "runtime",
+          startedAt: "2026-12-15T00:00:00Z",
+          capabilities: {
+            openTranscript: false,
+            readOutput: false,
+            stop: false,
+          },
+        },
+      ],
+      counts: {
+        backgroundRunning: 1,
+        subagentsRunning: 0,
+        unknown: 0,
+        evidence: "runtime",
+      },
+      truncatedActive: 0,
+      truncatedUnknown: 0,
+      truncatedFinished: 0,
+    } satisfies SessionTaskSnapshot);
+  });
+
+  expect(screen.getByText(/Running in background/)).toBeTruthy();
+
+  // Simulate SSE disconnect (downgrades running -> unknown) followed by EventSource
+  // reconnect (with afterSeq > 0) after the 2s retry timer where the restarted host
+  // has 0 tasks and omits `task_state`.
+  vi.useFakeTimers();
+  const prevStream = view.currentStream();
+  await act(async () => {
+    prevStream.onerror?.();
+  });
+  expect(screen.getByText("No completion recorded")).toBeTruthy();
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2_100);
+  });
+  const reconnectedStream = view.currentStream();
+  expect(reconnectedStream).not.toBe(prevStream);
+  expect(reconnectedStream.url).toContain("afterSeq=3");
+
+  await act(async () => {
+    reconnectedStream.onopen?.();
+    reconnectedStream.send("replay_complete", {});
+  });
+
+  // Snapshot must be cleared so the row reverts from stale downgraded "No completion recorded"
+  // back to the clean no-snapshot fallback ("Started in background").
+  expect(screen.queryByText("No completion recorded")).toBeNull();
+  expect(screen.getByText("Started in background")).toBeTruthy();
 });

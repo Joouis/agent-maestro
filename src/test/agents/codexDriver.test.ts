@@ -459,7 +459,7 @@ suite("CodexDriver Test Suite", () => {
       assert.strictEqual(collabCall.type, "tool_call");
       assert.strictEqual(collabCall.name, "collaboration.list_agents");
       assert.strictEqual(collabCall.kind, "other");
-      assert.strictEqual(collabCall.summary, "Checked agents");
+      assert.strictEqual(collabCall.summary, undefined);
 
       const commentaryMsg = events[11];
       assert.strictEqual(commentaryMsg.type, "assistant_text");

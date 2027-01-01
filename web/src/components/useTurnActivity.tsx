@@ -24,7 +24,12 @@ import type { ReadingPosition } from "./useTranscriptScroll";
 
 export type ToolChoices = Map<
   number,
-  { open: boolean; mode?: "raw" | "diff"; files: DiffChoices }
+  {
+    open: boolean;
+    resultOpen?: boolean;
+    mode?: "raw" | "diff";
+    files: DiffChoices;
+  }
 >;
 export type GroupChoices = Map<number, boolean>;
 interface Choices {
@@ -48,6 +53,9 @@ function restoreChoices(saved: Choices, pending: Choices): Choices {
       files.set(key, { ...files.get(key), ...file });
     tools.set(seq, {
       open: choice.open,
+      ...(choice.resultOpen !== undefined || prior?.resultOpen !== undefined
+        ? { resultOpen: choice.resultOpen ?? prior?.resultOpen }
+        : {}),
       mode: choice.mode ?? (choice.files.size ? "diff" : prior?.mode),
       files,
     });
@@ -210,6 +218,7 @@ export function useTurnActivity(
             (readingKey === workStepReadingKey(s) ||
               (s.kind === "tool" && readingKey === "tools:" + s.callId) ||
               choices.tools.get(s.seq)?.open ||
+              choices.tools.get(s.seq)?.resultOpen ||
               choices.review.get(turn.key)?.get(s.seq)),
         ),
       );

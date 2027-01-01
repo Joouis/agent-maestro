@@ -18,6 +18,7 @@ import type {
   SessionDelta,
   SessionQueueSnapshot,
   SessionStreamEvent,
+  SessionTaskSnapshot,
   TurnFinishedEvent,
   UnifiedEvent,
   UnifiedSession,
@@ -57,6 +58,16 @@ export interface AgentDriver {
   /** Optional hook invoked when a native-queue driver observes a live queue change. */
   setOnQueueStateChanged?(
     cb: ((nativeId: string, queue: SessionQueueSnapshot) => void) | undefined,
+  ): void;
+  /** Synchronous read of cached task projection for non-blocking SSE replay before `replay_complete`. */
+  getCachedTaskSnapshot?(nativeId: string): SessionTaskSnapshot | undefined;
+  /** Async task projection refresh triggered after `replay_complete` (e.g. live RPC or metadata enrichment). */
+  refreshTaskSnapshot?(
+    nativeId: string,
+  ): Promise<SessionTaskSnapshot | undefined>;
+  /** Optional hook invoked when a driver's projected task snapshot structurally changes. */
+  setOnTaskStateChanged?(
+    cb: ((nativeId: string, snapshot: SessionTaskSnapshot) => void) | undefined,
   ): void;
   /** Returns true when this driver currently has a live managed turn running for `nativeId`. */
   hasActiveManagedTurn?(nativeId: string): boolean;

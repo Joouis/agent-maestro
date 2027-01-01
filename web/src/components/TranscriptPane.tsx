@@ -36,6 +36,7 @@ import {
   type SendMessageMode,
   type SessionConfigOptions,
   type SessionQueueSnapshot,
+  type SessionTaskSnapshot,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
@@ -61,6 +62,7 @@ import {
   ActivityText,
   TranscriptBlockView,
   UserMessageBubble,
+  buildTaskLookup,
   buildTranscriptBlocks,
 } from "./TranscriptItem";
 import { TurnFiles } from "./TurnFiles";
@@ -72,6 +74,7 @@ import type { PendingTarget } from "./sessionViews";
 import { type ChangeCache, type EditLink, collectChanges } from "./turnChanges";
 import { type TurnEvidence, indexTurns } from "./turnPresentation";
 import type { EarlierTurns } from "./useEarlierTurns";
+import { useElapsedNow } from "./useElapsedTicker";
 import { useNarrowLayout } from "./useNarrowLayout";
 import type { StartupPhase } from "./useSessionStartup";
 import {
@@ -146,6 +149,7 @@ interface TranscriptPaneProps {
     clientRequestId?: string,
   ) => Promise<void>;
   sessionQueue?: SessionQueueSnapshot | null;
+  taskSnapshot?: SessionTaskSnapshot | null;
   onEnqueueMessage?: (text: string, clientRequestId?: string) => Promise<void>;
   onUpdateQueueItem?: (itemId: string, text: string) => Promise<void>;
   onDeleteQueueItem?: (itemId: string) => Promise<void>;
@@ -233,6 +237,7 @@ export function TranscriptPane({
   onRefreshSession,
   onSendMessage,
   sessionQueue = null,
+  taskSnapshot = null,
   onEnqueueMessage,
   onUpdateQueueItem,
   onDeleteQueueItem,
@@ -449,6 +454,20 @@ export function TranscriptPane({
   );
   const connected =
     connectionState === "connected" && globalConnectionState === "connected";
+  const taskLookup = useMemo(
+    () => buildTaskLookup(taskSnapshot),
+    [taskSnapshot],
+  );
+  const hasRunningTasks = useMemo(
+    () =>
+      Boolean(
+        taskSnapshot?.tasks.some(
+          (t) => t.state === "running" && t.stateEvidence === "runtime",
+        ),
+      ),
+    [taskSnapshot],
+  );
+  const elapsedNowMs = useElapsedNow(hasRunningTasks);
   const turnIndex = useMemo(
     () =>
       indexTurns(events, agentId, isSessionActive, pendingInteractions, {
@@ -456,6 +475,7 @@ export function TranscriptPane({
         activeTurnId: session?.activeTurnId,
         connected,
         replayComplete,
+        taskSnapshot,
       }),
     [
       events,
@@ -466,6 +486,7 @@ export function TranscriptPane({
       session?.activeTurnId,
       connected,
       replayComplete,
+      taskSnapshot,
     ],
   );
   const blocks = useMemo(() => {
@@ -1003,8 +1024,129 @@ export function TranscriptPane({
     sessionId: string;
     link: EditLink;
   }>();
+  const [jumpCallTarget, setJumpCallTarget] = useState<{
+    sessionId: string;
+    callId: string;
+    seq: number;
+  }>();
   const reveal =
     destination?.sessionId === session?.id ? destination?.link : undefined;
+  const activeJumpCall =
+    jumpCallTarget?.sessionId === session?.id ? jumpCallTarget : undefined;
+  const { loadedToolCallIds, loadedToolCallSeqs, noticeBackLinks } =
+    useMemo(() => {
+      const ids = new Set<string>();
+      const seqs = new Map<string, number>();
+      const launchesByTaskKey = new Map<
+        string,
+        Array<{ callId: string; seq: number }>
+      >();
+      const recordLaunch = (key: string, callId: string, seq: number) => {
+        const list = launchesByTaskKey.get(key) ?? [];
+        if (!list.some((item) => item.callId === callId)) {
+          list.push({ callId, seq });
+          launchesByTaskKey.set(key, list);
+        }
+      };
+      const stripTaskPrefix = (id: string): string =>
+        id.replace(/^(?:shell|sub-call|sub|timer)-/, "");
+      for (const ev of events) {
+        if (ev.type === "tool_call") {
+          ids.add(ev.callId);
+          if (!seqs.has(ev.callId)) {
+            seqs.set(ev.callId, ev.seq);
+          }
+          if (ev.task?.taskId) {
+            const callSeq = seqs.get(ev.callId) ?? ev.seq;
+            recordLaunch(ev.task.taskId, ev.callId, callSeq);
+            recordLaunch(stripTaskPrefix(ev.task.taskId), ev.callId, callSeq);
+          }
+        } else if (ev.type === "tool_result" && ev.task?.taskId) {
+          const callSeq = seqs.get(ev.callId);
+          if (callSeq !== undefined) {
+            recordLaunch(ev.task.taskId, ev.callId, callSeq);
+            recordLaunch(stripTaskPrefix(ev.task.taskId), ev.callId, callSeq);
+          }
+        }
+      }
+      // Map each `agent_notice` seq to the latest matching launch call strictly
+      // preceding the notice in transcript order so reused IDs (e.g. Copilot
+      // `shell-0`) never jump forward to a later invocation.
+      const backLinks = new Map<number, string | null>();
+      for (const ev of events) {
+        if (ev.type !== "agent_notice" || !ev.taskId) continue;
+        const candidates =
+          launchesByTaskKey.get(ev.taskId) ??
+          launchesByTaskKey.get(stripTaskPrefix(ev.taskId));
+        let preceding: { callId: string; seq: number } | undefined;
+        if (candidates) {
+          for (const cand of candidates) {
+            if (cand.seq < ev.seq && (!preceding || cand.seq > preceding.seq)) {
+              preceding = cand;
+            }
+          }
+        }
+        if (preceding) {
+          backLinks.set(ev.seq, preceding.callId);
+        } else if (candidates && candidates.length > 0) {
+          // Matching launches exist only AFTER this notice (or launch was outside
+          // the loaded window): suppress jump instead of jumping forward.
+          backLinks.set(ev.seq, null);
+        } else if (taskLookup) {
+          const matched =
+            taskLookup.byId.get(ev.taskId) ??
+            taskLookup.byNativeId.get(ev.taskId) ??
+            taskLookup.byNativeId.get(stripTaskPrefix(ev.taskId));
+          const originCallId = matched?.originCallId;
+          const originSeq = originCallId ? seqs.get(originCallId) : undefined;
+          if (originCallId && originSeq !== undefined && originSeq < ev.seq) {
+            backLinks.set(ev.seq, originCallId);
+          } else {
+            backLinks.set(ev.seq, null);
+          }
+        }
+      }
+      return {
+        loadedToolCallIds: ids,
+        loadedToolCallSeqs: seqs,
+        noticeBackLinks: backLinks,
+      };
+    }, [events, taskLookup]);
+  const handleJumpToCall = useCallback(
+    (callId: string) => {
+      if (!session?.id) return;
+      const match = events.find(
+        (ev) => ev.type === "tool_call" && ev.callId === callId,
+      );
+      if (!match) return;
+      activity.reveal(match.seq);
+      setJumpCallTarget({ sessionId: session.id, callId, seq: match.seq });
+    },
+    [session?.id, events, activity],
+  );
+  useLayoutEffect(() => {
+    if (!activeJumpCall) return;
+    const frame = requestAnimationFrame(() => {
+      const escapedCallId =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(`tool:${activeJumpCall.callId}`)
+          : `tool:${activeJumpCall.callId}`.replace(/"/g, '\\"');
+      const step =
+        contentRef.current?.querySelector<HTMLElement>(
+          `[data-reading-step="${escapedCallId}"]`,
+        ) ??
+        contentRef.current?.querySelector<HTMLElement>(
+          `[data-reading-step^="tool:"][data-reading-seq="${activeJumpCall.seq}"]`,
+        );
+      if (step) {
+        const target = step.querySelector<HTMLElement>("button") ?? step;
+        target.focus({ preventScroll: true });
+        jumpToElement(target);
+      }
+      setJumpCallTarget(undefined);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeJumpCall, contentRef, jumpToElement]);
   useLayoutEffect(() => {
     if (!reveal) return;
     const frame = requestAnimationFrame(() => {
@@ -1952,8 +2094,25 @@ export function TranscriptPane({
                           ? reveal
                           : undefined
                       }
+                      jumpCallSeq={
+                        activeJumpCall &&
+                        block.kind === "work_log" &&
+                        block.steps.some((s) => s.seq === activeJumpCall.seq)
+                          ? activeJumpCall.seq
+                          : undefined
+                      }
+                      loadedToolCallIds={loadedToolCallIds}
+                      loadedToolCallSeqs={loadedToolCallSeqs}
+                      noticeBackLinkCallId={
+                        block.kind === "agent_notice"
+                          ? noticeBackLinks.get(block.seq)
+                          : undefined
+                      }
                       now={todayDate}
                       resolvedTheme={resolvedTheme}
+                      taskLookup={taskLookup}
+                      elapsedNowMs={elapsedNowMs}
+                      onJumpToCall={handleJumpToCall}
                       isStreaming={
                         session.status === "running" &&
                         !foregroundWaitingForApproval &&

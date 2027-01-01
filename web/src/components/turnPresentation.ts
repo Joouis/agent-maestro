@@ -2,6 +2,8 @@ import { codexVisibleProse } from "../../../src/agents/codexVisualization";
 import {
   type AgentId,
   type PendingInteraction,
+  type SessionTask,
+  type SessionTaskSnapshot,
   type TurnCompletion,
   type TurnOutcome,
   type UnifiedEvent,
@@ -35,6 +37,11 @@ export interface TurnEvidence {
   outcomes?: readonly TurnOutcome[];
   replayComplete?: boolean;
   connected?: boolean;
+  taskSnapshot?: SessionTaskSnapshot | null;
+}
+
+function isTerminalTaskState(state: SessionTask["state"]): boolean {
+  return state === "completed" || state === "failed" || state === "cancelled";
 }
 export function requestId(agent: AgentId | undefined, id?: string) {
   return agent !== "copilot" || id?.startsWith("copilot-interaction:")
@@ -69,6 +76,16 @@ export function indexTurns(
   const unresolved = new Set<number>();
   const copilotSteps = new Set<Turn>();
   const openAgy = new Set<string>();
+  const taskById = new Map<string, SessionTask>();
+  const taskByOriginCallId = new Map<string, SessionTask>();
+  if (evidence.taskSnapshot) {
+    for (const task of evidence.taskSnapshot.tasks) {
+      taskById.set(task.id, task);
+      if (task.originCallId && !taskByOriginCallId.has(task.originCallId)) {
+        taskByOriginCallId.set(task.originCallId, task);
+      }
+    }
+  }
   let overlap = false;
   let current: Turn | undefined;
   let start: { id?: string } | undefined;
@@ -170,11 +187,53 @@ export function indexTurns(
         openAgy.delete(e.callId);
         unresolved.delete(call.seq);
         if (original) owners.set(e.seq, original);
-        if (
-          e.backgrounded ||
-          (agent === "antigravity" && e.backgrounded !== false)
-        )
-          exposed.add(call.seq);
+        const refId = e.task?.taskId ?? call.task?.taskId;
+        const resolveResultTask = (): {
+          task?: SessionTask;
+          superseded: boolean;
+        } => {
+          const byOrigin = taskByOriginCallId.get(e.callId);
+          if (byOrigin) return { task: byOrigin, superseded: false };
+          if (!refId) return { superseded: false };
+          const byId = taskById.get(refId);
+          if (byId) {
+            if (!byId.originCallId || byId.originCallId === e.callId) {
+              return { task: byId, superseded: false };
+            }
+            // Task ID was reused by a newer launch call: do not keep this
+            // earlier superseded invocation permanently exposed.
+            return { superseded: true };
+          }
+          return { superseded: false };
+        };
+        const { task: resolvedTask, superseded } = resolveResultTask();
+        // Keep unresolved (`running` / `unknown`) background shells, timers,
+        // and subagents outside turn folding; once confirmed terminal in
+        // `SessionTaskSnapshot` (or superseded by a newer reuse of the same
+        // task ID), let them fold cleanly with their turn.
+        if (resolvedTask) {
+          if (!isTerminalTaskState(resolvedTask.state)) {
+            exposed.add(call.seq);
+          }
+        } else {
+          const taskRef = e.task ?? call.task;
+          const isCompletedInlineShell =
+            !e.backgrounded &&
+            taskRef?.kind === "shell" &&
+            (e.exitCode !== undefined ||
+              e.isError === true ||
+              call.status === "done" ||
+              call.status === "error");
+          if (
+            !superseded &&
+            !isCompletedInlineShell &&
+            (e.backgrounded ||
+              Boolean(taskRef) ||
+              (agent === "antigravity" && e.backgrounded !== false))
+          ) {
+            exposed.add(call.seq);
+          }
+        }
         if (e.approval || questions?.has(e.callId)) boundary();
         continue;
       }

@@ -305,7 +305,7 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
       (e) => e.type === "tool_call" && e.callId === "call-read-bash",
     );
     assert.ok(readCall && readCall.type === "tool_call");
-    assert.strictEqual(readCall.summary, "Read output (shell 0)");
+    assert.strictEqual(readCall.summary, "shell 0");
     assert.strictEqual(readCall.kind, "other");
 
     const readResult = events.find(
@@ -319,19 +319,19 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
       (e) => e.type === "tool_call" && e.callId === "call-stop-bash",
     );
     assert.ok(stopCall && stopCall.type === "tool_call");
-    assert.strictEqual(stopCall.summary, "Stopped shell 0");
+    assert.strictEqual(stopCall.summary, "shell 0");
 
     const listCall = events.find(
       (e) => e.type === "tool_call" && e.callId === "call-list-bash",
     );
     assert.ok(listCall && listCall.type === "tool_call");
-    assert.strictEqual(listCall.summary, "Listed shells");
+    assert.strictEqual(listCall.summary, undefined);
 
     const writeCall = events.find(
       (e) => e.type === "tool_call" && e.callId === "call-write-bash",
     );
     assert.ok(writeCall && writeCall.type === "tool_call");
-    assert.strictEqual(writeCall.summary, "Sent input to shell 0");
+    assert.strictEqual(writeCall.summary, "shell 0");
 
     // Genuine failing bash call still extracts exitCode and sets isError: true.
     const syncResult = events.find(
@@ -825,24 +825,24 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
       .filter((e) => e.type === "tool_call")
       .map((e) => ({ name: e.name, kind: e.kind, summary: e.summary }));
     assert.deepStrictEqual(summaries, [
-      { name: "manage_task", kind: "other", summary: "Checked task task-2" },
-      { name: "manage_task", kind: "other", summary: "Listed tasks" },
-      { name: "manage_task", kind: "other", summary: "Stopped task task-2" },
+      { name: "manage_task", kind: "other", summary: "status task-2" },
+      { name: "manage_task", kind: "other", summary: "list" },
+      { name: "manage_task", kind: "other", summary: "stop task-2" },
       {
         name: "schedule",
         kind: "other",
-        summary: "Scheduled reminder: Check deploy status",
+        summary: "Check deploy status",
       },
-      { name: "manage_subagents", kind: "other", summary: "Checked subagents" },
+      { name: "manage_subagents", kind: "other", summary: "list" },
       {
         name: "send_message",
         kind: "other",
-        summary: "Messaged agent child-1",
+        summary: "child-1",
       },
       {
         name: "define_subagent",
         kind: "other",
-        summary: "Defined subagent verifier",
+        summary: "verifier",
       },
     ]);
 
