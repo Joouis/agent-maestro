@@ -9,6 +9,7 @@ import type {
   EnqueueSessionMessageResult,
   InteractionReply,
   PendingInteraction,
+  ReadTaskOutputOptions,
   ReplyLookup,
   ReplyStatus,
   ResumeSessionQueueInput,
@@ -19,6 +20,9 @@ import type {
   SessionQueueSnapshot,
   SessionStreamEvent,
   SessionTaskSnapshot,
+  StopTaskInput,
+  StopTaskResult,
+  TaskOutputResult,
   TurnFinishedEvent,
   UnifiedEvent,
   UnifiedSession,
@@ -107,6 +111,18 @@ export interface AgentDriver {
   setOnTaskStateChanged?(
     cb: ((nativeId: string, snapshot: SessionTaskSnapshot) => void) | undefined,
   ): void;
+  /** Read bounded plain-text tail output for a background task owned by `nativeId`. */
+  readTaskOutput?(
+    nativeId: string,
+    taskId: string,
+    options?: ReadTaskOutputOptions,
+  ): Promise<TaskOutputResult>;
+  /** Deterministically stop a managed background shell or interrupt a managed child turn. */
+  stopTask?(
+    nativeId: string,
+    taskId: string,
+    input: StopTaskInput,
+  ): Promise<StopTaskResult>;
   /** Returns true when this driver currently has a live managed turn running for `nativeId`. */
   hasActiveManagedTurn?(nativeId: string): boolean;
   /** Returns true when `nativeId` ended its turn waiting for a text reply to a native question (e.g. Agy `ask_question`). */
@@ -188,6 +204,12 @@ export interface AgentDriver {
     nativeId: string,
     patch: UpdateSessionConfigInput,
   ): Promise<UnifiedSession>;
+  /**
+   * Optional child-aware existence check for `readTaskOutput` when a driver
+   * intentionally hides isolated subagent conversations from `getSession()`
+   * (e.g. Antigravity child conversations with nested `task-N.log` outputs).
+   */
+  hasTaskOutputOwner?(nativeId: string): Promise<boolean>;
   /**
    * Hint that a viewer is actively watching this session so the driver can
    * keep a lightweight incremental tail on files outside the default hot

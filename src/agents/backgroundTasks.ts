@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import {
+  DEFAULT_TASK_OUTPUT_BYTES,
+  MAX_TASK_OUTPUT_BYTES,
+  decodeBoundedUtf8Tail,
+} from "./drivers/pathSafety";
+import {
   type AgentCapabilities,
   SAFE_TASK_ID_PATTERN,
   type SessionActivitySummary,
@@ -8,6 +13,7 @@ import {
   type SessionTaskCapabilities,
   type SessionTaskSnapshot,
   type SessionTaskUsage,
+  type TaskOutputResult,
   type UnifiedEvent,
   type UnifiedSession,
 } from "./types";
@@ -1333,4 +1339,256 @@ export class SessionTaskProjectionStore {
   clear(): void {
     this.entries.clear();
   }
+}
+
+/**
+ * Slices a plain-text string down to its final `tailBytes` UTF-8 bytes
+ * (clamped to `[1, MAX_TASK_OUTPUT_BYTES]`), rejecting NUL binary bytes and
+ * trimming any split leading UTF-8 continuation bytes.
+ */
+export function sliceTextOutputTail(
+  text: string,
+  tailBytes = DEFAULT_TASK_OUTPUT_BYTES,
+): TaskOutputResult {
+  const full = Buffer.from(text, "utf8");
+  const totalBytes = full.length;
+  if (totalBytes === 0) {
+    return { content: "", truncated: false, totalBytes: 0 };
+  }
+  const clampedTail = Math.min(
+    MAX_TASK_OUTPUT_BYTES,
+    Math.max(1, Math.floor(tailBytes)),
+  );
+  const start = Math.max(0, totalBytes - clampedTail);
+  return decodeBoundedUtf8Tail(
+    full.subarray(start),
+    totalBytes,
+    start > 0,
+    clampedTail,
+  );
+}
+
+/**
+ * Bounded per-task UTF-8 ring buffer for live streamed background shell output
+ * (Codex `item/commandExecution/outputDelta`, Copilot `tool.shell_output`).
+ * Hard-capped at `MAX_TASK_OUTPUT_BYTES` (256 KiB) in a single circular byte
+ * buffer (O(1) per-byte append with zero chunk-array overhead or `shift()`
+ * storms under sustained 1-byte deltas) while tracking cumulative `totalBytes`
+ * observed across the task's lifetime.
+ */
+export class BoundedTaskOutputBuffer {
+  private readonly maxBytes: number;
+  private ring: Buffer | null = null;
+  /** Write head index in `[0, ring.length)`. */
+  private writePos = 0;
+  /** Number of valid bytes currently stored in `ring` (`<= maxBytes`). */
+  private storedBytes = 0;
+  private totalBytesObserved = 0;
+
+  constructor(maxBytes = MAX_TASK_OUTPUT_BYTES) {
+    this.maxBytes = Math.min(
+      MAX_TASK_OUTPUT_BYTES,
+      Math.max(1, Math.floor(maxBytes)),
+    );
+  }
+
+  get totalBytes(): number {
+    return this.totalBytesObserved;
+  }
+
+  append(text: string): void {
+    if (!text) {
+      return;
+    }
+    const buf = Buffer.from(text, "utf8");
+    if (buf.length === 0) {
+      return;
+    }
+    this.appendRaw(buf);
+  }
+
+  private ensureRingCapacity(neededBytes: number): Buffer {
+    const target = Math.min(this.maxBytes, Math.max(4096, neededBytes));
+    if (!this.ring) {
+      const cap = Math.min(this.maxBytes, nextPowerOfTwo(target));
+      this.ring = Buffer.allocUnsafe(cap);
+      this.writePos = 0;
+      this.storedBytes = 0;
+      return this.ring;
+    }
+    if (this.ring.length >= this.maxBytes || neededBytes <= this.ring.length) {
+      return this.ring;
+    }
+    const newCap = Math.min(this.maxBytes, nextPowerOfTwo(target));
+    const next = Buffer.allocUnsafe(newCap);
+    this.copyStoredTo(next, 0);
+    this.ring = next;
+    this.writePos = this.storedBytes;
+    return this.ring;
+  }
+
+  /** Copies all `storedBytes` in chronological order into `dest` starting at `destOffset`. */
+  private copyStoredTo(dest: Buffer, destOffset: number): void {
+    if (!this.ring || this.storedBytes === 0) {
+      return;
+    }
+    const cap = this.ring.length;
+    const start = (this.writePos - this.storedBytes + cap) % cap;
+    const firstLen = Math.min(this.storedBytes, cap - start);
+    this.ring.copy(dest, destOffset, start, start + firstLen);
+    if (firstLen < this.storedBytes) {
+      this.ring.copy(
+        dest,
+        destOffset + firstLen,
+        0,
+        this.storedBytes - firstLen,
+      );
+    }
+  }
+
+  /** Returns a contiguous copy of all currently stored bytes in chronological order. */
+  private snapshotBytes(): Buffer {
+    if (!this.ring || this.storedBytes === 0) {
+      return Buffer.alloc(0);
+    }
+    const out = Buffer.allocUnsafe(this.storedBytes);
+    this.copyStoredTo(out, 0);
+    return out;
+  }
+
+  private appendRaw(buf: Buffer): void {
+    if (buf.length === 0) {
+      return;
+    }
+    this.totalBytesObserved += buf.length;
+    if (buf.length >= this.maxBytes) {
+      const ring = this.ensureRingCapacity(this.maxBytes);
+      buf.copy(ring, 0, buf.length - this.maxBytes, buf.length);
+      this.storedBytes = this.maxBytes;
+      this.writePos = 0;
+      return;
+    }
+    const ring = this.ensureRingCapacity(this.storedBytes + buf.length);
+    const cap = ring.length;
+    const firstLen = Math.min(buf.length, cap - this.writePos);
+    buf.copy(ring, this.writePos, 0, firstLen);
+    if (firstLen < buf.length) {
+      buf.copy(ring, 0, firstLen, buf.length);
+    }
+    this.writePos = (this.writePos + buf.length) % cap;
+    this.storedBytes = Math.min(this.maxBytes, this.storedBytes + buf.length);
+  }
+
+  /**
+   * Prepends raw buffered bytes and cumulative byte counts from an earlier
+   * buffer (e.g. migrating placeholder `callId` output ahead of `shellId`
+   * output) without UTF-8 decoding or NUL-byte exceptions.
+   */
+  prependBuffer(earlier: BoundedTaskOutputBuffer): void {
+    if (earlier.totalBytesObserved === 0) {
+      return;
+    }
+    const combinedTotal = earlier.totalBytesObserved + this.totalBytesObserved;
+    const currentBytes = this.snapshotBytes();
+    const earlierBytes = earlier.snapshotBytes();
+    const keepCurrent = currentBytes.subarray(
+      Math.max(0, currentBytes.length - this.maxBytes),
+    );
+    const earlierBudget = Math.max(0, this.maxBytes - keepCurrent.length);
+    const keepEarlier =
+      earlierBudget > 0
+        ? earlierBytes.subarray(
+            Math.max(0, earlierBytes.length - earlierBudget),
+          )
+        : Buffer.alloc(0);
+    const combinedLen = keepEarlier.length + keepCurrent.length;
+    if (combinedLen > 0) {
+      const ring = this.ensureRingCapacity(combinedLen);
+      if (keepEarlier.length > 0) {
+        keepEarlier.copy(ring, 0);
+      }
+      if (keepCurrent.length > 0) {
+        keepCurrent.copy(ring, keepEarlier.length);
+      }
+      this.storedBytes = combinedLen;
+      this.writePos = combinedLen % ring.length;
+    }
+    this.totalBytesObserved = combinedTotal;
+  }
+
+  /**
+   * Reconciles a completed command's full `aggregatedOutput` against already
+   * streamed bytes (e.g. when a connection resumed mid-command and captured
+   * only post-resume deltas). Preserves a fuller live buffer when the final
+   * aggregate is truncated, avoids duplicating already-streamed suffixes, and
+   * fills in missing pre-resume prefix bytes when the aggregate ends with the
+   * streamed bytes (or contains strictly more bytes).
+   */
+  reconcileCompletedOutput(aggregatedOutput: string): void {
+    if (!aggregatedOutput) {
+      return;
+    }
+    const aggBuf = Buffer.from(aggregatedOutput, "utf8");
+    if (aggBuf.length === 0) {
+      return;
+    }
+    if (this.totalBytesObserved === 0) {
+      this.appendRaw(aggBuf);
+      return;
+    }
+    // If streamed output already observed at least as many bytes as the final
+    // aggregate, keep the fuller streamed buffer (the aggregate may be capped).
+    if (this.totalBytesObserved >= aggBuf.length) {
+      return;
+    }
+    // Replace with the fuller aggregate when the live buffer is smaller than
+    // the completed output (e.g. post-resume tail or missed early deltas).
+    const ring = this.ensureRingCapacity(
+      Math.min(aggBuf.length, this.maxBytes),
+    );
+    const start = Math.max(0, aggBuf.length - this.maxBytes);
+    const copyLen = aggBuf.length - start;
+    aggBuf.copy(ring, 0, start, aggBuf.length);
+    this.storedBytes = copyLen;
+    this.writePos = copyLen % ring.length;
+    this.totalBytesObserved = aggBuf.length;
+  }
+
+  readTail(tailBytes = DEFAULT_TASK_OUTPUT_BYTES): TaskOutputResult {
+    if (this.totalBytesObserved === 0 || this.storedBytes === 0 || !this.ring) {
+      return {
+        content: "",
+        truncated: this.totalBytesObserved > 0,
+        totalBytes: this.totalBytesObserved,
+      };
+    }
+    const clampedTail = Math.min(
+      this.maxBytes,
+      Math.max(1, Math.floor(tailBytes)),
+    );
+    const len = Math.min(this.storedBytes, clampedTail);
+    const cap = this.ring.length;
+    const start = (this.writePos - len + cap) % cap;
+    const slice = Buffer.allocUnsafe(len);
+    const firstLen = Math.min(len, cap - start);
+    this.ring.copy(slice, 0, start, start + firstLen);
+    if (firstLen < len) {
+      this.ring.copy(slice, firstLen, 0, len - firstLen);
+    }
+    const truncated = this.totalBytesObserved > slice.length;
+    return decodeBoundedUtf8Tail(
+      slice,
+      this.totalBytesObserved,
+      truncated,
+      clampedTail,
+    );
+  }
+}
+
+function nextPowerOfTwo(n: number): number {
+  let p = 1;
+  while (p < n) {
+    p <<= 1;
+  }
+  return p;
 }

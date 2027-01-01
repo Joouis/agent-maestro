@@ -50,6 +50,7 @@ interface InteractionCardProps {
   drafts: ReplyDrafts;
   interaction: PendingInteraction;
   onRespond: (requestId: string, reply: InteractionReply) => Promise<void>;
+  onOpenOrigin?: (interaction: PendingInteraction) => void;
 }
 
 interface RequestCardProps extends InteractionCardProps {
@@ -132,6 +133,7 @@ function ApprovalCard({
   interaction,
   hasComposerStop,
   onRespond,
+  onOpenOrigin,
   inline,
   drafts,
   signature,
@@ -237,14 +239,25 @@ function ApprovalCard({
           Approval needed
         </div>
       )}
-      {originText && (
-        <p
-          data-testid="interaction-origin-label"
-          className="mb-1.5 wrap-anywhere text-xs font-medium text-slate-600 dark:text-slate-400"
-        >
-          {originText}
-        </p>
-      )}
+      {originText &&
+        (onOpenOrigin ? (
+          <button
+            type="button"
+            data-testid="interaction-origin-label"
+            onClick={() => onOpenOrigin(interaction)}
+            className="mb-1.5 inline-flex items-center gap-1 rounded-md border border-indigo-200/80 bg-indigo-50/70 px-2 py-0.5 text-xs font-medium text-indigo-700 transition-colors hover:bg-indigo-100 wrap-anywhere dark:border-indigo-400/30 dark:bg-indigo-950/40 dark:text-indigo-200 dark:hover:bg-indigo-900/50"
+          >
+            <span>{originText}</span>
+            <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
+          </button>
+        ) : (
+          <p
+            data-testid="interaction-origin-label"
+            className="mb-1.5 wrap-anywhere text-xs font-medium text-slate-600 dark:text-slate-400"
+          >
+            {originText}
+          </p>
+        ))}
       <div className="flex items-start gap-2 text-sm font-semibold text-slate-700 dark:text-slate-100">
         <Icon className="podium-pending-icon mt-0.5 size-4 shrink-0" />
         <span className="min-w-0 wrap-anywhere">{interaction.title}</span>
@@ -463,6 +476,7 @@ function UserInputCard({
   interaction,
   hasComposerStop,
   onRespond,
+  onOpenOrigin,
   drafts,
   signature,
   draft,
@@ -708,14 +722,25 @@ function UserInputCard({
         ref={scrollContainerRef}
         className="min-h-0 min-w-0 overflow-y-auto scroll-py-1 px-4 pt-3.5 pb-3.5 sm:px-5 sm:pt-4 sm:pb-4 max-lg:overscroll-y-contain"
       >
-        {originText && (
-          <p
-            data-testid="interaction-origin-label"
-            className="mb-2 wrap-anywhere text-xs font-medium text-slate-600 dark:text-slate-400"
-          >
-            {originText}
-          </p>
-        )}
+        {originText &&
+          (onOpenOrigin ? (
+            <button
+              type="button"
+              data-testid="interaction-origin-label"
+              onClick={() => onOpenOrigin(interaction)}
+              className="mb-2 inline-flex items-center gap-1 rounded-md border border-indigo-200/80 bg-indigo-50/70 px-2 py-0.5 text-xs font-medium text-indigo-700 transition-colors hover:bg-indigo-100 wrap-anywhere dark:border-indigo-400/30 dark:bg-indigo-950/40 dark:text-indigo-200 dark:hover:bg-indigo-900/50"
+            >
+              <span>{originText}</span>
+              <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
+            </button>
+          ) : (
+            <p
+              data-testid="interaction-origin-label"
+              className="mb-2 wrap-anywhere text-xs font-medium text-slate-600 dark:text-slate-400"
+            >
+              {originText}
+            </p>
+          ))}
         {showHeader && (
           <QuestionStepHeader
             label={meaningfulHeader}

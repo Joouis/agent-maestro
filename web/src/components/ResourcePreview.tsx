@@ -14,6 +14,7 @@ import {
   Monitor,
   RefreshCw,
   ShieldAlert,
+  Terminal,
   X,
   ZoomIn,
   ZoomOut,
@@ -31,11 +32,16 @@ import {
   ApiError,
   type FilePreview,
   fetchPreview,
+  fetchTaskOutput,
   isAuthOrOriginError,
   updateWorkspaceAccess,
 } from "../api";
 import type { ResolvedTheme } from "../theme";
-import { getEndpointIdFromSessionId } from "../types";
+import {
+  type SessionTaskSnapshot,
+  type TaskOutputResult,
+  getEndpointIdFromSessionId,
+} from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { MarkdownContent } from "./MarkdownContent";
 import { PreviewSource } from "./PreviewSource";
@@ -421,6 +427,7 @@ export function ResourcePreview({
   onAuthError,
   ownerReady = true,
   canUpdateAccess = false,
+  taskSnapshot,
 }: {
   entry: Entry;
   preview: ReturnType<typeof useResourcePreview>;
@@ -431,15 +438,47 @@ export function ResourcePreview({
   onAuthError: (error: unknown) => void;
   ownerReady?: boolean;
   canUpdateAccess?: boolean;
+  taskSnapshot?: SessionTaskSnapshot | null;
 }) {
   const { link } = entry;
-  const path = link.kind === "localServer" ? "" : link.path;
+  const isTaskOutput = link.kind === "taskOutput";
+  const effectiveSessionId =
+    isTaskOutput && link.sessionId ? link.sessionId : sessionId;
+  const path =
+    link.kind === "localServer" || link.kind === "taskOutput" ? "" : link.path;
   const interactive = link.kind === "visualization";
   const dismissPreview = interactive ? preview.close : preview.back;
-  const fileName = path.split(/[\\/]/).pop() || "Local server";
+  const fileName = isTaskOutput
+    ? link.label
+    : path.split(/[\\/]/).pop() || "Local server";
   const view = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLButtonElement>(null);
+  const onAuthErrorRef = useRef(onAuthError);
+  onAuthErrorRef.current = onAuthError;
   const [file, setFile] = useState<FilePreview>();
+  const [taskOutput, setTaskOutput] = useState<TaskOutputResult>();
+  const [taskOutputRefreshing, setTaskOutputRefreshing] = useState(false);
+  const [taskOutputFetchNonce, setTaskOutputFetchNonce] = useState(0);
+  const [taskOutputPollCycle, setTaskOutputPollCycle] = useState(0);
+  const taskOutputInFlightRef = useRef(false);
+  const hasAuthoritativeTaskSnapshot = Boolean(
+    link.kind === "taskOutput" &&
+    taskSnapshot &&
+    taskSnapshot.sessionId === effectiveSessionId,
+  );
+  const liveTask =
+    link.kind === "taskOutput" && hasAuthoritativeTaskSnapshot
+      ? taskSnapshot!.tasks.find((t) => t.id === link.taskId)
+      : undefined;
+  const isTaskRunning = isTaskOutput
+    ? hasAuthoritativeTaskSnapshot
+      ? liveTask?.state === "running"
+      : Boolean(link.running)
+    : false;
+  const [autoFollow, setAutoFollow] = useState(
+    () => isTaskOutput && Boolean(link.running),
+  );
+  const prevIsTaskRunningRef = useRef(isTaskRunning);
   const [error, setError] = useState<string | ApiError>("");
   // Only a rendered Markdown document can open a nested file.
   const [raw, setRaw] = useState(
@@ -448,6 +487,11 @@ export function ResourcePreview({
   const [zoom, setZoom] = useState(false);
   const [staticOnly, setStaticOnly] = useState(false);
   const reload = () => {
+    if (isTaskOutput) {
+      setError("");
+      setTaskOutputFetchNonce((n) => n + 1);
+      return;
+    }
     setStaticOnly(false);
     setFile(undefined);
     setError("");
@@ -471,7 +515,14 @@ export function ResourcePreview({
   };
   useEffect(() => {
     // A reconnect pauses reads. Keep a loaded preview mounted for the same owner.
-    if (link.kind === "localServer" || !ownerReady || file || error) return;
+    if (
+      link.kind === "localServer" ||
+      link.kind === "taskOutput" ||
+      !ownerReady ||
+      file ||
+      error
+    )
+      return;
     const controller = new AbortController();
     let closed = false;
     const timer = window.setTimeout(() => controller.abort(), 30000);
@@ -534,6 +585,159 @@ export function ResourcePreview({
       window.clearTimeout(timer);
     };
   }, [sessionId, ownerNodeId, link, ownerReady, file, error, onAuthError]);
+
+  const taskOutputTaskId = link.kind === "taskOutput" ? link.taskId : "";
+  useEffect(() => {
+    if (!isTaskOutput || !taskOutputTaskId || !ownerReady) return;
+    const controller = new AbortController();
+    let closed = false;
+    const timer = window.setTimeout(() => controller.abort(), 30000);
+    taskOutputInFlightRef.current = true;
+    setTaskOutputRefreshing(true);
+    void fetchTaskOutput(
+      effectiveSessionId,
+      taskOutputTaskId,
+      { ownerNodeId },
+      controller.signal,
+    )
+      .then((result) => {
+        if (closed) return;
+        setTaskOutput(result);
+        setError("");
+      })
+      .catch((err) => {
+        if (closed) return;
+        if (isAuthOrOriginError(err)) onAuthErrorRef.current(err);
+        setError(
+          controller.signal.aborted
+            ? "Task output timed out. Try again."
+            : err instanceof ApiError
+              ? err
+              : "Could not load task output.",
+        );
+      })
+      .finally(() => {
+        window.clearTimeout(timer);
+        if (!closed) {
+          taskOutputInFlightRef.current = false;
+          setTaskOutputRefreshing(false);
+          setTaskOutputPollCycle((c) => c + 1);
+        }
+      });
+    return () => {
+      closed = true;
+      taskOutputInFlightRef.current = false;
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [
+    isTaskOutput,
+    effectiveSessionId,
+    taskOutputTaskId,
+    ownerNodeId,
+    ownerReady,
+    taskOutputFetchNonce,
+  ]);
+
+  // Trigger one final refresh when a followed task transitions from running to finished.
+  useEffect(() => {
+    const wasRunning = prevIsTaskRunningRef.current;
+    prevIsTaskRunningRef.current = isTaskRunning;
+    if (
+      isTaskOutput &&
+      ownerReady &&
+      autoFollow &&
+      wasRunning &&
+      !isTaskRunning
+    ) {
+      setTaskOutputFetchNonce((n) => n + 1);
+    }
+  }, [isTaskOutput, ownerReady, autoFollow, isTaskRunning]);
+
+  // Bounded 2s auto-follow while the task is actively running and visible.
+  // Schedules the next poll only AFTER the prior fetch settles so slow (>2s)
+  // remote reads are never aborted in a loop.
+  useEffect(() => {
+    if (
+      !isTaskOutput ||
+      !autoFollow ||
+      !isTaskRunning ||
+      !ownerReady ||
+      taskOutputRefreshing
+    ) {
+      return;
+    }
+    let timer: number | undefined;
+    const schedule = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        if (
+          document.visibilityState === "visible" &&
+          !taskOutputInFlightRef.current
+        ) {
+          setTaskOutputFetchNonce((n) => n + 1);
+        }
+      }, 2000);
+    };
+    if (document.visibilityState === "visible") {
+      schedule();
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        if (!taskOutputInFlightRef.current) {
+          setTaskOutputFetchNonce((n) => n + 1);
+        }
+      } else if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [
+    isTaskOutput,
+    autoFollow,
+    isTaskRunning,
+    ownerReady,
+    taskOutputRefreshing,
+    taskOutputPollCycle,
+  ]);
+
+  const lastScrolledOutputRef = useRef<{
+    content: string;
+    totalBytes?: number;
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (!isTaskOutput || !autoFollow) {
+      lastScrolledOutputRef.current = null;
+      return;
+    }
+    if (!taskOutput) return;
+    const prev = lastScrolledOutputRef.current;
+    if (
+      prev &&
+      prev.content === taskOutput.content &&
+      prev.totalBytes === taskOutput.totalBytes
+    ) {
+      return;
+    }
+    lastScrolledOutputRef.current = {
+      content: taskOutput.content,
+      totalBytes: taskOutput.totalBytes,
+    };
+    const el = view.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [isTaskOutput, autoFollow, taskOutput]);
   const dismissOnEscape = (event?: KeyboardEvent) => {
     if (
       !event?.defaultPrevented &&
@@ -585,14 +789,15 @@ export function ResourcePreview({
     );
   };
   const nested = preview.depth > 1;
-  const icon =
-    link.kind === "localServer" || interactive || html ? (
-      <Globe className="size-4" />
-    ) : file?.kind === "image" ? (
-      <ImageIcon className="size-4" />
-    ) : (
-      <FileText className="size-4" />
-    );
+  const icon = isTaskOutput ? (
+    <Terminal className="size-4" />
+  ) : link.kind === "localServer" || interactive || html ? (
+    <Globe className="size-4" />
+  ) : file?.kind === "image" ? (
+    <ImageIcon className="size-4" />
+  ) : (
+    <FileText className="size-4" />
+  );
   return (
     <aside
       aria-label="Resource preview"
@@ -614,23 +819,42 @@ export function ResourcePreview({
         <div className="min-w-0 flex-1">
           <h2
             className="truncate text-sm font-semibold"
-            title={file?.path ?? path}
+            title={isTaskOutput ? link.label : (file?.path ?? path)}
           >
             {fileName}
           </h2>
           <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
             {host} ·{" "}
-            {staticOnly
-              ? sourceOnly
-                ? "HTML source"
-                : "Static preview"
-              : interactive
-                ? "Interactive preview"
-                : path
-                  ? "Current file"
-                  : "Local server"}
+            {isTaskOutput
+              ? isTaskRunning
+                ? "Task output (running)"
+                : "Task output"
+              : staticOnly
+                ? sourceOnly
+                  ? "HTML source"
+                  : "Static preview"
+                : interactive
+                  ? "Interactive preview"
+                  : path
+                    ? "Current file"
+                    : "Local server"}
           </div>
         </div>
+        {isTaskOutput && isTaskRunning && (
+          <button
+            type="button"
+            aria-pressed={autoFollow}
+            data-testid="task-output-autofollow"
+            className={`${control} px-2 ${
+              autoFollow
+                ? "text-indigo-600 dark:text-indigo-300"
+                : "text-slate-500 dark:text-slate-400"
+            }`}
+            onClick={() => setAutoFollow((v) => !v)}
+          >
+            {autoFollow ? "Following" : "Follow"}
+          </button>
+        )}
         {!sourceOnly &&
           (file?.kind === "markdown" ||
             file?.kind === "visualization" ||
@@ -657,15 +881,27 @@ export function ResourcePreview({
             )}
           </button>
         )}
-        {path && (file || error) && (
+        {((path && (file || error)) || isTaskOutput) && (
           <button
             type="button"
-            aria-label="Refresh preview"
-            disabled={savingAccess || !ownerReady}
+            aria-label={
+              isTaskOutput ? "Refresh task output" : "Refresh preview"
+            }
+            disabled={
+              savingAccess ||
+              !ownerReady ||
+              (isTaskOutput && taskOutputRefreshing)
+            }
             className={control}
             onClick={reload}
           >
-            <RefreshCw className="size-4" />
+            <RefreshCw
+              className={`size-4 ${
+                isTaskOutput && taskOutputRefreshing
+                  ? "motion-safe:animate-spin"
+                  : ""
+              }`}
+            />
           </button>
         )}
         {nested && (
@@ -679,6 +915,18 @@ export function ResourcePreview({
           </button>
         )}
       </header>
+      {isTaskOutput && taskOutput?.truncated && (
+        <div
+          data-testid="task-output-truncated-notice"
+          className="border-b border-slate-200 px-4 py-2 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-400"
+        >
+          Showing the latest bounded output tail
+          {taskOutput.totalBytes !== undefined
+            ? ` (${taskOutput.totalBytes.toLocaleString()} bytes total)`
+            : ""}
+          . Older output is omitted.
+        </div>
+      )}
       {!raw && (staticOnly || (html?.scripts && !html.needsScripts)) && (
         <div className="border-b border-slate-200 px-4 py-2 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
           {staticOnly
@@ -691,7 +939,69 @@ export function ResourcePreview({
         className="min-h-0 flex-1 overflow-auto overscroll-contain"
         data-preview-body=""
       >
-        {link.kind === "localServer" ? (
+        {isTaskOutput ? (
+          error && !taskOutput ? (
+            <div
+              role="alert"
+              className="mx-auto flex max-w-sm flex-col items-center gap-3 px-6 py-16 text-center text-sm wrap-anywhere"
+            >
+              <p>{typeof error === "string" ? error : error.message}</p>
+              <button
+                type="button"
+                onClick={reload}
+                className="inline-flex min-h-10 items-center rounded-xl border border-slate-300 bg-white px-4 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Try again
+              </button>
+            </div>
+          ) : !taskOutput ? (
+            <div
+              role="status"
+              className="flex items-center justify-center gap-2 py-16 text-sm text-slate-500"
+            >
+              <Loader2 className="size-4 motion-safe:animate-spin" />
+              {ownerReady
+                ? "Loading task output…"
+                : "Waiting for the session computer…"}
+            </div>
+          ) : taskOutput.content.length === 0 ? (
+            <>
+              {error && (
+                <div
+                  role="alert"
+                  className="border-b border-amber-200 bg-amber-50/80 px-4 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+                >
+                  {typeof error === "string" ? error : error.message}
+                </div>
+              )}
+              <div
+                data-testid="task-output-empty"
+                className="mx-auto max-w-sm px-6 py-16 text-center text-sm text-slate-500 dark:text-slate-400"
+              >
+                {isTaskRunning
+                  ? "No output yet. New lines will appear as the task writes."
+                  : "No output recorded for this task."}
+              </div>
+            </>
+          ) : (
+            <>
+              {error && (
+                <div
+                  role="alert"
+                  className="border-b border-amber-200 bg-amber-50/80 px-4 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+                >
+                  {typeof error === "string" ? error : error.message}
+                </div>
+              )}
+              <pre
+                data-testid="task-output-content"
+                className="w-max min-w-full whitespace-pre p-4 font-mono text-xs leading-5 text-slate-800 dark:text-slate-100"
+              >
+                {taskOutput.content}
+              </pre>
+            </>
+          )
+        ) : link.kind === "localServer" ? (
           <ServerNotice address={link.address} host={host} />
         ) : error instanceof ApiError &&
           !interactive &&

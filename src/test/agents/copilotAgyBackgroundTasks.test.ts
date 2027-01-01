@@ -3073,7 +3073,7 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
       await waitFor(() => !driver.hasActiveManagedTurn(id));
       await driver.updateSessionConfig(id, { permissionMode: "plan" });
 
-      // 1. Idle-time approval cancelled via `interruptTurn`: shell clears, subagent stays tracked.
+      // 1. Idle-time foreground approval cancelled via `interruptTurn`: shell clears, subagent stays tracked.
       transport.emit({
         jsonrpc: "2.0",
         id: "idle-perm-1",
@@ -3081,8 +3081,8 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
         params: {
           sessionId: id,
           toolCall: {
-            toolCallId: "sub:c1",
-            title: "Child cmd",
+            toolCallId: "fg-c1",
+            title: "Parent cmd",
             kind: "execute",
           },
           options: [
@@ -3128,8 +3128,8 @@ suite("Copilot & Antigravity Phase 0b Background Tasks & Subagents", () => {
         params: {
           sessionId: id,
           toolCall: {
-            toolCallId: "sub:c2",
-            title: "Child cmd 2",
+            toolCallId: "fg-c2",
+            title: "Parent cmd 2",
             kind: "execute",
           },
           options: [

@@ -9,6 +9,7 @@ import { MAX_MESSAGE_TEXT_LENGTH } from "../../server/schemas/podium";
 import { createCliVersionCache, probeCliVersion } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
 import {
+  BoundedTaskOutputBuffer,
   ManagedBackgroundTaskTracker,
   PHASE1_TASK_CAPABILITIES,
   READ_ONLY_SUBAGENT_CAPABILITIES,
@@ -48,6 +49,7 @@ import {
   type PendingInteraction,
   type QueuePauseReason,
   type QueuedMessageItem,
+  type ReadTaskOutputOptions,
   type ReplyLookup,
   type ReplyStatus,
   type ResumeSessionQueueInput,
@@ -67,6 +69,9 @@ import {
   type SessionTask,
   type SessionTaskSnapshot,
   type SessionTaskState,
+  type StopTaskInput,
+  type StopTaskResult,
+  type TaskOutputResult,
   type ToolKind,
   type ToolTaskRef,
   type UnifiedEvent,
@@ -170,6 +175,8 @@ const CODEX_QUEUE_TRUNCATION_NOTE =
   "Truncated for display (read-only in Podium)";
 
 const CODEX_CONFIG_CATALOG_TTL_MS = 60_000;
+const CODEX_MAX_TASK_OUTPUT_BUFFERS = 64;
+const CODEX_MAX_DISK_SHELL_OUTPUTS = 32;
 
 /**
  * Matches Codex's canonical lowercase hyphenated UUID `ThreadId`.
@@ -586,6 +593,7 @@ interface CodexChildThreadState {
 interface CodexLiveBackgroundTerminal {
   key: string;
   nativeTaskId: string;
+  itemId?: string;
   processId?: string;
   threadId: string;
   command: string;
@@ -649,8 +657,16 @@ interface ThreadRuntimeState {
   completedBgShellSeqByKey: Map<string, number>;
   /** Authoritative live background shells from the latest `thread/backgroundTerminals/list` poll. */
   liveBgTerminals: Map<string, CodexLiveBackgroundTerminal>;
+  /** Bounded per-task live UTF-8 shell output ring buffers keyed by canonical `SessionTask.id`. */
+  taskOutputBuffers: Map<string, BoundedTaskOutputBuffer>;
+  /** Canonical shell `SessionTask.id`s confirmed as background shells (via live `backgroundTerminals/list` or background `item/completed`), retained alongside `taskOutputBuffers` until evicted so a final log refresh right after retirement never 404s before disk projection catches up. */
+  confirmedBgShellTaskIds: Set<string>;
+  /** Canonical shell `SessionTask.id`s whose live `taskOutputBuffers` entry was evicted due to capacity, so `readTaskOutput` does not misreport an evicted non-empty log as an empty silent shell. */
+  evictedTaskOutputBufferIds: Set<string>;
   /** Set when `thread/backgroundTerminals/list` returns JSON-RPC `-32601` (unsupported). */
-  bgTerminalsUnsupported?: boolean;
+  bgTerminalsListUnsupported?: boolean;
+  /** Set when `thread/backgroundTerminals/terminate` returns JSON-RPC `-32601` (unsupported). */
+  bgTerminalsTerminateUnsupported?: boolean;
   /** Coalesced edge-triggered `session_upsert` timer for `activity` changes. */
   activityEmitTimer?: NodeJS.Timeout;
   /** Last emitted `SessionActivitySummary` snapshot for coalescing. */
@@ -1479,6 +1495,8 @@ export interface CodexDiskTaskProjection {
   lastTerminalItemId?: string;
   childSessionId?: string;
   agentPath?: string;
+  /** True when the completed `CommandExecution` recorded non-empty `aggregated_output` cached for `readTaskOutput`. */
+  hasOutput?: boolean;
   state: SessionTaskState;
   startedAt?: string;
   endedAt?: string;
@@ -1546,6 +1564,11 @@ export class CodexRolloutNormalizer {
   private readonly agentPathToChildThread = new Map<string, string>();
   /** Disk-projected background shells and subagent runs keyed by canonical `SessionTask.id`. */
   private readonly diskTasks = new Map<string, CodexDiskTaskProjection>();
+  /** Bounded cache of completed background shell `aggregated_output` tails keyed by canonical `SessionTask.id`. */
+  private readonly diskShellOutputs = new Map<
+    string,
+    BoundedTaskOutputBuffer
+  >();
   /** Buffered fallback messages from `response_item:message` in case an older rollout has no `item_completed` events. */
   private readonly fallbackMessages: {
     beforeSeq: number;
@@ -1711,6 +1734,10 @@ export class CodexRolloutNormalizer {
 
   getProjectedDiskTasks(): CodexDiskTaskProjection[] {
     return Array.from(this.diskTasks.values());
+  }
+
+  getDiskShellOutput(taskId: string): BoundedTaskOutputBuffer | undefined {
+    return this.diskShellOutputs.get(taskId);
   }
 
   buildSession(mtimeMs: number, nowMs: number): UnifiedSession {
@@ -2248,6 +2275,26 @@ export class CodexRolloutNormalizer {
               : isError
                 ? "failed"
                 : "completed";
+          const hasOutput = output.length > 0;
+          if (hasOutput) {
+            const buf = new BoundedTaskOutputBuffer();
+            buf.append(output);
+            if (this.diskShellOutputs.has(taskId)) {
+              this.diskShellOutputs.delete(taskId);
+            }
+            this.diskShellOutputs.set(taskId, buf);
+            while (this.diskShellOutputs.size > CODEX_MAX_DISK_SHELL_OUTPUTS) {
+              const oldestKey = this.diskShellOutputs.keys().next().value;
+              if (!oldestKey) {
+                break;
+              }
+              this.diskShellOutputs.delete(oldestKey);
+              const evictedTask = this.diskTasks.get(oldestKey);
+              if (evictedTask) {
+                evictedTask.hasOutput = false;
+              }
+            }
+          }
           this.diskTasks.set(taskId, {
             id: taskId,
             kind: "shell",
@@ -2258,6 +2305,7 @@ export class CodexRolloutNormalizer {
               "Background command",
             ...(cwd ? { detail: cwd } : {}),
             originCallId: callId,
+            ...(hasOutput ? { hasOutput: true } : {}),
             state: shellState,
             ...(startedAt ? { startedAt } : {}),
             endedAt,
@@ -3881,8 +3929,16 @@ export class CodexDriver implements AgentDriver {
   private collectProjectedTasks(nativeId: string): SessionTask[] {
     const sessionTasks = new Map<string, SessionTask>();
     const activeTail = this.activeTails.get(nativeId);
+    const runtime = this.runtimes.get(nativeId);
     if (activeTail) {
       for (const disk of activeTail.normalizer.getProjectedDiskTasks()) {
+        const canReadDiskShell =
+          disk.kind === "shell" &&
+          Boolean(
+            disk.hasOutput ||
+            activeTail.normalizer.getDiskShellOutput(disk.id) ||
+            runtime?.taskOutputBuffers.has(disk.id),
+          );
         sessionTasks.set(disk.id, {
           id: disk.id,
           kind: disk.kind,
@@ -3905,6 +3961,7 @@ export class CodexDriver implements AgentDriver {
           capabilities: {
             ...PHASE1_TASK_CAPABILITIES,
             ...(disk.kind === "subagent" ? { openTranscript: true } : {}),
+            ...(canReadDiskShell ? { readOutput: true } : {}),
           },
         });
       }
@@ -3919,7 +3976,6 @@ export class CodexDriver implements AgentDriver {
       }
     }
 
-    const runtime = this.runtimes.get(nativeId);
     if (runtime?.mode === "managed") {
       const staleDiskCompletedKeys: string[] = [];
       for (const [liveKey, liveShell] of Array.from(
@@ -3958,7 +4014,14 @@ export class CodexDriver implements AgentDriver {
           endedAt: undefined,
           durationMs: undefined,
           exitCode: undefined,
-          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          capabilities: {
+            ...PHASE1_TASK_CAPABILITIES,
+            stop:
+              !runtime.bgTerminalsListUnsupported &&
+              !runtime.bgTerminalsTerminateUnsupported &&
+              Boolean(liveShell.itemId && liveShell.processId),
+            readOutput: true,
+          },
         });
       }
       if (staleDiskCompletedKeys.length > 0) {
@@ -4083,6 +4146,7 @@ export class CodexDriver implements AgentDriver {
             : {}),
           capabilities: {
             ...PHASE1_TASK_CAPABILITIES,
+            stop: Boolean(child.active && child.activeTurnId),
             openTranscript: true,
           },
         });
@@ -4135,6 +4199,403 @@ export class CodexDriver implements AgentDriver {
       runtimeSummary,
       projectedCounts,
       fallbackDiskUnknown,
+    );
+  }
+
+  private ensureCodexTaskOutputBuffer(
+    runtime: ThreadRuntimeState,
+    taskId: string,
+  ): BoundedTaskOutputBuffer {
+    let buf = runtime.taskOutputBuffers.get(taskId);
+    if (!buf) {
+      buf = new BoundedTaskOutputBuffer();
+      runtime.taskOutputBuffers.set(taskId, buf);
+      runtime.evictedTaskOutputBufferIds.delete(taskId);
+      if (runtime.taskOutputBuffers.size > CODEX_MAX_TASK_OUTPUT_BUFFERS) {
+        const activeLiveTaskIds = new Set<string>();
+        for (const liveShell of runtime.liveBgTerminals.values()) {
+          activeLiveTaskIds.add(sanitizeTaskId("shell", liveShell.key));
+        }
+        for (const key of runtime.taskOutputBuffers.keys()) {
+          if (runtime.taskOutputBuffers.size <= CODEX_MAX_TASK_OUTPUT_BUFFERS) {
+            break;
+          }
+          if (key === taskId || activeLiveTaskIds.has(key)) {
+            continue;
+          }
+          const evicted = runtime.taskOutputBuffers.get(key);
+          runtime.taskOutputBuffers.delete(key);
+          runtime.confirmedBgShellTaskIds.delete(key);
+          if (evicted && evicted.totalBytes > 0) {
+            runtime.evictedTaskOutputBufferIds.add(key);
+          }
+        }
+        while (runtime.taskOutputBuffers.size > CODEX_MAX_TASK_OUTPUT_BUFFERS) {
+          const oldest = runtime.taskOutputBuffers.keys().next().value;
+          if (!oldest || oldest === taskId) {
+            break;
+          }
+          const evicted = runtime.taskOutputBuffers.get(oldest);
+          runtime.taskOutputBuffers.delete(oldest);
+          runtime.confirmedBgShellTaskIds.delete(oldest);
+          if (evicted && evicted.totalBytes > 0) {
+            runtime.evictedTaskOutputBufferIds.add(oldest);
+          }
+        }
+      }
+    }
+    return buf;
+  }
+
+  private appendCodexTaskOutput(
+    runtime: ThreadRuntimeState,
+    taskId: string,
+    delta: string,
+  ): void {
+    const buf = this.ensureCodexTaskOutputBuffer(runtime, taskId);
+    buf.append(delta);
+  }
+
+  private reconcileCodexCompletedOutput(
+    runtime: ThreadRuntimeState,
+    taskId: string,
+    completedOutput: string,
+  ): void {
+    if (!completedOutput) {
+      return;
+    }
+    const buf = this.ensureCodexTaskOutputBuffer(runtime, taskId);
+    buf.reconcileCompletedOutput(completedOutput);
+  }
+
+  async readTaskOutput(
+    nativeId: string,
+    taskId: string,
+    options?: ReadTaskOutputOptions,
+  ): Promise<TaskOutputResult> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+    let activeTail = this.activeTails.get(nativeId);
+    if (!activeTail) {
+      activeTail = await this.ensureActiveTail(nativeId, {
+        emitInitial: false,
+      });
+    }
+    const runtime = this.runtimes.get(nativeId);
+    const projected = this.collectProjectedTasks(nativeId);
+    const match = projected.find((t) => t.id === taskId);
+    const isKnownLiveShell = Boolean(
+      runtime?.mode === "managed" &&
+      Array.from(runtime.liveBgTerminals.values()).some(
+        (liveShell) => sanitizeTaskId("shell", liveShell.key) === taskId,
+      ),
+    );
+    const isProjectedShell = match?.kind === "shell";
+    const isConfirmedBgShell = Boolean(
+      runtime?.mode === "managed" &&
+      runtime.confirmedBgShellTaskIds.has(taskId),
+    );
+    const liveBuf =
+      isKnownLiveShell || isProjectedShell || isConfirmedBgShell
+        ? runtime?.taskOutputBuffers.get(taskId)
+        : undefined;
+    const diskBuf = activeTail?.normalizer.getDiskShellOutput(taskId);
+    if (liveBuf && diskBuf) {
+      // Prefer whichever buffer observed more bytes so a partial post-resume
+      // live delta buffer never shadows a fuller disk-persisted output, while
+      // an active/fuller live buffer still wins over a truncated disk summary.
+      return (
+        diskBuf.totalBytes > liveBuf.totalBytes ? diskBuf : liveBuf
+      ).readTail(options?.tailBytes);
+    }
+    if (liveBuf) {
+      return liveBuf.readTail(options?.tailBytes);
+    }
+    if (diskBuf) {
+      return diskBuf.readTail(options?.tailBytes);
+    }
+    const wasEvictedNonEmpty = Boolean(
+      runtime?.evictedTaskOutputBufferIds.has(taskId),
+    );
+    if ((isKnownLiveShell || isConfirmedBgShell) && !wasEvictedNonEmpty) {
+      return { content: "", truncated: false, totalBytes: 0 };
+    }
+    if (!match) {
+      throw new AgentControlError("task_not_found", "Task not found");
+    }
+    throw new AgentControlError(
+      "unsupported",
+      "Output log is not available for this task",
+    );
+  }
+
+  async stopTask(
+    nativeId: string,
+    taskId: string,
+    input: StopTaskInput,
+  ): Promise<StopTaskResult> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+    const runtime = this.runtimes.get(nativeId);
+    if (!runtime || runtime.mode !== "managed") {
+      throw new AgentControlError(
+        "unsupported",
+        "Stopping background tasks requires a Podium-managed Codex runtime",
+      );
+    }
+    if (!runtime.client.isOpen) {
+      throw new AgentControlError(
+        "task_conflict",
+        "Managed Codex runtime is no longer open; refresh and try again",
+      );
+    }
+    const cached = this.taskProjection.getCached(nativeId);
+    if (!cached || cached.generation !== input.generation) {
+      throw new AgentControlError(
+        "task_conflict",
+        "Task state has changed; refresh and try again",
+      );
+    }
+    const target = cached.tasks.find((t) => t.id === taskId);
+    if (!target) {
+      throw new AgentControlError("task_not_found", "Task not found");
+    }
+    const expectedConnSeq = runtime.connSeq;
+
+    if (target.kind === "shell") {
+      if (
+        runtime.bgTerminalsListUnsupported ||
+        runtime.bgTerminalsTerminateUnsupported
+      ) {
+        throw new AgentControlError(
+          "unsupported",
+          "This Codex CLI version does not support terminating background terminals",
+        );
+      }
+      let liveShell: CodexLiveBackgroundTerminal | undefined;
+      for (const candidate of runtime.liveBgTerminals.values()) {
+        if (sanitizeTaskId("shell", candidate.key) === taskId) {
+          liveShell = candidate;
+          break;
+        }
+      }
+      if (!liveShell) {
+        throw new AgentControlError(
+          "task_conflict",
+          "Background command is no longer running",
+        );
+      }
+
+      // Re-verify live `(itemId, processId)` identity right before dispatching
+      // `terminate` so a stale/reused `processId` can never hit an unrelated shell.
+      // Require BOTH identifiers — processId-only termination is unsafe under PID reuse.
+      const targetThreadId = liveShell.threadId;
+      const expectedItemId = liveShell.itemId;
+      const expectedProcessId = liveShell.processId;
+      if (!expectedItemId || !expectedProcessId) {
+        throw new AgentControlError(
+          "unsupported",
+          "Background command does not expose both itemId and processId required for safe termination",
+        );
+      }
+      let verifiedProcessId: string | undefined;
+      let cursor: string | undefined;
+      for (let page = 0; page < CODEX_BG_TERMINALS_MAX_PAGES; page++) {
+        let res: unknown;
+        try {
+          res = await runtime.client.request(
+            "thread/backgroundTerminals/list",
+            {
+              threadId: targetThreadId,
+              limit: CODEX_BG_TERMINALS_PAGE_LIMIT,
+              ...(cursor ? { cursor } : {}),
+            },
+          );
+        } catch (error) {
+          if (isBgTerminalsUnsupportedError(error)) {
+            runtime.bgTerminalsListUnsupported = true;
+            runtime.liveBgTerminals.clear();
+            runtime.completedBgShellSeqByKey.clear();
+            runtime.backgroundTasks.reconcileTasks([], CODEX_SHELL_SCOPE);
+            this.publishTaskSnapshot(nativeId);
+            throw new AgentControlError(
+              "unsupported",
+              "This Codex CLI version does not support terminating background terminals",
+            );
+          }
+          if (isCodexThreadNotFoundError(error, targetThreadId)) {
+            break;
+          }
+          throw new AgentControlError(
+            "runtime_unavailable",
+            `Failed to verify background command before stopping: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        if (
+          this.disposed ||
+          this.runtimes.get(nativeId) !== runtime ||
+          runtime.connSeq !== expectedConnSeq ||
+          !runtime.client.isOpen
+        ) {
+          throw new AgentControlError(
+            "task_conflict",
+            "Managed Codex runtime changed while stopping the task",
+          );
+        }
+        const rec = asRecord(res);
+        if (!rec || !Array.isArray(rec.data)) {
+          throw new AgentControlError(
+            "runtime_unavailable",
+            "Codex returned an invalid background terminal listing",
+          );
+        }
+        for (const raw of rec.data) {
+          const item = asRecord(raw);
+          const itemProcessId = asString(item?.processId);
+          const itemItemId = asString(item?.itemId);
+          if (
+            !itemProcessId ||
+            !itemItemId ||
+            itemProcessId !== expectedProcessId ||
+            itemItemId !== expectedItemId
+          ) {
+            continue;
+          }
+          verifiedProcessId = itemProcessId;
+          break;
+        }
+        if (verifiedProcessId) {
+          break;
+        }
+        const nextCursor = asString(rec.nextCursor);
+        if (!nextCursor || nextCursor === cursor) {
+          break;
+        }
+        cursor = nextCursor;
+      }
+
+      const postListCached = this.taskProjection.getCached(nativeId);
+      const stillLive = runtime.liveBgTerminals.get(liveShell.key);
+      if (
+        !verifiedProcessId ||
+        !postListCached ||
+        postListCached.generation !== input.generation ||
+        !stillLive ||
+        stillLive.processId !== expectedProcessId ||
+        stillLive.itemId !== expectedItemId
+      ) {
+        await this.pollCodexBackgroundTerminals(runtime).catch(() => undefined);
+        throw new AgentControlError(
+          "task_conflict",
+          "Background command is no longer running",
+        );
+      }
+
+      let terminateRes: unknown;
+      try {
+        terminateRes = await runtime.client.request(
+          "thread/backgroundTerminals/terminate",
+          {
+            threadId: targetThreadId,
+            processId: verifiedProcessId,
+          },
+        );
+      } catch (error) {
+        if (isBgTerminalsUnsupportedError(error)) {
+          runtime.bgTerminalsTerminateUnsupported = true;
+          this.publishTaskSnapshot(nativeId);
+          throw new AgentControlError(
+            "unsupported",
+            "This Codex CLI version does not support terminating background terminals",
+          );
+        }
+        const msg = error instanceof Error ? error.message : String(error);
+        if (
+          /not found|no such|already (?:exited|stopped|terminated|completed)|not running/i.test(
+            msg,
+          )
+        ) {
+          await this.pollCodexBackgroundTerminals(runtime).catch(
+            () => undefined,
+          );
+          throw new AgentControlError(
+            "task_conflict",
+            "Background command is no longer running",
+          );
+        }
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `Failed to stop background command: ${msg}`,
+        );
+      }
+
+      const terminated = asRecord(terminateRes)?.terminated;
+      if (terminated !== true) {
+        await this.pollCodexBackgroundTerminals(runtime).catch(() => undefined);
+        throw new AgentControlError(
+          "task_conflict",
+          "Background command was not terminated; refresh and try again",
+        );
+      }
+
+      await this.pollCodexBackgroundTerminals(runtime).catch(() => undefined);
+      return { stopped: true, action: "stopped" };
+    }
+
+    if (target.kind === "subagent") {
+      const expectedTurnId = input.expectedTurnId?.trim();
+      if (!expectedTurnId) {
+        throw new AgentControlError(
+          "task_conflict",
+          "expectedTurnId is required to interrupt a Codex subagent turn",
+        );
+      }
+      const child = runtime.childThreads.get(target.nativeTaskId);
+      if (
+        !child ||
+        !child.active ||
+        child.activeTurnId !== expectedTurnId ||
+        runtime.connSeq !== expectedConnSeq
+      ) {
+        throw new AgentControlError(
+          "task_conflict",
+          "Subagent turn is no longer active; refresh and try again",
+        );
+      }
+      try {
+        await runtime.client.request("turn/interrupt", {
+          threadId: target.nativeTaskId,
+          turnId: expectedTurnId,
+        });
+      } catch (error) {
+        if (
+          isTurnNotRunningError(error) ||
+          isCodexThreadNotFoundError(error, target.nativeTaskId)
+        ) {
+          throw new AgentControlError(
+            "task_conflict",
+            "Subagent turn is no longer running",
+          );
+        }
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `Failed to interrupt subagent turn: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      return { stopped: true, action: "interrupted" };
+    }
+
+    throw new AgentControlError(
+      "unsupported",
+      `Stopping tasks of kind "${target.kind}" is not supported`,
     );
   }
 
@@ -5537,7 +5998,7 @@ export class CodexDriver implements AgentDriver {
     if (runtime.mode !== "managed") {
       return { status: "ok", changed: false, becameEmpty: false };
     }
-    if (runtime.bgTerminalsUnsupported) {
+    if (runtime.bgTerminalsListUnsupported) {
       return { status: "unsupported", changed: false, becameEmpty: false };
     }
     if (!runtime.client.isOpen) {
@@ -5610,7 +6071,7 @@ export class CodexDriver implements AgentDriver {
     if (runtime.mode !== "managed") {
       return { status: "ok", changed: false, becameEmpty: false };
     }
-    if (runtime.bgTerminalsUnsupported) {
+    if (runtime.bgTerminalsListUnsupported) {
       return { status: "unsupported", changed: false, becameEmpty: false };
     }
     if (
@@ -5656,7 +6117,7 @@ export class CodexDriver implements AgentDriver {
           );
         } catch (error) {
           if (isBgTerminalsUnsupportedError(error)) {
-            runtime.bgTerminalsUnsupported = true;
+            runtime.bgTerminalsListUnsupported = true;
             runtime.bgPollErrorCount = 0;
             runtime.liveBgTerminals.clear();
             runtime.completedBgShellSeqByKey.clear();
@@ -5723,10 +6184,12 @@ export class CodexDriver implements AgentDriver {
           const itemCwd = rawItemCwd?.startsWith("file://")
             ? rawItemCwd.slice("file://".length)
             : rawItemCwd;
+          const itemId = asString(item.itemId);
           const processId = asString(item.processId);
           nextLiveTerminals.set(qualifiedId, {
             key: qualifiedId,
             nativeTaskId: rawId,
+            ...(itemId ? { itemId } : {}),
             ...(processId ? { processId } : {}),
             threadId: targetThreadId,
             command: cmd,
@@ -5792,6 +6255,11 @@ export class CodexDriver implements AgentDriver {
       }
     }
     runtime.liveBgTerminals = nextLiveTerminals;
+    for (const liveShell of nextLiveTerminals.values()) {
+      runtime.confirmedBgShellTaskIds.add(
+        sanitizeTaskId("shell", liveShell.key),
+      );
+    }
     const reconciled = runtime.backgroundTasks.reconcileTasks(
       filteredEntries,
       CODEX_SHELL_SCOPE,
@@ -6082,6 +6550,9 @@ export class CodexDriver implements AgentDriver {
         bgShellCompletedSeq: 0,
         completedBgShellSeqByKey: new Map(),
         liveBgTerminals: new Map(),
+        taskOutputBuffers: new Map(),
+        confirmedBgShellTaskIds: new Set(),
+        evictedTaskOutputBufferIds: new Set(),
         fileChangePathsByItemId: new Map(),
       };
       this.ephemeralClients.delete(client);
@@ -11047,6 +11518,9 @@ export class CodexDriver implements AgentDriver {
       bgShellCompletedSeq: 0,
       completedBgShellSeqByKey: new Map(),
       liveBgTerminals: new Map(),
+      taskOutputBuffers: new Map(),
+      confirmedBgShellTaskIds: new Set(),
+      evictedTaskOutputBufferIds: new Set(),
       fileChangePathsByItemId: new Map(),
     };
     this.runtimes.set(nativeId, runtime);
@@ -11179,6 +11653,9 @@ export class CodexDriver implements AgentDriver {
         bgShellCompletedSeq: 0,
         completedBgShellSeqByKey: new Map(),
         liveBgTerminals: new Map(),
+        taskOutputBuffers: new Map(),
+        confirmedBgShellTaskIds: new Set(),
+        evictedTaskOutputBufferIds: new Set(),
         fileChangePathsByItemId: new Map(),
       };
       this.runtimes.set(nativeId, runtime);
@@ -11522,11 +11999,31 @@ export class CodexDriver implements AgentDriver {
         break;
       }
 
+      case "item/commandExecution/outputDelta": {
+        const itemId = asString(rec.itemId) ?? asString(rec.item_id);
+        const delta =
+          asString(rec.delta) ??
+          asString(rec.outputDelta) ??
+          asString(rec.text);
+        if (itemId && delta) {
+          this.appendCodexTaskOutput(
+            runtime,
+            sanitizeTaskId("shell", itemId),
+            delta,
+          );
+          runtime.backgroundTasks.touchActivity();
+        }
+        break;
+      }
+
       case "item/completed": {
         const item = asRecord(rec.item);
         const itemType = asString(item?.type)?.toLowerCase();
         if (runtime.mode === "managed" && itemType === "commandexecution") {
           const completedItemId = asString(item?.id);
+          const completedOutput =
+            asString(item?.aggregatedOutput) ??
+            asString(item?.aggregated_output);
           const completedPid =
             asString(item?.processId) ?? asString(item?.process_id);
           const matchedKeys: string[] = [];
@@ -11548,9 +12045,39 @@ export class CodexDriver implements AgentDriver {
               matchedKeys.push(liveKey);
             }
           }
+          if (completedItemId) {
+            const taskId = sanitizeTaskId("shell", completedItemId);
+            const knownDiskShell = Boolean(
+              this.activeTails
+                .get(threadId)
+                ?.normalizer.getProjectedDiskTasks()
+                .some((t) => t.kind === "shell" && t.id === taskId),
+            );
+            const isBgShell =
+              matchedKeys.length > 0 ||
+              knownDiskShell ||
+              runtime.confirmedBgShellTaskIds.has(taskId) ||
+              item?.isBackground === true ||
+              item?.is_background === true ||
+              item?.background === true;
+            if (isBgShell) {
+              runtime.confirmedBgShellTaskIds.add(taskId);
+              if (completedOutput) {
+                this.reconcileCodexCompletedOutput(
+                  runtime,
+                  taskId,
+                  completedOutput,
+                );
+              }
+            } else {
+              // Discard transient outputDelta buffers for ordinary foreground commands.
+              runtime.taskOutputBuffers.delete(taskId);
+              runtime.confirmedBgShellTaskIds.delete(taskId);
+            }
+          }
           if (
             completedItemId &&
-            !runtime.bgTerminalsUnsupported &&
+            !runtime.bgTerminalsListUnsupported &&
             (matchedKeys.length > 0 ||
               runtime.bgPollChain !== undefined ||
               runtime.liveBgTerminals.size > 0)
@@ -11874,11 +12401,31 @@ export class CodexDriver implements AgentDriver {
         break;
       }
 
+      case "item/commandExecution/outputDelta": {
+        const itemId = asString(rec.itemId) ?? asString(rec.item_id);
+        const delta =
+          asString(rec.delta) ??
+          asString(rec.outputDelta) ??
+          asString(rec.text);
+        if (itemId && delta) {
+          this.appendCodexTaskOutput(
+            parentRuntime,
+            sanitizeTaskId("shell", `${childThreadId}:${itemId}`),
+            delta,
+          );
+          parentRuntime.backgroundTasks.touchActivity();
+        }
+        break;
+      }
+
       case "item/completed": {
         const item = asRecord(rec.item);
         const itemType = asString(item?.type)?.toLowerCase();
         if (itemType === "commandexecution") {
           const completedItemId = asString(item?.id);
+          const completedOutput =
+            asString(item?.aggregatedOutput) ??
+            asString(item?.aggregated_output);
           const completedPid =
             asString(item?.processId) ?? asString(item?.process_id);
           const matchedKeys: string[] = [];
@@ -11896,9 +12443,41 @@ export class CodexDriver implements AgentDriver {
               matchedKeys.push(liveKey);
             }
           }
+          if (completedItemId) {
+            const taskId = sanitizeTaskId(
+              "shell",
+              `${childThreadId}:${completedItemId}`,
+            );
+            const knownDiskShell = Boolean(
+              this.activeTails
+                .get(parentId)
+                ?.normalizer.getProjectedDiskTasks()
+                .some((t) => t.kind === "shell" && t.id === taskId),
+            );
+            const isBgShell =
+              matchedKeys.length > 0 ||
+              knownDiskShell ||
+              parentRuntime.confirmedBgShellTaskIds.has(taskId) ||
+              item?.isBackground === true ||
+              item?.is_background === true ||
+              item?.background === true;
+            if (isBgShell) {
+              parentRuntime.confirmedBgShellTaskIds.add(taskId);
+              if (completedOutput) {
+                this.reconcileCodexCompletedOutput(
+                  parentRuntime,
+                  taskId,
+                  completedOutput,
+                );
+              }
+            } else {
+              parentRuntime.taskOutputBuffers.delete(taskId);
+              parentRuntime.confirmedBgShellTaskIds.delete(taskId);
+            }
+          }
           if (
             completedItemId &&
-            !parentRuntime.bgTerminalsUnsupported &&
+            !parentRuntime.bgTerminalsListUnsupported &&
             (matchedKeys.length > 0 ||
               parentRuntime.bgPollChain !== undefined ||
               parentRuntime.liveBgTerminals.size > 0)
@@ -12022,7 +12601,7 @@ export class CodexDriver implements AgentDriver {
           ...(label ? { label } : {}),
         });
         origin = {
-          taskId: childThreadId,
+          taskId: sanitizeTaskId("sub", childThreadId),
           childSessionId: makeSessionId("codex", childThreadId),
           ...(label ? { label } : {}),
         };
@@ -12031,7 +12610,7 @@ export class CodexDriver implements AgentDriver {
       }
     } else if (childThreadId) {
       origin = {
-        taskId: childThreadId,
+        taskId: sanitizeTaskId("sub", childThreadId),
         childSessionId: makeSessionId("codex", childThreadId),
       };
     }

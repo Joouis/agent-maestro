@@ -348,6 +348,24 @@ export interface SessionTaskSnapshot {
   truncatedFinished?: number;
 }
 
+export interface TaskOutputResult {
+  content: string;
+  truncated: boolean;
+  totalBytes: number;
+}
+
+export interface StopTaskInput {
+  ownerNodeId: string;
+  generation: string;
+  revision: number;
+  expectedTurnId?: string;
+}
+
+export interface StopTaskResult {
+  stopped: boolean;
+  action: "stopped" | "interrupted";
+}
+
 export type AgentNoticeOrigin = "background_task" | "subagent" | "system";
 
 export interface SessionLineage {

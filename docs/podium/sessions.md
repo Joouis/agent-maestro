@@ -45,6 +45,12 @@ A paired endpoint receives the same paging parameters. The primary checks event 
 
 For paired endpoints, the primary routes `GET /api/v1/sessions/{id}/tasks/{taskId}/events` single-hop to the parent's owning peer (requiring `subagent_transcripts_v1`; older peers return HTTP `501 endpoint_feature_unsupported`).
 
+### Background task logs and stop controls
+
+- `POST /api/v1/sessions/{id}/tasks/{taskId}/output` returns a bounded UTF-8 plain-text tail (`{ content, truncated, totalBytes }`, default 64 KiB, maximum 256 KiB) with `Cache-Control: private, no-store`, requiring Admin authentication when enabled, verified `ownerNodeId`, and a URL-safe `taskId`. File-backed reads (Linux Claude `b*.output` shell logs and Antigravity `tasks/task-<N>.log`) enforce `readSafeBoundedTailFile` (no symlinks, hardlinks, FIFOs, devices, or group/world-writable temp roots); live Codex (`item/commandExecution/outputDelta`) and Copilot (`tool.shell_output`) tasks read from bounded 256 KiB per-task in-memory ring buffers.
+- `POST /api/v1/sessions/{id}/tasks/{taskId}/stop` dispatches deterministic protocol-backed cancellation strictly on AM-managed runtimes (`{ stopped, action: "stopped" | "interrupted" }`), requiring Admin authentication when enabled, verified `ownerNodeId`, and current `generation` / `revision` (plus `expectedTurnId` for Codex child `turn/interrupt`, returning `409 task_conflict` if stale). Supported actions are Codex `thread/backgroundTerminals/terminate` (rechecked against live `thread/backgroundTerminals/list`), Codex child `turn/interrupt`, and Claude Code `stop_task` for `local_bash` tasks. External, discovered, attached, and read-only subagent sessions reject stop requests.
+- For paired endpoints, both routes require Admin credentials and peer feature `task_controls_v1` (older peers return HTTP `501 endpoint_feature_unsupported`). The federated `/output` proxy enforces a 1,600 KiB response body cap (`6 * 256 KiB + 64 KiB`) to accommodate worst-case JSON control-character escaping on a full 256 KiB log tail.
+
 ## New Chat
 
 Opening [New Chat](../../web/src/components/NewChatPane.tsx) creates a browser draft. The first explicit send requests a new native session and its first turn together. This avoids creating empty sessions while users explore models or folders.

@@ -51,6 +51,7 @@ import {
   respondToInteraction,
   resumeSessionQueue,
   sendSessionMessage,
+  stopSessionTask,
   testCandidateEndpoint,
   testSavedEndpoint,
   uninstallClaudeHook,
@@ -147,6 +148,7 @@ import {
   type SessionConfigOptions,
   type SessionDelta,
   type SessionQueueSnapshot,
+  type SessionTask,
   type SessionTaskSnapshot,
   type TurnOutcome,
   type UnifiedEvent,
@@ -3672,6 +3674,92 @@ export function App() {
       openTaskTranscript(target, { fromActivityDrawer: true }),
     [openTaskTranscript],
   );
+  const handleOpenTaskOutputFromDrawer = useCallback(
+    (task: SessionTask) => {
+      if (!selectedSessionId) return;
+      const ownerSessionId = activeChildRef.current
+        ? (activeChildRef.current.childSessionId ??
+          activeChildRef.current.ownerSessionId)
+        : selectedSessionId;
+      openPreviewExclusive({
+        kind: "taskOutput",
+        sessionId: ownerSessionId,
+        taskId: task.id,
+        label: task.label,
+        running: task.state === "running",
+      });
+    },
+    [selectedSessionId, openPreviewExclusive],
+  );
+  const handleStopTaskFromDrawer = useCallback(
+    async (task: SessionTask, snapshot: SessionTaskSnapshot) => {
+      if (!selectedSessionId) return;
+      const owner = resolveOwnerForSession(selectedSessionId);
+      if (!owner.ready || !owner.ownerNodeId) {
+        throw new Error("The session host is currently unreachable.");
+      }
+      const targetSessionId = snapshot.sessionId;
+      try {
+        await stopSessionTask(targetSessionId, task.id, {
+          ownerNodeId: owner.ownerNodeId,
+          generation: snapshot.generation,
+          revision: snapshot.revision,
+          ...(task.kind === "subagent" && task.activeChildTurnId
+            ? { expectedTurnId: task.activeChildTurnId }
+            : {}),
+        });
+      } catch (err) {
+        if (isAuthOrOriginError(err)) {
+          handleControlError(err);
+        }
+        throw err;
+      }
+    },
+    [selectedSessionId, resolveOwnerForSession, handleControlError],
+  );
+  const handleOpenInteractionOrigin = useCallback(
+    (interaction: PendingInteraction) => {
+      const origin = interaction.origin;
+      if (!origin || !selectedSessionId) return;
+      const matchedTask =
+        sessionTaskSnapshot?.sessionId === selectedSessionId
+          ? sessionTaskSnapshot.tasks.find(
+              (t) =>
+                t.id === origin.taskId ||
+                (origin.childSessionId !== undefined &&
+                  t.childSessionId === origin.childSessionId),
+            )
+          : undefined;
+      const resolvedTaskId = matchedTask?.id ?? origin.taskId;
+      if (
+        resolvedTaskId &&
+        (matchedTask?.capabilities.openTranscript || origin.childSessionId)
+      ) {
+        openTaskTranscript({
+          taskId: resolvedTaskId,
+          label: matchedTask?.label ?? origin.label ?? "Subagent",
+          ...(matchedTask?.detail ? { detail: matchedTask.detail } : {}),
+          ...((matchedTask?.childSessionId ?? origin.childSessionId)
+            ? {
+                childSessionId:
+                  matchedTask?.childSessionId ?? origin.childSessionId,
+              }
+            : {}),
+          ...(matchedTask?.originCallId
+            ? { originCallId: matchedTask.originCallId }
+            : {}),
+        });
+        return;
+      }
+      handleOpenActivityDrawer(null);
+    },
+    [
+      selectedSessionId,
+      sessionTaskSnapshot,
+      openTaskTranscript,
+      handleOpenActivityDrawer,
+    ],
+  );
   const popChildFromHistory = useCallback(() => {
     setActivityDrawer(null);
     const currentStack = childStackRef.current;
@@ -6394,6 +6482,7 @@ export function App() {
                 onClearQueue={handleClearQueue}
                 onInterruptTurn={handleInterruptTurn}
                 onRespondInteraction={handleRespondInteraction}
+                onOpenInteractionOrigin={handleOpenInteractionOrigin}
                 onToggleAwayMode={handleToggleLocalAwayMode}
                 onOpenRemoteApprovalModal={() => {
                   setRemoteModalInitialEndpointId(undefined);
@@ -6437,6 +6526,8 @@ export function App() {
                 onJumpToCall={handleJumpToCallFromDrawer}
                 onJumpToInteraction={handleJumpToInteractionFromDrawer}
                 onOpenTaskTranscript={handleOpenTaskTranscriptFromDrawer}
+                onOpenTaskOutput={handleOpenTaskOutputFromDrawer}
+                onStopTask={handleStopTaskFromDrawer}
               />
             );
           })()}
@@ -6448,6 +6539,13 @@ export function App() {
             sessionId={selectedSession.id}
             ownerNodeId={previewOwner.nodeId}
             ownerReady={ownerReady}
+            taskSnapshot={
+              activeChild
+                ? childTaskSnapshot
+                : sessionTaskSnapshot?.sessionId === selectedSession.id
+                  ? sessionTaskSnapshot
+                  : null
+            }
             canUpdateAccess={
               authStatus.adminKeyConfigured &&
               (selectedSessionEndpointId === "local" ||

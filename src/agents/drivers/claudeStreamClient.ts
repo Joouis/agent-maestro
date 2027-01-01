@@ -660,6 +660,13 @@ export class ClaudeStreamClient {
     });
   }
 
+  async stopTask(taskId: string): Promise<Record<string, unknown>> {
+    return this.sendControlRequest({
+      subtype: "stop_task",
+      task_id: taskId,
+    });
+  }
+
   sendControlRequest(
     request: Record<string, unknown>,
     timeoutMs = this.options.requestTimeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS,

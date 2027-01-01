@@ -190,6 +190,7 @@ interface TranscriptPaneProps {
     requestId: string,
     reply: InteractionReply,
   ) => Promise<void>;
+  onOpenInteractionOrigin?: (interaction: PendingInteraction) => void;
   onToggleAwayMode: (awayMode: boolean) => Promise<void>;
   onOpenRemoteApprovalModal: () => void;
   childView?: ChildTranscriptViewProps;
@@ -282,6 +283,7 @@ export function TranscriptPane({
   onClearQueue,
   onInterruptTurn,
   onRespondInteraction,
+  onOpenInteractionOrigin,
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
   childView,
@@ -2708,6 +2710,7 @@ export function TranscriptPane({
                       : undefined
                   }
                   onRespond={onRespondInteraction}
+                  onOpenOrigin={onOpenInteractionOrigin}
                 />
               )}
 

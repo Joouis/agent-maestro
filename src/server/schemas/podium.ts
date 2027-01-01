@@ -1,5 +1,6 @@
 import { z } from "@hono/zod-openapi";
 
+import { MAX_TASK_OUTPUT_BYTES } from "../../agents/drivers/pathSafety";
 import {
   AGENT_IDS,
   MAX_SESSION_TITLE_LENGTH,
@@ -71,6 +72,43 @@ export const SessionPreviewSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 export type SessionPreview = z.infer<typeof SessionPreviewSchema>;
+
+export const ReadTaskOutputRequestSchema = z
+  .strictObject({
+    ownerNodeId: z.string().min(1).max(128),
+    tailBytes: z.number().int().min(1).max(MAX_TASK_OUTPUT_BYTES).optional(),
+  })
+  .openapi("ReadTaskOutputRequest");
+export type ReadTaskOutputRequest = z.infer<typeof ReadTaskOutputRequestSchema>;
+
+export const ReadTaskOutputResponseSchema = z
+  .object({
+    content: previewText(MAX_TASK_OUTPUT_BYTES),
+    truncated: z.boolean(),
+    totalBytes: z.number().int().nonnegative(),
+  })
+  .openapi("ReadTaskOutputResponse");
+export type ReadTaskOutputResponse = z.infer<
+  typeof ReadTaskOutputResponseSchema
+>;
+
+export const StopTaskRequestSchema = z
+  .strictObject({
+    ownerNodeId: z.string().min(1).max(128),
+    generation: z.string().min(1).max(128),
+    revision: z.number().int().nonnegative(),
+    expectedTurnId: z.string().min(1).max(256).optional(),
+  })
+  .openapi("StopTaskRequest");
+export type StopTaskRequest = z.infer<typeof StopTaskRequestSchema>;
+
+export const StopTaskResponseSchema = z
+  .object({
+    stopped: z.boolean(),
+    action: z.enum(["stopped", "interrupted"]),
+  })
+  .openapi("StopTaskResponse");
+export type StopTaskResponse = z.infer<typeof StopTaskResponseSchema>;
 
 export const AgentCapabilitiesSchema = z.object({
   discoverSessions: z.boolean(),

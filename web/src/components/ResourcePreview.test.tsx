@@ -735,3 +735,242 @@ it("does not dismiss the preview on Escape while a native dialog is open, but st
   fireEvent.keyDown(document, { key: "Escape" });
   expect(screen.queryByLabelText("Resource preview")).toBeNull();
 });
+
+it("renders task output strictly as plain text with manual refresh, truncation notice, empty state, and 2s auto-follow while running", async () => {
+  const fetchTaskOutputSpy = vi
+    .spyOn(api, "fetchTaskOutput")
+    .mockResolvedValueOnce({
+      content: "<script>alert(1)</script>\nline 1\n",
+      truncated: true,
+      totalBytes: 120_000,
+    })
+    .mockResolvedValueOnce({
+      content: "<script>alert(1)</script>\nline 1\nline 2\n",
+      truncated: false,
+      totalBytes: 42,
+    })
+    .mockResolvedValueOnce({
+      content: "",
+      truncated: false,
+      totalBytes: 0,
+    });
+
+  function TaskOutputDemo({ running = true }: { running?: boolean }) {
+    const preview = useResourcePreview("codex:s1");
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() =>
+            preview.open({
+              kind: "taskOutput",
+              taskId: "shell-1",
+              label: "npm run dev",
+              running,
+            })
+          }
+        >
+          Open log
+        </button>
+        {preview.current && (
+          <ResourcePreview
+            key={preview.current.id}
+            entry={preview.current}
+            preview={preview}
+            sessionId="codex:s1"
+            ownerNodeId="node-1"
+            host="workstation"
+            theme="light"
+            onAuthError={vi.fn()}
+          />
+        )}
+      </>
+    );
+  }
+
+  const page = render(<TaskOutputDemo running />);
+  fireEvent.click(screen.getByText("Open log"));
+
+  await waitFor(() => expect(screen.getByText(/line 1/)).toBeTruthy());
+  // Plain text only: raw `<script>` appears as text and never mounts a `<script>` element.
+  expect(document.querySelector("script")).toBeNull();
+  expect(screen.getByText(/<script>alert\(1\)<\/script>/)).toBeTruthy();
+  expect(
+    screen.getByTestId("task-output-truncated-notice").textContent,
+  ).toContain("120,000");
+  expect(
+    screen.getByTestId("task-output-autofollow").getAttribute("aria-pressed"),
+  ).toBe("true");
+  expect(fetchTaskOutputSpy).toHaveBeenCalledTimes(1);
+
+  // Manual refresh loads next payload.
+  fireEvent.click(screen.getByRole("button", { name: "Refresh task output" }));
+  await waitFor(() => expect(screen.getByText(/line 2/)).toBeTruthy());
+  expect(fetchTaskOutputSpy).toHaveBeenCalledTimes(2);
+  expect(screen.queryByTestId("task-output-truncated-notice")).toBeNull();
+
+  // Toggle auto-follow off and refresh to empty log.
+  fireEvent.click(screen.getByTestId("task-output-autofollow"));
+  expect(
+    screen.getByTestId("task-output-autofollow").getAttribute("aria-pressed"),
+  ).toBe("false");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh task output" }));
+  await waitFor(() =>
+    expect(screen.getByTestId("task-output-empty")).toBeTruthy(),
+  );
+  page.unmount();
+});
+
+it("auto-follow chains polls after settlement without aborting slow reads, does one final refresh on completion, and retires when snapshot drops task", async () => {
+  vi.useFakeTimers();
+  let resolveFirst!: (val: import("../types").TaskOutputResult) => void;
+  let resolveSecond!: (val: import("../types").TaskOutputResult) => void;
+  const fetchTaskOutputSpy = vi
+    .spyOn(api, "fetchTaskOutput")
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSecond = resolve;
+        }),
+    )
+    .mockResolvedValueOnce({
+      content: "final line\n",
+      truncated: false,
+      totalBytes: 11,
+    });
+
+  const makeSnap = (
+    state: "running" | "completed" | "dropped",
+  ): import("../types").SessionTaskSnapshot => ({
+    sessionId: "codex:s1",
+    generation: "g1",
+    revision: state === "running" ? 1 : 2,
+    counts: {
+      backgroundRunning: state === "running" ? 1 : 0,
+      subagentsRunning: 0,
+      unknown: 0,
+      evidence: "runtime",
+    },
+    tasks:
+      state === "dropped"
+        ? []
+        : [
+            {
+              id: "shell-1",
+              kind: "shell",
+              nativeTaskId: "1",
+              label: "npm run dev",
+              state,
+              stateEvidence: "runtime",
+              capabilities: {
+                openTranscript: false,
+                readOutput: true,
+                stop: false,
+              },
+            },
+          ],
+  });
+
+  function FollowHarness({
+    snapState,
+  }: {
+    snapState: "running" | "completed" | "dropped";
+  }) {
+    const preview = useResourcePreview("codex:s1");
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() =>
+            preview.open({
+              kind: "taskOutput",
+              taskId: "shell-1",
+              label: "npm run dev",
+              running: true,
+            })
+          }
+        >
+          Open slow log
+        </button>
+        {preview.current && (
+          <ResourcePreview
+            key={preview.current.id}
+            entry={preview.current}
+            preview={preview}
+            sessionId="codex:s1"
+            ownerNodeId="node-1"
+            host="workstation"
+            theme="light"
+            onAuthError={vi.fn()}
+            taskSnapshot={makeSnap(snapState)}
+          />
+        )}
+      </>
+    );
+  }
+
+  const page = render(<FollowHarness snapState="running" />);
+  fireEvent.click(screen.getByText("Open slow log"));
+  expect(fetchTaskOutputSpy).toHaveBeenCalledTimes(1);
+  const firstSignal = fetchTaskOutputSpy.mock.calls[0][3]!;
+
+  // Slow (>2s) request MUST NOT be aborted by a 2s interval tick.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5000);
+  });
+  expect(firstSignal.aborted).toBe(false);
+  expect(fetchTaskOutputSpy).toHaveBeenCalledTimes(1);
+
+  // Resolve first request -> next poll fires 2000ms after settlement.
+  await act(async () => {
+    resolveFirst({ content: "chunk-1\n", truncated: false, totalBytes: 8 });
+    await Promise.resolve();
+  });
+  expect(screen.getByTestId("task-output-content").textContent).toBe(
+    "chunk-1\n",
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1999);
+  });
+  expect(fetchTaskOutputSpy).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(fetchTaskOutputSpy).toHaveBeenCalledTimes(2);
+
+  await act(async () => {
+    resolveSecond({
+      content: "chunk-1\nchunk-2\n",
+      truncated: false,
+      totalBytes: 16,
+    });
+    await Promise.resolve();
+  });
+
+  // Transition running -> completed triggers one final refresh and stops further polling.
+  page.rerender(<FollowHarness snapState="completed" />);
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(fetchTaskOutputSpy).toHaveBeenCalledTimes(3);
+  expect(screen.queryByTestId("task-output-autofollow")).toBeNull();
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(6000);
+  });
+  expect(fetchTaskOutputSpy).toHaveBeenCalledTimes(3);
+
+  // Authoritative snapshot dropping the task also keeps polling stopped.
+  page.rerender(<FollowHarness snapState="dropped" />);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(4000);
+  });
+  expect(fetchTaskOutputSpy).toHaveBeenCalledTimes(3);
+  page.unmount();
+});

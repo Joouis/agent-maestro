@@ -15,6 +15,7 @@ import {
 } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
 import {
+  BoundedTaskOutputBuffer,
   ManagedBackgroundTaskTracker,
   PHASE1_TASK_CAPABILITIES,
   SessionTaskProjectionStore,
@@ -47,6 +48,8 @@ import {
   type InteractionReply,
   MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
+  type PendingInteractionOrigin,
+  type ReadTaskOutputOptions,
   type SendMessageInput,
   type SendMessageResult,
   type SessionActivitySummary,
@@ -62,6 +65,7 @@ import {
   type SessionTaskKind,
   type SessionTaskSnapshot,
   type SessionTaskState,
+  type TaskOutputResult,
   type ToolKind,
   type ToolTaskRef,
   type TurnFinishedEvent,
@@ -322,9 +326,14 @@ const COPILOT_ACP_META = {
       "subagent.failed",
       "session.background_tasks_changed",
       "system.notification",
+      "tool.shell_output",
     ],
   },
 };
+
+const COPILOT_MAX_SHELL_OUTPUT_BUFFERS = 64;
+const COPILOT_PERMISSION_CORRELATION_RETRIES = 3;
+const COPILOT_PERMISSION_CORRELATION_DELAY_MS = 50;
 
 export interface CopilotDriverOptions {
   connector?: CopilotConnector;
@@ -352,6 +361,10 @@ export interface CopilotDriverOptions {
   ) => Promise<{ stdout: string; stderr: string }>;
   /** Injectable ACP transport factory for unit tests. */
   createTransport?: (nativeId: string, cwd: string) => AcpTransport;
+  /** Override bounded subagent permission correlation delay (default 50ms; for unit tests). */
+  permissionCorrelationDelayMs?: number;
+  /** Override bounded subagent permission correlation retry attempts (default 3; for unit tests). */
+  permissionCorrelationRetries?: number;
 }
 
 interface CopilotSharedCatalog {
@@ -435,6 +448,8 @@ interface CopilotNormalizerState {
   supersededSubagentCallIds?: Set<string>;
   /** Subagent `toolCallId`s that already recorded a terminal disk event (handles completion-before-start). */
   completedSubagentCallIds?: Set<string>;
+  /** Maps child `toolCallId` observed inside subagent `tool.execution_start` / `permission.requested` -> `agentId`. */
+  subagentAgentByToolCallId?: Map<string, string>;
   sawError: boolean;
   /** Root non-memory user prompt count (v2 fork baseline; excludes subagent `user.message`). */
   userTurnCount?: number;
@@ -523,6 +538,10 @@ interface CopilotBackgroundRuntimeState {
   unverifiedReplayIds: Set<string>;
   /** Runtime-confirmed task metadata keyed by canonical task ID (`shell-*` / `sub-*`). */
   liveTaskMeta: Map<string, CopilotLiveTaskMeta>;
+  /** Bounded live shell output ring buffers keyed by canonical task ID (`shell-*`). */
+  shellOutputBuffers: Map<string, BoundedTaskOutputBuffer>;
+  /** Maps root async shell launch `toolCallId` -> canonical shell task ID (`shell-<shellId>`). */
+  shellTaskIdByCallId: Map<string, string>;
   activityEmitTimer?: NodeJS.Timeout;
   lastEmittedActivity?: SessionActivitySummary;
 }
@@ -1414,9 +1433,28 @@ function recordCopilotSubagentDiskEvent(
     return;
   }
 
+  if (type === "permission.requested") {
+    if (!agentId) {
+      return;
+    }
+    const permRec = asRecord(data.permissionRequest);
+    const permToolCallId =
+      asString(permRec?.toolCallId) ?? asString(data.toolCallId);
+    if (permToolCallId) {
+      const map = (state.subagentAgentByToolCallId ??= new Map());
+      map.set(permToolCallId, agentId);
+    }
+    return;
+  }
+
   if (type === "tool.execution_start") {
     if (!agentId) {
       return;
+    }
+    const childToolCallId = asString(data.toolCallId);
+    if (childToolCallId) {
+      const map = (state.subagentAgentByToolCallId ??= new Map());
+      map.set(childToolCallId, agentId);
     }
     const task = ensureSubagentTask(agentId, undefined);
     if (!task) {
@@ -2405,6 +2443,8 @@ export class CopilotDriver implements AgentDriver {
     nativeId: string,
     cwd: string,
   ) => AcpTransport;
+  private readonly permissionCorrelationDelayMs: number;
+  private readonly permissionCorrelationRetries: number;
   private readonly managed: AcpManagedSessionController;
 
   private readonly activeTails = new Map<string, CopilotSessionTail>();
@@ -2517,6 +2557,12 @@ export class CopilotDriver implements AgentDriver {
       options.execLockProbe ??
       ((command, args, opts) => execFileAsync(command, args, opts));
     this.createTransportFn = options.createTransport;
+    this.permissionCorrelationDelayMs =
+      options.permissionCorrelationDelayMs ??
+      COPILOT_PERMISSION_CORRELATION_DELAY_MS;
+    this.permissionCorrelationRetries =
+      options.permissionCorrelationRetries ??
+      COPILOT_PERMISSION_CORRELATION_RETRIES;
 
     this.managed = new AcpManagedSessionController({
       agentId: "copilot",
@@ -3337,6 +3383,14 @@ export class CopilotDriver implements AgentDriver {
           eventType === "system.notification"
         );
       },
+      resolvePermissionContext: (nativeId, req) =>
+        this.resolveCopilotPermissionContext(
+          nativeId,
+          req.toolCall?.toolCallId,
+        ),
+      onInteractionChanged: (nativeId) => {
+        this.publishTaskSnapshot(nativeId);
+      },
       onPollDisk: (nativeId) => this.pollSessionTail(nativeId, true),
       onSessionChanged: async (nativeId) => {
         await this.emitSessionUpdate(nativeId);
@@ -3392,8 +3446,23 @@ export class CopilotDriver implements AgentDriver {
   private buildProjectedTasks(nativeId: string): SessionTask[] {
     const tasks = new Map<string, SessionTask>();
     const tail = this.activeTails.get(nativeId);
+    const bgState = this.managed.hasRuntime(nativeId)
+      ? this.backgroundTrackers.get(nativeId)
+      : undefined;
+    const pendingByTaskId = new Map<string, string[]>();
+    for (const p of this.managed.getPendingInteractions(nativeId)) {
+      if (p.origin?.taskId) {
+        const list = pendingByTaskId.get(p.origin.taskId) ?? [];
+        list.push(p.requestId);
+        pendingByTaskId.set(p.origin.taskId, list);
+      }
+    }
     if (tail?.normalizer.diskTasks) {
       for (const disk of tail.normalizer.diskTasks.values()) {
+        const pendingIds = pendingByTaskId.get(disk.id);
+        const canReadShell =
+          disk.kind === "shell" &&
+          Boolean(bgState?.shellOutputBuffers.has(disk.id));
         tasks.set(disk.id, {
           id: disk.id,
           kind: disk.kind,
@@ -3420,17 +3489,18 @@ export class CopilotDriver implements AgentDriver {
                 },
               }
             : {}),
+          ...(pendingIds && pendingIds.length > 0
+            ? { pendingInteractionIds: pendingIds }
+            : {}),
           capabilities: {
             ...PHASE1_TASK_CAPABILITIES,
             ...(disk.kind === "subagent" ? { openTranscript: true } : {}),
+            ...(canReadShell ? { readOutput: true } : {}),
           },
         });
       }
     }
 
-    const bgState = this.managed.hasRuntime(nativeId)
-      ? this.backgroundTrackers.get(nativeId)
-      : undefined;
     if (bgState) {
       const verifiedActiveByCanonicalId = new Map<
         string,
@@ -3469,6 +3539,11 @@ export class CopilotDriver implements AgentDriver {
         const usageTokens =
           live.tokens ??
           (diskMatchesInvocation ? existing?.usage?.tokens : undefined);
+        const pendingIds = pendingByTaskId.get(live.id);
+        const canReadShell =
+          live.kind === "shell" &&
+          (resolvedState === "running" ||
+            bgState.shellOutputBuffers.has(live.id));
         tasks.set(live.id, {
           id: live.id,
           kind: live.kind,
@@ -3540,9 +3615,13 @@ export class CopilotDriver implements AgentDriver {
                 },
               }
             : {}),
+          ...(pendingIds && pendingIds.length > 0
+            ? { pendingInteractionIds: pendingIds }
+            : {}),
           capabilities: {
             ...PHASE1_TASK_CAPABILITIES,
             ...(live.kind === "subagent" ? { openTranscript: true } : {}),
+            ...(canReadShell ? { readOutput: true } : {}),
           },
         });
       }
@@ -3551,6 +3630,7 @@ export class CopilotDriver implements AgentDriver {
       // to runtime-confirmed `"running"` (or creates one if no disk entry exists yet).
       for (const [canonicalId, tracked] of verifiedActiveByCanonicalId) {
         const existing = tasks.get(canonicalId);
+        const pendingIds = pendingByTaskId.get(canonicalId);
         tasks.set(canonicalId, {
           ...(existing ?? {
             id: canonicalId,
@@ -3562,6 +3642,7 @@ export class CopilotDriver implements AgentDriver {
             capabilities: {
               ...PHASE1_TASK_CAPABILITIES,
               ...(tracked.kind === "subagent" ? { openTranscript: true } : {}),
+              ...(tracked.kind === "shell" ? { readOutput: true } : {}),
             },
           }),
           label:
@@ -3577,9 +3658,13 @@ export class CopilotDriver implements AgentDriver {
           endedAt: undefined,
           durationMs: undefined,
           exitCode: undefined,
+          ...(pendingIds && pendingIds.length > 0
+            ? { pendingInteractionIds: pendingIds }
+            : {}),
           capabilities: {
             ...PHASE1_TASK_CAPABILITIES,
             ...(tracked.kind === "subagent" ? { openTranscript: true } : {}),
+            ...(tracked.kind === "shell" ? { readOutput: true } : {}),
           },
         });
       }
@@ -3676,8 +3761,54 @@ export class CopilotDriver implements AgentDriver {
     this.managed.setOnTurnFinished(cb);
   }
 
+  async readTaskOutput(
+    nativeId: string,
+    taskId: string,
+    options?: ReadTaskOutputOptions,
+  ): Promise<TaskOutputResult> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Copilot driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const bgState = this.managed.hasRuntime(nativeId)
+      ? this.backgroundTrackers.get(nativeId)
+      : undefined;
+    const liveBuf = bgState?.shellOutputBuffers.get(taskId);
+    if (liveBuf) {
+      return liveBuf.readTail(options?.tailBytes);
+    }
+    if (!this.activeTails.has(nativeId)) {
+      const tail = await this.ensureTail(nativeId);
+      if (tail) {
+        await this.pollTailInternal(tail, false);
+      }
+    }
+    const projected = this.buildProjectedTasks(nativeId);
+    const match = projected.find((t) => t.id === taskId);
+    if (!match) {
+      throw new AgentControlError("task_not_found", "Task not found");
+    }
+    if (
+      match.kind === "shell" &&
+      match.state === "running" &&
+      match.stateEvidence === "runtime" &&
+      bgState
+    ) {
+      return { content: "", truncated: false, totalBytes: 0 };
+    }
+    throw new AgentControlError(
+      "unsupported",
+      "Output log is only available while Copilot background shell output is buffered in an active managed runtime",
+    );
+  }
+
   hasActiveManagedTurn(nativeId: string): boolean {
-    return this.managed.hasActiveTurn(nativeId);
+    return this.managed.hasForegroundTurn(nativeId);
   }
 
   async probe(options?: ProbeOptions): Promise<AgentInfo> {
@@ -5953,8 +6084,7 @@ export class CopilotDriver implements AgentDriver {
     }
     if (
       (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
-      this.managed.hasActiveTurn(nativeId) ||
-      this.managed.getPendingInteractions(nativeId).length > 0
+      this.managed.hasForegroundTurn(nativeId)
     ) {
       throw new AgentControlError(
         "turn_in_progress",
@@ -6111,8 +6241,7 @@ export class CopilotDriver implements AgentDriver {
       }
       if (
         (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
-        this.managed.hasActiveTurn(nativeId) ||
-        this.managed.getPendingInteractions(nativeId).length > 0
+        this.managed.hasForegroundTurn(nativeId)
       ) {
         throw new AgentControlError(
           "turn_in_progress",
@@ -6134,8 +6263,7 @@ export class CopilotDriver implements AgentDriver {
       }
       if (
         (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
-        this.managed.hasActiveTurn(nativeId) ||
-        this.managed.getPendingInteractions(nativeId).length > 0
+        this.managed.hasForegroundTurn(nativeId)
       ) {
         throw new AgentControlError(
           "turn_in_progress",
@@ -6167,6 +6295,7 @@ export class CopilotDriver implements AgentDriver {
 
     const released = await this.managed.releaseIdleRuntime(nativeId, "delete", {
       silent: true,
+      allowChildPending: Boolean(options?.confirmBackgroundStop),
     });
     const runtimeReleased = hadRuntime || released;
     const postOpts = runtimeReleased ? { runtimeReleased: true } : undefined;
@@ -6180,8 +6309,7 @@ export class CopilotDriver implements AgentDriver {
     }
     if (
       (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
-      this.managed.hasActiveTurn(nativeId) ||
-      this.managed.getPendingInteractions(nativeId).length > 0
+      this.managed.hasForegroundTurn(nativeId)
     ) {
       throw new AgentControlError(
         "turn_in_progress",
@@ -6608,7 +6736,7 @@ export class CopilotDriver implements AgentDriver {
       }
       if (
         (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
-        this.managed.hasActiveTurn(nativeId)
+        this.managed.hasForegroundTurn(nativeId)
       ) {
         throw new AgentControlError(
           "turn_in_progress",
@@ -8248,6 +8376,8 @@ export class CopilotDriver implements AgentDriver {
       Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
     const runtime = this.managed.getRuntime(nativeId);
     const pendingInteractions = this.managed.getPendingInteractions(nativeId);
+    const foregroundPending =
+      this.managed.getForegroundPendingInteractions(nativeId);
     const rawExternalLock = this.managed.isSpawning(nativeId)
       ? { busy: false }
       : await this.inspectExternalLock(nativeId);
@@ -8261,9 +8391,9 @@ export class CopilotDriver implements AgentDriver {
 
     let status: SessionStatus;
     if (runtime) {
-      status = pendingInteractions.some((p) => p.kind === "user_input")
+      status = foregroundPending.some((p) => p.kind === "user_input")
         ? "waiting_question"
-        : pendingInteractions.length > 0
+        : foregroundPending.length > 0
           ? "waiting_approval"
           : runtime.status;
     } else if (lastError) {
@@ -8281,14 +8411,14 @@ export class CopilotDriver implements AgentDriver {
     }
 
     const questionId =
-      !runtime && !pendingInteractions.length
+      !runtime && !foregroundPending.length
         ? tail?.normalizer.questionId
         : undefined;
     if (status === "running" && questionId) {
       status = "waiting_question";
     }
     const [firstApproval, ...additionalApprovalIds] =
-      status === "waiting_approval" && !pendingInteractions.length && tail
+      status === "waiting_approval" && !foregroundPending.length && tail
         ? Array.from(tail.normalizer.pendingPermissionIds)
             .filter((id) => id && id.length <= 512)
             .slice(0, 128)
@@ -8302,13 +8432,14 @@ export class CopilotDriver implements AgentDriver {
 
     const canForkBase = !crossOs && cliAvailable;
     const canFork = canForkBase && (tail?.lastSize ?? 0) > 0;
+    const hasForegroundTurn = this.managed.hasForegroundTurn(nativeId);
     const isBusyOrActive =
       externalLock.busy ||
       status === "running" ||
       status === "waiting_approval" ||
       status === "waiting_question" ||
-      this.managed.hasActiveTurn(nativeId) ||
-      pendingInteractions.length > 0;
+      hasForegroundTurn ||
+      foregroundPending.length > 0;
     const canDelete = !crossOs && !isBusyOrActive;
 
     if (runtime) {
@@ -8320,7 +8451,7 @@ export class CopilotDriver implements AgentDriver {
           forkSession: canFork,
           // Keep Stop / inline approvals available if Podium's own managed child
           // is still running or awaiting approval.
-          interruptTurn: this.managed.hasActiveTurn(nativeId),
+          interruptTurn: hasForegroundTurn,
           approveInteraction: pendingInteractions.length > 0,
           deleteSession: false,
         };
@@ -8329,7 +8460,7 @@ export class CopilotDriver implements AgentDriver {
         capabilities = {
           ...MANAGED_COPILOT_CAPABILITIES,
           forkSession: canFork,
-          renameSession: !this.managed.hasActiveTurn(nativeId),
+          renameSession: !hasForegroundTurn,
           configureSession:
             !this.managed.isTransitioning(nativeId) &&
             (this.sendAdmissions.get(nativeId) ?? 0) === 0 &&
@@ -8369,7 +8500,7 @@ export class CopilotDriver implements AgentDriver {
         configureSession:
           !this.managed.isTransitioning(nativeId) &&
           (this.sendAdmissions.get(nativeId) ?? 0) === 0 &&
-          pendingInteractions.length === 0 &&
+          foregroundPending.length === 0 &&
           status !== "running" &&
           status !== "waiting_approval" &&
           status !== "waiting_question",
@@ -8437,7 +8568,7 @@ export class CopilotDriver implements AgentDriver {
     );
     const sessionConfig =
       externalLock.busy &&
-      !this.managed.hasActiveTurn(nativeId) &&
+      !this.managed.hasForegroundTurn(nativeId) &&
       rawSessionConfig?.permissionMode === "on"
         ? mergeConfigValues({
             model: rawSessionConfig.model,
@@ -8677,6 +8808,8 @@ export class CopilotDriver implements AgentDriver {
       asyncShellCalls: new Map(),
       unverifiedReplayIds: new Set(),
       liveTaskMeta: new Map(),
+      shellOutputBuffers: new Map(),
+      shellTaskIdByCallId: new Map(),
     });
   }
 
@@ -8692,6 +8825,8 @@ export class CopilotDriver implements AgentDriver {
     state.tracker.clear();
     state.unverifiedReplayIds.clear();
     state.liveTaskMeta.clear();
+    state.shellOutputBuffers.clear();
+    state.shellTaskIdByCallId.clear();
     this.backgroundTrackers.delete(nativeId);
   }
 
@@ -8700,8 +8835,257 @@ export class CopilotDriver implements AgentDriver {
       return false;
     }
     return (
-      this.backgroundTrackers.get(nativeId)?.tracker.hasActiveWork() === true
+      this.backgroundTrackers.get(nativeId)?.tracker.hasActiveWork() === true ||
+      this.managed.hasChildPendingInteractions(nativeId)
     );
+  }
+
+  private resolveCopilotPermissionContext(
+    nativeId: string,
+    toolCallId?: string,
+  ):
+    | Promise<
+        { origin?: PendingInteractionOrigin; omitCancel?: boolean } | undefined
+      >
+    | { origin?: PendingInteractionOrigin; omitCancel?: boolean }
+    | undefined {
+    const bgState = this.backgroundTrackers.get(nativeId);
+    const hasActiveSubagent = Boolean(
+      bgState?.tracker.getActiveTasks().some((t) => t.kind === "subagent") ||
+      Array.from(bgState?.liveTaskMeta.values() ?? []).some(
+        (m) => m.kind === "subagent" && m.state === "running",
+      ),
+    );
+
+    const lookupAgentId = (): string | undefined => {
+      if (!toolCallId) {
+        return undefined;
+      }
+      return this.activeTails
+        .get(nativeId)
+        ?.normalizer.subagentAgentByToolCallId?.get(toolCallId);
+    };
+
+    const buildOrigin = (matchedAgentId: string) => {
+      const canonicalTaskId = sanitizeTaskId("sub", matchedAgentId);
+      const label =
+        bgState?.liveTaskMeta.get(canonicalTaskId)?.label ??
+        this.activeTails
+          .get(nativeId)
+          ?.normalizer.diskTasks?.get(canonicalTaskId)?.label;
+      return {
+        origin: {
+          taskId: canonicalTaskId,
+          ...(label ? { label } : {}),
+        },
+        omitCancel: true,
+      };
+    };
+
+    const matchedAgentId = lookupAgentId();
+    if (matchedAgentId) {
+      return buildOrigin(matchedAgentId);
+    }
+
+    // Fast synchronous path when no subagent is tracked and no disk subagent
+    // correlation exists yet: avoids turning normal foreground permission
+    // prompts into async callbacks.
+    const hasKnownDiskSubagent = Boolean(
+      this.activeTails.get(nativeId)?.normalizer.diskTasks &&
+      Array.from(
+        this.activeTails.get(nativeId)!.normalizer.diskTasks!.values(),
+      ).some((t) => t.kind === "subagent"),
+    );
+    if (!toolCallId) {
+      return hasActiveSubagent ? { origin: {}, omitCancel: true } : undefined;
+    }
+    if (!hasActiveSubagent && !hasKnownDiskSubagent) {
+      return undefined;
+    }
+
+    return this.resolveCopilotPermissionContextAsync(
+      nativeId,
+      hasActiveSubagent,
+      lookupAgentId,
+      buildOrigin,
+    );
+  }
+
+  private async resolveCopilotPermissionContextAsync(
+    nativeId: string,
+    hasActiveSubagent: boolean,
+    lookupAgentId: () => string | undefined,
+    buildOrigin: (matchedAgentId: string) => {
+      origin: PendingInteractionOrigin;
+      omitCancel: boolean;
+    },
+  ): Promise<
+    { origin?: PendingInteractionOrigin; omitCancel?: boolean } | undefined
+  > {
+    // Perform one immediate tail poll and, when a background subagent is
+    // active, retry up to `permissionCorrelationRetries` times (~150 ms) so
+    // `events.jsonl`'s `tool.execution_start` / `permission.requested` line
+    // can flush and correlate `toolCallId -> agentId`.
+    await this.pollSessionTail(nativeId, false).catch(() => false);
+    let matchedAgentId = lookupAgentId();
+    const maxAttempts = hasActiveSubagent
+      ? this.permissionCorrelationRetries
+      : 0;
+    for (let attempt = 0; attempt < maxAttempts && !matchedAgentId; attempt++) {
+      if (this.disposed || !this.managed.hasRuntime(nativeId)) {
+        break;
+      }
+      if (this.permissionCorrelationDelayMs > 0) {
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, this.permissionCorrelationDelayMs);
+          t.unref();
+        });
+      }
+      if (this.disposed || !this.managed.hasRuntime(nativeId)) {
+        break;
+      }
+      await this.pollSessionTail(nativeId, false).catch(() => false);
+      matchedAgentId = lookupAgentId();
+    }
+
+    if (matchedAgentId) {
+      return buildOrigin(matchedAgentId);
+    }
+
+    if (hasActiveSubagent) {
+      // Preserve non-foreground attribution with an empty `origin` object so
+      // SessionHub, interaction signals, and the web UI never classify an
+      // uncertain approval while a subagent is active as a foreground blocker,
+      // while omitting `taskId`/`childSessionId` (no false deep-link) and
+      // conservatively stripping session-wide `cancel`.
+      return { origin: {}, omitCancel: true };
+    }
+    return undefined;
+  }
+
+  private appendCopilotShellOutput(
+    nativeId: string,
+    state: CopilotBackgroundRuntimeState,
+    data: Record<string, unknown>,
+  ): boolean {
+    const text =
+      asString(data.text) ??
+      asString(data.output) ??
+      asString(data.chunk) ??
+      asString(data.delta);
+    if (!text) {
+      return false;
+    }
+    const toolCallId = asString(data.toolCallId);
+    const shellId =
+      typeof data.shellId === "number"
+        ? String(data.shellId)
+        : asString(data.shellId);
+    let taskId: string | undefined;
+    if (shellId) {
+      const canonicalTaskId = sanitizeTaskId("shell", shellId);
+      const existingMeta = state.liveTaskMeta.get(canonicalTaskId);
+      const mappedToCanonicalByOtherCall =
+        Boolean(toolCallId) &&
+        Array.from(state.shellTaskIdByCallId.entries()).some(
+          ([existingCall, mappedId]) =>
+            mappedId === canonicalTaskId && existingCall !== toolCallId,
+        );
+      const belongsToDifferentInvocation =
+        Boolean(toolCallId) &&
+        (state.asyncShellCalls.has(toolCallId!) ||
+          (existingMeta !== undefined &&
+            (existingMeta.originCallId
+              ? existingMeta.originCallId !== toolCallId
+              : existingMeta.state !== "running")) ||
+          mappedToCanonicalByOtherCall);
+      // Buffer under the placeholder `callId` key whenever `toolCallId` is an
+      // unreconciled launch or the canonical `shellId` still belongs to an
+      // earlier invocation (even if `tool.execution_start` hasn't been polled
+      // from disk yet), so relaunch reconciliation never deletes early output.
+      if (belongsToDifferentInvocation) {
+        taskId = sanitizeTaskId("shell", toolCallId!);
+      } else {
+        taskId = canonicalTaskId;
+        if (toolCallId) {
+          state.shellTaskIdByCallId.set(toolCallId, taskId);
+        }
+      }
+    } else if (toolCallId) {
+      taskId = state.shellTaskIdByCallId.get(toolCallId);
+      if (!taskId) {
+        for (const meta of state.liveTaskMeta.values()) {
+          if (meta.kind === "shell" && meta.originCallId === toolCallId) {
+            taskId = meta.id;
+            state.shellTaskIdByCallId.set(toolCallId, taskId);
+            break;
+          }
+        }
+      }
+      if (!taskId) {
+        const diskTasks = this.activeTails.get(nativeId)?.normalizer.diskTasks;
+        if (diskTasks) {
+          for (const disk of diskTasks.values()) {
+            if (disk.kind === "shell" && disk.originCallId === toolCallId) {
+              taskId = disk.id;
+              state.shellTaskIdByCallId.set(toolCallId, taskId);
+              break;
+            }
+          }
+        }
+      }
+      if (!taskId) {
+        taskId = sanitizeTaskId("shell", toolCallId);
+      }
+    }
+    if (!taskId) {
+      return false;
+    }
+    let buf = state.shellOutputBuffers.get(taskId);
+    const created = !buf;
+    if (!buf) {
+      buf = new BoundedTaskOutputBuffer();
+      state.shellOutputBuffers.set(taskId, buf);
+      if (state.shellOutputBuffers.size > COPILOT_MAX_SHELL_OUTPUT_BUFFERS) {
+        const activeRunningShellIds = new Set<string>();
+        for (const meta of state.liveTaskMeta.values()) {
+          if (meta.kind === "shell" && meta.state === "running") {
+            activeRunningShellIds.add(meta.id);
+          }
+        }
+        for (const tracked of state.tracker.getActiveTasks()) {
+          if (tracked.kind === "shell") {
+            const rawShell = tracked.id.startsWith("shell-")
+              ? tracked.id.slice("shell-".length)
+              : tracked.id;
+            activeRunningShellIds.add(sanitizeTaskId("shell", rawShell));
+          }
+        }
+        for (const key of state.shellOutputBuffers.keys()) {
+          if (
+            state.shellOutputBuffers.size <= COPILOT_MAX_SHELL_OUTPUT_BUFFERS
+          ) {
+            break;
+          }
+          if (key === taskId || activeRunningShellIds.has(key)) {
+            continue;
+          }
+          state.shellOutputBuffers.delete(key);
+        }
+        while (
+          state.shellOutputBuffers.size > COPILOT_MAX_SHELL_OUTPUT_BUFFERS
+        ) {
+          const oldest = state.shellOutputBuffers.keys().next().value;
+          if (!oldest || oldest === taskId) {
+            break;
+          }
+          state.shellOutputBuffers.delete(oldest);
+        }
+      }
+    }
+    buf.append(text);
+    state.tracker.touchActivity();
+    return created;
   }
 
   private formatBackgroundTasksRunningMessage(nativeId: string): string {
@@ -8722,6 +9106,12 @@ export class CopilotDriver implements AgentDriver {
           ? "1 subagent"
           : `${summary.subagentsRunning} subagents`,
       );
+    }
+    if (
+      parts.length === 0 &&
+      this.managed.hasChildPendingInteractions(nativeId)
+    ) {
+      parts.push("a subagent awaiting approval");
     }
     const detail = parts.length > 0 ? parts.join(" and ") : "background tasks";
     return `Session has ${detail} still running in the managed Copilot runtime; confirm deletion to stop the runtime and remove the session (detached shell processes may require manual cleanup)`;
@@ -8813,6 +9203,8 @@ export class CopilotDriver implements AgentDriver {
     let changed = false;
     if (eventType === "session.background_tasks_changed") {
       state.tracker.touchActivity();
+    } else if (eventType === "tool.shell_output") {
+      changed = this.appendCopilotShellOutput(nativeId, state, data);
     } else if (eventType === "subagent.started") {
       changed = this.recordCopilotSubagentStarted(
         state,
@@ -9674,6 +10066,42 @@ export class CopilotDriver implements AgentDriver {
       const shellId =
         extractCopilotShellIdFromResult(data, rawContent) ?? callId;
       const canonicalId = sanitizeTaskId("shell", shellId);
+      const prevMeta = state.liveTaskMeta.get(canonicalId);
+      const isNewInvocationForShellId = Boolean(
+        (prevMeta &&
+          (prevMeta.originCallId
+            ? prevMeta.originCallId !== callId
+            : prevMeta.state !== "running")) ||
+        Array.from(state.shellTaskIdByCallId.entries()).some(
+          ([existingCall, mappedId]) =>
+            mappedId === canonicalId && existingCall !== callId,
+        ),
+      );
+      if (isNewInvocationForShellId) {
+        state.shellOutputBuffers.delete(canonicalId);
+        for (const [existingCall, mappedId] of Array.from(
+          state.shellTaskIdByCallId.entries(),
+        )) {
+          if (mappedId === canonicalId && existingCall !== callId) {
+            state.shellTaskIdByCallId.delete(existingCall);
+          }
+        }
+      }
+      state.shellTaskIdByCallId.set(callId, canonicalId);
+      const placeholderBufKey = sanitizeTaskId("shell", callId);
+      if (placeholderBufKey !== canonicalId) {
+        const placeholderBuf = state.shellOutputBuffers.get(placeholderBufKey);
+        if (placeholderBuf) {
+          state.shellOutputBuffers.delete(placeholderBufKey);
+          const existingCanonicalBuf =
+            state.shellOutputBuffers.get(canonicalId);
+          if (!existingCanonicalBuf) {
+            state.shellOutputBuffers.set(canonicalId, placeholderBuf);
+          } else {
+            existingCanonicalBuf.prependBuffer(placeholderBuf);
+          }
+        }
+      }
       const trackerKey = `shell-${shellId}`;
       const isReplayShell = Boolean(
         options?.isUnverifiedReplay || pendingShell.unverifiedReplay,

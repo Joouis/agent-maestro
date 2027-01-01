@@ -14,6 +14,7 @@ export function InteractionTray({
   target,
   onSelect,
   onRespond,
+  onOpenOrigin,
 }: {
   interactions: PendingInteraction[];
   hasComposerStop?: boolean;
@@ -22,6 +23,7 @@ export function InteractionTray({
   target?: PendingTarget;
   onSelect?: (target: PendingTarget) => void;
   onRespond: (requestId: string, reply: InteractionReply) => Promise<void>;
+  onOpenOrigin?: (interaction: PendingInteraction) => void;
 }) {
   const [fallbackDrafts] = useState(() => new ReplyDrafts());
   const requestsRef = useRef<HTMLDivElement>(null);
@@ -103,6 +105,7 @@ export function InteractionTray({
               inline={i === index ? inline : undefined}
               drafts={drafts ?? fallbackDrafts}
               onRespond={onRespond}
+              onOpenOrigin={onOpenOrigin}
             />
           </div>
         ))}

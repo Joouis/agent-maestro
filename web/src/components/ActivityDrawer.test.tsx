@@ -828,4 +828,93 @@ describe("ActivityDrawer & header summary helpers", () => {
       "No background commands or subagents recorded for this session.",
     );
   });
+
+  it("exposes View log, Stop (shell), and Interrupt turn (subagent) with loading & inline conflict error handling", async () => {
+    mockViewportWidth(1440);
+    const session = makeTestSession({ id: "codex:s1", title: "Dev session" });
+    const shellTask = makeTask({
+      id: "shell-1",
+      kind: "shell",
+      label: "vite dev",
+      state: "running",
+      stateEvidence: "runtime",
+      capabilities: { stop: true, readOutput: true, openTranscript: false },
+    });
+    const subagentTask = makeTask({
+      id: "sub-1",
+      kind: "subagent",
+      label: "Hubble",
+      state: "running",
+      stateEvidence: "runtime",
+      activeChildTurnId: "child-turn-9",
+      capabilities: { stop: true, readOutput: false, openTranscript: true },
+    });
+    const finishedShell = makeTask({
+      id: "shell-2",
+      kind: "shell",
+      label: "pnpm build",
+      state: "completed",
+      stateEvidence: "runtime",
+      capabilities: { stop: false, readOutput: true, openTranscript: false },
+    });
+    const snapshot = makeSnapshot([shellTask, subagentTask, finishedShell]);
+
+    const onOpenTaskOutput = vi.fn();
+    const onStopTask = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Task state changed; refresh and retry"))
+      .mockResolvedValueOnce(undefined);
+
+    render(
+      <ActivityDrawer
+        open
+        session={session}
+        taskSnapshot={snapshot}
+        pendingInteractions={[]}
+        loadedToolCallIds={new Set()}
+        runtimeLive
+        onClose={vi.fn()}
+        onJumpToCall={vi.fn()}
+        onJumpToInteraction={vi.fn()}
+        onOpenTaskOutput={onOpenTaskOutput}
+        onStopTask={onStopTask}
+      />,
+    );
+
+    const drawer = screen.getByTestId("activity-drawer");
+    const shellRow = drawer.querySelector(
+      '[data-task-id="shell-1"]',
+    ) as HTMLElement;
+    const subRow = drawer.querySelector(
+      '[data-task-id="sub-1"]',
+    ) as HTMLElement;
+
+    // Running shell shows View log + Stop.
+    fireEvent.click(within(shellRow).getByTestId("activity-view-log"));
+    expect(onOpenTaskOutput).toHaveBeenCalledWith(shellTask);
+
+    const shellStopBtn = within(shellRow).getByTestId("activity-stop-task");
+    expect(shellStopBtn.textContent).toContain("Stop");
+    fireEvent.click(shellStopBtn);
+    expect(onStopTask).toHaveBeenCalledWith(shellTask, snapshot);
+    await vi.waitFor(() => {
+      expect(
+        within(shellRow).getByTestId("activity-stop-error").textContent,
+      ).toContain("Task state changed");
+    });
+
+    // Running subagent with activeChildTurnId shows Interrupt turn.
+    const subStopBtn = within(subRow).getByTestId("activity-stop-task");
+    expect(subStopBtn.textContent).toContain("Interrupt turn");
+    fireEvent.click(subStopBtn);
+    expect(onStopTask).toHaveBeenCalledWith(subagentTask, snapshot);
+
+    // Finished shell also exposes View log when expanded.
+    fireEvent.click(within(drawer).getByRole("button", { name: /Finished/i }));
+    const finishedRow = drawer.querySelector(
+      '[data-task-id="shell-2"]',
+    ) as HTMLElement;
+    fireEvent.click(within(finishedRow).getByTestId("activity-view-log"));
+    expect(onOpenTaskOutput).toHaveBeenCalledWith(finishedShell);
+  });
 });

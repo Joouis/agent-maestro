@@ -812,3 +812,29 @@ it("allows skipping optional questions and submitting when all required fields a
     answers: { color: ["blue"], note: [] },
   });
 });
+
+it("renders interactive subagent origin badge button when onOpenOrigin is provided", () => {
+  const onRespond = vi.fn().mockResolvedValue(undefined);
+  const onOpenOrigin = vi.fn();
+  const childApproval: PendingInteraction = {
+    ...approval,
+    requestId: "child-req-1",
+    origin: {
+      taskId: "sub-worker-1",
+      childSessionId: "codex:worker-1",
+      label: "Hypatia",
+    },
+  };
+  render(
+    <InteractionTray
+      interactions={[childApproval]}
+      onRespond={onRespond}
+      onOpenOrigin={onOpenOrigin}
+    />,
+  );
+  const badge = screen.getByTestId("interaction-origin-label");
+  expect(badge.tagName).toBe("BUTTON");
+  expect(badge.textContent).toContain("From subagent Hypatia");
+  fireEvent.click(badge);
+  expect(onOpenOrigin).toHaveBeenCalledExactlyOnceWith(childApproval);
+});
