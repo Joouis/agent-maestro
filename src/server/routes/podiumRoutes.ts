@@ -6,6 +6,8 @@ import * as os from "os";
 import * as path from "path";
 
 import {
+  SUBAGENT_LIST_LIMIT,
+  isConfirmedSubagentSession,
   isTurnOpener,
   taskSnapshotsStructurallyEqual,
 } from "../../agents/backgroundTasks";
@@ -35,6 +37,7 @@ import {
   AgentControlError,
   type AgentControlErrorCode,
   type PodiumSettings,
+  SAFE_TASK_ID_PATTERN,
   type SessionDelta,
   type SessionQueueSnapshot,
   type SessionStreamEvent,
@@ -47,12 +50,14 @@ import {
 } from "../../agents/types";
 import { logger } from "../../utils/logger";
 import {
+  BACKGROUND_TASKS_V1_FEATURE,
   EndpointManager,
   EndpointOperationError,
   MAX_UNIFIED_SESSIONS,
   PEER_CONNECTION_ID_HEADER,
   PEER_RESPONDER_FEATURE,
   PEER_RESPONDER_HEADER,
+  SUBAGENT_TRANSCRIPTS_V1_FEATURE,
 } from "../endpoints/endpointManager";
 import { FLEET_BUNDLE_MAX_BYTES } from "../endpoints/fleetBundle";
 import type { PeerSseStreamControls } from "../endpoints/safePeerTransport";
@@ -728,6 +733,7 @@ const listSessionsRoute = createRoute({
       endpointId: z.string().trim().min(1).max(32).optional(),
       scope: z.enum(["local"]).optional(),
       includeSubagentInteractions: z.literal("1").optional(),
+      includeSubagents: z.literal("1").optional(),
     }),
   },
   responses: {
@@ -1118,6 +1124,32 @@ const updateSessionConfigRoute = createRoute({
   },
 });
 
+const sessionEventsQuerySchema = z.object({
+  afterSeq: z.coerce.number().int().min(0).optional(),
+  outcomeFrom: z.coerce.number().int().positive().optional(),
+  includeOutcomes: z.literal("1").optional(),
+  includeNotices: z.literal("1").optional(),
+  includeSubagentInteractions: z.literal("1").optional(),
+  generation: z.string().min(1).max(128).optional(),
+  stream: z.string().optional(),
+  turnLimit: z.coerce.number().int().min(1).max(50).optional().openapi({
+    description:
+      "Limit initial history to recent turns. Resuming after a sequence always returns every newer event.",
+  }),
+  beforeSeq: z.coerce.number().int().positive().optional().openapi({
+    description:
+      "Exclusive upper bound for an older JSON page. Requires turnLimit.",
+  }),
+  anchorKey: z.string().min(1).max(512).optional().openapi({
+    description:
+      "Saved message or work step identifier. Requires includeSeq and takes precedence when history is renumbered.",
+  }),
+  includeSeq: z.coerce.number().int().positive().optional().openapi({
+    description:
+      "Extend the initial window back to the saved reading position. Requires turnLimit.",
+  }),
+});
+
 const getSessionEventsRoute = createRoute({
   method: "get",
   path: "/sessions/{id}/events",
@@ -1127,31 +1159,7 @@ const getSessionEventsRoute = createRoute({
     params: z.object({
       id: z.string().min(1),
     }),
-    query: z.object({
-      afterSeq: z.coerce.number().int().min(0).optional(),
-      outcomeFrom: z.coerce.number().int().positive().optional(),
-      includeOutcomes: z.literal("1").optional(),
-      includeNotices: z.literal("1").optional(),
-      includeSubagentInteractions: z.literal("1").optional(),
-      generation: z.string().min(1).max(128).optional(),
-      stream: z.string().optional(),
-      turnLimit: z.coerce.number().int().min(1).max(50).optional().openapi({
-        description:
-          "Limit initial history to recent turns. Resuming after a sequence always returns every newer event.",
-      }),
-      beforeSeq: z.coerce.number().int().positive().optional().openapi({
-        description:
-          "Exclusive upper bound for an older JSON page. Requires turnLimit.",
-      }),
-      anchorKey: z.string().min(1).max(512).optional().openapi({
-        description:
-          "Saved message or work step identifier. Requires includeSeq and takes precedence when history is renumbered.",
-      }),
-      includeSeq: z.coerce.number().int().positive().optional().openapi({
-        description:
-          "Extend the initial window back to the saved reading position. Requires turnLimit.",
-      }),
-    }),
+    query: sessionEventsQuerySchema,
   },
   responses: {
     200: {
@@ -1164,6 +1172,35 @@ const getSessionEventsRoute = createRoute({
         },
       },
       description: "Session event list or live SSE stream",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const getTaskEventsRoute = createRoute({
+  method: "get",
+  path: "/sessions/{id}/tasks/{taskId}/events",
+  tags: ["Podium"],
+  summary:
+    "Fetch read-only child subagent transcript events as JSON or stream live updates via SSE",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+      taskId: z.string().regex(SAFE_TASK_ID_PATTERN),
+    }),
+    query: sessionEventsQuerySchema,
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: z.union([z.array(UnifiedEventSchema), TranscriptPageSchema]),
+        },
+        "text/event-stream": {
+          schema: z.string(),
+        },
+      },
+      description: "Read-only child task event list or live SSE stream",
     },
     ...FEDERATION_ERROR_RESPONSES,
   },
@@ -3076,9 +3113,15 @@ export function registerPodiumRoutes(
   });
 
   app.openapi(listSessionsRoute, async (c) => {
-    const { agentId, limit, endpointId, includeSubagentInteractions } =
-      c.req.valid("query");
+    const {
+      agentId,
+      limit,
+      endpointId,
+      includeSubagentInteractions,
+      includeSubagents,
+    } = c.req.valid("query");
     const allowSubagentInteractions = includeSubagentInteractions === "1";
+    const wantsSubagents = includeSubagents === "1";
     try {
       if (endpointId !== undefined) {
         const target = resolveRemoteEndpointParam(c, endpointId);
@@ -3087,6 +3130,7 @@ export function registerPodiumRoutes(
             await target.manager.listRemoteEndpointSessions(target.endpointId, {
               agentId,
               limit,
+              includeSubagents: wantsSubagents,
             });
           return c.json(
             filterSessionListSubagentInteractions(
@@ -3096,7 +3140,11 @@ export function registerPodiumRoutes(
             200,
           );
         }
-        const localOnly = await resolveHub().listSessions({ agentId, limit });
+        const localOnly = await resolveHub().listSessions({
+          agentId,
+          limit,
+          includeSubagents: wantsSubagents,
+        });
         return c.json(
           filterSessionListSubagentInteractions(
             localOnly,
@@ -3110,6 +3158,7 @@ export function registerPodiumRoutes(
       const localSessions = await resolveHub().listSessions({
         agentId,
         limit: effectiveLimit,
+        includeSubagents: wantsSubagents,
       });
       // Unified default degrades gracefully to local-only for peer-scoped
       // requests or when keyless primary is accessed over a non-loopback tunnel.
@@ -3131,6 +3180,7 @@ export function registerPodiumRoutes(
         await endpointManager.listAllRemoteSessionsNonBlocking({
           agentId,
           limit: effectiveLimit,
+          includeSubagents: wantsSubagents,
         });
       if (remoteSessions.length === 0) {
         return c.json(
@@ -3145,9 +3195,34 @@ export function registerPodiumRoutes(
         limit !== undefined
           ? Math.min(limit, MAX_UNIFIED_SESSIONS)
           : MAX_UNIFIED_SESSIONS;
-      const merged = [...localSessions, ...remoteSessions]
+      const combined = [...localSessions, ...remoteSessions];
+      const parents = combined
+        .filter((s) => !isConfirmedSubagentSession(s))
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
         .slice(0, mergedLimit);
+      let merged = parents;
+      if (wantsSubagents) {
+        const parentIds = new Set(parents.map((p) => p.id));
+        const seenIds = new Set(parentIds);
+        const children: UnifiedSession[] = [];
+        for (const row of combined
+          .filter(isConfirmedSubagentSession)
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))) {
+          if (children.length >= SUBAGENT_LIST_LIMIT) {
+            break;
+          }
+          if (
+            !row.lineage?.parentSessionId ||
+            !parentIds.has(row.lineage.parentSessionId) ||
+            seenIds.has(row.id)
+          ) {
+            continue;
+          }
+          seenIds.add(row.id);
+          children.push(row);
+        }
+        merged = [...parents, ...children];
+      }
       return c.json(
         filterSessionListSubagentInteractions(
           merged,
@@ -3337,6 +3412,7 @@ export function registerPodiumRoutes(
           if (
             !session ||
             session.id !== `ep:${owner.endpointId}:${pin.sessionId}` ||
+            isConfirmedSubagentSession(session) ||
             !owner.manager.matchesVerifiedOwner(owner.endpointId, pin.nodeId)
           ) {
             return c.json(
@@ -3346,14 +3422,16 @@ export function registerPodiumRoutes(
           }
         } else {
           const session = await resolveHub().getSession(pin.sessionId);
-          if (
-            !session ||
-            session.id !== pin.sessionId ||
-            (session.agentId === "codex" && session.source === "subagent")
-          ) {
+          if (!session || session.id !== pin.sessionId) {
             return c.json(
               { message: "This session is no longer available." },
               404,
+            );
+          }
+          if (isConfirmedSubagentSession(session)) {
+            return c.json(
+              { message: "Subagent sessions cannot be pinned." },
+              400,
             );
           }
         }
@@ -4137,9 +4215,13 @@ export function registerPodiumRoutes(
     }) as never;
   });
 
-  app.openapi(getSessionEventsRoute, async (c) => {
+  const handleTranscriptEventsRequest = async (
+    c: Context,
+    id: string,
+    query: z.infer<typeof sessionEventsQuerySchema>,
+    taskId?: string,
+  ) => {
     const hub = resolveHub();
-    const { id } = c.req.valid("param");
     const {
       afterSeq: queryAfterSeq,
       includeOutcomes,
@@ -4152,9 +4234,11 @@ export function registerPodiumRoutes(
       beforeSeq,
       includeSeq,
       anchorKey,
-    } = c.req.valid("query");
+    } = query;
+    const isTaskStream = taskId !== undefined;
     const allowNotices = includeNotices === "1";
-    const allowSubagentInteractions = includeSubagentInteractions === "1";
+    const allowSubagentInteractions =
+      !isTaskStream && includeSubagentInteractions === "1";
     const accept = c.req.header("accept") ?? "";
     const wantsSse =
       streamParam === "1" ||
@@ -4201,23 +4285,35 @@ export function registerPodiumRoutes(
       return c.json(err.body, err.status);
     }
 
+    const logTarget = isTaskStream ? `${id}/tasks/${taskId}` : id;
+
     if (target.scope === "remote") {
       if (!wantsSse) {
         try {
-          const remoteEvents =
-            await target.manager.proxyGetSessionEventsSnapshot(
-              target.endpointId,
-              target.remoteSessionId,
-              afterSeq,
-              page,
-              { includeNotices: allowNotices },
-            );
+          const remoteEvents = isTaskStream
+            ? await target.manager.proxyGetTaskEventsSnapshot(
+                target.endpointId,
+                target.remoteSessionId,
+                taskId,
+                afterSeq,
+                page,
+                { includeNotices: allowNotices },
+              )
+            : await target.manager.proxyGetSessionEventsSnapshot(
+                target.endpointId,
+                target.remoteSessionId,
+                afterSeq,
+                page,
+                { includeNotices: allowNotices },
+              );
           return c.json(remoteEvents, 200);
         } catch (error) {
           const err = toControlErrorResponse(
             error,
-            `Failed to load remote events for session ${id}`,
-            "Failed to load session events",
+            `Failed to load remote events for ${logTarget}`,
+            isTaskStream
+              ? "Failed to load subagent task events"
+              : "Failed to load session events",
           );
           return c.json(err.body, err.status);
         }
@@ -4230,6 +4326,13 @@ export function registerPodiumRoutes(
         prepared = await target.manager.prepareRemoteSessionStream(
           target.endpointId,
           target.remoteSessionId,
+          isTaskStream
+            ? {
+                requiredFeature: {
+                  feature: SUBAGENT_TRANSCRIPTS_V1_FEATURE,
+                },
+              }
+            : undefined,
         );
       } catch (error) {
         if (
@@ -4257,8 +4360,10 @@ export function registerPodiumRoutes(
         }
         const err = toControlErrorResponse(
           error,
-          `Failed to open remote SSE stream for session ${id}`,
-          "Failed to open session stream",
+          `Failed to open remote SSE stream for ${logTarget}`,
+          isTaskStream
+            ? "Failed to open subagent task stream"
+            : "Failed to open session stream",
         );
         return c.json(err.body, err.status);
       }
@@ -4309,7 +4414,7 @@ export function registerPodiumRoutes(
               return;
             }
             logger.warn(
-              `Closing stalled remote session SSE client for ${id} after write drain timeout`,
+              `Closing stalled remote session SSE client for ${logTarget} after write drain timeout`,
             );
             evicted = true;
             done();
@@ -4368,7 +4473,7 @@ export function registerPodiumRoutes(
           const chunkBytes = Buffer.byteLength(chunk, "utf8");
           if (queuedBytes + chunkBytes > MAX_SSE_QUEUED_BYTES) {
             logger.warn(
-              `Closing stalled remote session SSE client for ${id} after exceeding queued byte limit`,
+              `Closing stalled remote session SSE client for ${logTarget} after exceeding queued byte limit`,
             );
             evicted = true;
             done();
@@ -4415,7 +4520,10 @@ export function registerPodiumRoutes(
               }
             })
             .catch((error) => {
-              logger.debug(`Remote session SSE write failed for ${id}:`, error);
+              logger.debug(
+                `Remote session SSE write failed for ${logTarget}:`,
+                error,
+              );
               done();
             });
         };
@@ -4449,6 +4557,7 @@ export function registerPodiumRoutes(
           await target.manager.runRemoteSessionStream({
             prepared,
             remoteSessionId: target.remoteSessionId,
+            ...(isTaskStream ? { taskId } : {}),
             afterSeq,
             outcomeFrom,
             page: page ?? resetPage,
@@ -4478,12 +4587,27 @@ export function registerPodiumRoutes(
     }
 
     const localId = target.localSessionId;
+    const readEvents = (cursor: number) =>
+      isTaskStream
+        ? hub.getTaskEvents(localId, taskId, cursor)
+        : hub.getEvents(localId, cursor);
+    const readTurnJournal = () =>
+      isTaskStream
+        ? hub.getTaskTurnJournal?.(localId, taskId)
+        : hub.getTurnJournal?.(localId);
 
     if (!wantsSse) {
-      const before = hub.getTurnJournal?.(localId);
-      const events = await hub.getEvents(localId, afterSeq);
+      const before = readTurnJournal();
+      const events = await readEvents(afterSeq);
       if (events === undefined) {
-        return c.json({ message: "Session not found" }, 404);
+        return c.json(
+          {
+            message: isTaskStream
+              ? "Task transcript not found"
+              : "Session not found",
+          },
+          404,
+        );
       }
       // Compute turn window boundaries BEFORE stripping `agent_notice` so
       // repeated autonomous wake-ups still bound `turnLimit` for legacy callers,
@@ -4498,7 +4622,7 @@ export function registerPodiumRoutes(
         ? windowed
         : windowed.filter((e) => e.type !== "agent_notice");
       if (includeOutcomes) {
-        const journal = hub.getTurnJournal?.(localId);
+        const journal = readTurnJournal();
         if (
           journal &&
           journal === before &&
@@ -4526,10 +4650,22 @@ export function registerPodiumRoutes(
       return c.json(rows, 200);
     }
 
-    const session = await hub.getSession(localId);
-    if (!session) {
+    const session = isTaskStream ? undefined : await hub.getSession(localId);
+    const localParsed = parseSessionId(localId);
+    if (!isTaskStream && !session) {
       return c.json({ message: "Session not found" }, 404);
     }
+    let preflightTaskEvents: UnifiedEvent[] | undefined;
+    if (isTaskStream) {
+      preflightTaskEvents = await readEvents(Math.max(0, afterSeq - 1));
+      if (preflightTaskEvents === undefined) {
+        return c.json({ message: "Task transcript not found" }, 404);
+      }
+    }
+    const skipQueueHydration =
+      isTaskStream ||
+      (session !== undefined && isConfirmedSubagentSession(session));
+    const localAgentId = session?.agentId ?? localParsed?.agentId;
 
     c.header("Content-Type", "text/event-stream; charset=utf-8");
     c.header("Cache-Control", "no-cache, no-transform");
@@ -4551,9 +4687,23 @@ export function registerPodiumRoutes(
       // buffering the entire history. Zero starts a new sequence space.
       let pendingResetHead: number | undefined;
       const needsRevisionReplay = () =>
-        hub
-          .getDriver(session.agentId)
-          ?.requiresReplayOnResume?.(session.nativeId);
+        isTaskStream
+          ? hub.requiresTaskReplayOnResume(localId, taskId)
+          : session
+            ? Boolean(
+                hub
+                  .getDriver(session.agentId)
+                  ?.requiresReplayOnResume?.(session.nativeId),
+              )
+            : false;
+      const readCachedTasks = (): SessionTaskSnapshot | undefined =>
+        isTaskStream
+          ? hub.getCachedTaskChildSnapshot(localId, taskId)
+          : hub.getCachedTaskSnapshot(localId);
+      const refreshTasks = (): Promise<SessionTaskSnapshot | undefined> =>
+        isTaskStream
+          ? hub.refreshTaskChildSnapshot(localId, taskId)
+          : hub.refreshTaskSnapshot(localId);
       const liveBuffer: Array<{ item: SessionStreamEvent; bytes: number }> = [];
       const hasQueuedReset = () =>
         liveBuffer.some((entry) => entry.item.kind === "reset");
@@ -4572,7 +4722,7 @@ export function registerPodiumRoutes(
           return;
         }
         logger.warn(
-          `Closing stalled session SSE client for ${localId} ${reason}`,
+          `Closing stalled session SSE client for ${logTarget} ${reason}`,
         );
         evicted = true;
         done();
@@ -4682,7 +4832,7 @@ export function registerPodiumRoutes(
           })
           .catch((error) => {
             logger.debug(
-              `Session SSE stream write failed for ${localId}:`,
+              `Session SSE stream write failed for ${logTarget}:`,
               error,
             );
             done();
@@ -4834,7 +4984,10 @@ export function registerPodiumRoutes(
           return;
         }
         if (item.kind === "interaction_request") {
-          if (!allowSubagentInteractions && item.interaction.origin) {
+          if (
+            isTaskStream ||
+            (!allowSubagentInteractions && item.interaction.origin)
+          ) {
             return;
           }
           // Intentionally omit SSE `id:` so ephemeral interactions never advance
@@ -4843,6 +4996,9 @@ export function registerPodiumRoutes(
           return;
         }
         if (item.kind === "interaction_resolved") {
+          if (isTaskStream) {
+            return;
+          }
           enqueue(formatSseFrame("interaction_resolved", item.resolution));
           return;
         }
@@ -4854,6 +5010,9 @@ export function registerPodiumRoutes(
           return;
         }
         if (item.kind === "queue_state") {
+          if (skipQueueHydration) {
+            return;
+          }
           enqueue(formatSseFrame("queue_state", item.queue));
           return;
         }
@@ -4911,14 +5070,7 @@ export function registerPodiumRoutes(
           liveBuffer.length = writeIdx;
         };
 
-        // Subscribe before reading the snapshot so live appends during the async
-        // snapshot read are buffered and replayed in order without gaps.
-        // Cold drivers (`watchSession`) may emit existing >4 MiB history through
-        // `onEvent` while `hub.getEvents()` is pending (or still winding down);
-        // during `snapshotPhase`, drop recoverable `kind: "event"` entries rather
-        // than evicting the reader, then prune duplicates covered by the snapshot
-        // and run catch-up after `replay_complete` (or after a buffered `reset`).
-        unsubscribeSession = hub.subscribeSession(localId, (item) => {
+        const onStreamItem = (item: SessionStreamEvent) => {
           if (closed) {
             return;
           }
@@ -4926,7 +5078,7 @@ export function registerPodiumRoutes(
           // `task_state` re-emission runs consistently across all drivers
           // (and Codex reverts continue using the snapshot writer).
           if (!snapshotPhase && item.kind === "reset") {
-            if (session.agentId === "codex") {
+            if (localAgentId === "codex") {
               pendingResetHead = 0;
             }
             if (!buffering) {
@@ -4997,9 +5149,24 @@ export function registerPodiumRoutes(
           } else {
             emitStreamEvent(item);
           }
-        });
+        };
+
+        // Subscribe before reading the snapshot so live appends during the async
+        // snapshot read are buffered and replayed in order without gaps.
+        unsubscribeSession = isTaskStream
+          ? await hub.subscribeTaskEvents(localId, taskId, onStreamItem)
+          : hub.subscribeSession(localId, onStreamItem);
 
         if (!unsubscribeSession) {
+          done();
+          return;
+        }
+        // `done()` may have already fired (e.g. client logout / tracker eviction /
+        // disconnect) while awaiting `subscribeTaskEvents` before `unsubscribeSession`
+        // was assigned. Clean up immediately so the child tail/watcher cannot leak.
+        if (closed || c.req.raw.signal.aborted || sseStream.aborted) {
+          unsubscribeSession();
+          unsubscribeSession = undefined;
           done();
           return;
         }
@@ -5033,11 +5200,13 @@ export function registerPodiumRoutes(
         // `suppressedNoticeOpeners` for any earlier autonomous openers.
         const fullResumeHistory =
           !allowNotices && afterSeq > 0
-            ? ((await hub.getEvents(localId, 0)) ?? [])
+            ? ((await readEvents(0)) ?? [])
             : undefined;
         let initialEvents = fullResumeHistory
           ? fullResumeHistory.filter((ev) => ev.seq >= afterSeq)
-          : ((await hub.getEvents(localId, Math.max(0, afterSeq - 1))) ?? []);
+          : ((await readEvents(Math.max(0, afterSeq - 1))) ??
+            preflightTaskEvents ??
+            []);
         const replaceSnapshot =
           sawReset ||
           (afterSeq > 0 && (!initialEvents.length || needsRevisionReplay()));
@@ -5054,7 +5223,7 @@ export function registerPodiumRoutes(
           // A reset during the read makes even overlapping sequence IDs ambiguous.
           do {
             sawReset = false;
-            initialEvents = (await hub.getEvents(localId, 0)) ?? [];
+            initialEvents = (await readEvents(0)) ?? [];
           } while (sawReset && !closed);
         }
         if (fullResumeHistory && !replaceSnapshot) {
@@ -5105,7 +5274,7 @@ export function registerPodiumRoutes(
           replaceSnapshot ? resetPage : page,
           allowNotices ? undefined : { excludeNotices: true },
         );
-        const journal = hub.getTurnJournal?.(localId);
+        const journal = readTurnJournal();
         const replayedOutcomes = new Set<string>();
         await replayEvents(rawWindowEvents);
         if (journal && !sawReset) {
@@ -5131,33 +5300,37 @@ export function registerPodiumRoutes(
         }
 
         // Replay any currently pending interactions without advancing `highestSentSeq`.
-        const initialPending = hub.getPendingInteractions(localId);
+        // Child sub-resource streams never replay interactions (approvals remain parent-owned).
         const replayedPendingIds = new Set<string>();
-        for (const interaction of initialPending) {
-          if (closed) {
-            break;
-          }
-          if (!allowSubagentInteractions && interaction.origin) {
-            continue;
-          }
-          replayedPendingIds.add(interaction.requestId);
-          if (
-            !(await writeChunkWithBackpressure(
-              formatSseFrame("interaction_request", interaction),
-            ))
-          ) {
-            break;
+        if (!isTaskStream) {
+          const initialPending = hub.getPendingInteractions(localId);
+          for (const interaction of initialPending) {
+            if (closed) {
+              break;
+            }
+            if (!allowSubagentInteractions && interaction.origin) {
+              continue;
+            }
+            replayedPendingIds.add(interaction.requestId);
+            if (
+              !(await writeChunkWithBackpressure(
+                formatSseFrame("interaction_request", interaction),
+              ))
+            ) {
+              break;
+            }
           }
         }
 
         // Replay cached Host-side queue state synchronously (never blocking on RPC)
-        // before `replay_complete`. Native Codex queues are queried asynchronously
-        // after `replay_complete` so opening a transcript never stalls on app-server.
-        const nativeQueueDriver = Boolean(
-          hub.getDriver(session.agentId)?.getSessionQueue,
-        );
+        // before `replay_complete`. Skipped on child task streams and confirmed
+        // read-only subagent sessions.
+        const nativeQueueDriver =
+          !skipQueueHydration &&
+          session !== undefined &&
+          Boolean(hub.getDriver(session.agentId)?.getSessionQueue);
         const replayedCachedHostQueue =
-          !closed && !nativeQueueDriver
+          !closed && !skipQueueHydration && !nativeQueueDriver && session
             ? hub.getCachedHostQueueSnapshot(localId, session)
             : undefined;
         if (!closed && replayedCachedHostQueue) {
@@ -5170,7 +5343,7 @@ export function registerPodiumRoutes(
         // before `replay_complete`. Live RPC / metadata refreshes run
         // asynchronously after `replay_complete`.
         const replayedCachedTaskSnapshot = !closed
-          ? hub.getCachedTaskSnapshot(localId)
+          ? readCachedTasks()
           : undefined;
         if (
           !closed &&
@@ -5220,8 +5393,7 @@ export function registerPodiumRoutes(
         };
 
         if (!closed) {
-          void hub
-            .refreshTaskSnapshot(localId)
+          void refreshTasks()
             .then((freshTasks) => {
               if (closed || !freshTasks || !shouldSendTaskState(freshTasks)) {
                 return;
@@ -5242,13 +5414,13 @@ export function registerPodiumRoutes(
             })
             .catch((err) => {
               logger.debug(
-                `Async task snapshot refresh failed for ${localId}:`,
+                `Async task snapshot refresh failed for ${logTarget}:`,
                 err,
               );
             });
         }
 
-        if (!closed) {
+        if (!closed && !skipQueueHydration) {
           const emitOrBufferQueueState = (
             queueSnapshot: SessionQueueSnapshot,
           ): void => {
@@ -5327,8 +5499,7 @@ export function registerPodiumRoutes(
         // post-replay boundary. If a `reset` is queued, catch-up runs from seq 0
         // right after the `reset` frame is emitted in the drain loop below.
         if (snapshotOverflowed && !closed && !hasQueuedReset()) {
-          const catchupEvents =
-            (await hub.getEvents(localId, highestSentSeq)) ?? [];
+          const catchupEvents = (await readEvents(highestSentSeq)) ?? [];
           await replayEvents(catchupEvents);
           pruneBufferedEventsUpTo(highestSentSeq);
         }
@@ -5343,7 +5514,8 @@ export function registerPodiumRoutes(
             const buffered = entry.item;
             if (
               buffered.kind === "interaction_request" &&
-              replayedPendingIds.has(buffered.interaction.requestId)
+              (isTaskStream ||
+                replayedPendingIds.has(buffered.interaction.requestId))
             ) {
               continue;
             }
@@ -5365,7 +5537,7 @@ export function registerPodiumRoutes(
                 !closed &&
                 (pendingResetHead === undefined || !hasQueuedReset())
               ) {
-                const postResetEvents = (await hub.getEvents(localId, 0)) ?? [];
+                const postResetEvents = (await readEvents(0)) ?? [];
                 if (pendingResetHead !== undefined && hasQueuedReset()) {
                   continue;
                 }
@@ -5387,8 +5559,7 @@ export function registerPodiumRoutes(
                   suppressedThrough > highestSentSeq &&
                   !hasQueuedReset()
                 ) {
-                  const appends =
-                    (await hub.getEvents(localId, highestSentSeq)) ?? [];
+                  const appends = (await readEvents(highestSentSeq)) ?? [];
                   if (!hasQueuedReset()) {
                     await replayEvents(appends);
                   }
@@ -5396,7 +5567,7 @@ export function registerPodiumRoutes(
                 pruneBufferedEventsUpTo(highestSentSeq);
               }
               if (!closed && !hasQueuedReset()) {
-                const postResetTasks = hub.getCachedTaskSnapshot(localId);
+                const postResetTasks = readCachedTasks();
                 if (postResetTasks && shouldSendTaskState(postResetTasks)) {
                   markSentTaskState(postResetTasks);
                   if (
@@ -5407,8 +5578,7 @@ export function registerPodiumRoutes(
                     break;
                   }
                 }
-                void hub
-                  .refreshTaskSnapshot(localId)
+                void refreshTasks()
                   .then((freshTasks) => {
                     if (
                       closed ||
@@ -5429,7 +5599,7 @@ export function registerPodiumRoutes(
                   })
                   .catch((err) => {
                     logger.debug(
-                      `Post-reset task snapshot refresh failed for ${localId}:`,
+                      `Post-reset task snapshot refresh failed for ${logTarget}:`,
                       err,
                     );
                   });
@@ -5460,6 +5630,9 @@ export function registerPodiumRoutes(
                 break;
               }
             } else if (buffered.kind === "interaction_resolved") {
+              if (isTaskStream) {
+                continue;
+              }
               if (
                 !(await writeChunkWithBackpressure(
                   formatSseFrame("interaction_resolved", buffered.resolution),
@@ -5468,6 +5641,9 @@ export function registerPodiumRoutes(
                 break;
               }
             } else if (buffered.kind === "queue_state") {
+              if (skipQueueHydration) {
+                continue;
+              }
               if (
                 !(await writeChunkWithBackpressure(
                   formatSseFrame("queue_state", buffered.queue),
@@ -5517,6 +5693,19 @@ export function registerPodiumRoutes(
         done();
       }
     }) as never;
+  };
+
+  app.openapi(getSessionEventsRoute, (c) =>
+    handleTranscriptEventsRequest(
+      c,
+      c.req.valid("param").id,
+      c.req.valid("query"),
+    ),
+  );
+
+  app.openapi(getTaskEventsRoute, (c) => {
+    const { id, taskId } = c.req.valid("param");
+    return handleTranscriptEventsRequest(c, id, c.req.valid("query"), taskId);
   });
 
   app.openapi(replyStatusRoute, async (c) => {

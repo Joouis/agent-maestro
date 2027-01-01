@@ -84,12 +84,17 @@ export function useResourcePreview(scope: string | undefined) {
     if (history.state?.podiumPreview) history.back();
     else pop();
   };
-  const close = (restoreFocus = true) => {
+  const close = (
+    restoreFocus = true,
+    options?: { skipHistoryBack?: boolean },
+  ) => {
     if (!restoreFocus) {
       focus.current = null;
     }
     setStack([]);
-    if (history.state?.podiumPreview) history.back();
+    if (!options?.skipHistoryBack && history.state?.podiumPreview) {
+      history.back();
+    }
   };
   const current = stack.at(-1);
   // Never issue a request for the previous session while the layout effect retires it.

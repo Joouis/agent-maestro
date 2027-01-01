@@ -11,6 +11,7 @@ import {
   type EndpointPublicView,
   type UnifiedSession,
   getSessionEndpointId,
+  isConfirmedSubagentSession,
 } from "../types";
 
 export function pinTarget(ref: SessionPin, endpoints: EndpointPublicView[]) {
@@ -33,7 +34,7 @@ export function pinReference(
     return { sessionId: s.id.slice(owner.length + 4), nodeId };
 }
 export const sidebarEligible = (s: UnifiedSession) =>
-  !(s.agentId === "codex" && s.source === "subagent");
+  !isConfirmedSubagentSession(s);
 export function visits(
   prev: UnifiedSession[],
   visible: UnifiedSession[],

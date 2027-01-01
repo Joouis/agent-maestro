@@ -571,6 +571,26 @@ interface ClaudeRuntimeState {
   lastEmittedActivity?: SessionActivitySummary;
 }
 
+interface ClaudeChildTaskTail {
+  key: string;
+  parentNativeId: string;
+  agentId: string;
+  taskId: string;
+  filePath?: string;
+  fileId?: { dev: bigint | number; ino: bigint | number };
+  tailer?: JsonlTailer;
+  normalizer: ClaudeTranscriptNormalizer;
+  journal: TurnJournal;
+  events: UnifiedEvent[];
+  lastMtimeMs: number;
+  lastSize: number;
+  polling?: Promise<void>;
+  initHolders: number;
+  listeners: Set<(event: SessionStreamEvent) => void>;
+  pollTimer?: NodeJS.Timeout;
+  taskProjection: SessionTaskProjectionStore;
+}
+
 interface PendingManagedInteractionEntry {
   source: "managed";
   pending: PendingInteraction;
@@ -1562,6 +1582,7 @@ export class ClaudeTranscriptNormalizer {
   private updatedAt: string;
   private lastTurnSignal?: "running" | "idle";
   private currentTurnId?: string;
+  private readonly acceptSidechain: boolean;
   private readonly questionIds = new Set<string>();
   private readonly emittedToolCalls = new Set<string>();
   private readonly pendingToolCallInfo = new Map<
@@ -1578,10 +1599,15 @@ export class ClaudeTranscriptNormalizer {
   private readonly supersededTaskCallIds = new Set<string>();
   private readonly completedTaskCallIds = new Set<string>();
 
-  constructor(fallbackId: string, createdAtIso: string) {
+  constructor(
+    fallbackId: string,
+    createdAtIso: string,
+    options?: { acceptSidechain?: boolean },
+  ) {
     this.nativeId = fallbackId;
     this.createdAt = createdAtIso;
     this.updatedAt = createdAtIso;
+    this.acceptSidechain = Boolean(options?.acceptSidechain);
   }
 
   getProjectedDiskTasks(): ClaudeDiskTaskProjection[] {
@@ -1789,7 +1815,7 @@ export class ClaudeTranscriptNormalizer {
       this.updatedAt = ts;
     }
 
-    if (rec.isSidechain === true) {
+    if (rec.isSidechain === true && !this.acceptSidechain) {
       return [];
     }
 
@@ -2123,7 +2149,7 @@ export class ClaudeTranscriptNormalizer {
             }
           } else if (evidence.agentId && backgrounded) {
             const taskId = claudeCanonicalTaskId("subagent", evidence.agentId);
-            taskRef = { taskId, kind: "subagent" };
+            taskRef = { taskId, kind: "subagent", openTranscript: true };
             const existing = this.diskTasks.get(taskId);
             if (this.supersededTaskCallIds.has(callId)) {
               // Ignore a delayed launch record for an already-superseded invocation.
@@ -2324,6 +2350,7 @@ export class ClaudeTranscriptNormalizer {
     const stopReason = asString(message.stop_reason);
     const uuid = asString(rec.uuid) ?? `asst_${this.nextSeq}`;
     const out: UnifiedEvent[] = [];
+    let sawToolUse = false;
 
     for (let i = 0; i < message.content.length; i++) {
       const block = asRecord(message.content[i]);
@@ -2346,6 +2373,7 @@ export class ClaudeTranscriptNormalizer {
           text: thinking,
         });
       } else if (bType === "tool_use") {
+        sawToolUse = true;
         const callId = asString(block.id) ?? `${uuid}_u${i}`;
         if (this.emittedToolCalls.has(callId)) {
           continue;
@@ -2423,6 +2451,29 @@ export class ClaudeTranscriptNormalizer {
           ...(phase ? { phase } : {}),
         });
       }
+    }
+
+    // Claude sidechain subagent files omit `system/turn_duration` records;
+    // emit a terminal idle `turn_status` on terminal stop reasons without tool
+    // calls, and always emit a failed outcome on `max_tokens` even if the
+    // response was truncated mid-`tool_use`.
+    if (
+      this.acceptSidechain &&
+      (stopReason === "max_tokens" ||
+        (!sawToolUse &&
+          (stopReason === "end_turn" || stopReason === "stop_sequence")))
+    ) {
+      this.lastTurnSignal = "idle";
+      out.push({
+        seq: this.nextSeq++,
+        ts,
+        ...(this.currentTurnId ? { turnId: this.currentTurnId } : {}),
+        type: "turn_status",
+        status: "idle",
+        completion: {
+          outcome: stopReason === "max_tokens" ? "failed" : "completed",
+        },
+      });
     }
 
     return out;
@@ -3298,6 +3349,8 @@ export class ClaudeDriver implements AgentDriver {
     string,
     Map<string, ClaudeSubagentMetaInfo>
   >();
+  /** Isolated on-demand child subagent transcript tails (`<proj>/<sid>/subagents/agent-<agentId>.jsonl`), strictly outside `metaCache`, `idToPath`, `projectDirCache`, and `activeTails`. */
+  private readonly childTaskTails = new Map<string, ClaudeChildTaskTail>();
   private readonly dirWatchers = new Map<string, fs.FSWatcher>();
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>();
   private fallbackPollTimer?: NodeJS.Timeout;
@@ -4546,7 +4599,10 @@ export class ClaudeDriver implements AgentDriver {
             ? { durationMs: disk.durationMs }
             : {}),
           ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
-          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          capabilities: {
+            ...PHASE1_TASK_CAPABILITIES,
+            ...(disk.kind === "subagent" ? { openTranscript: true } : {}),
+          },
         });
       }
     }
@@ -4653,7 +4709,12 @@ export class ClaudeDriver implements AgentDriver {
               ? { exitCode: existing.exitCode }
               : {}),
           ...(live.usage ? { usage: live.usage } : {}),
-          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          capabilities: {
+            ...PHASE1_TASK_CAPABILITIES,
+            ...((existing?.kind ?? live.kind) === "subagent"
+              ? { openTranscript: true }
+              : {}),
+          },
         });
       }
 
@@ -5623,6 +5684,548 @@ export class ClaudeDriver implements AgentDriver {
       return active.events.slice();
     }
     return active.events.filter((ev) => ev.seq > afterSeq);
+  }
+
+  private async resolveSafeChildTranscriptPath(
+    parentNativeId: string,
+    agentId: string,
+  ): Promise<string | undefined> {
+    if (!this.isSafeNativeId(parentNativeId) || !this.isSafeNativeId(agentId)) {
+      return undefined;
+    }
+    const parentPath =
+      this.activeTails.get(parentNativeId)?.filePath ??
+      (await this.resolveFilePath(parentNativeId));
+    if (!parentPath) {
+      return undefined;
+    }
+    const configuredProjectsRoot = this.getProjectsRoot();
+    let canonicalProjectsRoot: string;
+    try {
+      canonicalProjectsRoot = await fsPromises.realpath(configuredProjectsRoot);
+    } catch {
+      return undefined;
+    }
+    const mappedParentPath = mapDescendantToCanonicalRoot(
+      configuredProjectsRoot,
+      canonicalProjectsRoot,
+      parentPath,
+      this.platform,
+    );
+    const subagentsDir = path.join(
+      path.dirname(mappedParentPath),
+      parentNativeId,
+      "subagents",
+    );
+    let verifiedDir: { canonicalDir: string; dev: bigint; ino: bigint };
+    try {
+      verifiedDir = await assertSafeDescendantDir(
+        canonicalProjectsRoot,
+        subagentsDir,
+        this.platform,
+      );
+    } catch {
+      return undefined;
+    }
+    const targetName = `agent-${agentId}.jsonl`;
+    const exact = await checkExactCaseEntry(
+      verifiedDir.canonicalDir,
+      targetName,
+    ).catch(() => "missing" as const);
+    if (exact !== "exact") {
+      return undefined;
+    }
+    const candidate = path.join(verifiedDir.canonicalDir, targetName);
+    try {
+      const lst = await fsPromises.lstat(candidate);
+      if (!lst.isFile() || lst.isSymbolicLink()) {
+        return undefined;
+      }
+      await fsPromises.access(candidate, fs.constants.R_OK);
+      return candidate;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async resolveOwnedChildAgent(
+    parentNativeId: string,
+    taskId: string,
+  ): Promise<
+    { agentId: string; filePath?: string; isLive: boolean } | undefined
+  > {
+    if (!this.isSafeNativeId(parentNativeId)) {
+      return undefined;
+    }
+    let agentId: string | undefined;
+    let isLive = false;
+    const runtime = this.runtimes.get(parentNativeId);
+    if (runtime) {
+      for (const live of runtime.liveTaskMeta.values()) {
+        if (
+          live.kind === "subagent" &&
+          live.id === taskId &&
+          this.isSafeNativeId(live.nativeTaskId)
+        ) {
+          agentId = live.nativeTaskId;
+          isLive = live.state === "running";
+          break;
+        }
+      }
+    }
+    if (!agentId) {
+      const activeTail =
+        this.activeTails.get(parentNativeId) ??
+        (await this.ensureActiveTail(parentNativeId));
+      if (activeTail) {
+        await this.pollActiveTail(
+          activeTail,
+          this.viewedNativeIds.has(parentNativeId),
+        );
+        for (const disk of activeTail.normalizer.getProjectedDiskTasks()) {
+          if (
+            disk.kind === "subagent" &&
+            disk.id === taskId &&
+            this.isSafeNativeId(disk.nativeTaskId)
+          ) {
+            agentId = disk.nativeTaskId;
+            break;
+          }
+        }
+      }
+    }
+    if (!agentId && taskId.startsWith("sub-")) {
+      const candidate = taskId.slice("sub-".length);
+      if (this.isSafeNativeId(candidate)) {
+        const directFile = await this.resolveSafeChildTranscriptPath(
+          parentNativeId,
+          candidate,
+        );
+        if (directFile) {
+          return { agentId: candidate, filePath: directFile, isLive: false };
+        }
+      }
+    }
+    if (!agentId) {
+      return undefined;
+    }
+    const filePath = await this.resolveSafeChildTranscriptPath(
+      parentNativeId,
+      agentId,
+    );
+    if (!filePath && !isLive) {
+      return undefined;
+    }
+    return { agentId, ...(filePath ? { filePath } : {}), isLive };
+  }
+
+  private buildClaudeChildProjectedTasks(
+    tail: ClaudeChildTaskTail,
+  ): SessionTask[] {
+    const out: SessionTask[] = [];
+    for (const disk of tail.normalizer.getProjectedDiskTasks()) {
+      out.push({
+        id: disk.id,
+        kind: disk.kind,
+        nativeTaskId: disk.nativeTaskId,
+        label: disk.label,
+        ...(disk.detail ? { detail: disk.detail } : {}),
+        ...(disk.resultSummary ? { resultSummary: disk.resultSummary } : {}),
+        ...(disk.originCallId ? { originCallId: disk.originCallId } : {}),
+        state: disk.state,
+        stateEvidence: "transcript",
+        ...(disk.startedAt ? { startedAt: disk.startedAt } : {}),
+        ...(disk.endedAt ? { endedAt: disk.endedAt } : {}),
+        ...(disk.durationMs !== undefined
+          ? { durationMs: disk.durationMs }
+          : {}),
+        ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
+        capabilities: {
+          ...PHASE1_TASK_CAPABILITIES,
+          ...(disk.kind === "subagent" ? { openTranscript: true } : {}),
+        },
+      });
+    }
+    return out;
+  }
+
+  private createClaudeChildTaskTail(
+    key: string,
+    parentNativeId: string,
+    agentId: string,
+    taskId: string,
+    filePath?: string,
+  ): ClaudeChildTaskTail {
+    const tail: ClaudeChildTaskTail = {
+      key,
+      parentNativeId,
+      agentId,
+      taskId,
+      ...(filePath
+        ? {
+            filePath,
+            tailer: new JsonlTailer(filePath),
+          }
+        : {}),
+      normalizer: new ClaudeTranscriptNormalizer(
+        agentId,
+        new Date(this.now()).toISOString(),
+        { acceptSidechain: true },
+      ),
+      journal: new TurnJournal((outcome) => {
+        for (const listener of Array.from(tail.listeners)) {
+          try {
+            listener({ kind: "turn_outcome", outcome });
+          } catch {
+            // Ignore listener errors.
+          }
+        }
+      }),
+      events: [],
+      lastMtimeMs: 0,
+      lastSize: 0,
+      initHolders: 0,
+      listeners: new Set(),
+      taskProjection: new SessionTaskProjectionStore(),
+    };
+    return tail;
+  }
+
+  private async pollChildTaskTail(
+    tail: ClaudeChildTaskTail,
+    emitToListeners: boolean,
+  ): Promise<void> {
+    if (tail.polling) {
+      await tail.polling;
+      return;
+    }
+    const run = async () => {
+      const resolvedPath = await this.resolveSafeChildTranscriptPath(
+        tail.parentNativeId,
+        tail.agentId,
+      );
+      if (!resolvedPath) {
+        return;
+      }
+      const shouldEmit = emitToListeners || tail.listeners.size > 0;
+      const resetChildTailState = (emitReset: boolean) => {
+        tail.normalizer = new ClaudeTranscriptNormalizer(
+          tail.agentId,
+          new Date(this.now()).toISOString(),
+          { acceptSidechain: true },
+        );
+        tail.events = [];
+        tail.journal = new TurnJournal((outcome) => {
+          for (const listener of Array.from(tail.listeners)) {
+            try {
+              listener({ kind: "turn_outcome", outcome });
+            } catch {
+              // Ignore listener errors.
+            }
+          }
+        });
+        if (emitReset && shouldEmit) {
+          for (const listener of Array.from(tail.listeners)) {
+            try {
+              listener({ kind: "reset" });
+            } catch {
+              // Ignore listener errors.
+            }
+          }
+        }
+      };
+      let switchedPath = false;
+      if (!tail.tailer || tail.filePath !== resolvedPath) {
+        const hadEvents = tail.events.length > 0;
+        tail.filePath = resolvedPath;
+        tail.fileId = undefined;
+        tail.tailer = new JsonlTailer(resolvedPath);
+        tail.lastMtimeMs = 0;
+        tail.lastSize = 0;
+        switchedPath = hadEvents;
+        resetChildTailState(hadEvents);
+      }
+      const safeOpenFile = async (filePath: string) => {
+        const opened = await openSafeRegularFile(
+          filePath,
+          Number.MAX_SAFE_INTEGER,
+        );
+        return {
+          fh: opened.fh,
+          size: opened.size,
+          mtimeMs: opened.mtimeMs,
+          dev: opened.dev,
+          ino: opened.ino,
+        };
+      };
+      let result;
+      try {
+        result = await tail.tailer.readNewLines({
+          openFile: safeOpenFile,
+          expectedFileId: tail.fileId,
+        });
+      } catch (error) {
+        logger.debug(
+          `Failed to tail Claude child transcript ${resolvedPath}:`,
+          error,
+        );
+        return;
+      }
+      const currentFileId =
+        result.devBigInt !== undefined && result.inoBigInt !== undefined
+          ? { dev: result.devBigInt, ino: result.inoBigInt }
+          : result.dev !== undefined && result.ino !== undefined
+            ? { dev: result.dev, ino: result.ino }
+            : undefined;
+      const didReset = result.truncated;
+      if (didReset) {
+        resetChildTailState(!switchedPath);
+      }
+      for (const line of result.lines) {
+        const produced = tail.normalizer.feedLine(line);
+        for (const ev of produced) {
+          tail.events.push(ev);
+          if (shouldEmit) {
+            for (const listener of Array.from(tail.listeners)) {
+              try {
+                listener({ kind: "event", event: ev });
+              } catch {
+                // Ignore listener errors.
+              }
+            }
+          }
+        }
+      }
+      tail.lastMtimeMs = result.mtimeMs || tail.lastMtimeMs;
+      tail.lastSize = result.size;
+      if (currentFileId) {
+        tail.fileId = currentFileId;
+      }
+      tail.journal.reconcile(this.id, tail.events, tail.tailer.hasPartialLine);
+      if (didReset || switchedPath || result.lines.length > 0) {
+        const childTasks = this.buildClaudeChildProjectedTasks(tail);
+        if (
+          childTasks.length > 0 ||
+          tail.taskProjection.getCached(tail.key) !== undefined
+        ) {
+          const { snapshot, changed } = tail.taskProjection.publish(tail.key, {
+            sessionId: makeSessionId(
+              "claude",
+              `${tail.parentNativeId}:${tail.agentId}`,
+            ),
+            tasks: childTasks,
+            rotateGeneration: didReset || switchedPath,
+            emit: false,
+          });
+          if (changed && shouldEmit) {
+            for (const listener of Array.from(tail.listeners)) {
+              try {
+                listener({ kind: "task_state", snapshot });
+              } catch {
+                // Ignore listener errors.
+              }
+            }
+          }
+        }
+      }
+    };
+    tail.polling = run().finally(() => {
+      tail.polling = undefined;
+    });
+    await tail.polling;
+  }
+
+  async getTaskEvents(
+    nativeId: string,
+    taskId: string,
+    afterSeq = 0,
+  ): Promise<UnifiedEvent[] | undefined> {
+    if (this.disposed) {
+      return undefined;
+    }
+    const resolved = await this.resolveOwnedChildAgent(nativeId, taskId);
+    if (!resolved) {
+      return undefined;
+    }
+    const key = `${nativeId}:${resolved.agentId}`;
+    const existing = this.childTaskTails.get(key);
+    if (existing) {
+      await this.pollChildTaskTail(existing, existing.listeners.size > 0);
+      return afterSeq > 0
+        ? existing.events.filter((ev) => ev.seq > afterSeq)
+        : existing.events.slice();
+    }
+    if (!resolved.filePath) {
+      return resolved.isLive ? [] : undefined;
+    }
+    const tempTail = this.createClaudeChildTaskTail(
+      key,
+      nativeId,
+      resolved.agentId,
+      taskId,
+      resolved.filePath,
+    );
+    await this.pollChildTaskTail(tempTail, false);
+    return afterSeq > 0
+      ? tempTail.events.filter((ev) => ev.seq > afterSeq)
+      : tempTail.events.slice();
+  }
+
+  getCachedTaskChildSnapshot(
+    nativeId: string,
+    taskId: string,
+  ): SessionTaskSnapshot | undefined {
+    for (const tail of this.childTaskTails.values()) {
+      if (tail.parentNativeId === nativeId && tail.taskId === taskId) {
+        const cached = tail.taskProjection.getCached(tail.key);
+        if (cached) {
+          return cached;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  getTaskTurnJournal(
+    nativeId: string,
+    taskId: string,
+  ): TurnJournal | undefined {
+    for (const tail of this.childTaskTails.values()) {
+      if (tail.parentNativeId === nativeId && tail.taskId === taskId) {
+        return tail.journal;
+      }
+    }
+    return undefined;
+  }
+
+  async refreshTaskChildSnapshot(
+    nativeId: string,
+    taskId: string,
+  ): Promise<SessionTaskSnapshot | undefined> {
+    if (this.disposed) {
+      return undefined;
+    }
+    const resolved = await this.resolveOwnedChildAgent(nativeId, taskId);
+    if (!resolved) {
+      return undefined;
+    }
+    const key = `${nativeId}:${resolved.agentId}`;
+    const existing = this.childTaskTails.get(key);
+    if (existing) {
+      await this.pollChildTaskTail(existing, true);
+      return existing.taskProjection.getCached(key);
+    }
+    if (!resolved.filePath) {
+      return undefined;
+    }
+    const tempTail = this.createClaudeChildTaskTail(
+      key,
+      nativeId,
+      resolved.agentId,
+      taskId,
+      resolved.filePath,
+    );
+    await this.pollChildTaskTail(tempTail, false);
+    return tempTail.taskProjection.getCached(key);
+  }
+
+  async subscribeTaskEvents(
+    nativeId: string,
+    taskId: string,
+    listener: (event: SessionStreamEvent) => void,
+  ): Promise<(() => void) | undefined> {
+    if (this.disposed) {
+      return undefined;
+    }
+    const resolved = await this.resolveOwnedChildAgent(nativeId, taskId);
+    if (!resolved || this.disposed) {
+      return undefined;
+    }
+    const key = `${nativeId}:${resolved.agentId}`;
+    let tail = this.childTaskTails.get(key);
+    let created = false;
+    if (!tail) {
+      tail = this.createClaudeChildTaskTail(
+        key,
+        nativeId,
+        resolved.agentId,
+        taskId,
+        resolved.filePath,
+      );
+      this.childTaskTails.set(key, tail);
+      created = true;
+    }
+    const activeTail = tail;
+    activeTail.initHolders += 1;
+    try {
+      if (created) {
+        await this.pollChildTaskTail(activeTail, false);
+      } else if (activeTail.polling) {
+        await activeTail.polling;
+      }
+      if (this.disposed || this.childTaskTails.get(key) !== activeTail) {
+        return undefined;
+      }
+      activeTail.listeners.add(listener);
+      if (!activeTail.pollTimer) {
+        activeTail.pollTimer = setInterval(() => {
+          if (this.disposed || this.childTaskTails.get(key) !== activeTail) {
+            return;
+          }
+          void this.pollChildTaskTail(activeTail, true);
+        }, this.fallbackPollMs);
+        activeTail.pollTimer.unref();
+      }
+    } finally {
+      activeTail.initHolders -= 1;
+      if (
+        this.childTaskTails.get(key) === activeTail &&
+        activeTail.listeners.size === 0 &&
+        activeTail.initHolders === 0
+      ) {
+        if (activeTail.pollTimer) {
+          clearInterval(activeTail.pollTimer);
+          activeTail.pollTimer = undefined;
+        }
+        activeTail.taskProjection.clear();
+        this.childTaskTails.delete(key);
+      }
+    }
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      const current = this.childTaskTails.get(key);
+      if (!current) {
+        return;
+      }
+      current.listeners.delete(listener);
+      if (current.listeners.size === 0 && current.initHolders === 0) {
+        if (current.pollTimer) {
+          clearInterval(current.pollTimer);
+          current.pollTimer = undefined;
+        }
+        current.taskProjection.clear();
+        this.childTaskTails.delete(key);
+      }
+    };
+  }
+
+  private clearChildTaskTails(parentNativeId?: string): void {
+    for (const [key, tail] of Array.from(this.childTaskTails.entries())) {
+      if (parentNativeId && tail.parentNativeId !== parentNativeId) {
+        continue;
+      }
+      if (tail.pollTimer) {
+        clearInterval(tail.pollTimer);
+        tail.pollTimer = undefined;
+      }
+      tail.listeners.clear();
+      tail.taskProjection.clear();
+      this.childTaskTails.delete(key);
+    }
   }
 
   getPendingInteractions(nativeId: string): PendingInteraction[] {
@@ -9107,6 +9710,7 @@ export class ClaudeDriver implements AgentDriver {
     this.clearSessionActivityEmitTimer(nativeId);
     this.lastEmittedActivityBySession.delete(nativeId);
     this.subagentMetaCache.delete(nativeId);
+    this.clearChildTaskTails(nativeId);
     this.viewedNativeIds.delete(nativeId);
     this.createdSessions.delete(nativeId);
     this.transientSessions.delete(nativeId);
@@ -9188,6 +9792,7 @@ export class ClaudeDriver implements AgentDriver {
     }
     this.activityEmitTimers.clear();
     this.lastEmittedActivityBySession.clear();
+    this.clearChildTaskTails();
     this.viewedNativeIds.clear();
     this.lastEmittedState.clear();
   }

@@ -30,7 +30,7 @@ import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
 import {
-  type TurnJournal,
+  TurnJournal,
   createJournalFactory,
   createTurnStarter,
   turnCompletion,
@@ -525,6 +525,35 @@ interface CopilotBackgroundRuntimeState {
   liveTaskMeta: Map<string, CopilotLiveTaskMeta>;
   activityEmitTimer?: NodeJS.Timeout;
   lastEmittedActivity?: SessionActivitySummary;
+}
+
+interface CopilotChildTarget {
+  agentId?: string;
+  originCallId?: string;
+  /** Currently active `toolCallId` invocation for this child (guards against delayed terminal records from earlier invocations). */
+  activeCallId?: string;
+  /** Invocation `toolCallId`s whose terminal `subagent.completed` / `subagent.failed` has already been processed. */
+  completedCallIds?: Set<string>;
+}
+
+interface CopilotChildTaskTail {
+  key: string;
+  parentNativeId: string;
+  taskId: string;
+  target: CopilotChildTarget;
+  eventsPath: string;
+  tailer: JsonlTailer;
+  normalizer: CopilotNormalizerState;
+  journal: TurnJournal;
+  events: UnifiedEvent[];
+  lastMtimeMs: number;
+  lastSize: number;
+  fileId?: { dev: number; ino: number };
+  polling?: Promise<void>;
+  initHolders: number;
+  listeners: Set<(event: SessionStreamEvent) => void>;
+  pollTimer?: NodeJS.Timeout;
+  taskProjection: SessionTaskProjectionStore;
 }
 
 interface CopilotSessionTail {
@@ -2007,7 +2036,11 @@ export function normalizeCopilotEventLine(
       } else if (pendingCall?.kind === "subagent") {
         const mappedTaskId = state.subagentTaskIdByCallId?.get(callId);
         if (mappedTaskId) {
-          taskRef = { taskId: mappedTaskId, kind: "subagent" };
+          taskRef = {
+            taskId: mappedTaskId,
+            kind: "subagent",
+            openTranscript: true,
+          };
           const subTask = state.diskTasks?.get(mappedTaskId);
           const isStaleCall = Boolean(
             state.supersededSubagentCallIds?.has(callId) ||
@@ -2219,6 +2252,131 @@ export function normalizeCopilotEventLine(
 }
 
 /**
+ * Isolated subagent event projector for Copilot CLI's shared `events.jsonl`.
+ * Filters strictly to records belonging to `target` (never mutating parent
+ * `CopilotTurns` or `activeTails`), dynamically binding `target.agentId` from
+ * `subagent.started` when the caller opened a `sub-call-<toolCallId>` task.
+ */
+export function normalizeCopilotChildEventLine(
+  rawLine: string,
+  state: CopilotNormalizerState,
+  target: CopilotChildTarget,
+  journal?: TurnJournal,
+): UnifiedEvent[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawLine);
+  } catch {
+    return [];
+  }
+  const record = asRecord(parsed);
+  if (!record) {
+    return [];
+  }
+  const type = asString(record.type);
+  if (!type) {
+    return [];
+  }
+  const data = asRecord(record.data) ?? {};
+  const recordAgentId = asString(record.agentId) ?? asString(data.agentId);
+  const recordToolCallId = asString(data.toolCallId);
+  const parentToolCallId = asString(data.parentToolCallId);
+
+  if (
+    type === "subagent.started" ||
+    type === "subagent.configured" ||
+    type === "subagent.completed" ||
+    type === "subagent.failed"
+  ) {
+    const matchesTarget =
+      (Boolean(target.agentId) && recordAgentId === target.agentId) ||
+      (Boolean(target.originCallId) &&
+        recordToolCallId === target.originCallId);
+    if (!matchesTarget) {
+      return [];
+    }
+    if (recordAgentId && !target.agentId) {
+      target.agentId = recordAgentId;
+    }
+    if (recordToolCallId && !target.originCallId) {
+      target.originCallId = recordToolCallId;
+    }
+    const ts = asString(record.timestamp) ?? new Date().toISOString();
+    if (type === "subagent.started") {
+      if (recordToolCallId) {
+        if (target.completedCallIds?.has(recordToolCallId)) {
+          // Ignore delayed start for an already-completed invocation so it
+          // cannot revive an idle child or clobber a newer `activeCallId`.
+          return [];
+        }
+        target.activeCallId = recordToolCallId;
+      }
+      state.turnRunning = true;
+      state.seq += 1;
+      return [{ seq: state.seq, ts, type: "turn_status", status: "running" }];
+    }
+    if (type === "subagent.completed" || type === "subagent.failed") {
+      if (recordToolCallId) {
+        if (target.activeCallId && target.activeCallId !== recordToolCallId) {
+          // Reject stale delayed completion from an earlier invocation while a
+          // newer invocation (`target.activeCallId`) is still running.
+          return [];
+        }
+        if (target.completedCallIds?.has(recordToolCallId)) {
+          return [];
+        }
+        (target.completedCallIds ??= new Set()).add(recordToolCallId);
+        if (target.activeCallId === recordToolCallId) {
+          target.activeCallId = undefined;
+        }
+      } else {
+        target.activeCallId = undefined;
+      }
+      state.turnRunning = false;
+      state.seq += 1;
+      const failed = type === "subagent.failed";
+      const errText = failed
+        ? (extractCopilotErrorMessage(data.error) ?? asString(data.reason))
+        : undefined;
+      return [
+        {
+          seq: state.seq,
+          ts,
+          type: "turn_status",
+          status: failed ? "error" : "idle",
+          ...(errText ? { error: errText } : {}),
+        },
+      ];
+    }
+    return [];
+  }
+
+  const belongsToChild =
+    (Boolean(target.agentId) && recordAgentId === target.agentId) ||
+    (!recordAgentId &&
+      Boolean(target.originCallId) &&
+      parentToolCallId === target.originCallId);
+  if (!belongsToChild) {
+    return [];
+  }
+
+  // Strip subagent wrapper markers on a shallow clone so the shared line
+  // normalizer projects the child's own messages, tools, permissions, and turns
+  // cleanly into its isolated `CopilotNormalizerState`.
+  const childData: Record<string, unknown> = { ...data };
+  if (
+    typeof childData.source === "string" &&
+    childData.source.startsWith("agent-")
+  ) {
+    delete childData.source;
+  }
+  delete childData.parentToolCallId;
+  const childRecord: Record<string, unknown> = { ...record, data: childData };
+  delete childRecord.agentId;
+  return normalizeCopilotEventLine(JSON.stringify(childRecord), state, journal);
+}
+
+/**
  * GitHub Copilot CLI driver for Podium:
  * - Passive live watch via `<copilotHome>/session-state/<id>/events.jsonl` + `workspace.yaml`
  * - Active external-session lock detection via `inuse.<pid>.lock`
@@ -2313,6 +2471,8 @@ export class CopilotDriver implements AgentDriver {
     string,
     SessionActivitySummary | undefined
   >();
+  /** Isolated on-demand child subagent projectors over parent `events.jsonl` (polled only while subscribed, never in `activeTails`). */
+  private readonly childTaskTails = new Map<string, CopilotChildTaskTail>();
   private disposed = false;
 
   private cliAvailableCache?: { value: boolean; checkedAt: number };
@@ -3260,7 +3420,10 @@ export class CopilotDriver implements AgentDriver {
                 },
               }
             : {}),
-          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          capabilities: {
+            ...PHASE1_TASK_CAPABILITIES,
+            ...(disk.kind === "subagent" ? { openTranscript: true } : {}),
+          },
         });
       }
     }
@@ -3377,7 +3540,10 @@ export class CopilotDriver implements AgentDriver {
                 },
               }
             : {}),
-          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          capabilities: {
+            ...PHASE1_TASK_CAPABILITIES,
+            ...(live.kind === "subagent" ? { openTranscript: true } : {}),
+          },
         });
       }
 
@@ -3393,7 +3559,10 @@ export class CopilotDriver implements AgentDriver {
             label:
               tracked.label ??
               (tracked.kind === "subagent" ? "Subagent" : "Background command"),
-            capabilities: { ...PHASE1_TASK_CAPABILITIES },
+            capabilities: {
+              ...PHASE1_TASK_CAPABILITIES,
+              ...(tracked.kind === "subagent" ? { openTranscript: true } : {}),
+            },
           }),
           label:
             existing?.label &&
@@ -3408,7 +3577,10 @@ export class CopilotDriver implements AgentDriver {
           endedAt: undefined,
           durationMs: undefined,
           exitCode: undefined,
-          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          capabilities: {
+            ...PHASE1_TASK_CAPABILITIES,
+            ...(tracked.kind === "subagent" ? { openTranscript: true } : {}),
+          },
         });
       }
     }
@@ -3659,6 +3831,516 @@ export class CopilotDriver implements AgentDriver {
     return afterSeq > 0
       ? tail.events.filter((e) => e.seq > afterSeq)
       : [...tail.events];
+  }
+
+  private async resolveOwnedChildTarget(
+    parentNativeId: string,
+    taskId: string,
+  ): Promise<
+    | { target: CopilotChildTarget; eventsPath: string; isLive: boolean }
+    | undefined
+  > {
+    if (!isSafeNativeId(parentNativeId)) {
+      return undefined;
+    }
+    const sessionDir = this.getSessionDir(parentNativeId);
+    const eventsPath = path.join(sessionDir, "events.jsonl");
+
+    const parentTail = await this.ensureTail(parentNativeId);
+    if (parentTail) {
+      await this.pollTail(parentTail, false);
+    }
+
+    const projected = this.buildProjectedTasks(parentNativeId);
+    let match = projected.find((t) => t.kind === "subagent" && t.id === taskId);
+    if (!match && taskId.startsWith("sub-call-")) {
+      // Placeholder `sub-call-<toolCallId>` task IDs are reconciled onto
+      // canonical `sub-<agentId>` once `subagent.started` arrives. Keep
+      // previously opened placeholder URLs resolvable via `originCallId` or
+      // the parent normalizer's `subagentTaskIdByCallId` map.
+      match = projected.find(
+        (t) =>
+          t.kind === "subagent" &&
+          Boolean(t.originCallId) &&
+          sanitizeTaskId("sub-call", t.originCallId!) === taskId,
+      );
+      if (!match && parentTail?.normalizer.subagentTaskIdByCallId) {
+        for (const [callId, mappedTaskId] of parentTail.normalizer
+          .subagentTaskIdByCallId) {
+          if (sanitizeTaskId("sub-call", callId) === taskId) {
+            match = projected.find(
+              (t) => t.kind === "subagent" && t.id === mappedTaskId,
+            );
+            if (match) {
+              break;
+            }
+          }
+        }
+      }
+      if (!match) {
+        const bgState = this.backgroundTrackers.get(parentNativeId);
+        if (bgState) {
+          for (const [callId, mappedKey] of bgState.subagentKeyByToolCallId) {
+            if (sanitizeTaskId("sub-call", callId) === taskId) {
+              match = projected.find(
+                (t) =>
+                  t.kind === "subagent" &&
+                  (t.id === mappedKey ||
+                    sanitizeTaskId("sub", t.nativeTaskId) === mappedKey),
+              );
+              if (match) {
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!match) {
+      return undefined;
+    }
+
+    const target: CopilotChildTarget = {};
+    if (match.id.startsWith("sub-call-")) {
+      target.originCallId = match.originCallId ?? match.nativeTaskId;
+      // Also check if parent disk normalizer already reconciled an `agentId`.
+      if (parentTail?.normalizer.diskTasks) {
+        for (const disk of parentTail.normalizer.diskTasks.values()) {
+          if (
+            disk.kind === "subagent" &&
+            disk.originCallId &&
+            disk.originCallId === target.originCallId &&
+            disk.id.startsWith("sub-") &&
+            !disk.id.startsWith("sub-call-")
+          ) {
+            target.agentId = disk.nativeTaskId;
+            break;
+          }
+        }
+      }
+    } else {
+      target.agentId = match.nativeTaskId;
+      if (match.originCallId) {
+        target.originCallId = match.originCallId;
+      }
+    }
+
+    const hasFile = await fsPromises
+      .lstat(eventsPath)
+      .then((st) => st.isFile() && !st.isSymbolicLink())
+      .catch(() => false);
+    const isLive =
+      match.state === "running" && match.stateEvidence === "runtime";
+    if (!hasFile && !isLive) {
+      return undefined;
+    }
+    return { target, eventsPath, isLive };
+  }
+
+  private createCopilotChildTaskTail(
+    key: string,
+    parentNativeId: string,
+    taskId: string,
+    target: CopilotChildTarget,
+    eventsPath: string,
+  ): CopilotChildTaskTail {
+    const tail: CopilotChildTaskTail = {
+      key,
+      parentNativeId,
+      taskId,
+      target: { ...target },
+      eventsPath,
+      tailer: new JsonlTailer(eventsPath),
+      normalizer: createCopilotNormalizerState(),
+      journal: new TurnJournal((outcome) => {
+        for (const listener of Array.from(tail.listeners)) {
+          try {
+            listener({ kind: "turn_outcome", outcome });
+          } catch {
+            // Ignore listener errors.
+          }
+        }
+      }),
+      events: [],
+      lastMtimeMs: 0,
+      lastSize: 0,
+      initHolders: 0,
+      listeners: new Set(),
+      taskProjection: new SessionTaskProjectionStore(),
+    };
+    return tail;
+  }
+
+  private async pollChildTaskTail(
+    tail: CopilotChildTaskTail,
+    emitToListeners: boolean,
+  ): Promise<void> {
+    if (tail.polling) {
+      await tail.polling;
+      return;
+    }
+    const run = async () => {
+      try {
+        const st = await fsPromises.lstat(tail.eventsPath);
+        if (!st.isFile() || st.isSymbolicLink()) {
+          return;
+        }
+      } catch {
+        return;
+      }
+      let result;
+      try {
+        result = await tail.tailer.readNewLines();
+      } catch (error) {
+        logger.debug(
+          `Failed to tail Copilot child transcript ${tail.eventsPath}:`,
+          error,
+        );
+        return;
+      }
+      let currentFileId =
+        result.dev !== undefined && result.ino !== undefined
+          ? { dev: result.dev, ino: result.ino }
+          : undefined;
+      const inodeReplaced =
+        currentFileId !== undefined &&
+        tail.fileId !== undefined &&
+        (currentFileId.dev !== tail.fileId.dev ||
+          currentFileId.ino !== tail.fileId.ino);
+      if (inodeReplaced && !result.truncated) {
+        tail.tailer.reset();
+        try {
+          result = await tail.tailer.readNewLines();
+        } catch {
+          return;
+        }
+        currentFileId =
+          result.dev !== undefined && result.ino !== undefined
+            ? { dev: result.dev, ino: result.ino }
+            : currentFileId;
+      }
+      const shouldEmit = emitToListeners || tail.listeners.size > 0;
+      const didReset = result.truncated || inodeReplaced;
+      if (didReset) {
+        tail.events = [];
+        tail.normalizer = createCopilotNormalizerState();
+        tail.target.activeCallId = undefined;
+        tail.target.completedCallIds?.clear();
+        tail.journal = new TurnJournal((outcome) => {
+          for (const listener of Array.from(tail.listeners)) {
+            try {
+              listener({ kind: "turn_outcome", outcome });
+            } catch {
+              // Ignore listener errors.
+            }
+          }
+        });
+        if (shouldEmit) {
+          for (const listener of Array.from(tail.listeners)) {
+            try {
+              listener({ kind: "reset" });
+            } catch {
+              // Ignore listener errors.
+            }
+          }
+        }
+      }
+      if (result.mtimeMs > 0) {
+        tail.lastMtimeMs = result.mtimeMs;
+      }
+      tail.lastSize = result.size;
+      if (currentFileId) {
+        tail.fileId = currentFileId;
+      }
+      for (const line of result.lines) {
+        const produced = normalizeCopilotChildEventLine(
+          line,
+          tail.normalizer,
+          tail.target,
+          tail.journal,
+        );
+        for (const ev of produced) {
+          tail.events.push(ev);
+          if (shouldEmit) {
+            for (const listener of Array.from(tail.listeners)) {
+              try {
+                listener({ kind: "event", event: ev });
+              } catch {
+                // Ignore listener errors.
+              }
+            }
+          }
+        }
+      }
+      tail.journal.reconcile(this.id, tail.events, tail.tailer.hasPartialLine);
+      if (didReset || result.lines.length > 0) {
+        const childTasks = this.buildCopilotChildProjectedTasks(tail);
+        if (
+          childTasks.length > 0 ||
+          tail.taskProjection.getCached(tail.key) !== undefined
+        ) {
+          const { snapshot, changed } = tail.taskProjection.publish(tail.key, {
+            sessionId: makeSessionId(
+              "copilot",
+              `${tail.parentNativeId}:${tail.taskId}`,
+            ),
+            tasks: childTasks,
+            rotateGeneration: didReset,
+            emit: false,
+          });
+          if (changed && shouldEmit) {
+            for (const listener of Array.from(tail.listeners)) {
+              try {
+                listener({ kind: "task_state", snapshot });
+              } catch {
+                // Ignore listener errors.
+              }
+            }
+          }
+        }
+      }
+    };
+    tail.polling = run().finally(() => {
+      tail.polling = undefined;
+    });
+    await tail.polling;
+  }
+
+  async getTaskEvents(
+    nativeId: string,
+    taskId: string,
+    afterSeq = 0,
+  ): Promise<UnifiedEvent[] | undefined> {
+    if (this.disposed) {
+      return undefined;
+    }
+    const resolved = await this.resolveOwnedChildTarget(nativeId, taskId);
+    if (!resolved) {
+      return undefined;
+    }
+    const key = `${nativeId}:${taskId}`;
+    const existing = this.childTaskTails.get(key);
+    if (existing) {
+      if (resolved.target.agentId && !existing.target.agentId) {
+        existing.target.agentId = resolved.target.agentId;
+      }
+      if (resolved.target.originCallId && !existing.target.originCallId) {
+        existing.target.originCallId = resolved.target.originCallId;
+      }
+      await this.pollChildTaskTail(existing, existing.listeners.size > 0);
+      return afterSeq > 0
+        ? existing.events.filter((e) => e.seq > afterSeq)
+        : existing.events.slice();
+    }
+    const tempTail = this.createCopilotChildTaskTail(
+      key,
+      nativeId,
+      taskId,
+      resolved.target,
+      resolved.eventsPath,
+    );
+    await this.pollChildTaskTail(tempTail, false);
+    return afterSeq > 0
+      ? tempTail.events.filter((e) => e.seq > afterSeq)
+      : tempTail.events.slice();
+  }
+
+  private buildCopilotChildProjectedTasks(
+    tail: CopilotChildTaskTail,
+  ): SessionTask[] {
+    if (!tail.normalizer.diskTasks) {
+      return [];
+    }
+    const tasks: SessionTask[] = [];
+    for (const disk of tail.normalizer.diskTasks.values()) {
+      tasks.push({
+        id: disk.id,
+        kind: disk.kind,
+        nativeTaskId: disk.nativeTaskId,
+        label: disk.label,
+        ...(disk.detail ? { detail: disk.detail } : {}),
+        ...(disk.resultSummary ? { resultSummary: disk.resultSummary } : {}),
+        ...(disk.originCallId ? { originCallId: disk.originCallId } : {}),
+        state: disk.state === "running" ? "unknown" : disk.state,
+        stateEvidence: disk.stateEvidence,
+        ...(disk.startedAt ? { startedAt: disk.startedAt } : {}),
+        ...(disk.endedAt ? { endedAt: disk.endedAt } : {}),
+        ...(disk.durationMs !== undefined
+          ? { durationMs: disk.durationMs }
+          : {}),
+        ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
+        ...(disk.toolCalls !== undefined || disk.tokens !== undefined
+          ? {
+              usage: {
+                ...(disk.toolCalls !== undefined
+                  ? { toolCalls: disk.toolCalls }
+                  : {}),
+                ...(disk.tokens !== undefined ? { tokens: disk.tokens } : {}),
+              },
+            }
+          : {}),
+        capabilities: {
+          ...PHASE1_TASK_CAPABILITIES,
+          ...(disk.kind === "subagent" ? { openTranscript: true } : {}),
+        },
+      });
+    }
+    return tasks;
+  }
+
+  getCachedTaskChildSnapshot(
+    nativeId: string,
+    taskId: string,
+  ): SessionTaskSnapshot | undefined {
+    const key = `${nativeId}:${taskId}`;
+    return this.childTaskTails.get(key)?.taskProjection.getCached(key);
+  }
+
+  async refreshTaskChildSnapshot(
+    nativeId: string,
+    taskId: string,
+  ): Promise<SessionTaskSnapshot | undefined> {
+    if (this.disposed) {
+      return undefined;
+    }
+    const resolved = await this.resolveOwnedChildTarget(nativeId, taskId);
+    if (!resolved) {
+      return undefined;
+    }
+    const key = `${nativeId}:${taskId}`;
+    const existing = this.childTaskTails.get(key);
+    if (existing) {
+      if (resolved.target.agentId && !existing.target.agentId) {
+        existing.target.agentId = resolved.target.agentId;
+      }
+      if (resolved.target.originCallId && !existing.target.originCallId) {
+        existing.target.originCallId = resolved.target.originCallId;
+      }
+      await this.pollChildTaskTail(existing, existing.listeners.size > 0);
+      return existing.taskProjection.getCached(key);
+    }
+    const tempTail = this.createCopilotChildTaskTail(
+      key,
+      nativeId,
+      taskId,
+      resolved.target,
+      resolved.eventsPath,
+    );
+    await this.pollChildTaskTail(tempTail, false);
+    return tempTail.taskProjection.getCached(key);
+  }
+
+  getTaskTurnJournal(
+    nativeId: string,
+    taskId: string,
+  ): TurnJournal | undefined {
+    return this.childTaskTails.get(`${nativeId}:${taskId}`)?.journal;
+  }
+
+  async subscribeTaskEvents(
+    nativeId: string,
+    taskId: string,
+    listener: (event: SessionStreamEvent) => void,
+  ): Promise<(() => void) | undefined> {
+    if (this.disposed) {
+      return undefined;
+    }
+    const resolved = await this.resolveOwnedChildTarget(nativeId, taskId);
+    if (!resolved || this.disposed) {
+      return undefined;
+    }
+    const key = `${nativeId}:${taskId}`;
+    let tail = this.childTaskTails.get(key);
+    let created = false;
+    if (!tail) {
+      tail = this.createCopilotChildTaskTail(
+        key,
+        nativeId,
+        taskId,
+        resolved.target,
+        resolved.eventsPath,
+      );
+      this.childTaskTails.set(key, tail);
+      created = true;
+    } else {
+      if (resolved.target.agentId && !tail.target.agentId) {
+        tail.target.agentId = resolved.target.agentId;
+      }
+      if (resolved.target.originCallId && !tail.target.originCallId) {
+        tail.target.originCallId = resolved.target.originCallId;
+      }
+    }
+    const activeTail = tail;
+    activeTail.initHolders += 1;
+    try {
+      if (created) {
+        await this.pollChildTaskTail(activeTail, false);
+      } else if (activeTail.polling) {
+        await activeTail.polling;
+      }
+      if (this.disposed || this.childTaskTails.get(key) !== activeTail) {
+        return undefined;
+      }
+      activeTail.listeners.add(listener);
+      if (!activeTail.pollTimer) {
+        activeTail.pollTimer = setInterval(() => {
+          if (this.disposed || this.childTaskTails.get(key) !== activeTail) {
+            return;
+          }
+          void this.pollChildTaskTail(activeTail, true);
+        }, this.pollIntervalMs);
+        activeTail.pollTimer.unref();
+      }
+    } finally {
+      activeTail.initHolders -= 1;
+      if (
+        this.childTaskTails.get(key) === activeTail &&
+        activeTail.listeners.size === 0 &&
+        activeTail.initHolders === 0
+      ) {
+        if (activeTail.pollTimer) {
+          clearInterval(activeTail.pollTimer);
+          activeTail.pollTimer = undefined;
+        }
+        activeTail.taskProjection.clear();
+        this.childTaskTails.delete(key);
+      }
+    }
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      const current = this.childTaskTails.get(key);
+      if (!current) {
+        return;
+      }
+      current.listeners.delete(listener);
+      if (current.listeners.size === 0 && current.initHolders === 0) {
+        if (current.pollTimer) {
+          clearInterval(current.pollTimer);
+          current.pollTimer = undefined;
+        }
+        current.taskProjection.clear();
+        this.childTaskTails.delete(key);
+      }
+    };
+  }
+
+  private clearChildTaskTails(parentNativeId?: string): void {
+    for (const [key, tail] of Array.from(this.childTaskTails.entries())) {
+      if (parentNativeId && tail.parentNativeId !== parentNativeId) {
+        continue;
+      }
+      if (tail.pollTimer) {
+        clearInterval(tail.pollTimer);
+        tail.pollTimer = undefined;
+      }
+      tail.listeners.clear();
+      tail.taskProjection.clear();
+      this.childTaskTails.delete(key);
+    }
   }
 
   getPendingInteractions(nativeId: string): PendingInteraction[] {
@@ -5770,6 +6452,7 @@ export class CopilotDriver implements AgentDriver {
     this.taskProjection.delete(nativeId);
     this.clearSessionActivityEmitTimer(nativeId);
     this.lastEmittedActivityBySession.delete(nativeId);
+    this.clearChildTaskTails(nativeId);
     this.viewedNativeIds.delete(nativeId);
     this.lastEmittedState.delete(nativeId);
     this.createdSessions.delete(nativeId);
@@ -6189,6 +6872,7 @@ export class CopilotDriver implements AgentDriver {
     }
     this.activityEmitTimers.clear();
     this.lastEmittedActivityBySession.clear();
+    this.clearChildTaskTails();
     this.activeTails.clear();
     this.lastEmittedState.clear();
   }

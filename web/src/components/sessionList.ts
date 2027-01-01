@@ -2,6 +2,7 @@ import {
   type EndpointPublicView,
   type UnifiedSession,
   getSessionEndpointId,
+  isConfirmedSubagentSession,
 } from "../types";
 import { type SessionProgress, applyProgress } from "./sessionViews";
 
@@ -61,6 +62,7 @@ type SnapshotOptions = {
   created: ReadonlySet<string>;
   removed: ReadonlyMap<string, unknown>;
   excluded: ReadonlySet<string>;
+  preserveSubagents?: boolean;
 } & (
   | { changes: ReturnType<typeof startSessionScan> }
   | ({ endpointId: string } & Fields)
@@ -72,7 +74,7 @@ export function mergeSessionSnapshot(
   incoming: UnifiedSession[],
   options: SnapshotOptions,
 ): UnifiedSession[] {
-  const { selected, created, removed, excluded } = options;
+  const { selected, created, removed, excluded, preserveSubagents } = options;
   const changes = "changes" in options ? options.changes : undefined;
   const fields = "changes" in options ? options.changes : options;
   const old = new Map(previous.map((s) => [s.id, s]));
@@ -104,7 +106,12 @@ export function mergeSessionSnapshot(
   }
   for (const [id, row] of old) {
     if (
-      (id === selected || created.has(id)) &&
+      (id === selected ||
+        created.has(id) ||
+        (preserveSubagents &&
+          isConfirmedSubagentSession(row) &&
+          (!row.lineage?.parentSessionId ||
+            rows.has(row.lineage.parentSessionId)))) &&
       !rows.has(id) &&
       !removed.has(id) &&
       !excluded.has(getSessionEndpointId(row))

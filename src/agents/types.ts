@@ -412,6 +412,18 @@ export interface DeleteSessionOptions {
   confirmBackgroundStop?: boolean;
 }
 
+export interface SessionLineage {
+  /** Canonical parent session ID (`${agentId}:${parentNativeId}`) when resolved; rewritten on peer federation. */
+  parentSessionId?: string;
+  relation: "subagent";
+  /** Canonical URL-safe task ID matching `SAFE_TASK_ID_PATTERN` for opening this child under its parent. */
+  taskId?: string;
+  spawnCallId?: string;
+  label?: string;
+  agentPath?: string;
+  depth?: number;
+}
+
 export interface UnifiedSession {
   /** Globally unique within AM: `${agentId}:${nativeId}` */
   id: string;
@@ -438,6 +450,8 @@ export interface UnifiedSession {
   lastError?: string;
   /** Canonical session ID (`${agentId}:${nativeId}`) this session was forked from, when applicable. */
   forkedFrom?: string;
+  /** Read-only subagent lineage metadata when this session is a native child subagent. */
+  lineage?: SessionLineage;
   /** Background task & subagent activity summary (runtime-confirmed counts in Phase 0b). */
   activity?: SessionActivitySummary;
   pendingInteractions?: PendingInteraction[];

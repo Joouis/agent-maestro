@@ -334,6 +334,7 @@ export async function openSafeRegularFile(
 ): Promise<{
   fh: fsPromises.FileHandle;
   size: number;
+  mtimeMs: number;
   dev: bigint;
   ino: bigint;
 }> {
@@ -373,7 +374,13 @@ export async function openSafeRegularFile(
         `Source session file exceeds safe fork size limit (${maxBytes} bytes)`,
       );
     }
-    return { fh, size, dev: fst.dev, ino: fst.ino };
+    return {
+      fh,
+      size,
+      mtimeMs: Number(fst.mtimeNs) / 1_000_000,
+      dev: fst.dev,
+      ino: fst.ino,
+    };
   } catch (err) {
     await fh.close().catch(() => undefined);
     throw err;

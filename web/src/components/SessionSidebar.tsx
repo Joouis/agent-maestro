@@ -54,6 +54,7 @@ import {
   type PodiumSettings,
   type UnifiedSession,
   getSessionEndpointId,
+  isConfirmedSubagentSession,
   isRemoteSession,
   normalizeSessionTitle,
 } from "../types";
@@ -107,6 +108,12 @@ interface SessionSidebarProps {
   selectedEndpointFilter?: string;
   onSelectEndpointFilter?: (endpointId: string) => void;
   selectedSessionId: string | null;
+  /** Session whose parent transcript is currently viewed (null when creating chat or viewing a child transcript). */
+  viewedSessionId?: string | null;
+  showSubagents?: boolean;
+  onToggleShowSubagents?: () => void;
+  activeChildSessionId?: string | null;
+  onSelectSubagentSession?: (session: UnifiedSession) => void;
   isCreatingChat?: boolean;
   selectedAgent?: AgentId | "all";
   onSelectAgentFilter?: (agent: AgentId | "all") => void;
@@ -321,6 +328,11 @@ export function SessionSidebar({
   selectedEndpointFilter: controlledEndpointFilter,
   onSelectEndpointFilter,
   selectedSessionId,
+  viewedSessionId,
+  showSubagents = false,
+  onToggleShowSubagents,
+  activeChildSessionId = null,
+  onSelectSubagentSession,
   isCreatingChat = false,
   selectedAgent: controlledSelectedAgent,
   onSelectAgentFilter,
@@ -350,18 +362,37 @@ export function SessionSidebar({
   notificationBellStatus = "off",
   onCycleTheme,
 }: SessionSidebarProps) {
-  const sessions = useMemo(() => {
+  const { sessions, subagentsByParent } = useMemo(() => {
     // Older peers can repeat IDs. Keep the first (newest) row per full ID
     // before changing filters so React never reconciles duplicate keys.
     const seen = new Set<string>();
-    return allSessions.filter((session) => {
-      // A direct link can load a transcript outside the discovery list.
-      if (!sidebarEligible(session)) return false;
-      if (seen.has(session.id)) return false;
+    const parents: UnifiedSession[] = [];
+    const childCandidates: UnifiedSession[] = [];
+    for (const session of allSessions) {
+      if (seen.has(session.id)) continue;
       seen.add(session.id);
-      return true;
-    });
-  }, [allSessions]);
+      if (isConfirmedSubagentSession(session)) {
+        if (showSubagents) {
+          childCandidates.push(session);
+        }
+        continue;
+      }
+      if (!sidebarEligible(session)) continue;
+      parents.push(session);
+    }
+    const parentIds = new Set(parents.map((p) => p.id));
+    const groupedChildren = new Map<string, UnifiedSession[]>();
+    if (showSubagents) {
+      for (const child of childCandidates) {
+        const parentId = child.lineage?.parentSessionId;
+        if (!parentId || !parentIds.has(parentId)) continue;
+        const bucket = groupedChildren.get(parentId) ?? [];
+        bucket.push(child);
+        groupedChildren.set(parentId, bucket);
+      }
+    }
+    return { sessions: parents, subagentsByParent: groupedChildren };
+  }, [allSessions, showSubagents]);
   const [view, setView] = useState<SessionView>("activity");
   const [searchOpen, setSearchOpen] = useState(false);
   const narrow = useNarrowLayout();
@@ -634,11 +665,72 @@ export function SessionSidebar({
       (showProgrammatic || !isProgrammaticSource(s.source)) &&
       matchesScopeAndQuery(s);
   }, [matchesScopeAndQuery, showProgrammatic]);
-  const matched = useMemo(() => sessions.filter(matches), [sessions, matches]);
+  const matchesSubagent = useMemo(() => {
+    const trimmed = query.trim().toLowerCase();
+    return (child: UnifiedSession) => {
+      if (selectedAgent !== "all" && child.agentId !== selectedAgent) {
+        return false;
+      }
+      if (selectedEndpointFilter !== "all") {
+        if (getSessionEndpointId(child) !== selectedEndpointFilter) {
+          return false;
+        }
+      }
+      if (!trimmed) return true;
+      return (
+        matchesScopeAndQuery(child) ||
+        (child.lineage?.label?.toLowerCase().includes(trimmed) ?? false)
+      );
+    };
+  }, [query, selectedAgent, selectedEndpointFilter, matchesScopeAndQuery]);
+  const visibleChildrenByParent = useMemo(() => {
+    const result = new Map<string, UnifiedSession[]>();
+    if (!showSubagents) return result;
+    const trimmed = query.trim();
+    for (const [parentId, children] of subagentsByParent) {
+      const parent = sessions.find((s) => s.id === parentId);
+      if (!parent) continue;
+      if (!showProgrammatic && isProgrammaticSource(parent.source)) continue;
+      const parentMatches = matches(parent);
+      const matchingChildren = trimmed
+        ? children.filter((child) => matchesSubagent(child) || parentMatches)
+        : children.filter(matchesSubagent);
+      if (matchingChildren.length > 0) {
+        result.set(parentId, matchingChildren);
+      }
+    }
+    return result;
+  }, [
+    showSubagents,
+    query,
+    subagentsByParent,
+    sessions,
+    showProgrammatic,
+    matches,
+    matchesSubagent,
+  ]);
+  const matched = useMemo(() => {
+    return sessions.filter(
+      (s) => matches(s) || (showSubagents && visibleChildrenByParent.has(s.id)),
+    );
+  }, [sessions, matches, showSubagents, visibleChildrenByParent]);
+  const totalLoadedSubagents = useMemo(() => {
+    let total = 0;
+    for (const children of subagentsByParent.values()) {
+      total += children.length;
+    }
+    return total;
+  }, [subagentsByParent]);
 
+  const effectiveViewedSessionId =
+    viewedSessionId !== undefined
+      ? viewedSessionId
+      : isCreatingChat
+        ? null
+        : selectedSessionId;
   const unread = useUnreadResults(
     sessions,
-    isCreatingChat ? null : selectedSessionId,
+    effectiveViewedSessionId,
     retired,
     streamObserver,
   );
@@ -652,7 +744,9 @@ export function SessionSidebar({
     presentAgents.length >= 2 ||
     enabledEndpoints.length > 0 ||
     hasProgrammatic ||
-    showProgrammatic;
+    showProgrammatic ||
+    Boolean(onToggleShowSubagents) ||
+    showSubagents;
   const targets = useMemo(() => pendingTargets(matched), [matched]);
   useEffect(() => onPendingChange?.(targets), [targets, onPendingChange]);
   const activity = useMemo(
@@ -922,16 +1016,115 @@ export function SessionSidebar({
     };
   };
 
+  const renderSubagentRow = (child: UnifiedSession, parent: UnifiedSession) => {
+    const isChildSelected =
+      activeChildSessionId !== null
+        ? child.id === activeChildSessionId
+        : child.id === selectedSessionId;
+    const childLabel = child.lineage?.label?.trim() || child.title;
+    const childStatusRunning = child.status === "running";
+    return (
+      <li
+        key={child.id}
+        data-subagent-row={child.id}
+        data-subagent-parent={parent.id}
+        className="md:ml-4 md:border-l md:border-slate-200 md:pl-2.5 dark:md:border-slate-700/80"
+      >
+        <div className="group relative">
+          <button
+            type="button"
+            data-testid={`subagent-row-${child.id}`}
+            data-session-row={child.id}
+            aria-current={isChildSelected ? "true" : undefined}
+            onClick={() => {
+              if (onSelectSubagentSession) {
+                onSelectSubagentSession(child);
+              } else {
+                onSelectSession(child.id);
+              }
+            }}
+            className={`relative min-h-[60px] w-full rounded-xl px-3 py-2 text-left transition-colors duration-150 ${
+              isChildSelected
+                ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
+                : "text-slate-700 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-slate-800/60"
+            }`}
+          >
+            {isChildSelected && (
+              <span
+                aria-hidden="true"
+                className="absolute top-2 bottom-2 left-0.5 w-[3px] rounded-full bg-indigo-500 dark:bg-indigo-400"
+              />
+            )}
+            <div className="flex items-start justify-between gap-2">
+              <span
+                className={`flex min-w-0 flex-1 items-center gap-1.5 text-[13px] leading-snug ${
+                  isChildSelected
+                    ? "font-semibold"
+                    : "font-medium text-slate-800 dark:text-slate-200"
+                }`}
+              >
+                <Bot
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0 text-indigo-600 dark:text-indigo-400"
+                />
+                <span className="min-w-0 flex-1 truncate">{childLabel}</span>
+              </span>
+              <span className="shrink-0 pt-0.5 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                {formatRelativeTime(child.updatedAt)}
+              </span>
+            </div>
+
+            <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
+                <span
+                  data-testid="subagent-mobile-parent-prefix"
+                  title={parent.title}
+                  className="min-w-0 max-w-[60%] truncate text-slate-500 md:hidden dark:text-slate-400"
+                >
+                  ↳ {parent.title}
+                </span>
+                <span className="shrink-0 rounded bg-indigo-50 px-1.5 py-0.2 text-[10px] font-medium text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">
+                  Subagent
+                </span>
+                {child.title && child.title !== childLabel && (
+                  <span className="hidden min-w-0 flex-1 truncate text-slate-500 md:inline dark:text-slate-400">
+                    {child.title}
+                  </span>
+                )}
+              </span>
+              {childStatusRunning && (
+                <span title="Running" className="shrink-0">
+                  <Loader2
+                    aria-hidden="true"
+                    className="size-3.5 text-[#047857] motion-safe:animate-spin dark:text-[#54e4b6]"
+                  />
+                  <span className="sr-only">Running</span>
+                </span>
+              )}
+            </div>
+          </button>
+        </div>
+      </li>
+    );
+  };
+
   const renderSession = (session: UnifiedSession) => {
-    const isSelected = session.id === selectedSessionId;
-    const isPinned = pinned?.has(session.id);
-    const showPin = pins?.enabled && (isPinned || pins.canPin(session));
-    const isEditing = editingSessionId === session.id;
+    const isSubagent = isConfirmedSubagentSession(session);
+    const isSelected =
+      session.id === selectedSessionId && activeChildSessionId === null;
+    const isPinned = !isSubagent && pinned?.has(session.id);
+    const showPin =
+      !isSubagent && pins?.enabled && (isPinned || pins.canPin(session));
+    const isEditing = !isSubagent && editingSessionId === session.id;
     const rowMenuModel = buildRowMenuModel(session);
     const rowHostStatus = rowMenuModel.hostStatus;
     const rowHostBlocked = Boolean(rowHostStatus);
-    const showOverflowMenu = hasAnySessionMenuAction(rowMenuModel);
-    const isRowMenuOpen = openRowMenu?.sessionId === session.id;
+    const showOverflowMenu =
+      !isSubagent && hasAnySessionMenuAction(rowMenuModel);
+    const isRowMenuOpen = !isSubagent && openRowMenu?.sessionId === session.id;
+    const nestedChildren = showSubagents
+      ? (visibleChildrenByParent.get(session.id) ?? [])
+      : [];
     const isWaiting = waiting(session);
     const isQuestion =
       isWaiting &&
@@ -1284,6 +1477,14 @@ export function SessionSidebar({
               </button>
             )}
           </div>
+        )}
+        {nestedChildren.length > 0 && (
+          <ul
+            aria-label={`Subagents of ${session.title}`}
+            className="mt-1 space-y-1"
+          >
+            {nestedChildren.map((child) => renderSubagentRow(child, session))}
+          </ul>
         )}
       </li>
     );
@@ -1693,7 +1894,7 @@ export function SessionSidebar({
                 ? "All agents"
                 : AGENT_DISPLAY[selectedAgent].label}
             </span>
-            {showProgrammatic && (
+            {(showProgrammatic || showSubagents) && (
               <span
                 className="size-1.5 shrink-0 rounded-full bg-indigo-500"
                 aria-label="Filters active"
@@ -1897,42 +2098,86 @@ export function SessionSidebar({
               })}
             </div>
           )}
-          {(hasProgrammatic || showProgrammatic) && (
-            <div
-              role="group"
-              aria-label="Filter by session type"
-              className="mt-2 flex items-center gap-1 pb-0.5"
-            >
-              <button
-                type="button"
-                aria-pressed={showProgrammatic}
-                title="Include CLI exec, print-mode, and SDK sessions"
-                onClick={() => setShowProgrammatic((prev) => !prev)}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium transition ${
-                  showProgrammatic
-                    ? "border-indigo-200 bg-indigo-100 text-indigo-800 dark:border-indigo-500/30 dark:bg-indigo-500/25 dark:text-indigo-200"
-                    : "border-slate-200/90 text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:border-slate-700/80 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                }`}
+          {(hasProgrammatic ||
+            showProgrammatic ||
+            onToggleShowSubagents ||
+            showSubagents) && (
+            <div className="mt-2 pb-0.5">
+              <div
+                role="group"
+                aria-label="Filter by session type"
+                className="flex flex-wrap items-center gap-1"
               >
-                <span
-                  aria-hidden="true"
-                  className={`size-1.5 shrink-0 rounded-full ${
-                    showProgrammatic
-                      ? "bg-indigo-500 dark:bg-indigo-400"
-                      : "bg-slate-300 dark:bg-slate-600"
-                  }`}
-                />
-                <span>Automated runs</span>
-                {programmaticCount > 0 && (
-                  <span
-                    className={`tabular-nums ${
-                      showProgrammatic ? "opacity-80" : "opacity-75"
+                {(hasProgrammatic || showProgrammatic) && (
+                  <button
+                    type="button"
+                    aria-pressed={showProgrammatic}
+                    title="Include CLI exec, print-mode, and SDK sessions"
+                    onClick={() => setShowProgrammatic((prev) => !prev)}
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium transition ${
+                      showProgrammatic
+                        ? "border-indigo-200 bg-indigo-100 text-indigo-800 dark:border-indigo-500/30 dark:bg-indigo-500/25 dark:text-indigo-200"
+                        : "border-slate-200/90 text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:border-slate-700/80 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                     }`}
                   >
-                    {programmaticCount}
-                  </span>
+                    <span
+                      aria-hidden="true"
+                      className={`size-1.5 shrink-0 rounded-full ${
+                        showProgrammatic
+                          ? "bg-indigo-500 dark:bg-indigo-400"
+                          : "bg-slate-300 dark:bg-slate-600"
+                      }`}
+                    />
+                    <span>Automated runs</span>
+                    {programmaticCount > 0 && (
+                      <span
+                        className={`tabular-nums ${
+                          showProgrammatic ? "opacity-80" : "opacity-75"
+                        }`}
+                      >
+                        {programmaticCount}
+                      </span>
+                    )}
+                  </button>
                 )}
-              </button>
+                {(onToggleShowSubagents || showSubagents) && (
+                  <button
+                    type="button"
+                    data-testid="toggle-show-subagents"
+                    aria-pressed={showSubagents}
+                    title="Includes subagents of loaded sessions"
+                    onClick={() => onToggleShowSubagents?.()}
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium transition ${
+                      showSubagents
+                        ? "border-indigo-200 bg-indigo-100 text-indigo-800 dark:border-indigo-500/30 dark:bg-indigo-500/25 dark:text-indigo-200"
+                        : "border-slate-200/90 text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:border-slate-700/80 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`size-1.5 shrink-0 rounded-full ${
+                        showSubagents
+                          ? "bg-indigo-500 dark:bg-indigo-400"
+                          : "bg-slate-300 dark:bg-slate-600"
+                      }`}
+                    />
+                    <span>Show subagents</span>
+                    {showSubagents && totalLoadedSubagents > 0 && (
+                      <span className="tabular-nums opacity-80">
+                        {totalLoadedSubagents}
+                      </span>
+                    )}
+                  </button>
+                )}
+              </div>
+              {(onToggleShowSubagents || showSubagents) && (
+                <p
+                  data-testid="subagents-scope-hint"
+                  className="mt-1 text-[11px] text-slate-500 dark:text-slate-400"
+                >
+                  Includes subagents of loaded sessions
+                </p>
+              )}
             </div>
           )}
         </div>

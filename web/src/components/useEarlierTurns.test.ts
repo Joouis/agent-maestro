@@ -2,7 +2,7 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { getSessionEventsStreamUrl } from "../api";
+import { getSessionEventsStreamUrl, getTaskEventsStreamUrl } from "../api";
 import type { UnifiedEvent } from "../types";
 import { useEarlierTurns } from "./useEarlierTurns";
 
@@ -207,6 +207,41 @@ describe("Podium turn paging", () => {
     await act(async () => {
       await result.current.earlier?.load();
     });
+    expect(result.current.events.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
+  });
+
+  it("routes earlier turns to /tasks/{taskId}/events when taskTarget is set and omits includeSubagentInteractions on child stream URL", async () => {
+    expect(getTaskEventsStreamUrl("codex:parent", "sub-child-1", 0)).toBe(
+      "/api/v1/sessions/codex%3Aparent/tasks/sub-child-1/events?stream=1&afterSeq=0&includeNotices=1&turnLimit=5",
+    );
+    expect(
+      getTaskEventsStreamUrl("codex:parent", "sub-child-1", 12),
+    ).not.toContain("includeSubagentInteractions");
+
+    const fetchMock = vi.fn().mockResolvedValue(page(1, 2));
+    vi.stubGlobal("fetch", fetchMock);
+    const { result } = renderHook(() => {
+      const [events, setEvents] = useState([event(3), event(4)]);
+      const earlier = useEarlierTurns(
+        "codex:parent::task:codex:parent:sub-child-1:1",
+        events[0]?.seq,
+        setEvents,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { ownerSessionId: "codex:parent", taskId: "sub-child-1" },
+      );
+      return { events, earlier };
+    });
+
+    await act(async () => {
+      await result.current.earlier?.load();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "/api/v1/sessions/codex%3Aparent/tasks/sub-child-1/events?turnLimit=10&beforeSeq=3&includeNotices=1",
+    );
     expect(result.current.events.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
   });
 });

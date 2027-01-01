@@ -39,13 +39,51 @@ export interface AgentDriver {
   getTurnJournal?(
     nativeId: string,
   ): import("./turnJournal").TurnJournal | undefined;
+  /** Child task TurnJournal for consistent generation validation and outcome replay. */
+  getTaskTurnJournal?(
+    nativeId: string,
+    taskId: string,
+  ): import("./turnJournal").TurnJournal | undefined;
   readonly id: AgentId;
   probe(options?: ProbeOptions): Promise<AgentInfo>;
   listSessions(limit?: number): Promise<UnifiedSession[]>;
+  /**
+   * Opt-in lazy discovery of native subagent child sessions belonging to the
+   * provided parent native session IDs (`GET /sessions?includeSubagents=1`).
+   * Must not consume top-level parent listing slots or warm transcript tails.
+   */
+  listSubagentSessions?(
+    parentNativeIds: ReadonlySet<string>,
+    limit: number,
+  ): Promise<UnifiedSession[]>;
   getSession(nativeId: string): Promise<UnifiedSession | undefined>;
   getEvents(nativeId: string, afterSeq?: number): Promise<UnifiedEvent[]>;
+  /** Read-only child transcript events for a task owned by `nativeId`. */
+  getTaskEvents?(
+    nativeId: string,
+    taskId: string,
+    afterSeq?: number,
+  ): Promise<UnifiedEvent[] | undefined>;
   /** A numeric cursor can overlap events replaced while the client was offline. */
   requiresReplayOnResume?(nativeId: string): boolean;
+  /** True when numeric cursor resume on this child task requires a full replay. */
+  requiresTaskReplayOnResume?(nativeId: string, taskId: string): boolean;
+  /** Cached nested task projection for a child task (e.g. depth >= 2 subagents). */
+  getCachedTaskChildSnapshot?(
+    nativeId: string,
+    taskId: string,
+  ): SessionTaskSnapshot | undefined;
+  /** Async refresh of nested task projection for a child task. */
+  refreshTaskChildSnapshot?(
+    nativeId: string,
+    taskId: string,
+  ): Promise<SessionTaskSnapshot | undefined>;
+  /** Subscribe to live read-only child transcript stream events for `(nativeId, taskId)`. */
+  subscribeTaskEvents?(
+    nativeId: string,
+    taskId: string,
+    listener: (event: SessionStreamEvent) => void,
+  ): Promise<(() => void) | undefined> | (() => void) | undefined;
   getPendingInteractions?(nativeId: string): PendingInteraction[];
   /** Returns true while the driver holds any pending interactions that require watchers to stay active. */
   hasPendingInteractions?(): boolean;

@@ -18,6 +18,7 @@ import {
   ManagedBackgroundTaskTracker,
   type ManagedBackgroundTaskTrackerOptions,
   PHASE1_TASK_CAPABILITIES,
+  READ_ONLY_SUBAGENT_CAPABILITIES,
   SessionTaskProjectionStore,
   activitySummariesEqual,
   deriveSessionActivitySummary,
@@ -29,7 +30,7 @@ import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
 import {
-  type TurnJournal,
+  TurnJournal,
   createJournalFactory,
   createTurnStarter,
 } from "../turnJournal";
@@ -484,6 +485,8 @@ interface ConversationSummaryMeta {
   nonTopLevel: boolean;
   nestingDepth: number;
   parentConversationId?: string;
+  spawnerConversationId?: string;
+  agentName?: string;
 }
 
 interface ConversationSummariesCache {
@@ -515,6 +518,8 @@ interface AgySubagentDescriptorMeta {
 }
 
 interface AgyNormalizerState {
+  /** True when normalizing a child subagent transcript so initial non-explicit prompts stay visible. */
+  isChildTranscript?: boolean;
   unresolved?: number;
   anonymousResults?: number;
   overlap?: "waiting" | "batch" | "unverified";
@@ -588,6 +593,23 @@ interface AgySessionTail {
   lastMtimeMs: number;
   polling?: Promise<void>;
   pendingEmitEvents: boolean;
+}
+
+interface AgyChildTaskTail {
+  childId: string;
+  ownerParentIds: Set<string>;
+  tailer: JsonlTailer;
+  fileStat: fs.Stats;
+  rejected: Partial<Record<AgyTranscript["kind"], fs.Stats>>;
+  normalizer: AgyNormalizerState;
+  journal: TurnJournal;
+  events: UnifiedEvent[];
+  lastMtimeMs: number;
+  polling?: Promise<void>;
+  initHolders: number;
+  listeners: Set<(event: SessionStreamEvent) => void>;
+  pollTimer?: NodeJS.Timeout;
+  taskProjection: SessionTaskProjectionStore;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -1022,8 +1044,11 @@ function clearAgyCalls(state: AgyNormalizerState): void {
   state.pendingToolCallIds = [];
 }
 
-function createAgyNormalizerState(): AgyNormalizerState {
+function createAgyNormalizerState(options?: {
+  isChildTranscript?: boolean;
+}): AgyNormalizerState {
   return {
+    ...(options?.isChildTranscript ? { isChildTranscript: true } : {}),
     seq: 0,
     pendingToolCallIds: [],
   };
@@ -1085,7 +1110,7 @@ export function normalizeAgyTranscriptLine(
 
   switch (type) {
     case "USER_INPUT": {
-      if (source && source !== "USER_EXPLICIT") {
+      if (source && source !== "USER_EXPLICIT" && !state.isChildTranscript) {
         break;
       }
       const rawContent = typeof entry.content === "string" ? entry.content : "";
@@ -1426,6 +1451,7 @@ export function normalizeAgyTranscriptLine(
             taskRef = {
               taskId: canonicalSubId,
               kind: "subagent",
+              openTranscript: true,
               childSessionId,
             };
           } else if (launchMeta?.toolName === "schedule") {
@@ -1531,6 +1557,21 @@ export function normalizeAgyTranscriptLine(
       const rawContent = typeof entry.content === "string" ? entry.content : "";
       const notice = parseAgySystemMessageNotice(rawContent);
       if (!notice) {
+        if (state.isChildTranscript && !state.hasPrompt) {
+          const brief = unwrapAgyUserRequest(rawContent);
+          if (brief) {
+            state.firstUserText = brief;
+            clearAgyCalls(state);
+            state.hasPrompt = true;
+            state.lastStepKind = "user";
+            push({
+              ts,
+              type: "user_message",
+              id: `agy-user-${stepIndex}`,
+              text: brief,
+            });
+          }
+        }
         break;
       }
       const diskTasks = (state.diskTasks ??= new Map());
@@ -1561,45 +1602,52 @@ export function normalizeAgyTranscriptLine(
             : sanitizeTaskId("shell", rawNative);
         resolvedNoticeTaskId = canonicalId;
         const existing = matchedTimer ?? diskTasks.get(canonicalId);
-        const startMs = existing?.startedAt
-          ? Date.parse(existing.startedAt)
-          : Number.NaN;
-        const endMs = Date.parse(ts);
-        const inferredDuration =
-          notice.durationMs ??
-          (Number.isFinite(startMs) &&
-          Number.isFinite(endMs) &&
-          endMs >= startMs
-            ? endMs - startMs
-            : existing?.durationMs);
-        const summary = isSubagent
-          ? truncateTaskMultiline(notice.text, 2_000)
-          : existing?.resultSummary;
-        diskTasks.set(canonicalId, {
-          ...(existing ?? {
-            id: canonicalId,
-            kind: isSubagent ? "subagent" : "shell",
-            nativeTaskId: rawNative,
-            label:
-              notice.label ??
-              (isSubagent
-                ? `Subagent ${rawNative.slice(0, 8)}`
-                : `Task ${rawNative.replace(/^task-/, "")}`),
-            ...(isSubagent
-              ? { childSessionId: makeSessionId("antigravity", rawNative) }
+        // Only record a UUID `SYSTEM_MESSAGE` sender as an owned subagent task
+        // when this transcript has confirmed spawning it (via
+        // `"Created the following subagent"` / `knownSubagentIds`), so a
+        // parent-to-child follow-up `<SYSTEM_MESSAGE>[Message] sender=<parentId>`
+        // inside a child transcript cannot expose the parent as a nested child.
+        if (!isSubagent || existing || state.knownSubagentIds?.has(rawNative)) {
+          const startMs = existing?.startedAt
+            ? Date.parse(existing.startedAt)
+            : Number.NaN;
+          const endMs = Date.parse(ts);
+          const inferredDuration =
+            notice.durationMs ??
+            (Number.isFinite(startMs) &&
+            Number.isFinite(endMs) &&
+            endMs >= startMs
+              ? endMs - startMs
+              : existing?.durationMs);
+          const summary = isSubagent
+            ? truncateTaskMultiline(notice.text, 2_000)
+            : existing?.resultSummary;
+          diskTasks.set(canonicalId, {
+            ...(existing ?? {
+              id: canonicalId,
+              kind: isSubagent ? "subagent" : "shell",
+              nativeTaskId: rawNative,
+              label:
+                notice.label ??
+                (isSubagent
+                  ? `Subagent ${rawNative.slice(0, 8)}`
+                  : `Task ${rawNative.replace(/^task-/, "")}`),
+              ...(isSubagent
+                ? { childSessionId: makeSessionId("antigravity", rawNative) }
+                : {}),
+            }),
+            state: notice.status,
+            stateEvidence: "transcript",
+            endedAt: ts,
+            ...(inferredDuration !== undefined
+              ? { durationMs: inferredDuration }
               : {}),
-          }),
-          state: notice.status,
-          stateEvidence: "transcript",
-          endedAt: ts,
-          ...(inferredDuration !== undefined
-            ? { durationMs: inferredDuration }
-            : {}),
-          ...(notice.exitCode !== undefined
-            ? { exitCode: notice.exitCode }
-            : {}),
-          ...(summary ? { resultSummary: summary } : {}),
-        });
+            ...(notice.exitCode !== undefined
+              ? { exitCode: notice.exitCode }
+              : {}),
+            ...(summary ? { resultSummary: summary } : {}),
+          });
+        }
       }
       // Passive `agent_notice` (`opensTurn` omitted): deliberately do NOT
       // mutate `hasPrompt`, `lastStepKind`, `contentStep`, or `finalStep`.
@@ -1886,6 +1934,10 @@ export class AgyDriver implements AgentDriver {
     string,
     Map<string, AgySubagentDescriptorMeta>
   >();
+  /** Subagent conversation IDs positively observed via spawn records in parent/child transcripts. */
+  private readonly observedTranscriptSubagentIds = new Set<string>();
+  /** Isolated on-demand child subagent transcript tails keyed by `childId` (never in `activeTails`, disposed on last unsubscribe). */
+  private readonly childTaskTails = new Map<string, AgyChildTaskTail>();
   /**
    * Shell tasks killed by managed `session/cancel` (`interruptTurn` / idle cancel)
    * when Antigravity does not append a terminal `SYSTEM_MESSAGE`.
@@ -3046,6 +3098,12 @@ export class AgyDriver implements AgentDriver {
         const cancelledAt = cancelMatchesInvocation
           ? cancelledEntry?.cancelledAt
           : undefined;
+        const canOpenChild =
+          disk.kind === "subagent" &&
+          Boolean(
+            tail.normalizer.knownSubagentIds?.has(disk.nativeTaskId) ||
+            descriptors?.has(disk.nativeTaskId),
+          );
         tasks.set(disk.id, {
           id: disk.id,
           kind: disk.kind,
@@ -3054,7 +3112,7 @@ export class AgyDriver implements AgentDriver {
           ...(disk.detail ? { detail: disk.detail } : {}),
           ...(disk.resultSummary ? { resultSummary: disk.resultSummary } : {}),
           ...(disk.originCallId ? { originCallId: disk.originCallId } : {}),
-          ...(disk.childSessionId
+          ...(canOpenChild && disk.childSessionId
             ? { childSessionId: disk.childSessionId }
             : {}),
           state: cancelledAt ? "cancelled" : normalizedState,
@@ -3069,7 +3127,10 @@ export class AgyDriver implements AgentDriver {
             ? { durationMs: disk.durationMs }
             : {}),
           ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
-          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          capabilities: {
+            ...PHASE1_TASK_CAPABILITIES,
+            ...(canOpenChild ? { openTranscript: true } : {}),
+          },
         });
       }
     }
@@ -3115,7 +3176,10 @@ export class AgyDriver implements AgentDriver {
             ...(tracked.kind === "subagent" && isSafeNativeId(nativeRaw)
               ? { childSessionId: makeSessionId("antigravity", nativeRaw) }
               : {}),
-            capabilities: { ...PHASE1_TASK_CAPABILITIES },
+            capabilities: {
+              ...PHASE1_TASK_CAPABILITIES,
+              ...(tracked.kind === "subagent" ? { openTranscript: true } : {}),
+            },
           }),
           label:
             existing?.label &&
@@ -3131,7 +3195,10 @@ export class AgyDriver implements AgentDriver {
           endedAt: undefined,
           durationMs: undefined,
           exitCode: undefined,
-          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          capabilities: {
+            ...PHASE1_TASK_CAPABILITIES,
+            ...(tracked.kind === "subagent" ? { openTranscript: true } : {}),
+          },
         });
       }
     }
@@ -3223,11 +3290,19 @@ export class AgyDriver implements AgentDriver {
         );
         const dirs = await this.discoverBrainSessions(true);
         storageReadable = true;
-        const summaryIndex = await this.readConversationSummaries();
+        const [summaryIndex, descriptorChildIds] = await Promise.all([
+          this.readConversationSummaries(),
+          this.collectAllSubagentDescriptorIds(),
+        ]);
         let validCount = 0;
         for (const dir of dirs) {
           if (
-            await this.buildSessionSnapshot(dir.nativeId, false, summaryIndex)
+            await this.buildSessionSnapshot(
+              dir.nativeId,
+              false,
+              summaryIndex,
+              descriptorChildIds,
+            )
           ) {
             validCount++;
           }
@@ -3296,9 +3371,10 @@ export class AgyDriver implements AgentDriver {
       false,
     );
 
-    const [historyMap, summaryIndex] = await Promise.all([
+    const [historyMap, summaryIndex, descriptorChildIds] = await Promise.all([
       this.readHistoryIndex(),
       this.readConversationSummaries(),
+      this.collectAllSubagentDescriptorIds(),
     ]);
     const missingCwd = candidates.some(
       (c) =>
@@ -3319,6 +3395,7 @@ export class AgyDriver implements AgentDriver {
         item.nativeId,
         false,
         summaryIndex,
+        descriptorChildIds,
       );
       if (session) {
         sessions.push(session);
@@ -3334,6 +3411,7 @@ export class AgyDriver implements AgentDriver {
         nativeId,
         false,
         summaryIndex,
+        descriptorChildIds,
       );
       if (session) {
         sessions.push(session);
@@ -3344,6 +3422,793 @@ export class AgyDriver implements AgentDriver {
     return sessions
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, boundedLimit);
+  }
+
+  /**
+   * Lazy, zero-transcript-parse listing of confirmed nested subagents belonging
+   * to `parentNativeIds` (`GET /sessions?includeSubagents=1`). Uses only
+   * `conversation_summaries.db`, parent `.system_generated/subagents/<childId>.json`
+   * descriptors (ignoring stale `state`), and child transcript stat mtimes.
+   */
+  async listSubagentSessions(
+    parentNativeIds: ReadonlySet<string>,
+    limit: number,
+  ): Promise<UnifiedSession[]> {
+    const boundedLimit = Math.max(0, Math.min(limit, 50));
+    if (this.disposed || boundedLimit === 0 || parentNativeIds.size === 0) {
+      return [];
+    }
+    const [summaryIndex, historyMap] = await Promise.all([
+      this.readConversationSummaries(),
+      this.readHistoryIndex(),
+    ]);
+
+    const candidates = new Map<
+      string,
+      {
+        parentNativeId: string;
+        summaryMeta?: ConversationSummaryMeta;
+        descriptor?: AgySubagentDescriptorMeta;
+        runtimeRunning?: boolean;
+        runtimeStartedAt?: string;
+      }
+    >();
+
+    for (const [childId, meta] of summaryIndex) {
+      if (!isSafeNativeId(childId) || !this.isConfirmedNestedSubagent(meta)) {
+        continue;
+      }
+      const parentId =
+        (meta.parentConversationId &&
+        parentNativeIds.has(meta.parentConversationId)
+          ? meta.parentConversationId
+          : undefined) ??
+        (meta.spawnerConversationId &&
+        parentNativeIds.has(meta.spawnerConversationId)
+          ? meta.spawnerConversationId
+          : undefined);
+      if (!parentId) {
+        continue;
+      }
+      candidates.set(childId, { parentNativeId: parentId, summaryMeta: meta });
+    }
+
+    let canonicalRoot: string | undefined;
+    try {
+      canonicalRoot = await fsPromises.realpath(this.getAgyHome());
+    } catch {
+      canonicalRoot = undefined;
+    }
+
+    for (const parentId of parentNativeIds) {
+      if (!isSafeNativeId(parentId)) {
+        continue;
+      }
+      const cachedDesc = this.subagentDescriptorCache.get(parentId);
+      const liveRuntime = this.managed.hasRuntime(parentId)
+        ? this.backgroundTrackers.get(parentId)
+        : undefined;
+      if (liveRuntime) {
+        for (const tracked of liveRuntime.tracker.getActiveTasks()) {
+          if (tracked.kind !== "subagent") {
+            continue;
+          }
+          const childId = tracked.id.replace(/^sub-/, "");
+          if (!isSafeNativeId(childId)) {
+            continue;
+          }
+          const existing = candidates.get(childId);
+          candidates.set(childId, {
+            parentNativeId: parentId,
+            summaryMeta: existing?.summaryMeta ?? summaryIndex.get(childId),
+            descriptor: existing?.descriptor ?? cachedDesc?.get(childId),
+            runtimeRunning: true,
+            runtimeStartedAt: new Date(tracked.startedAt).toISOString(),
+          });
+        }
+      }
+
+      if (!canonicalRoot) {
+        continue;
+      }
+      const subagentsDir = path.join(
+        canonicalRoot,
+        "brain",
+        parentId,
+        ".system_generated",
+        "subagents",
+      );
+      try {
+        const { canonicalDir } = await assertSafeDescendantDir(
+          canonicalRoot,
+          subagentsDir,
+          this.platform,
+        );
+        const entries = await fsPromises.readdir(canonicalDir, {
+          withFileTypes: true,
+        });
+        for (const entry of entries) {
+          if (!entry.name.endsWith(".json") || entry.isSymbolicLink()) {
+            continue;
+          }
+          const childId = entry.name.slice(0, -".json".length);
+          if (!isSafeNativeId(childId)) {
+            continue;
+          }
+          let desc = cachedDesc?.get(childId);
+          if (!desc) {
+            try {
+              const raw = await readSafeBoundedTextFile(
+                path.join(canonicalDir, entry.name),
+                32 * 1024,
+              );
+              if (raw) {
+                const parsed = asRecord(JSON.parse(raw));
+                const rawDesc = asRecord(parsed?.subagentDescriptor);
+                const role = asString(rawDesc?.role);
+                const typeName = asString(rawDesc?.typeName);
+                desc = {
+                  ...(role ? { role } : {}),
+                  ...(typeName ? { typeName } : {}),
+                };
+              }
+            } catch {
+              // Best-effort descriptor only.
+            }
+          }
+          const existing = candidates.get(childId);
+          candidates.set(childId, {
+            parentNativeId: parentId,
+            summaryMeta: existing?.summaryMeta ?? summaryIndex.get(childId),
+            descriptor: desc ?? existing?.descriptor,
+            runtimeRunning: existing?.runtimeRunning,
+            runtimeStartedAt: existing?.runtimeStartedAt,
+          });
+        }
+      } catch {
+        // Parent has no subagents directory.
+      }
+    }
+
+    const sessions: UnifiedSession[] = [];
+    for (const [childId, info] of candidates) {
+      const mtimeMs = await this.latestTranscriptMtimeMs(childId);
+      if (mtimeMs === undefined && !info.runtimeRunning) {
+        continue;
+      }
+      const parentHistory = historyMap.get(info.parentNativeId);
+      const cwd =
+        parentHistory?.workspace ??
+        this.createdCwdBySession.get(info.parentNativeId) ??
+        "";
+      const label = truncateTaskSingleLine(
+        info.descriptor?.role ??
+          info.summaryMeta?.agentName ??
+          info.descriptor?.typeName ??
+          `Subagent ${childId.slice(0, 8)}`,
+        160,
+      )!;
+      const depth =
+        info.summaryMeta?.nestingDepth && info.summaryMeta.nestingDepth > 0
+          ? info.summaryMeta.nestingDepth
+          : 1;
+      const updatedIso = new Date(
+        mtimeMs ??
+          (info.runtimeStartedAt
+            ? Date.parse(info.runtimeStartedAt)
+            : this.now()),
+      ).toISOString();
+      sessions.push({
+        id: makeSessionId(this.id, childId),
+        agentId: this.id,
+        nativeId: childId,
+        title: label,
+        cwd,
+        source: "subagent",
+        controlMode: "discovered",
+        status: info.runtimeRunning ? "running" : "idle",
+        capabilities: { ...READ_ONLY_SUBAGENT_CAPABILITIES },
+        lineage: {
+          parentSessionId: makeSessionId(this.id, info.parentNativeId),
+          relation: "subagent",
+          taskId: sanitizeTaskId("sub", childId),
+          label,
+          depth,
+        },
+        createdAt: info.runtimeStartedAt ?? updatedIso,
+        updatedAt: updatedIso,
+      });
+    }
+
+    return sessions
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, boundedLimit);
+  }
+
+  private async resolveOwnedChildConversationId(
+    parentNativeId: string,
+    taskId: string,
+  ): Promise<string | undefined> {
+    if (!isSafeNativeId(parentNativeId)) {
+      return undefined;
+    }
+    const bgState = this.managed.hasRuntime(parentNativeId)
+      ? this.backgroundTrackers.get(parentNativeId)
+      : undefined;
+    if (bgState) {
+      for (const tracked of bgState.tracker.getActiveTasks()) {
+        if (tracked.kind !== "subagent") {
+          continue;
+        }
+        const rawChild = tracked.id.replace(/^sub-/, "");
+        if (
+          isSafeNativeId(rawChild) &&
+          sanitizeTaskId("sub", rawChild) === taskId
+        ) {
+          return rawChild;
+        }
+      }
+    }
+
+    const parentTail = this.activeTails.get(parentNativeId);
+    if (parentTail?.normalizer.knownSubagentIds) {
+      for (const childId of parentTail.normalizer.knownSubagentIds) {
+        if (
+          isSafeNativeId(childId) &&
+          sanitizeTaskId("sub", childId) === taskId
+        ) {
+          return childId;
+        }
+      }
+    }
+
+    const parentChildTail = this.childTaskTails.get(parentNativeId);
+    if (parentChildTail?.normalizer.knownSubagentIds) {
+      for (const childId of parentChildTail.normalizer.knownSubagentIds) {
+        if (
+          isSafeNativeId(childId) &&
+          sanitizeTaskId("sub", childId) === taskId
+        ) {
+          return childId;
+        }
+      }
+    }
+
+    const summaryIndex = await this.readConversationSummaries();
+    for (const [childId, meta] of summaryIndex) {
+      if (
+        isSafeNativeId(childId) &&
+        this.isConfirmedNestedSubagent(meta) &&
+        (meta.parentConversationId === parentNativeId ||
+          meta.spawnerConversationId === parentNativeId) &&
+        sanitizeTaskId("sub", childId) === taskId
+      ) {
+        return childId;
+      }
+    }
+
+    const historicalIds = await this.readHistoricalSubagentIds(parentNativeId);
+    for (const childId of historicalIds) {
+      if (
+        isSafeNativeId(childId) &&
+        sanitizeTaskId("sub", childId) === taskId
+      ) {
+        return childId;
+      }
+    }
+
+    // Last resort: inspect the parent transcript if it has not been tailed yet
+    // so newly spawned subagents without DB rows or descriptor files still
+    // resolve. Confirmed nested subagents must stay isolated outside
+    // `activeTails`, so read them through a temporary child tail instead.
+    if (!parentTail && !parentChildTail) {
+      const parentIsSubagent = await this.isIsolatedSubagentConversation(
+        parentNativeId,
+        summaryIndex,
+      );
+      if (parentIsSubagent) {
+        const transcript = await this.resolveTranscript(parentNativeId);
+        if (transcript) {
+          const tempParentTail = this.createAgyChildTaskTail(
+            parentNativeId,
+            transcript.filePath,
+            transcript.stat,
+          );
+          await this.pollChildTaskTail(tempParentTail, false);
+          this.recordNormalizerSubagentIds(tempParentTail.normalizer);
+          for (const childId of tempParentTail.normalizer.knownSubagentIds ??
+            []) {
+            if (
+              isSafeNativeId(childId) &&
+              sanitizeTaskId("sub", childId) === taskId
+            ) {
+              return childId;
+            }
+          }
+        }
+      } else {
+        const hydrated = await this.ensureTail(parentNativeId);
+        if (hydrated) {
+          await this.pollTail(hydrated, false);
+          this.recordNormalizerSubagentIds(hydrated.normalizer);
+          for (const childId of hydrated.normalizer.knownSubagentIds ?? []) {
+            if (
+              isSafeNativeId(childId) &&
+              sanitizeTaskId("sub", childId) === taskId
+            ) {
+              return childId;
+            }
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private createAgyChildTaskTail(
+    childId: string,
+    filePath: string,
+    fileStat: fs.Stats,
+    ownerParentId?: string,
+  ): AgyChildTaskTail {
+    const tail: AgyChildTaskTail = {
+      childId,
+      ownerParentIds: ownerParentId ? new Set([ownerParentId]) : new Set(),
+      tailer: new JsonlTailer(filePath),
+      fileStat,
+      rejected: {},
+      normalizer: createAgyNormalizerState({ isChildTranscript: true }),
+      journal: new TurnJournal((outcome) => {
+        for (const listener of Array.from(tail.listeners)) {
+          try {
+            listener({ kind: "turn_outcome", outcome });
+          } catch {
+            // Ignore listener errors.
+          }
+        }
+      }),
+      events: [],
+      lastMtimeMs: 0,
+      initHolders: 0,
+      listeners: new Set(),
+      taskProjection: new SessionTaskProjectionStore(),
+    };
+    return tail;
+  }
+
+  private async readChildTranscriptSnapshot(
+    childId: string,
+    afterSeq = 0,
+  ): Promise<UnifiedEvent[] | undefined> {
+    const existing = this.childTaskTails.get(childId);
+    if (existing) {
+      await this.pollChildTaskTail(existing, existing.listeners.size > 0);
+      return afterSeq > 0
+        ? existing.events.filter((e) => e.seq > afterSeq)
+        : existing.events.slice();
+    }
+    const transcript = await this.resolveTranscript(childId);
+    if (!transcript) {
+      return undefined;
+    }
+    const tempTail = this.createAgyChildTaskTail(
+      childId,
+      transcript.filePath,
+      transcript.stat,
+    );
+    await this.pollChildTaskTail(tempTail, false);
+    return afterSeq > 0
+      ? tempTail.events.filter((e) => e.seq > afterSeq)
+      : tempTail.events.slice();
+  }
+
+  private buildChildProjectedTasks(tail: AgyChildTaskTail): SessionTask[] {
+    const out: SessionTask[] = [];
+    for (const disk of tail.normalizer.diskTasks?.values() ?? []) {
+      const canOpenChild =
+        disk.kind === "subagent" &&
+        Boolean(tail.normalizer.knownSubagentIds?.has(disk.nativeTaskId));
+      out.push({
+        id: disk.id,
+        kind: disk.kind,
+        nativeTaskId: disk.nativeTaskId,
+        label: disk.label,
+        ...(disk.detail ? { detail: disk.detail } : {}),
+        ...(disk.resultSummary ? { resultSummary: disk.resultSummary } : {}),
+        ...(disk.originCallId ? { originCallId: disk.originCallId } : {}),
+        ...(canOpenChild && disk.childSessionId
+          ? { childSessionId: disk.childSessionId }
+          : {}),
+        state: disk.state === "running" ? "unknown" : disk.state,
+        stateEvidence: disk.stateEvidence,
+        ...(disk.startedAt ? { startedAt: disk.startedAt } : {}),
+        ...(disk.endedAt ? { endedAt: disk.endedAt } : {}),
+        ...(disk.durationMs !== undefined
+          ? { durationMs: disk.durationMs }
+          : {}),
+        ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
+        capabilities: {
+          ...PHASE1_TASK_CAPABILITIES,
+          ...(canOpenChild ? { openTranscript: true } : {}),
+        },
+      });
+    }
+    return out;
+  }
+
+  private async pollChildTaskTail(
+    tail: AgyChildTaskTail,
+    emitToListeners: boolean,
+  ): Promise<void> {
+    if (tail.polling) {
+      await tail.polling;
+      return;
+    }
+    const run = async () => {
+      const transcript = await this.resolveTranscript(
+        tail.childId,
+        tail.tailer,
+      );
+      if (!transcript) {
+        return;
+      }
+      const pseudoTail: AgySessionTail = {
+        nativeId: tail.childId,
+        tailer: tail.tailer,
+        fileStat: tail.fileStat,
+        rejected: tail.rejected,
+        normalizer: tail.normalizer,
+        journal: tail.journal,
+        events: tail.events,
+        lastMtimeMs: tail.lastMtimeMs,
+        pendingEmitEvents: false,
+      };
+      let update = await this.readTranscriptUpdate(pseudoTail, transcript, {
+        isChildTranscript: true,
+      });
+      if (transcript.kind === "full" && (!update || update.incomplete)) {
+        const compact = await this.inspectTranscript(
+          tail.childId,
+          "compact",
+          tail.tailer,
+        );
+        if (
+          compact === null ||
+          (compact &&
+            (compact.stat.size || compact.filePath === tail.tailer.filePath))
+        ) {
+          if (update?.incomplete) {
+            update.reader.reset();
+            if (update.stable) {
+              tail.rejected.full = transcript.stat;
+            }
+          }
+          update = compact
+            ? await this.readTranscriptUpdate(pseudoTail, compact, {
+                isChildTranscript: true,
+              })
+            : undefined;
+        } else if (
+          !update &&
+          tail.events.length &&
+          tail.tailer.filePath === transcript.filePath
+        ) {
+          delete tail.rejected.full;
+        }
+      }
+      if (!update) {
+        return;
+      }
+      const shouldEmit = emitToListeners || tail.listeners.size > 0;
+      tail.tailer = update.reader;
+      tail.fileStat = update.fileStat;
+      tail.normalizer = update.normalizer;
+      tail.lastMtimeMs = update.mtimeMs;
+      this.recordNormalizerSubagentIds(tail.normalizer);
+      if (update.reset && tail.events.length > 0) {
+        tail.rejected = {};
+        tail.events = [];
+        tail.journal = new TurnJournal((outcome) => {
+          for (const listener of Array.from(tail.listeners)) {
+            try {
+              listener({ kind: "turn_outcome", outcome });
+            } catch {
+              // Ignore listener errors.
+            }
+          }
+        });
+        if (shouldEmit) {
+          for (const listener of Array.from(tail.listeners)) {
+            try {
+              listener({ kind: "reset" });
+            } catch {
+              // Ignore listener errors.
+            }
+          }
+        }
+      }
+      for (const ev of update.events) {
+        tail.events.push(ev);
+        if (shouldEmit) {
+          for (const listener of Array.from(tail.listeners)) {
+            try {
+              listener({ kind: "event", event: ev });
+            } catch {
+              // Ignore listener errors.
+            }
+          }
+        }
+      }
+      tail.journal.reconcile(
+        this.id,
+        tail.events,
+        tail.tailer.hasPartialLine,
+        tail.normalizer.finalStep,
+        tail.normalizer.contentStep,
+      );
+      if (update.reset || update.lines.length > 0) {
+        const childTasks = this.buildChildProjectedTasks(tail);
+        if (
+          childTasks.length > 0 ||
+          tail.taskProjection.getCached(tail.childId) !== undefined
+        ) {
+          const { snapshot, changed } = tail.taskProjection.publish(
+            tail.childId,
+            {
+              sessionId: makeSessionId(this.id, tail.childId),
+              tasks: childTasks,
+              rotateGeneration: Boolean(update.reset),
+              emit: false,
+            },
+          );
+          if (changed && shouldEmit) {
+            for (const listener of Array.from(tail.listeners)) {
+              try {
+                listener({ kind: "task_state", snapshot });
+              } catch {
+                // Ignore listener errors.
+              }
+            }
+          }
+        }
+      }
+    };
+    tail.polling = run().finally(() => {
+      tail.polling = undefined;
+    });
+    await tail.polling;
+  }
+
+  async getTaskEvents(
+    nativeId: string,
+    taskId: string,
+    afterSeq = 0,
+  ): Promise<UnifiedEvent[] | undefined> {
+    const childId = await this.resolveOwnedChildConversationId(
+      nativeId,
+      taskId,
+    );
+    if (!childId) {
+      return undefined;
+    }
+    const events = await this.readChildTranscriptSnapshot(childId, afterSeq);
+    if (events !== undefined) {
+      return events;
+    }
+    // A freshly launched live subagent may exist before its first transcript bytes flush.
+    const bgState = this.managed.hasRuntime(nativeId)
+      ? this.backgroundTrackers.get(nativeId)
+      : undefined;
+    if (
+      bgState?.tracker
+        .getActiveTasks()
+        .some((t) => t.kind === "subagent" && t.id === `sub-${childId}`)
+    ) {
+      return [];
+    }
+    return undefined;
+  }
+
+  getCachedTaskChildSnapshot(
+    nativeId: string,
+    taskId: string,
+  ): SessionTaskSnapshot | undefined {
+    for (const [childId, tail] of this.childTaskTails) {
+      if (
+        sanitizeTaskId("sub", childId) === taskId &&
+        tail.ownerParentIds.has(nativeId)
+      ) {
+        const cached = tail.taskProjection.getCached(childId);
+        if (cached) {
+          return cached;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  getTaskTurnJournal(
+    nativeId: string,
+    taskId: string,
+  ): TurnJournal | undefined {
+    for (const [childId, tail] of this.childTaskTails) {
+      if (
+        sanitizeTaskId("sub", childId) === taskId &&
+        tail.ownerParentIds.has(nativeId)
+      ) {
+        return tail.journal;
+      }
+    }
+    return undefined;
+  }
+
+  async refreshTaskChildSnapshot(
+    nativeId: string,
+    taskId: string,
+  ): Promise<SessionTaskSnapshot | undefined> {
+    const childId = await this.resolveOwnedChildConversationId(
+      nativeId,
+      taskId,
+    );
+    if (!childId) {
+      return undefined;
+    }
+    const existing = this.childTaskTails.get(childId);
+    if (existing) {
+      await this.pollChildTaskTail(existing, true);
+      return existing.taskProjection.getCached(childId);
+    }
+    const transcript = await this.resolveTranscript(childId);
+    if (!transcript) {
+      return undefined;
+    }
+    const tempTail = this.createAgyChildTaskTail(
+      childId,
+      transcript.filePath,
+      transcript.stat,
+    );
+    await this.pollChildTaskTail(tempTail, false);
+    return tempTail.taskProjection.getCached(childId);
+  }
+
+  async subscribeTaskEvents(
+    nativeId: string,
+    taskId: string,
+    listener: (event: SessionStreamEvent) => void,
+  ): Promise<(() => void) | undefined> {
+    if (this.disposed) {
+      return undefined;
+    }
+    const childId = await this.resolveOwnedChildConversationId(
+      nativeId,
+      taskId,
+    );
+    if (!childId || this.disposed) {
+      return undefined;
+    }
+    let tail = this.childTaskTails.get(childId);
+    let created = false;
+    if (!tail) {
+      const transcript = await this.resolveTranscript(childId);
+      if (this.disposed) {
+        return undefined;
+      }
+      tail = this.childTaskTails.get(childId);
+      if (!tail) {
+        const fallbackPath = path.join(
+          this.getAgyHome(),
+          "brain",
+          childId,
+          ".system_generated",
+          "logs",
+          "transcript_full.jsonl",
+        );
+        tail = this.createAgyChildTaskTail(
+          childId,
+          transcript?.filePath ?? fallbackPath,
+          transcript?.stat ??
+            ({
+              dev: 0,
+              ino: 0,
+              size: 0,
+              mtimeMs: 0,
+              ctimeMs: 0,
+            } as unknown as fs.Stats),
+          nativeId,
+        );
+        this.childTaskTails.set(childId, tail);
+        created = true;
+      }
+    }
+
+    const activeTail = tail;
+    activeTail.ownerParentIds.add(nativeId);
+    activeTail.initHolders += 1;
+    try {
+      if (created) {
+        await this.pollChildTaskTail(activeTail, false);
+      } else if (activeTail.polling) {
+        await activeTail.polling;
+      }
+      if (this.disposed || this.childTaskTails.get(childId) !== activeTail) {
+        return undefined;
+      }
+      activeTail.listeners.add(listener);
+      if (!activeTail.pollTimer) {
+        activeTail.pollTimer = setInterval(() => {
+          if (
+            this.disposed ||
+            this.childTaskTails.get(childId) !== activeTail
+          ) {
+            return;
+          }
+          void this.pollChildTaskTail(activeTail, true);
+        }, this.pollIntervalMs);
+        activeTail.pollTimer.unref();
+      }
+    } finally {
+      activeTail.initHolders -= 1;
+      if (
+        this.childTaskTails.get(childId) === activeTail &&
+        activeTail.listeners.size === 0 &&
+        activeTail.initHolders === 0
+      ) {
+        if (activeTail.pollTimer) {
+          clearInterval(activeTail.pollTimer);
+          activeTail.pollTimer = undefined;
+        }
+        activeTail.taskProjection.clear();
+        this.childTaskTails.delete(childId);
+      }
+    }
+
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      const current = this.childTaskTails.get(childId);
+      if (!current) {
+        return;
+      }
+      current.listeners.delete(listener);
+      if (current.listeners.size === 0 && current.initHolders === 0) {
+        if (current.pollTimer) {
+          clearInterval(current.pollTimer);
+          current.pollTimer = undefined;
+        }
+        current.taskProjection.clear();
+        this.childTaskTails.delete(childId);
+      }
+    };
+  }
+
+  private evictChildTaskTailsForDeletedSession(nativeId: string): void {
+    for (const [childId, tail] of Array.from(this.childTaskTails.entries())) {
+      tail.ownerParentIds.delete(nativeId);
+      if (childId === nativeId || tail.ownerParentIds.size === 0) {
+        if (tail.pollTimer) {
+          clearInterval(tail.pollTimer);
+          tail.pollTimer = undefined;
+        }
+        tail.listeners.clear();
+        tail.taskProjection.clear();
+        this.childTaskTails.delete(childId);
+      }
+    }
+  }
+
+  private clearChildTaskTails(): void {
+    for (const tail of this.childTaskTails.values()) {
+      if (tail.pollTimer) {
+        clearInterval(tail.pollTimer);
+        tail.pollTimer = undefined;
+      }
+      tail.listeners.clear();
+      tail.taskProjection.clear();
+    }
+    this.childTaskTails.clear();
   }
 
   async getSession(nativeId: string): Promise<UnifiedSession | undefined> {
@@ -4476,6 +5341,7 @@ export class AgyDriver implements AgentDriver {
     this.clearSessionActivityEmitTimer(nativeId);
     this.lastEmittedActivityBySession.delete(nativeId);
     this.subagentDescriptorCache.delete(nativeId);
+    this.observedTranscriptSubagentIds.delete(nativeId);
     this.cancelledShellTasksBySession.delete(nativeId);
     this.viewedNativeIds.delete(nativeId);
     this.lastEmittedState.delete(nativeId);
@@ -4493,6 +5359,7 @@ export class AgyDriver implements AgentDriver {
     this.lastErrorBySession.delete(nativeId);
     this.idleConfigs.forget(nativeId);
     this.clearBackgroundRuntimeTracker(nativeId);
+    this.evictChildTaskTailsForDeletedSession(nativeId);
     this.acpListCache = undefined;
   }
 
@@ -4508,6 +5375,12 @@ export class AgyDriver implements AgentDriver {
     }
     if (!isSafeNativeId(nativeId)) {
       throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (await this.isIsolatedSubagentConversation(nativeId)) {
+      throw new AgentControlError(
+        "unsupported",
+        "Subagent sessions are read-only",
+      );
     }
     const agyHome = this.getAgyHome();
     if (await this.isCrossOsHomeCanonical()) {
@@ -4954,6 +5827,7 @@ export class AgyDriver implements AgentDriver {
     this.activityEmitTimers.clear();
     this.lastEmittedActivityBySession.clear();
     this.activeTails.clear();
+    this.clearChildTaskTails();
     this.lastEmittedState.clear();
   }
 
@@ -6470,9 +7344,13 @@ export class AgyDriver implements AgentDriver {
       const parentCol = cols.has("parent_conversation_id")
         ? "parent_conversation_id"
         : "''";
+      const spawnerCol = cols.has("spawner_conversation_id")
+        ? "spawner_conversation_id"
+        : "''";
+      const agentNameCol = cols.has("agent_name") ? "agent_name" : "''";
       const rows = db
         .prepare(
-          `SELECT conversation_id, non_top_level, ${depthCol} AS nesting_depth, ${parentCol} AS parent_conversation_id FROM conversation_summaries`,
+          `SELECT conversation_id, non_top_level, ${depthCol} AS nesting_depth, ${parentCol} AS parent_conversation_id, ${spawnerCol} AS spawner_conversation_id, ${agentNameCol} AS agent_name FROM conversation_summaries`,
         )
         .all();
       for (const row of rows) {
@@ -6485,10 +7363,14 @@ export class AgyDriver implements AgentDriver {
         const nestingDepth =
           Number.isFinite(depthNum) && depthNum > 0 ? Math.floor(depthNum) : 0;
         const parentId = asString(row.parent_conversation_id)?.trim();
+        const spawnerId = asString(row.spawner_conversation_id)?.trim();
+        const agentName = asString(row.agent_name)?.trim();
         byId.set(id, {
           nonTopLevel,
           nestingDepth,
           ...(parentId ? { parentConversationId: parentId } : {}),
+          ...(spawnerId ? { spawnerConversationId: spawnerId } : {}),
+          ...(agentName ? { agentName } : {}),
         });
       }
     } catch (error) {
@@ -6819,6 +7701,7 @@ export class AgyDriver implements AgentDriver {
   private async readTranscriptUpdate(
     tail: AgySessionTail,
     transcript: AgyTranscript,
+    options?: { isChildTranscript?: boolean },
   ) {
     const switched = transcript.filePath !== tail.tailer.filePath;
     if (
@@ -6884,7 +7767,12 @@ export class AgyDriver implements AgentDriver {
     // internal record, and a full log being populated can trail the live log.
     const reset = switched || restarting || result.truncated;
     const normalizer =
-      reset || initialFull ? createAgyNormalizerState() : tail.normalizer;
+      reset || initialFull
+        ? createAgyNormalizerState({
+            isChildTranscript:
+              options?.isChildTranscript ?? tail.normalizer.isChildTranscript,
+          })
+        : tail.normalizer;
     const events = result.lines.flatMap((line) =>
       normalizeAgyTranscriptLine(line, normalizer),
     );
@@ -6991,6 +7879,7 @@ export class AgyDriver implements AgentDriver {
       tail.fileStat = update.fileStat;
       tail.normalizer = update.normalizer;
       tail.lastMtimeMs = update.mtimeMs;
+      this.recordNormalizerSubagentIds(tail.normalizer);
       if (update.reset) {
         const cancelled = this.cancelledShellTasksBySession.get(tail.nativeId);
         if (cancelled) {
@@ -7128,10 +8017,211 @@ export class AgyDriver implements AgentDriver {
     );
   }
 
+  private recordObservedTranscriptSubagentId(childId: string): void {
+    if (!isSafeNativeId(childId)) {
+      return;
+    }
+    if (this.observedTranscriptSubagentIds.has(childId)) {
+      this.observedTranscriptSubagentIds.delete(childId);
+    }
+    this.observedTranscriptSubagentIds.add(childId);
+    while (this.observedTranscriptSubagentIds.size > 4096) {
+      const oldest = this.observedTranscriptSubagentIds.values().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      this.observedTranscriptSubagentIds.delete(oldest);
+    }
+  }
+
+  private recordNormalizerSubagentIds(normalizer: AgyNormalizerState): void {
+    // Only record confirmed spawn IDs (`Created the following subagent`), never
+    // `diskTasks` entries inferred from `SYSTEM_MESSAGE` senders — a child's
+    // transcript may contain `sender=<parentId>` follow-up messages.
+    if (normalizer.knownSubagentIds) {
+      for (const childId of normalizer.knownSubagentIds) {
+        this.recordObservedTranscriptSubagentId(childId);
+      }
+    }
+  }
+
+  private async collectAllSubagentDescriptorIds(): Promise<Set<string>> {
+    const ids = new Set<string>();
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = await fsPromises.realpath(this.getAgyHome());
+    } catch {
+      return ids;
+    }
+    const brainRoot = path.join(canonicalRoot, "brain");
+    let brainEntries: fs.Dirent[];
+    try {
+      const { canonicalDir } = await assertSafeDescendantDir(
+        canonicalRoot,
+        brainRoot,
+        this.platform,
+      );
+      brainEntries = await fsPromises.readdir(canonicalDir, {
+        withFileTypes: true,
+      });
+    } catch {
+      return ids;
+    }
+    for (const entry of brainEntries) {
+      if (
+        !entry.isDirectory() ||
+        entry.isSymbolicLink() ||
+        !isSafeNativeId(entry.name)
+      ) {
+        continue;
+      }
+      const subagentsDir = path.join(
+        brainRoot,
+        entry.name,
+        ".system_generated",
+        "subagents",
+      );
+      try {
+        const { canonicalDir } = await assertSafeDescendantDir(
+          canonicalRoot,
+          subagentsDir,
+          this.platform,
+        );
+        const files = await fsPromises.readdir(canonicalDir, {
+          withFileTypes: true,
+        });
+        for (const file of files) {
+          if (!file.name.endsWith(".json") || file.isSymbolicLink()) {
+            continue;
+          }
+          const childId = file.name.slice(0, -".json".length);
+          if (childId === entry.name || !isSafeNativeId(childId)) {
+            continue;
+          }
+          if (file.isFile()) {
+            ids.add(childId);
+            continue;
+          }
+          try {
+            const st = await fsPromises.lstat(
+              path.join(canonicalDir, file.name),
+            );
+            if (st.isFile() && !st.isSymbolicLink()) {
+              ids.add(childId);
+            }
+          } catch {
+            // Ignore unreadable descriptor.
+          }
+        }
+      } catch {
+        // Parent has no subagents directory.
+      }
+    }
+    return ids;
+  }
+
+  private hasInMemorySubagentEvidence(nativeId: string): boolean {
+    if (!isSafeNativeId(nativeId)) {
+      return false;
+    }
+    if (this.observedTranscriptSubagentIds.has(nativeId)) {
+      return true;
+    }
+    const targetTaskId = `sub-${nativeId}`;
+    for (const [parentId, bgState] of this.backgroundTrackers) {
+      if (!this.managed.hasRuntime(parentId)) {
+        continue;
+      }
+      if (
+        bgState.knownSubagentIds.has(nativeId) ||
+        bgState.tracker
+          .getActiveTasks()
+          .some((t) => t.kind === "subagent" && t.id === targetTaskId)
+      ) {
+        return true;
+      }
+    }
+    for (const cached of this.subagentDescriptorCache.values()) {
+      if (cached.has(nativeId)) {
+        return true;
+      }
+    }
+    for (const tail of this.activeTails.values()) {
+      if (
+        tail.nativeId !== nativeId &&
+        tail.normalizer.knownSubagentIds?.has(nativeId)
+      ) {
+        return true;
+      }
+    }
+    for (const childTail of this.childTaskTails.values()) {
+      if (
+        childTail.childId !== nativeId &&
+        childTail.normalizer.knownSubagentIds?.has(nativeId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async hasSubagentDescriptorOrRuntimeEvidence(
+    nativeId: string,
+    preloadedDescriptorChildIds?: ReadonlySet<string>,
+  ): Promise<boolean> {
+    if (!isSafeNativeId(nativeId)) {
+      return false;
+    }
+    if (this.hasInMemorySubagentEvidence(nativeId)) {
+      return true;
+    }
+    if (preloadedDescriptorChildIds !== undefined) {
+      return preloadedDescriptorChildIds.has(nativeId);
+    }
+    const descriptorIds = await this.collectAllSubagentDescriptorIds();
+    return descriptorIds.has(nativeId);
+  }
+
+  private async isIsolatedSubagentConversation(
+    nativeId: string,
+    preloadedSummaryIndex?: Map<string, ConversationSummaryMeta>,
+    preloadedForkState?: { hasForkDb: boolean },
+    preloadedDescriptorChildIds?: ReadonlySet<string>,
+  ): Promise<boolean> {
+    const isPodiumCreated =
+      this.createdSessions.has(nativeId) ||
+      this.createdCwdBySession.has(nativeId);
+    if (isPodiumCreated || this.managed.hasRuntime(nativeId)) {
+      return false;
+    }
+    const summaryIndex = preloadedSummaryIndex
+      ? preloadedSummaryIndex
+      : await this.readConversationSummaries();
+    const summaryMeta = summaryIndex.get(nativeId);
+    const hasSubagentEvidence =
+      this.isConfirmedNestedSubagent(summaryMeta) ||
+      (await this.hasSubagentDescriptorOrRuntimeEvidence(
+        nativeId,
+        preloadedDescriptorChildIds,
+      ));
+    if (!hasSubagentEvidence) {
+      return false;
+    }
+    if (preloadedForkState !== undefined) {
+      return !preloadedForkState.hasForkDb;
+    }
+    const forkMarker = await this.readForkMarker(nativeId);
+    const hasForkDb = forkMarker
+      ? await this.hasNonEmptyConversationDb(nativeId)
+      : false;
+    return !hasForkDb;
+  }
+
   private async buildSessionSnapshot(
     nativeId: string,
     freshLockCheck: boolean,
     preloadedSummaryIndex?: Map<string, ConversationSummaryMeta>,
+    preloadedDescriptorChildIds?: ReadonlySet<string>,
   ): Promise<UnifiedSession | undefined> {
     const created = this.createdSessions.get(nativeId);
     const isPodiumCreated =
@@ -7150,11 +8240,12 @@ export class AgyDriver implements AgentDriver {
     // Filter out internal subagent conversations before opening or polling a
     // transcript tail so confirmed nested subagents incur no transcript I/O.
     // Podium-owned created/forked/managed sessions are never hidden.
-    const isSubagentSession =
-      this.isConfirmedNestedSubagent(summaryMeta) &&
-      !isPodiumCreated &&
-      !hasForkDb &&
-      !this.managed.hasRuntime(nativeId);
+    const isSubagentSession = await this.isIsolatedSubagentConversation(
+      nativeId,
+      summaryIndex,
+      { hasForkDb },
+      preloadedDescriptorChildIds,
+    );
     if (isSubagentSession) {
       return undefined;
     }
@@ -7446,6 +8537,7 @@ export class AgyDriver implements AgentDriver {
   private async emitSessionUpdate(
     nativeId: string,
     preloadedSummaryIndex?: Map<string, ConversationSummaryMeta>,
+    preloadedDescriptorChildIds?: ReadonlySet<string>,
   ): Promise<void> {
     if (!this.watching || !this.onSessionCb) {
       return;
@@ -7454,19 +8546,36 @@ export class AgyDriver implements AgentDriver {
     const wasCreatedBefore = this.createdSessions.has(nativeId);
     const summaryIndex =
       preloadedSummaryIndex ?? (await this.readConversationSummaries());
+    const exemptFromIsolation =
+      wasCreatedBefore ||
+      this.createdCwdBySession.has(nativeId) ||
+      this.managed.hasRuntime(nativeId);
+    const descriptorChildIds =
+      preloadedDescriptorChildIds ??
+      (exemptFromIsolation
+        ? undefined
+        : await this.collectAllSubagentDescriptorIds());
     const session = await this.buildSessionSnapshot(
       nativeId,
       false,
       summaryIndex,
+      descriptorChildIds,
     );
     if ((this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
       return;
     }
     if (!session) {
-      // If a previously emitted session is later confirmed in
-      // `conversation_summaries.db` as a nested internal subagent, retract it
-      // from live viewers rather than leaving a stale sidebar entry.
-      if (this.isConfirmedNestedSubagent(summaryIndex.get(nativeId))) {
+      // If a previously emitted session is later confirmed as a nested
+      // internal subagent (via DB, descriptor, runtime, or spawn transcript),
+      // retract it from live viewers rather than leaving a stale sidebar entry.
+      if (
+        await this.isIsolatedSubagentConversation(
+          nativeId,
+          summaryIndex,
+          undefined,
+          descriptorChildIds,
+        )
+      ) {
         this.activeTails.delete(nativeId);
         if (this.lastEmittedState.has(nativeId)) {
           this.lastEmittedState.delete(nativeId);
@@ -7569,7 +8678,10 @@ export class AgyDriver implements AgentDriver {
         (id) => !this.managed.hasActiveTurn(id),
       );
       await this.probePresenceLocksBatch(probeIds, false);
-      const summaryIndex = await this.readConversationSummaries();
+      const [summaryIndex, descriptorChildIds] = await Promise.all([
+        this.readConversationSummaries(),
+        this.collectAllSubagentDescriptorIds(),
+      ]);
       for (const nativeId of hotIds) {
         if (!this.watching) {
           break;
@@ -7578,40 +8690,48 @@ export class AgyDriver implements AgentDriver {
         // subagents (unless Podium owns the session via create/fork/runtime);
         // `emitSessionUpdate` still runs to clean up any prior tail and emit a
         // one-time `session_removed` retraction if previously visible.
-        let skipTail = false;
-        if (
-          this.isConfirmedNestedSubagent(summaryIndex.get(nativeId)) &&
-          !this.createdSessions.has(nativeId) &&
-          !this.createdCwdBySession.has(nativeId) &&
-          !this.managed.hasRuntime(nativeId)
-        ) {
-          const forkMarker = await this.readForkMarker(nativeId);
-          const hasForkDb = forkMarker
-            ? await this.hasNonEmptyConversationDb(nativeId)
-            : false;
-          skipTail = !hasForkDb;
-        }
+        const skipTail = await this.isIsolatedSubagentConversation(
+          nativeId,
+          summaryIndex,
+          undefined,
+          descriptorChildIds,
+        );
         if (!skipTail) {
           const tail = await this.ensureTail(nativeId);
           if (tail) {
             await this.pollTail(tail, true);
           }
         }
-        await this.emitSessionUpdate(nativeId, summaryIndex);
+        await this.emitSessionUpdate(
+          nativeId,
+          summaryIndex,
+          descriptorChildIds,
+        );
       }
       // Also retract previously emitted sessions that aged past `MAX_HOT_TAILS`
-      // before `conversation_summaries.db` confirmed them as nested subagents.
+      // before DB, descriptor, runtime, or transcript evidence confirmed them.
       for (const emittedId of Array.from(this.lastEmittedState.keys())) {
         if (!this.watching) {
           break;
         }
+        if (hotIds.has(emittedId)) {
+          continue;
+        }
         if (
-          hotIds.has(emittedId) ||
-          !this.isConfirmedNestedSubagent(summaryIndex.get(emittedId))
+          !(await this.isIsolatedSubagentConversation(
+            emittedId,
+            summaryIndex,
+            undefined,
+            descriptorChildIds,
+          ))
         ) {
           continue;
         }
-        await this.emitSessionUpdate(emittedId, summaryIndex);
+        await this.emitSessionUpdate(
+          emittedId,
+          summaryIndex,
+          descriptorChildIds,
+        );
       }
       this.pruneInactiveTails(hotIds);
     };

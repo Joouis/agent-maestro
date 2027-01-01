@@ -674,4 +674,158 @@ describe("ActivityDrawer & header summary helpers", () => {
       appRoot.remove();
     }
   });
+
+  it("renders Open transcript for openable subagents in Running/Unknown/Finished rows and closes mobile dialog before navigating", () => {
+    mockViewportWidth(390);
+    const callOrder: string[] = [];
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    const onClose = vi.fn(() => callOrder.push("close"));
+    const onOpenTaskTranscript = vi.fn(() => callOrder.push("open"));
+    const session = makeTestSession({ id: "codex:s1", title: "Parent" });
+    const snapshot = makeSnapshot([
+      makeTask({
+        id: "sub-live",
+        kind: "subagent",
+        nativeTaskId: "child-live",
+        label: "Hubble",
+        detail: "Review tests",
+        childSessionId: "codex:child-live",
+        originCallId: "call-live",
+        state: "running",
+        stateEvidence: "runtime",
+        capabilities: {
+          stop: false,
+          readOutput: false,
+          openTranscript: true,
+        },
+      }),
+      makeTask({
+        id: "sub-done",
+        kind: "subagent",
+        nativeTaskId: "child-done",
+        label: "Kepler",
+        state: "completed",
+        stateEvidence: "transcript",
+        capabilities: {
+          stop: false,
+          readOutput: false,
+          openTranscript: true,
+        },
+      }),
+    ]);
+
+    render(
+      <ActivityDrawer
+        open
+        session={session}
+        isChildView
+        subtitle="Nested child"
+        taskSnapshot={{ ...snapshot, sessionId: "codex:child-parent" }}
+        pendingInteractions={[]}
+        loadedToolCallIds={new Set(["call-live"])}
+        onClose={onClose}
+        onJumpToCall={vi.fn()}
+        onJumpToInteraction={vi.fn()}
+        onOpenTaskTranscript={onOpenTaskTranscript}
+      />,
+    );
+
+    const drawer = screen.getByTestId("activity-drawer") as HTMLDialogElement;
+    expect(drawer.getAttribute("data-surface-mode")).toBe("sheet");
+    vi.spyOn(drawer, "close").mockImplementation(() => {
+      callOrder.push("dialog.close");
+      drawer.removeAttribute("open");
+    });
+    // Child view snapshot with child's sessionId must still be rendered when `isChildView` is true.
+    expect(drawer.textContent).toContain("Nested child");
+    expect(drawer.textContent).toContain("Hubble");
+
+    // Expanding Finished reveals Open transcript for completed subagents too.
+    fireEvent.click(within(drawer).getByRole("button", { name: /Finished/i }));
+    const finishedRow = drawer.querySelector('[data-task-id="sub-done"]')!;
+    expect(
+      within(finishedRow as HTMLElement).getByTestId(
+        "activity-open-transcript",
+      ),
+    ).toBeTruthy();
+
+    const openButtons = within(drawer).getAllByTestId(
+      "activity-open-transcript",
+    );
+    expect(openButtons).toHaveLength(2);
+    fireEvent.click(openButtons[0]);
+    expect(callOrder).toEqual(["dialog.close", "close"]);
+    expect(onOpenTaskTranscript).not.toHaveBeenCalled();
+
+    act(() => {
+      const pending = rafCallbacks.splice(0, rafCallbacks.length);
+      for (const cb of pending) cb(16);
+    });
+    expect(callOrder).toEqual(["dialog.close", "close", "open"]);
+    expect(onOpenTaskTranscript).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: "sub-live",
+        label: "Hubble",
+        childSessionId: "codex:child-live",
+        originCallId: "call-live",
+      }),
+    );
+
+    // Reopen dialog and open the Finished subagent row.
+    drawer.setAttribute("open", "");
+    fireEvent.click(
+      within(finishedRow as HTMLElement).getByTestId(
+        "activity-open-transcript",
+      ),
+    );
+    act(() => {
+      const pending = rafCallbacks.splice(0, rafCallbacks.length);
+      for (const cb of pending) cb(32);
+    });
+    expect(onOpenTaskTranscript).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: "sub-done",
+        label: "Kepler",
+      }),
+    );
+  });
+
+  it("does not fall back to parent session.activity counts in child view when child taskSnapshot is null", () => {
+    mockViewportWidth(1440);
+    const parentWithActivity = makeTestSession({
+      id: "codex:parent-1",
+      title: "Parent",
+      activity: {
+        backgroundRunning: 2,
+        subagentsRunning: 1,
+        unknown: 1,
+        evidence: "runtime",
+      },
+    });
+    render(
+      <ActivityDrawer
+        open
+        session={parentWithActivity}
+        isChildView
+        subtitle="Leaf Subagent"
+        taskSnapshot={null}
+        pendingInteractions={[]}
+        loadedToolCallIds={new Set()}
+        onClose={vi.fn()}
+        onJumpToCall={vi.fn()}
+        onJumpToInteraction={vi.fn()}
+      />,
+    );
+    const drawer = screen.getByTestId("activity-drawer");
+    expect(drawer.textContent).not.toContain("2 background commands running");
+    expect(drawer.textContent).not.toContain("1 subagent running");
+    expect(screen.queryByTestId("activity-runtime-count-fallback")).toBeNull();
+    expect(drawer.textContent).toContain(
+      "No background commands or subagents recorded for this session.",
+    );
+  });
 });

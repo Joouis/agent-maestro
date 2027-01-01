@@ -2,6 +2,10 @@ import * as os from "node:os";
 
 import { PodiumQueueStore } from "../server/utils/podiumQueueStore";
 import { logger } from "../utils/logger";
+import {
+  SUBAGENT_LIST_LIMIT,
+  isConfirmedSubagentSession,
+} from "./backgroundTasks";
 import type { AgentDriver, ProbeOptions } from "./driver";
 import { ExternalReplies } from "./externalReplies";
 import {
@@ -27,6 +31,7 @@ import {
   type ReplyLookup,
   type ReplyStatus,
   type ResumeSessionQueueInput,
+  SAFE_TASK_ID_PATTERN,
   type SendMessageInput,
   type SendMessageResult,
   type SessionConfig,
@@ -162,6 +167,7 @@ export class SessionHub {
     string,
     Set<SessionEventListener>
   >();
+  private readonly taskSubscriberTokens = new Set<symbol>();
   private readonly disposeListeners = new Set<() => void>();
   private readonly mutationIdempotency = new Map<
     string,
@@ -247,6 +253,9 @@ export class SessionHub {
     sessionId: string,
     session?: UnifiedSession,
   ): SessionQueueSnapshot | undefined {
+    if (isConfirmedSubagentSession(session)) {
+      return undefined;
+    }
     const parsed = parseSessionId(sessionId);
     const driver = parsed ? this.drivers.get(parsed.agentId) : undefined;
     if (driver?.getSessionQueue) {
@@ -467,6 +476,7 @@ export class SessionHub {
   async listSessions(options?: {
     agentId?: AgentId;
     limit?: number;
+    includeSubagents?: boolean;
   }): Promise<UnifiedSession[]> {
     const limit = Math.max(1, Math.min(options?.limit ?? 50, 500));
     const selectedDrivers = options?.agentId
@@ -487,10 +497,70 @@ export class SessionHub {
       ),
     );
 
-    return batches
+    const parents = batches
       .flat()
+      .filter((s) => !isConfirmedSubagentSession(s))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, limit);
+
+    if (!options?.includeSubagents || parents.length === 0) {
+      return parents;
+    }
+
+    const parentIds = new Set(parents.map((p) => p.id));
+    const parentNativeIdsByAgent = new Map<AgentId, Set<string>>();
+    for (const parent of parents) {
+      let set = parentNativeIdsByAgent.get(parent.agentId);
+      if (!set) {
+        set = new Set<string>();
+        parentNativeIdsByAgent.set(parent.agentId, set);
+      }
+      set.add(parent.nativeId);
+    }
+
+    const childBatches = await Promise.all(
+      selectedDrivers.map((driver) => {
+        const parentNativeIds = parentNativeIdsByAgent.get(driver.id);
+        if (
+          !driver.listSubagentSessions ||
+          !parentNativeIds ||
+          parentNativeIds.size === 0
+        ) {
+          return Promise.resolve([] as UnifiedSession[]);
+        }
+        return driver
+          .listSubagentSessions(parentNativeIds, SUBAGENT_LIST_LIMIT)
+          .catch((error) => {
+            logger.error(
+              `Agent driver "${driver.id}" listSubagentSessions failed:`,
+              error,
+            );
+            return [] as UnifiedSession[];
+          });
+      }),
+    );
+
+    const seenIds = new Set(parentIds);
+    const children: UnifiedSession[] = [];
+    for (const child of childBatches
+      .flat()
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))) {
+      if (children.length >= SUBAGENT_LIST_LIMIT) {
+        break;
+      }
+      if (
+        !isConfirmedSubagentSession(child) ||
+        !child.lineage?.parentSessionId ||
+        !parentIds.has(child.lineage.parentSessionId) ||
+        seenIds.has(child.id)
+      ) {
+        continue;
+      }
+      seenIds.add(child.id);
+      children.push(child);
+    }
+
+    return [...parents, ...children];
   }
 
   async getSession(sessionId: string): Promise<UnifiedSession | undefined> {
@@ -507,8 +577,11 @@ export class SessionHub {
 
   async getSessionDetail(id: string): Promise<UnifiedSession | undefined> {
     const s = await this.getSession(id);
-    const driver = s && this.drivers.get(s.agentId);
-    return s && driver ? this.externalReplies.detail(driver, s) : s;
+    if (!s || isConfirmedSubagentSession(s)) {
+      return s;
+    }
+    const driver = this.drivers.get(s.agentId);
+    return driver ? this.externalReplies.detail(driver, s) : s;
   }
 
   async getEvents(
@@ -530,10 +603,90 @@ export class SessionHub {
     return driver.getEvents(parsed.nativeId, afterSeq);
   }
 
+  async getTaskEvents(
+    sessionId: string,
+    taskId: string,
+    afterSeq = 0,
+  ): Promise<UnifiedEvent[] | undefined> {
+    if (!SAFE_TASK_ID_PATTERN.test(taskId)) {
+      return undefined;
+    }
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      return undefined;
+    }
+    const driver = this.drivers.get(parsed.agentId);
+    if (!driver?.getTaskEvents) {
+      return undefined;
+    }
+    return driver.getTaskEvents(parsed.nativeId, taskId, afterSeq);
+  }
+
+  requiresTaskReplayOnResume(sessionId: string, taskId: string): boolean {
+    if (!SAFE_TASK_ID_PATTERN.test(taskId)) {
+      return false;
+    }
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      return false;
+    }
+    return Boolean(
+      this.drivers
+        .get(parsed.agentId)
+        ?.requiresTaskReplayOnResume?.(parsed.nativeId, taskId),
+    );
+  }
+
+  getCachedTaskChildSnapshot(
+    sessionId: string,
+    taskId: string,
+  ): SessionTaskSnapshot | undefined {
+    if (!SAFE_TASK_ID_PATTERN.test(taskId)) {
+      return undefined;
+    }
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      return undefined;
+    }
+    return this.drivers
+      .get(parsed.agentId)
+      ?.getCachedTaskChildSnapshot?.(parsed.nativeId, taskId);
+  }
+
+  async refreshTaskChildSnapshot(
+    sessionId: string,
+    taskId: string,
+  ): Promise<SessionTaskSnapshot | undefined> {
+    if (!SAFE_TASK_ID_PATTERN.test(taskId)) {
+      return undefined;
+    }
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      return undefined;
+    }
+    const driver = this.drivers.get(parsed.agentId);
+    if (driver?.refreshTaskChildSnapshot) {
+      return driver.refreshTaskChildSnapshot(parsed.nativeId, taskId);
+    }
+    return driver?.getCachedTaskChildSnapshot?.(parsed.nativeId, taskId);
+  }
+
   getTurnJournal(sessionId: string) {
     const parsed = parseSessionId(sessionId);
     return parsed
       ? this.drivers.get(parsed.agentId)?.getTurnJournal?.(parsed.nativeId)
+      : undefined;
+  }
+
+  getTaskTurnJournal(sessionId: string, taskId: string) {
+    if (!SAFE_TASK_ID_PATTERN.test(taskId)) {
+      return undefined;
+    }
+    const parsed = parseSessionId(sessionId);
+    return parsed
+      ? this.drivers
+          .get(parsed.agentId)
+          ?.getTaskTurnJournal?.(parsed.nativeId, taskId)
       : undefined;
   }
 
@@ -595,6 +748,11 @@ export class SessionHub {
         if (!parsed || !driver) {
           throw new AgentControlError("session_not_found", "Session not found");
         }
+        const session = await driver.getSession(parsed.nativeId);
+        if (!session) {
+          throw new AgentControlError("session_not_found", "Session not found");
+        }
+        this.assertNotSubagentSession(session);
         return await this.externalReplies.send(
           driver,
           sessionId,
@@ -1159,6 +1317,10 @@ export class SessionHub {
 
     try {
       try {
+        const existingSession = await driver.getSession(parsed.nativeId);
+        if (existingSession) {
+          this.assertNotSubagentSession(existingSession);
+        }
         await driver.deleteSession(parsed.nativeId, options);
         succeeded = true;
         this.externalReplies.clearSession(sessionId);
@@ -1236,7 +1398,19 @@ export class SessionHub {
   async getSessionConfigOptions(
     sessionId: string,
   ): Promise<SessionConfigOptions> {
-    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+    const { driver, nativeId, session } = await this.requireSessionDriver(
+      sessionId,
+      { allowSubagent: true },
+    );
+    if (isConfirmedSubagentSession(session)) {
+      return {
+        models: [],
+        efforts: [],
+        permissionModes: [],
+        ...(session.config ? { current: session.config } : {}),
+        editable: { model: false, effort: false, permissionMode: false },
+      };
+    }
     if (!driver.getConfigOptions) {
       return {
         models: [],
@@ -1319,7 +1493,23 @@ export class SessionHub {
   }
 
   async getSessionQueue(sessionId: string): Promise<SessionQueueSnapshot> {
-    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+    const { driver, nativeId, session } = await this.requireSessionDriver(
+      sessionId,
+      { allowSubagent: true },
+    );
+    if (isConfirmedSubagentSession(session)) {
+      return {
+        sessionId,
+        backend: driver.getSessionQueue ? "native" : "host",
+        generation: "readonly",
+        revision: 0,
+        items: [],
+        paused: false,
+        canResume: false,
+        writable: false,
+        canEnqueue: false,
+      };
+    }
     if (driver.getSessionQueue) {
       return driver.getSessionQueue(nativeId);
     }
@@ -1568,9 +1758,23 @@ export class SessionHub {
     }
   }
 
+  private assertNotSubagentSession(session: UnifiedSession): void {
+    if (isConfirmedSubagentSession(session)) {
+      throw new AgentControlError(
+        "unsupported",
+        "Subagent sessions are read-only",
+      );
+    }
+  }
+
   private async requireSessionDriver(
     sessionId: string,
-  ): Promise<{ driver: AgentDriver; nativeId: string }> {
+    options?: { allowSubagent?: boolean },
+  ): Promise<{
+    driver: AgentDriver;
+    nativeId: string;
+    session: UnifiedSession;
+  }> {
     const parsed = parseSessionId(sessionId);
     if (!parsed) {
       throw new AgentControlError("session_not_found", "Session not found");
@@ -1583,7 +1787,10 @@ export class SessionHub {
     if (!session) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
-    return { driver, nativeId: parsed.nativeId };
+    if (!options?.allowSubagent) {
+      this.assertNotSubagentSession(session);
+    }
+    return { driver, nativeId: parsed.nativeId, session };
   }
 
   subscribeGlobal(
@@ -1612,6 +1819,7 @@ export class SessionHub {
         isBackground &&
         this.globalListeners.size === 0 &&
         this.sessionListeners.size === 0 &&
+        this.taskSubscriberTokens.size === 0 &&
         !this.hasAnyPendingInteractions()
       ) {
         if (this.stopTimer) {
@@ -1730,6 +1938,68 @@ export class SessionHub {
     };
   }
 
+  async subscribeTaskEvents(
+    sessionId: string,
+    taskId: string,
+    listener: SessionEventListener,
+  ): Promise<(() => void) | undefined> {
+    if (this.disposed || !SAFE_TASK_ID_PATTERN.test(taskId)) {
+      return undefined;
+    }
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      return undefined;
+    }
+    const driver = this.drivers.get(parsed.agentId);
+    if (!driver?.subscribeTaskEvents) {
+      return undefined;
+    }
+    const token = Symbol("task-subscriber");
+    this.taskSubscriberTokens.add(token);
+    this.ensureWatching();
+    let driverUnsub: (() => void) | undefined;
+    try {
+      driverUnsub = await driver.subscribeTaskEvents(
+        parsed.nativeId,
+        taskId,
+        listener,
+      );
+    } catch (error) {
+      this.taskSubscriberTokens.delete(token);
+      this.maybeScheduleStop();
+      throw error;
+    }
+    if (!driverUnsub || this.disposed) {
+      if (driverUnsub) {
+        try {
+          driverUnsub();
+        } catch {
+          // Ignore teardown errors when hub disposed mid-subscribe.
+        }
+      }
+      this.taskSubscriberTokens.delete(token);
+      this.maybeScheduleStop();
+      return undefined;
+    }
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      this.taskSubscriberTokens.delete(token);
+      try {
+        driverUnsub();
+      } catch (error) {
+        logger.debug(
+          `SessionHub task unsubscribe error for ${sessionId}/${taskId}:`,
+          error,
+        );
+      }
+      this.maybeScheduleStop();
+    };
+  }
+
   /** Registers a callback invoked when this hub is disposed (e.g. to close open SSE streams). */
   onDispose(listener: () => void): () => void {
     if (this.disposed) {
@@ -1772,6 +2042,7 @@ export class SessionHub {
     this.peerResponders.clear();
     this.peerResponderCountListeners.clear();
     this.sessionListeners.clear();
+    this.taskSubscriberTokens.clear();
     this.externalReplies.dispose();
     this.mutationIdempotency.clear();
     for (const key of Array.from(this.nativeQueueIdempotency.keys())) {
@@ -1842,7 +2113,7 @@ export class SessionHub {
   }
 
   private get totalSubscribers(): number {
-    let count = this.globalListeners.size;
+    let count = this.globalListeners.size + this.taskSubscriberTokens.size;
     for (const set of this.sessionListeners.values()) {
       count += set.size;
     }

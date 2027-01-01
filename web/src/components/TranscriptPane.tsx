@@ -3,7 +3,9 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowLeft,
+  Bot,
   Check,
+  ChevronRight,
   Ellipsis,
   HelpCircle,
   ListChecks,
@@ -42,6 +44,7 @@ import {
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
+  isConfirmedSubagentSession,
   isRemoteSession,
   normalizeSessionTitle,
 } from "../types";
@@ -63,6 +66,7 @@ import {
 import { SessionQueueTray } from "./SessionQueueTray";
 import {
   ActivityText,
+  type TaskTranscriptTarget,
   TranscriptBlockView,
   UserMessageBubble,
   buildTaskLookup,
@@ -85,6 +89,19 @@ import {
   useTranscriptScroll,
 } from "./useTranscriptScroll";
 import { type ActivityMemory, useTurnActivity } from "./useTurnActivity";
+
+export interface ChildTranscriptViewProps {
+  /** Unique reading-position & scroll key scoped to the active child view. */
+  viewKey: string;
+  parentTitle: string;
+  breadcrumbs: ReadonlyArray<{ label: string; depth: number }>;
+  label: string;
+  detail?: string;
+  liveStatus: "running" | "idle" | "error";
+  onPopChild: () => void;
+  onPopToDepth: (depth: number) => void;
+  onReturnToParent: () => void;
+}
 
 interface TranscriptPaneProps {
   pendingTarget?: PendingTarget;
@@ -175,6 +192,8 @@ interface TranscriptPaneProps {
   ) => Promise<void>;
   onToggleAwayMode: (awayMode: boolean) => Promise<void>;
   onOpenRemoteApprovalModal: () => void;
+  childView?: ChildTranscriptViewProps;
+  onOpenTaskTranscript?: (target: TaskTranscriptTarget) => void;
 }
 
 const DEFAULT_BOTTOM_DOCK_HEIGHT_PX = 104;
@@ -265,6 +284,8 @@ export function TranscriptPane({
   onRespondInteraction,
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
+  childView,
+  onOpenTaskTranscript,
 }: TranscriptPaneProps) {
   const narrow = useNarrowLayout();
   const [narrowSheet, setNarrowSheet] = useState(
@@ -376,6 +397,12 @@ export function TranscriptPane({
     }
   }, [editingTitle]);
 
+  const isChildView = Boolean(childView);
+  const isReadOnlySubagent = Boolean(
+    isChildView || (session && isConfirmedSubagentSession(session)),
+  );
+  const activeViewKey = childView?.viewKey ?? session?.id;
+
   useEffect(() => {
     restoreFocusOnCloseRef.current = false;
     renameEpochRef.current += 1;
@@ -383,7 +410,7 @@ export function TranscriptPane({
     setTitleSaving(false);
     setTitleError(null);
     setActionsMenuOpen(false);
-  }, [session?.id]);
+  }, [activeViewKey]);
 
   useEffect(() => {
     // Keep the inline editor open while a submission is in flight or displaying
@@ -460,10 +487,11 @@ export function TranscriptPane({
     };
   }, []);
 
+  const effectiveStatus = childView ? childView.liveStatus : session?.status;
   const isSessionActive =
-    session?.status === "running" ||
-    session?.status === "waiting_approval" ||
-    session?.status === "waiting_question";
+    effectiveStatus === "running" ||
+    effectiveStatus === "waiting_approval" ||
+    effectiveStatus === "waiting_question";
 
   const agentId = session?.agentId;
   const prompts = useMemo(
@@ -486,21 +514,29 @@ export function TranscriptPane({
     [taskSnapshot],
   );
   const elapsedNowMs = useElapsedNow(hasRunningTasks);
+  const effectivePendingInteractions = isChildView ? [] : pendingInteractions;
   const turnIndex = useMemo(
     () =>
-      indexTurns(events, agentId, isSessionActive, pendingInteractions, {
-        ...history,
-        activeTurnId: session?.activeTurnId,
-        connected,
-        replayComplete,
-        taskSnapshot,
-      }),
+      indexTurns(
+        events,
+        agentId,
+        isSessionActive,
+        effectivePendingInteractions,
+        {
+          ...history,
+          activeTurnId: isChildView ? undefined : session?.activeTurnId,
+          connected,
+          replayComplete,
+          taskSnapshot,
+        },
+      ),
     [
       events,
       agentId,
       isSessionActive,
-      pendingInteractions,
+      effectivePendingInteractions,
       history,
+      isChildView,
       session?.activeTurnId,
       connected,
       replayComplete,
@@ -513,7 +549,7 @@ export function TranscriptPane({
       events,
       isSessionActive,
       agentId,
-      pendingInteractions,
+      effectivePendingInteractions,
       turnIndex,
     );
   }, [
@@ -521,7 +557,7 @@ export function TranscriptPane({
     isSessionActive,
     localTimeZone,
     agentId,
-    pendingInteractions,
+    effectivePendingInteractions,
     turnIndex,
   ]);
 
@@ -547,6 +583,7 @@ export function TranscriptPane({
   // Agy goes idle after ask_question without recording a turn_status. Its ACP
   // client applies the same text to every question in a multi-question call.
   const agyPrompt =
+    !isChildView &&
     lastContentBlock?.kind === "assistant_final" &&
     lastContentBlock.prompt?.agent === "antigravity" &&
     lastContentBlock.prompt.questions.length === 1 &&
@@ -556,14 +593,15 @@ export function TranscriptPane({
       : undefined;
   // A consumed Desktop offer can return an idle observation without a send token.
   const observedQuestionId =
-    session?.status === "waiting_question" ||
-    (session?.status === "idle" &&
-      session.agentId === "codex" &&
-      session.source === "desktop")
+    !isChildView &&
+    (session?.status === "waiting_question" ||
+      (session?.status === "idle" &&
+        session.agentId === "codex" &&
+        session.source === "desktop"))
       ? session.observedRequestId
       : undefined;
   const trailingCodexPrompts = useMemo(() => {
-    if (agentId !== "codex") return [];
+    if (isChildView || agentId !== "codex") return [];
     const found: Extract<
       (typeof blocks)[number],
       { kind: "assistant_final" }
@@ -594,7 +632,7 @@ export function TranscriptPane({
     const latestTurnId = turnById.get(ordered[ordered.length - 1].id);
     if (!latestTurnId) return ordered;
     return ordered.filter((b) => turnById.get(b.id) === latestTurnId);
-  }, [agentId, blocks, events]);
+  }, [isChildView, agentId, blocks, events]);
   const latestPrompt = trailingCodexPrompts[trailingCodexPrompts.length - 1];
   const combinedTrailingPrompt: RecordedPrompt | undefined = useMemo(() => {
     if (!latestPrompt?.prompt) return undefined;
@@ -714,7 +752,10 @@ export function TranscriptPane({
 
   useLayoutEffect(() => {
     // An idle Desktop row may still resolve to a live question after the detail probe.
-    if (!session || !requestsReady || deliveryReady === false) return;
+    // Never prune parent drafts while viewing a read-only child subagent transcript.
+    if (!session || isChildView || !requestsReady || deliveryReady === false) {
+      return;
+    }
     const activeCodexPromptId =
       trailingPromptRequestId &&
       (observedQuestionId === latestPrompt?.id ||
@@ -815,6 +856,7 @@ export function TranscriptPane({
   }, [
     drafts,
     session,
+    isChildView,
     agyPrompt,
     observedQuestionId,
     hasUnansweredCompletedCodexPrompt,
@@ -851,7 +893,7 @@ export function TranscriptPane({
     return () => {
       observer.disconnect();
     };
-  }, [session?.id]);
+  }, [activeViewKey, isReadOnlySubagent]);
 
   const hasPersistedUserMessage = useMemo(
     () => events.some((e) => e.type === "user_message"),
@@ -879,17 +921,18 @@ export function TranscriptPane({
   // turn_error already represents the same failure (or the generic fallback
   // string emitted when turn/completed omits an error message for the same turn).
   const errorInTranscript =
-    (lastContentBlock?.kind === "assistant_final" &&
+    !isChildView &&
+    ((lastContentBlock?.kind === "assistant_final" &&
       lastContentBlock.failure &&
       lastContentBlock.text.trim() === session?.lastError) ||
-    (lastContentBlock?.kind === "turn_error" &&
-      lastContentBlock.confirmed &&
-      turnIndex.owners.get(lastContentBlock.seq) === turnIndex.current &&
-      (trailingErrorMatchesTurn ||
-        lastContentBlock.id === "outcome-" + turnIndex.current?.opener.seq) &&
-      (!session?.lastError ||
-        lastContentBlock.text === session.lastError ||
-        session.lastError === "Codex turn failed"));
+      (lastContentBlock?.kind === "turn_error" &&
+        lastContentBlock.confirmed &&
+        turnIndex.owners.get(lastContentBlock.seq) === turnIndex.current &&
+        (trailingErrorMatchesTurn ||
+          lastContentBlock.id === "outcome-" + turnIndex.current?.opener.seq) &&
+        (!session?.lastError ||
+          lastContentBlock.text === session.lastError ||
+          session.lastError === "Codex turn failed")));
 
   // Announce newly arriving live inline turn errors after replay completes via
   // a persistent, initially empty live region (historical errors stay quiet).
@@ -903,7 +946,7 @@ export function TranscriptPane({
     announced.current.clear();
     replayStart.current = undefined;
     setLiveErrorAnnouncement(null);
-  }, [session?.id, history?.generation]);
+  }, [activeViewKey, history?.generation]);
   useEffect(() => {
     if (!replayComplete) {
       replayStart.current = undefined;
@@ -935,12 +978,15 @@ export function TranscriptPane({
       setLiveErrorAnnouncement({ seq: latest, text: messages.join("\n") });
   }, [replayComplete, blocks, events, turnIndex]);
   const showOptimisticUserBubble = Boolean(
+    !isChildView &&
     optimisticUserText &&
     !hasPersistedUserMessage &&
     !(session?.status === "error" && session.lastError),
   );
   const emptyTranscript =
-    !blocks.length && !showOptimisticUserBubble && !awaitingEcho;
+    !blocks.length &&
+    !showOptimisticUserBubble &&
+    !(awaitingEcho && !isChildView);
 
   const {
     scrollRef,
@@ -955,7 +1001,7 @@ export function TranscriptPane({
     pin,
     position,
   } = useTranscriptScroll({
-    sessionId: session?.id,
+    sessionId: activeViewKey,
     positions: readingPositions,
     previewCovering,
     replayComplete,
@@ -967,7 +1013,7 @@ export function TranscriptPane({
 
   const cache = useMemo<ChangeCache>(
     () => new Map(),
-    [session?.id, events.length === 0],
+    [activeViewKey, events.length === 0],
   );
   const summaries = useMemo(
     () =>
@@ -975,14 +1021,14 @@ export function TranscriptPane({
         events,
         blocks,
         replayComplete &&
-          (session?.status === "idle" || session?.status === "error"),
+          (effectiveStatus === "idle" || effectiveStatus === "error"),
         cache,
         turnIndex,
       ),
-    [events, blocks, replayComplete, session?.status, cache, turnIndex],
+    [events, blocks, replayComplete, effectiveStatus, cache, turnIndex],
   );
   const activity = useTurnActivity(
-    sessionId,
+    activeViewKey,
     replayEpoch,
     turnIndex,
     blocks,
@@ -1048,9 +1094,9 @@ export function TranscriptPane({
     seq: number;
   }>();
   const reveal =
-    destination?.sessionId === session?.id ? destination?.link : undefined;
+    destination?.sessionId === activeViewKey ? destination?.link : undefined;
   const activeJumpCall =
-    jumpCallTarget?.sessionId === session?.id ? jumpCallTarget : undefined;
+    jumpCallTarget?.sessionId === activeViewKey ? jumpCallTarget : undefined;
   const { loadedToolCallIds, loadedToolCallSeqs, noticeBackLinks } =
     useMemo(() => {
       const ids = new Set<string>();
@@ -1132,19 +1178,19 @@ export function TranscriptPane({
     }, [events, taskLookup]);
   const handleJumpToCall = useCallback(
     (callId: string) => {
-      if (!session?.id) return;
+      if (!activeViewKey) return;
       const match = events.find(
         (ev) => ev.type === "tool_call" && ev.callId === callId,
       );
       if (!match) return;
       activity.reveal(match.seq);
-      setJumpCallTarget({ sessionId: session.id, callId, seq: match.seq });
+      setJumpCallTarget({ sessionId: activeViewKey, callId, seq: match.seq });
     },
-    [session?.id, events, activity],
+    [activeViewKey, events, activity],
   );
   const handledExternalJumpIdRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!jumpToCallRequest || jumpToCallRequest.sessionId !== session?.id) {
+    if (!jumpToCallRequest || jumpToCallRequest.sessionId !== activeViewKey) {
       return;
     }
     if (handledExternalJumpIdRef.current === jumpToCallRequest.id) {
@@ -1153,7 +1199,7 @@ export function TranscriptPane({
     handledExternalJumpIdRef.current = jumpToCallRequest.id;
     handleJumpToCall(jumpToCallRequest.callId);
     onJumpToCallHandled?.(jumpToCallRequest.id);
-  }, [jumpToCallRequest, session?.id, handleJumpToCall, onJumpToCallHandled]);
+  }, [jumpToCallRequest, activeViewKey, handleJumpToCall, onJumpToCallHandled]);
   useLayoutEffect(() => {
     if (!activeJumpCall) return;
     const frame = requestAnimationFrame(() => {
@@ -1303,27 +1349,31 @@ export function TranscriptPane({
   const isOfflineNotice =
     !streamError && !!connectionNotice && connectionState === "offline";
 
-  const foregroundPendingInteractions = pendingInteractions.filter(
-    (p) => !p.origin,
-  );
+  const foregroundPendingInteractions = isChildView
+    ? []
+    : pendingInteractions.filter((p) => !p.origin);
   const foregroundWaitingForApproval =
-    session.status === "waiting_approval" ||
-    foregroundPendingInteractions.some((p) => p.kind !== "user_input");
+    !isChildView &&
+    (session.status === "waiting_approval" ||
+      foregroundPendingInteractions.some((p) => p.kind !== "user_input"));
   const foregroundWaitingForQuestion =
+    !isChildView &&
     !foregroundWaitingForApproval &&
     (session.status === "waiting_question" ||
       foregroundPendingInteractions.length > 0);
   const waitingForApproval =
-    foregroundWaitingForApproval ||
-    pendingInteractions.some((p) => p.kind !== "user_input");
+    !isChildView &&
+    (foregroundWaitingForApproval ||
+      pendingInteractions.some((p) => p.kind !== "user_input"));
   const compactRequest = narrow && foregroundPendingInteractions.length > 0;
   const inlineApproval = compactRequest && foregroundWaitingForApproval;
   const hasTurns = prompts.length > 0 || !!earlierTurns;
   const waitingForQuestion =
+    !isChildView &&
     !waitingForApproval &&
     (foregroundWaitingForQuestion || pendingInteractions.length > 0);
   const working =
-    session.status === "running" &&
+    effectiveStatus === "running" &&
     connected &&
     replayComplete &&
     !foregroundWaitingForApproval &&
@@ -1332,11 +1382,14 @@ export function TranscriptPane({
       (!turnIndex.current?.completion && !turnIndex.current?.reconciling));
   const liveTool =
     working &&
-    (!session.activeTurnId || session.activeTurnId === turnIndex.current?.id)
+    (isChildView ||
+      !session.activeTurnId ||
+      session.activeTurnId === turnIndex.current?.id)
       ? activity.liveTool
       : undefined;
   let questionAction: QuestionAction | undefined;
   const questionReady =
+    !isReadOnlySubagent &&
     requestsReady &&
     deliveryReady &&
     !foregroundPendingInteractions.length &&
@@ -1494,7 +1547,9 @@ export function TranscriptPane({
   const hostStatus = getSessionHostStatus(sessionOwner, globalConnectionState);
   const hostBlocked = Boolean(hostStatus);
   const canRename = Boolean(
-    onRenameSession && session.capabilities.renameSession,
+    !isReadOnlySubagent &&
+    onRenameSession &&
+    session.capabilities.renameSession,
   );
   const canClickTitleToRename =
     canRename && !hostBlocked && finePointer && !narrowSheet;
@@ -1574,6 +1629,7 @@ export function TranscriptPane({
     hostBlocked,
   });
   const showPinInMenu = Boolean(
+    !isReadOnlySubagent &&
     onTogglePin &&
     (isPinned || canPin || (hostBlocked && Boolean(sessionOwner))),
   );
@@ -1587,7 +1643,7 @@ export function TranscriptPane({
     });
   };
   const hasSessionTaskSnapshot = Boolean(
-    taskSnapshot && taskSnapshot.sessionId === session.id,
+    taskSnapshot && (isChildView || taskSnapshot.sessionId === session.id),
   );
   // Before the session's own `task_state` snapshot arrives, `summarizeHeaderTasks`
   // reads `session.activity` (kept fresh by the global session stream), so avoid
@@ -1598,9 +1654,9 @@ export function TranscriptPane({
     ? connectionState === "connected" && ownerReady && !hostBlocked
     : globalConnectionState === "connected" && ownerReady && !hostBlocked;
   const headerTasks = summarizeHeaderTasks(
-    session,
+    isChildView ? null : session,
     taskSnapshot,
-    pendingInteractions,
+    effectivePendingInteractions,
     runtimeActivityLive,
   );
   const hasAnyHeaderTasks =
@@ -1684,16 +1740,18 @@ export function TranscriptPane({
     isPinned,
     pinDisabled: pinSaving || hostBlocked,
     onTogglePin: showPinInMenu ? () => onTogglePin?.(session) : undefined,
-    canFork: Boolean(session.capabilities.forkSession && onForkSession),
+    canFork: Boolean(
+      !isReadOnlySubagent && session.capabilities.forkSession && onForkSession,
+    ),
     forkDisabled: forkState.disabled,
     forkDisabledReason: forkState.reason,
     onFork:
-      session.capabilities.forkSession && onForkSession
+      !isReadOnlySubagent && session.capabilities.forkSession && onForkSession
         ? () => onForkSession(session)
         : undefined,
-    deleteState,
+    deleteState: isReadOnlySubagent ? { visible: false } : deleteState,
     onDelete:
-      deleteState.visible && onDeleteSession
+      !isReadOnlySubagent && deleteState.visible && onDeleteSession
         ? () => onDeleteSession(session)
         : undefined,
     compactTurns:
@@ -1716,150 +1774,251 @@ export function TranscriptPane({
   return (
     <main className="@container/session relative flex h-full min-w-0 flex-1 flex-col bg-white dark:bg-slate-950">
       <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-1 p-1.5 pr-2 md:gap-x-2 md:py-2 md:pr-3 md:pl-6">
-        <button
-          type="button"
-          data-modal-focus-fallback=""
-          onClick={onBackMobile}
-          aria-label="Back to sessions"
-          className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 md:hidden dark:text-slate-300 dark:hover:bg-slate-800"
-        >
-          <ArrowLeft className="size-4" strokeWidth={1.75} />
-        </button>
+        {childView ? (
+          <button
+            type="button"
+            data-modal-focus-fallback=""
+            data-testid="child-transcript-back-mobile"
+            onClick={childView.onPopChild}
+            aria-label={`Back to ${
+              childView.breadcrumbs.length > 1
+                ? childView.breadcrumbs[childView.breadcrumbs.length - 2].label
+                : childView.parentTitle
+            }`}
+            className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 md:hidden dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            <ArrowLeft className="size-4" strokeWidth={1.75} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            data-modal-focus-fallback=""
+            onClick={onBackMobile}
+            aria-label="Back to sessions"
+            className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 md:hidden dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            <ArrowLeft className="size-4" strokeWidth={1.75} />
+          </button>
+        )}
 
         <div className="min-w-0 flex-1">
-          {editingTitle ? (
-            <div>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void submitHeaderRename();
-                }}
-                className="flex items-center gap-0.5 md:gap-1"
+          {childView ? (
+            <>
+              <nav
+                aria-label="Subagent breadcrumb"
+                data-testid="child-transcript-breadcrumb"
+                className="hidden min-w-0 items-center gap-1 text-[15px] leading-5 md:flex"
               >
-                <input
-                  ref={titleInputRef}
-                  type="text"
-                  value={titleDraft}
-                  onChange={(e) => {
-                    setTitleDraft(e.target.value);
-                    if (titleError) {
-                      setTitleError(null);
-                    }
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") {
-                      e.preventDefault();
-                      cancelHeaderRename(true);
-                    }
-                  }}
-                  maxLength={MAX_SESSION_TITLE_LENGTH}
-                  disabled={titleSaving || !session.capabilities.renameSession}
-                  aria-label="Session title"
-                  placeholder="Session title"
-                  className="min-w-0 flex-1 rounded-md border border-indigo-300 bg-white px-2 py-0.5 text-sm font-semibold text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60 dark:border-indigo-500/60 dark:bg-slate-950 dark:text-slate-100"
-                />
-                <button
-                  type="submit"
-                  disabled={titleSaving || !session.capabilities.renameSession}
-                  aria-label="Save title"
-                  title="Save title"
-                  className="grid size-9 shrink-0 place-items-center rounded-lg text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 md:pointer-fine:size-8 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
-                >
-                  {titleSaving ? (
-                    <Loader2 className="size-4 animate-spin" />
-                  ) : (
-                    <Check className="size-4" />
-                  )}
-                </button>
                 <button
                   type="button"
-                  onClick={() => cancelHeaderRename(true)}
-                  disabled={titleSaving}
-                  aria-label="Cancel rename"
-                  title="Cancel rename"
-                  className="grid size-9 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 md:pointer-fine:size-8 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                  onClick={childView.onReturnToParent}
+                  title={`Return to ${childView.parentTitle}`}
+                  className="-ml-1.5 inline-flex max-w-[40%] min-w-0 items-center rounded-md px-1.5 py-0.5 text-left font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
                 >
-                  <X className="size-4" />
+                  <span className="truncate">{childView.parentTitle}</span>
                 </button>
-              </form>
-              {titleError && (
-                <p
-                  role="alert"
-                  className="mt-0.5 text-xs text-red-600 dark:text-red-400"
-                >
-                  {titleError}
-                </p>
-              )}
-            </div>
-          ) : (
-            <div className="flex min-w-0 items-center text-[15px] leading-5 font-semibold text-slate-900 dark:text-slate-100">
-              <h2
-                className={
-                  waitingForApproval || waitingForQuestion
-                    ? "min-w-0 line-clamp-2 wrap-anywhere"
-                    : "min-w-0 truncate"
-                }
-              >
-                {canClickTitleToRename ? (
-                  <button
-                    ref={renameTriggerRef}
-                    type="button"
-                    onClick={startHeaderRename}
-                    title="Rename session"
-                    aria-label={`Rename session: ${session.title}`}
-                    className="-ml-1.5 inline-flex max-w-full min-w-0 items-center rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-slate-100 focus-visible:bg-slate-100 dark:hover:bg-slate-800/75 dark:focus-visible:bg-slate-800/75"
-                  >
-                    <span
-                      className={
-                        waitingForApproval || waitingForQuestion
-                          ? "line-clamp-2 wrap-anywhere"
-                          : "truncate"
-                      }
+                {childView.breadcrumbs.slice(0, -1).map((crumb) => (
+                  <Fragment key={crumb.depth}>
+                    <ChevronRight
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 text-slate-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => childView.onPopToDepth(crumb.depth)}
+                      title={`Return to ${crumb.label}`}
+                      className="inline-flex max-w-[30%] min-w-0 items-center rounded-md px-1.5 py-0.5 text-left font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
                     >
-                      {session.title}
-                    </span>
-                  </button>
-                ) : (
-                  session.title
-                )}
-              </h2>
-            </div>
-          )}
-          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-xs leading-tight text-slate-500 dark:text-slate-400">
-            <span
-              title={sessionHint(session)}
-              className="max-w-32 shrink-0 truncate font-medium text-slate-600 dark:text-slate-300"
-            >
-              {formatAgentSourceBadge(session.agentId, session.source)}
-            </span>
-            {hasRemoteEndpoints && (
-              <span
-                data-testid="transcript-endpoint-badge"
-                className={`max-w-[120px] truncate rounded-md border px-1.5 py-0.2 text-[10px] font-medium ${
-                  isRemoteSession(session)
-                    ? "border-sky-200/80 bg-sky-50 text-sky-800 dark:border-sky-800/60 dark:bg-sky-950/60 dark:text-sky-300"
-                    : "border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                }`}
-              >
-                {isRemoteSession(session)
-                  ? (session.endpointName ?? "Remote")
-                  : "Local"}
-              </span>
-            )}
-            {session.cwd && (
-              <>
-                <span aria-hidden="true" className="shrink-0 opacity-40">
-                  /
-                </span>
-                <span
-                  title={session.cwd}
-                  className="min-w-0 flex-1 truncate text-left font-mono [direction:rtl]"
+                      <span className="truncate">{crumb.label}</span>
+                    </button>
+                  </Fragment>
+                ))}
+                <ChevronRight
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0 text-slate-400"
+                />
+                <h2 className="min-w-0 flex-1 truncate font-semibold text-slate-900 dark:text-slate-100">
+                  {childView.label}
+                </h2>
+              </nav>
+              <div className="min-w-0 md:hidden">
+                <button
+                  type="button"
+                  onClick={childView.onPopChild}
+                  className="inline-flex max-w-full min-w-0 items-center gap-1 text-left text-[15px] leading-5 font-semibold text-slate-900 dark:text-slate-100"
                 >
-                  <bdi dir="ltr">{shortWorkspacePath(session.cwd)}</bdi>
+                  <span className="truncate">
+                    {childView.breadcrumbs.length > 1
+                      ? childView.breadcrumbs[childView.breadcrumbs.length - 2]
+                          .label
+                      : childView.parentTitle}
+                  </span>
+                </button>
+              </div>
+              <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-xs leading-tight text-slate-500 dark:text-slate-400">
+                <span className="inline-flex shrink-0 items-center gap-1 font-medium text-indigo-700 dark:text-indigo-300">
+                  <Bot aria-hidden="true" className="size-3 shrink-0" />
+                  <span className="md:hidden truncate max-w-40">
+                    {childView.label}
+                  </span>
+                  <span className="hidden md:inline">Subagent</span>
                 </span>
-              </>
-            )}
-          </div>
+                {childView.detail && (
+                  <>
+                    <span aria-hidden="true" className="shrink-0 opacity-40">
+                      ·
+                    </span>
+                    <span
+                      title={childView.detail}
+                      className="min-w-0 flex-1 truncate"
+                    >
+                      {childView.detail}
+                    </span>
+                  </>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              {editingTitle ? (
+                <div>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void submitHeaderRename();
+                    }}
+                    className="flex items-center gap-0.5 md:gap-1"
+                  >
+                    <input
+                      ref={titleInputRef}
+                      type="text"
+                      value={titleDraft}
+                      onChange={(e) => {
+                        setTitleDraft(e.target.value);
+                        if (titleError) {
+                          setTitleError(null);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          cancelHeaderRename(true);
+                        }
+                      }}
+                      maxLength={MAX_SESSION_TITLE_LENGTH}
+                      disabled={
+                        titleSaving || !session.capabilities.renameSession
+                      }
+                      aria-label="Session title"
+                      placeholder="Session title"
+                      className="min-w-0 flex-1 rounded-md border border-indigo-300 bg-white px-2 py-0.5 text-sm font-semibold text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60 dark:border-indigo-500/60 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <button
+                      type="submit"
+                      disabled={
+                        titleSaving || !session.capabilities.renameSession
+                      }
+                      aria-label="Save title"
+                      title="Save title"
+                      className="grid size-9 shrink-0 place-items-center rounded-lg text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 md:pointer-fine:size-8 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
+                    >
+                      {titleSaving ? (
+                        <Loader2 className="size-4 animate-spin" />
+                      ) : (
+                        <Check className="size-4" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => cancelHeaderRename(true)}
+                      disabled={titleSaving}
+                      aria-label="Cancel rename"
+                      title="Cancel rename"
+                      className="grid size-9 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 md:pointer-fine:size-8 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  </form>
+                  {titleError && (
+                    <p
+                      role="alert"
+                      className="mt-0.5 text-xs text-red-600 dark:text-red-400"
+                    >
+                      {titleError}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="flex min-w-0 items-center text-[15px] leading-5 font-semibold text-slate-900 dark:text-slate-100">
+                  <h2
+                    className={
+                      waitingForApproval || waitingForQuestion
+                        ? "min-w-0 line-clamp-2 wrap-anywhere"
+                        : "min-w-0 truncate"
+                    }
+                  >
+                    {canClickTitleToRename ? (
+                      <button
+                        ref={renameTriggerRef}
+                        type="button"
+                        onClick={startHeaderRename}
+                        title="Rename session"
+                        aria-label={`Rename session: ${session.title}`}
+                        className="-ml-1.5 inline-flex max-w-full min-w-0 items-center rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-slate-100 focus-visible:bg-slate-100 dark:hover:bg-slate-800/75 dark:focus-visible:bg-slate-800/75"
+                      >
+                        <span
+                          className={
+                            waitingForApproval || waitingForQuestion
+                              ? "line-clamp-2 wrap-anywhere"
+                              : "truncate"
+                          }
+                        >
+                          {session.title}
+                        </span>
+                      </button>
+                    ) : (
+                      session.title
+                    )}
+                  </h2>
+                </div>
+              )}
+              <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-xs leading-tight text-slate-500 dark:text-slate-400">
+                <span
+                  title={sessionHint(session)}
+                  className="max-w-32 shrink-0 truncate font-medium text-slate-600 dark:text-slate-300"
+                >
+                  {formatAgentSourceBadge(session.agentId, session.source)}
+                </span>
+                {hasRemoteEndpoints && (
+                  <span
+                    data-testid="transcript-endpoint-badge"
+                    className={`max-w-[120px] truncate rounded-md border px-1.5 py-0.2 text-[10px] font-medium ${
+                      isRemoteSession(session)
+                        ? "border-sky-200/80 bg-sky-50 text-sky-800 dark:border-sky-800/60 dark:bg-sky-950/60 dark:text-sky-300"
+                        : "border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    }`}
+                  >
+                    {isRemoteSession(session)
+                      ? (session.endpointName ?? "Remote")
+                      : "Local"}
+                  </span>
+                )}
+                {session.cwd && (
+                  <>
+                    <span aria-hidden="true" className="shrink-0 opacity-40">
+                      /
+                    </span>
+                    <span
+                      title={session.cwd}
+                      className="min-w-0 flex-1 truncate text-left font-mono [direction:rtl]"
+                    >
+                      <bdi dir="ltr">{shortWorkspacePath(session.cwd)}</bdi>
+                    </span>
+                  </>
+                )}
+              </div>
+            </>
+          )}
         </div>
 
         {compactRequest && showHeaderMenu && (
@@ -1881,7 +2040,7 @@ export function TranscriptPane({
             its native <dialog> can open cleanly when launched from the compact sheet. */}
         {compactRequest && hasTurns && (
           <TurnNavigator
-            key={session.id}
+            key={activeViewKey}
             prompts={prompts}
             current={currentPrompt}
             jump={jumpToPrompt}
@@ -1889,7 +2048,8 @@ export function TranscriptPane({
             hideTrigger
             navigatorRef={turnNavigatorRef}
             remember={() => {
-              if (!readingPositions?.has(session.id)) rememberPosition();
+              if (activeViewKey && !readingPositions?.has(activeViewKey))
+                rememberPosition();
             }}
           />
         )}
@@ -1905,14 +2065,15 @@ export function TranscriptPane({
           )}
           {!compactRequest && (
             <TurnNavigator
-              key={session.id}
+              key={activeViewKey}
               prompts={prompts}
               current={currentPrompt}
               jump={jumpToPrompt}
               earlier={earlierTurns}
               navigatorRef={turnNavigatorRef}
               remember={() => {
-                if (!readingPositions?.has(session.id)) rememberPosition();
+                if (activeViewKey && !readingPositions?.has(activeViewKey))
+                  rememberPosition();
               }}
             />
           )}
@@ -2177,7 +2338,7 @@ export function TranscriptPane({
 
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div
-          key={session.id}
+          key={activeViewKey}
           ref={scrollRef}
           onScroll={onScroll}
           style={{
@@ -2298,7 +2459,7 @@ export function TranscriptPane({
                     key={
                       block.kind === "work_log"
                         ? activity.renderKey + block.key
-                        : `${session.id}-${block.kind}-${block.seq}-${block.id}`
+                        : `${activeViewKey}-${block.kind}-${block.seq}-${block.id}`
                     }
                   >
                     {activity.headers.get(block)}
@@ -2358,8 +2519,16 @@ export function TranscriptPane({
                       taskLookup={taskLookup}
                       elapsedNowMs={elapsedNowMs}
                       onJumpToCall={handleJumpToCall}
+                      onOpenTaskTranscript={
+                        onOpenTaskTranscript
+                          ? (target) => {
+                              rememberPosition();
+                              onOpenTaskTranscript(target);
+                            }
+                          : undefined
+                      }
                       isStreaming={
-                        session.status === "running" &&
+                        effectiveStatus === "running" &&
                         !foregroundWaitingForApproval &&
                         !foregroundWaitingForQuestion &&
                         index === lastContentBlockIndex
@@ -2369,12 +2538,17 @@ export function TranscriptPane({
                       <TurnFiles
                         changes={summaries.get(block)!}
                         remember={() => {
-                          if (!readingPositions?.has(session.id))
+                          if (
+                            activeViewKey &&
+                            !readingPositions?.has(activeViewKey)
+                          )
                             rememberPosition();
                         }}
                         reveal={(link) => {
                           activity.reveal(link.seq);
-                          setDestination({ sessionId: session.id, link });
+                          if (activeViewKey) {
+                            setDestination({ sessionId: activeViewKey, link });
+                          }
                         }}
                       />
                     )}
@@ -2400,17 +2574,18 @@ export function TranscriptPane({
               </div>
             )}
 
-            {awaitingEcho && (
+            {!isChildView && awaitingEcho && (
               <UserMessageBubble
                 text={preview.text}
                 sending={!!outgoing?.pending}
               />
             )}
 
-            {inlineApproval && (
+            {!isChildView && inlineApproval && (
               <div ref={setApprovalHost} className="empty:hidden" />
             )}
-            {session.status === "error" &&
+            {!isChildView &&
+              session.status === "error" &&
               session.lastError &&
               (!errorInTranscript || optimisticUserText) && (
                 <div
@@ -2477,97 +2652,125 @@ export function TranscriptPane({
               : "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-lg:max-h-full flex-col bg-gradient-to-t from-white via-white/90 via-55% to-transparent pt-4 max-lg:landscape:pt-0 dark:from-slate-950 dark:via-slate-950/90"
           }
         >
-          {pendingInteractions.length > 0 && !requestsReady && (
-            <p
-              role="status"
-              className="mx-auto px-3 py-2 text-xs text-podium-status"
+          {isReadOnlySubagent ? (
+            <div
+              data-testid="subagent-readonly-footer"
+              className="pointer-events-auto mx-auto mb-3 flex max-w-3xl items-center justify-center gap-2 rounded-full border border-slate-200/90 bg-white/95 px-3.5 py-1.5 text-xs text-slate-600 shadow-xs backdrop-blur-xs dark:border-slate-800 dark:bg-slate-900/95 dark:text-slate-300"
             >
-              Checking the pending request…
-            </p>
-          )}
-          {requestsReady && pendingInteractions.length > 0 && (
-            <InteractionTray
-              key={`requests:${session.id}`}
-              hasComposerStop={session.capabilities.interruptTurn}
-              inlineApproval={
-                inlineApproval
-                  ? approvalHost && {
-                      host: approvalHost,
-                      targetRef: setApprovalTarget,
-                      visible: approvalVisible,
-                      isVisible: isApprovalVisible,
-                      reveal: revealApproval,
+              <span>Read-only subagent transcript</span>
+              {childView && (
+                <>
+                  <span aria-hidden="true" className="opacity-40">
+                    ·
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="return-to-parent-button"
+                    onClick={childView.onReturnToParent}
+                    className="font-medium text-indigo-700 hover:underline dark:text-indigo-300"
+                  >
+                    Return to parent
+                  </button>
+                </>
+              )}
+            </div>
+          ) : (
+            <>
+              {pendingInteractions.length > 0 && !requestsReady && (
+                <p
+                  role="status"
+                  className="mx-auto px-3 py-2 text-xs text-podium-status"
+                >
+                  Checking the pending request…
+                </p>
+              )}
+              {requestsReady && pendingInteractions.length > 0 && (
+                <InteractionTray
+                  key={`requests:${session.id}`}
+                  hasComposerStop={session.capabilities.interruptTurn}
+                  inlineApproval={
+                    inlineApproval
+                      ? approvalHost && {
+                          host: approvalHost,
+                          targetRef: setApprovalTarget,
+                          visible: approvalVisible,
+                          isVisible: isApprovalVisible,
+                          reveal: revealApproval,
+                        }
+                      : undefined
+                  }
+                  onSelect={onPendingSelect}
+                  interactions={pendingInteractions}
+                  drafts={drafts}
+                  target={
+                    pendingTarget?.sessionId === session.id
+                      ? pendingTarget
+                      : undefined
+                  }
+                  onRespond={onRespondInteraction}
+                />
+              )}
+
+              {!compactRequest &&
+                sessionQueue &&
+                onUpdateQueueItem &&
+                onDeleteQueueItem &&
+                onReorderQueueItems &&
+                onResumeQueue &&
+                onClearQueue && (
+                  <SessionQueueTray
+                    queue={sessionQueue}
+                    disabled={
+                      !ownerReady ||
+                      globalConnectionState !== "connected" ||
+                      connectionState !== "connected"
                     }
-                  : undefined
-              }
-              onSelect={onPendingSelect}
-              interactions={pendingInteractions}
-              drafts={drafts}
-              target={
-                pendingTarget?.sessionId === session.id
-                  ? pendingTarget
-                  : undefined
-              }
-              onRespond={onRespondInteraction}
-            />
-          )}
+                    onUpdateItem={onUpdateQueueItem}
+                    onDeleteItem={onDeleteQueueItem}
+                    onReorderItems={onReorderQueueItems}
+                    onResumeQueue={onResumeQueue}
+                    onClearQueue={onClearQueue}
+                    onFocusComposer={focusComposerInput}
+                  />
+                )}
 
-          {!compactRequest &&
-            sessionQueue &&
-            onUpdateQueueItem &&
-            onDeleteQueueItem &&
-            onReorderQueueItems &&
-            onResumeQueue &&
-            onClearQueue && (
-              <SessionQueueTray
+              <Composer
+                key={session.id}
+                lastEventSeq={events.at(-1)?.seq ?? 0}
+                onRefreshLiveSession={onRefreshLiveSession}
+                awaitingEcho={awaitingEcho}
+                session={session}
                 queue={sessionQueue}
-                disabled={
-                  !ownerReady ||
-                  globalConnectionState !== "connected" ||
-                  connectionState !== "connected"
+                configOptions={configOptions}
+                configOptionsLoading={
+                  configOptionsLoading && !foregroundPendingInteractions.length
                 }
-                onUpdateItem={onUpdateQueueItem}
-                onDeleteItem={onDeleteQueueItem}
-                onReorderItems={onReorderQueueItems}
-                onResumeQueue={onResumeQueue}
-                onClearQueue={onClearQueue}
-                onFocusComposer={focusComposerInput}
+                compactRequest={compactRequest}
+                hasPendingInteractions={
+                  foregroundPendingInteractions.length > 0
+                }
+                podiumSettings={podiumSettings}
+                globalConnectionState={globalConnectionState}
+                replyDrafts={drafts}
+                ownerReady={ownerReady}
+                deliveryReady={deliveryReady}
+                streamConnected={connectionState === "connected"}
+                replayComplete={replayComplete}
+                onRetryReply={onRetryReply}
+                onRefreshSession={onRefreshSession}
+                onSendMessage={(text, mode, ...args) => {
+                  if (mode === "externalReply" && session.agentId === "codex")
+                    jumpToLatest();
+                  return onSendMessage(text, mode, ...args);
+                }}
+                onEnqueueMessage={onEnqueueMessage}
+                onUpdateSessionConfig={onUpdateSessionConfig}
+                onInterruptTurn={onInterruptTurn}
+                onToggleAwayMode={onToggleAwayMode}
+                onOpenRemoteApprovalModal={onOpenRemoteApprovalModal}
               />
-            )}
-
-          <Composer
-            key={session.id}
-            lastEventSeq={events.at(-1)?.seq ?? 0}
-            onRefreshLiveSession={onRefreshLiveSession}
-            awaitingEcho={awaitingEcho}
-            session={session}
-            queue={sessionQueue}
-            configOptions={configOptions}
-            configOptionsLoading={
-              configOptionsLoading && !foregroundPendingInteractions.length
-            }
-            compactRequest={compactRequest}
-            hasPendingInteractions={foregroundPendingInteractions.length > 0}
-            podiumSettings={podiumSettings}
-            globalConnectionState={globalConnectionState}
-            replyDrafts={drafts}
-            ownerReady={ownerReady}
-            deliveryReady={deliveryReady}
-            streamConnected={connectionState === "connected"}
-            replayComplete={replayComplete}
-            onRetryReply={onRetryReply}
-            onRefreshSession={onRefreshSession}
-            onSendMessage={(text, mode, ...args) => {
-              if (mode === "externalReply" && session.agentId === "codex")
-                jumpToLatest();
-              return onSendMessage(text, mode, ...args);
-            }}
-            onEnqueueMessage={onEnqueueMessage}
-            onUpdateSessionConfig={onUpdateSessionConfig}
-            onInterruptTurn={onInterruptTurn}
-            onToggleAwayMode={onToggleAwayMode}
-            onOpenRemoteApprovalModal={onOpenRemoteApprovalModal}
-          />
+            </>
+          )}
         </div>
       </div>
     </main>

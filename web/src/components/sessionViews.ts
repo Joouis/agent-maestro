@@ -6,6 +6,7 @@ import {
   type EndpointPublicView,
   type UnifiedSession,
   getSessionEndpointId,
+  isConfirmedSubagentSession,
 } from "../types";
 
 export type SessionView = "activity" | "all" | "projects";
@@ -39,7 +40,7 @@ function newest(a: UnifiedSession, b: UnifiedSession) {
 }
 export function pendingTargets(rows: UnifiedSession[]): PendingTarget[] {
   return rows
-    .filter(waiting)
+    .filter((s) => !isConfirmedSubagentSession(s) && waiting(s))
     .sort(newest)
     .flatMap<PendingTarget>((s) =>
       s.pendingInteractions?.length
@@ -80,7 +81,7 @@ export function observeResults(
   const active = new Set(last.active),
     unread = new Set(last.unread);
   for (const s of rows) {
-    if (isProgrammaticSource(s.source)) {
+    if (isProgrammaticSource(s.source) || isConfirmedSubagentSession(s)) {
       active.delete(s.id);
       unread.delete(s.id);
       continue;
@@ -179,6 +180,7 @@ export function activityGroups(
     { key: "running", label: "Running", rows: [] },
   ];
   for (const row of rows) {
+    if (isConfirmedSubagentSession(row)) continue;
     if (waiting(row)) groups[0].rows.push(row);
     else if (unread.has(row.id)) groups[1].rows.push(row);
     else if (row.status === "running") groups[2].rows.push(row);

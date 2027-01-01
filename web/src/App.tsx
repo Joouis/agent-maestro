@@ -39,6 +39,7 @@ import {
   generateClientRequestId,
   getGlobalEventsUrl,
   getSessionEventsStreamUrl,
+  getTaskEventsStreamUrl,
   importFleetManifest,
   installClaudeHook,
   interruptSessionTurn,
@@ -82,7 +83,11 @@ import {
   resolveSessionOwner,
 } from "./components/SessionActionMenu";
 import { SessionSidebar } from "./components/SessionSidebar";
-import { TranscriptPane } from "./components/TranscriptPane";
+import type { TaskTranscriptTarget } from "./components/TranscriptItem";
+import {
+  type ChildTranscriptViewProps,
+  TranscriptPane,
+} from "./components/TranscriptPane";
 import { type PreviewLink, PreviewLinks } from "./components/previewLinks";
 import { ReplyDrafts } from "./components/replyDrafts";
 import {
@@ -151,6 +156,7 @@ import {
   getEndpointIdFromSessionId,
   getSessionEndpointId,
   hasActiveManagedBackgroundWork,
+  isConfirmedSubagentSession,
   isTurnOpener,
   normalizeSessionTitle,
 } from "./types";
@@ -228,6 +234,93 @@ interface OptimisticUserMessage {
   agentId: AgentId;
   cwd: string;
   config?: SessionConfig;
+}
+
+interface ChildTranscriptEntry {
+  viewKey: string;
+  parentSessionId: string;
+  ownerNodeId?: string;
+  ownerSessionId: string;
+  taskId: string;
+  label: string;
+  detail?: string;
+  childSessionId?: string;
+  originCallId?: string;
+  /** True when opened from the Activity drawer where the user may not have scrolled near the spawn call. */
+  fallbackJumpToOriginCall?: boolean;
+}
+
+const MAX_CHILD_STACK_DEPTH = 12;
+
+function deriveChildLiveStatusFromEvents(
+  childEvents: readonly UnifiedEvent[],
+  fallbackState: "running" | "terminal" | "unknown",
+  replayHeadSeq?: number,
+): "running" | "idle" | "error" {
+  let status: "running" | "idle" | "error" | undefined;
+  let hasLiveTurnActivity = false;
+  const openCalls = new Set<string>();
+  for (const ev of childEvents) {
+    const isLivePostReplay =
+      replayHeadSeq !== undefined && ev.seq > replayHeadSeq;
+    if (ev.type === "turn_status") {
+      if (ev.status === "error" || Boolean(ev.error)) {
+        status = "error";
+        hasLiveTurnActivity = false;
+        openCalls.clear();
+      } else if (ev.status === "idle") {
+        status = ev.completion?.outcome === "failed" ? "error" : "idle";
+        hasLiveTurnActivity = false;
+        openCalls.clear();
+      } else if (ev.status === "running") {
+        status = "running";
+      }
+    } else if (ev.type === "tool_call") {
+      openCalls.add(ev.callId);
+      if (status === "idle" || status === "error") {
+        status = undefined;
+      }
+      if (isLivePostReplay) {
+        hasLiveTurnActivity = true;
+      }
+    } else if (ev.type === "tool_result") {
+      openCalls.delete(ev.callId);
+    } else if (ev.type === "assistant_thinking" || isTurnOpener(ev)) {
+      // Drivers such as Claude Code and Antigravity resume a settled child
+      // with a new prompt / thinking / tool call without emitting
+      // `turn_status: running`. Clear any earlier settled status so newer
+      // live work is not masked by turn 1's terminal status.
+      if (status === "idle" || status === "error") {
+        status = undefined;
+      }
+      if (isLivePostReplay) {
+        hasLiveTurnActivity = true;
+      }
+    } else if (ev.type === "assistant_text" && ev.phase === "final") {
+      // A final assistant answer after tools have finished indicates the child
+      // turn settled even when the driver omits an explicit `turn_status: idle`
+      // record (e.g. older/partial sidechains). A subsequent turn opener,
+      // thinking event, `tool_call`, or `turn_status: running` clears this.
+      if (openCalls.size === 0 && status !== "error") {
+        status = "idle";
+        hasLiveTurnActivity = false;
+      }
+    }
+  }
+  if (status === "running") return "running";
+  if (status === "error") return "error";
+  if (status === "idle") return "idle";
+  if (hasLiveTurnActivity) return "running";
+  if (openCalls.size > 0 && fallbackState === "running") return "running";
+  return fallbackState === "running" ? "running" : "idle";
+}
+
+function safeChildTaskIdFallback(nativeId: string): string {
+  const cleaned = nativeId.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+/, "");
+  const base = cleaned || "task";
+  const prefix = "sub-";
+  const maxBody = 96 - prefix.length;
+  return `${prefix}${base.slice(0, maxBody)}`;
 }
 
 function isEndpointStatusDegraded(status: EndpointStatus | undefined): boolean {
@@ -365,6 +458,9 @@ export function App() {
   } | null>(null);
   const [streamRetryNonce, setStreamRetryNonce] = useState(0);
   const [liveRetryNonce, setLiveRetryNonce] = useState(0);
+  const [showSubagents, setShowSubagents] = useState(false);
+  const showSubagentsRef = useRef(showSubagents);
+  showSubagentsRef.current = showSubagents;
   const [sessions, setSessions] = useState<UnifiedSession[]>([]);
   const [pinRevision, reloadPins] = useState(0);
   const [pendingTargets, setPendingTargets] = useState<PendingTarget[]>([]);
@@ -480,6 +576,7 @@ export function App() {
       setDeleteDialog(null);
       setForkFallbackError(null);
       setSessionQueue(null);
+      setChildStack([]);
       readingPositions.current.clear();
       activityMemory.current.clear();
       // Session IDs and sequence numbers can overlap on a replacement host.
@@ -494,6 +591,7 @@ export function App() {
       setSessionConfigOptions(null);
       setSessionQueue(null);
       setSessionTaskSnapshot(null);
+      setChildStack([]);
       if (verifiedPrimary !== localNode.nodeId) {
         verifyHosts(undefined);
         refreshIdentity((n) => n + 1);
@@ -533,6 +631,67 @@ export function App() {
   );
   const [sessionTaskSnapshot, setSessionTaskSnapshot] =
     useState<SessionTaskSnapshot | null>(null);
+  const [childStack, setChildStack] = useState<ChildTranscriptEntry[]>([]);
+  const childStackRef = useRef<ChildTranscriptEntry[]>(childStack);
+  childStackRef.current = childStack;
+  const activeChild = childStack.at(-1) ?? null;
+  const activeChildRef = useRef<ChildTranscriptEntry | null>(activeChild);
+  activeChildRef.current = activeChild;
+  const childViewKey = activeChild?.viewKey ?? null;
+  const [childHistory, setChildHistory] = useState<OutcomeHistory>({
+    outcomes: [],
+  });
+  const childSubscription = useRef<{
+    generation?: string;
+    outcomePages?: boolean;
+    first?: number;
+    reset?: () => void;
+  }>({});
+  const childPageArrived = useCallback(
+    (facts: TurnOutcome[], first: number) => {
+      const epoch = childSubscription.current;
+      epoch.first = first;
+      setChildHistory((h) =>
+        childSubscription.current === epoch
+          ? mergeOutcomes(h, facts, first)
+          : h,
+      );
+    },
+    [],
+  );
+  const retireChildStream = useCallback(
+    () => childSubscription.current.reset?.(),
+    [],
+  );
+  const [childEvents, setChildEvents] = useState<UnifiedEvent[]>([]);
+  const [childReplay, setChildReplay] = useState<{
+    viewKey: string;
+    complete: boolean;
+    replayHeadSeq?: number;
+  } | null>(null);
+  const [childReplayEpoch, setChildReplayEpoch] = useState(0);
+  const [childEventsLoading, setChildEventsLoading] = useState(false);
+  const [childConn, setChildConn] = useState<ConnectionState>("offline");
+  const [childStreamError, setChildStreamError] = useState<{
+    viewKey: string;
+    code: string;
+    message: string;
+  } | null>(null);
+  const [childTaskSnapshot, setChildTaskSnapshot] =
+    useState<SessionTaskSnapshot | null>(null);
+  const [childStreamRetryNonce, setChildStreamRetryNonce] = useState(0);
+  const childHighestSeqRef = useRef(0);
+  const prevChildViewKeyRef = useRef<string | null>(null);
+  const childViewSeqRef = useRef(0);
+  const retireChildViewKeys = useCallback(
+    (entries: readonly ChildTranscriptEntry[]) => {
+      for (const entry of entries) {
+        readingPositions.current.delete(entry.viewKey);
+        activityMemory.current.delete(entry.viewKey);
+      }
+    },
+    [],
+  );
   const applySessionQueue = useCallback(
     (incoming: SessionQueueSnapshot, source: "sse" | "http") => {
       if (incoming.sessionId !== selectedSessionIdRef.current) {
@@ -699,6 +858,7 @@ export function App() {
             setDeleteDialog(null);
             setForkFallbackError(null);
             setSessionQueue(null);
+            setChildStack([]);
             readingPositions.current.clear();
             activityMemory.current.clear();
             connectionVersion.current++;
@@ -747,6 +907,7 @@ export function App() {
       setDeleteDialog(null);
       setForkFallbackError(null);
       setSessionQueue(null);
+      setChildStack([]);
       readingPositions.current.clear();
       activityMemory.current.clear();
       connectionVersion.current++;
@@ -830,38 +991,46 @@ export function App() {
     [checkAuth],
   );
 
-  const clearDisabledEndpointSelections = useCallback((endpointId: string) => {
-    if (!endpointId || endpointId === "local") {
-      return;
-    }
-    syncedFallbackPeers.current.delete(endpointId);
-    setSessions((prev) =>
-      prev.filter((s) => getSessionEndpointId(s) !== endpointId),
-    );
-    setSelectedEndpointFilter((prev) => (prev === endpointId ? "all" : prev));
-    // An open New Chat keeps its text and prompts for a replacement target.
-    setOptimisticUserMessage((prev) =>
-      prev &&
-      (prev.endpointId === endpointId ||
-        getEndpointIdFromSessionId(prev.sessionId) === endpointId)
-        ? null
-        : prev,
-    );
-    if (
-      getEndpointIdFromSessionId(selectedSessionIdRef.current) === endpointId
-    ) {
-      selectedSessionIdRef.current = null;
-      setSelectedSessionId(null);
-      setSessionQueue(null);
-      setPeerStreamError(null);
-    }
-    setForkDialog((prev) =>
-      prev && prev.owner.endpointId === endpointId ? null : prev,
-    );
-    setDeleteDialog((prev) =>
-      prev && prev.owner.endpointId === endpointId ? null : prev,
-    );
-  }, []);
+  const clearDisabledEndpointSelections = useCallback(
+    (endpointId: string) => {
+      if (!endpointId || endpointId === "local") {
+        return;
+      }
+      syncedFallbackPeers.current.delete(endpointId);
+      setSessions((prev) =>
+        prev.filter((s) => getSessionEndpointId(s) !== endpointId),
+      );
+      setSelectedEndpointFilter((prev) => (prev === endpointId ? "all" : prev));
+      // An open New Chat keeps its text and prompts for a replacement target.
+      setOptimisticUserMessage((prev) =>
+        prev &&
+        (prev.endpointId === endpointId ||
+          getEndpointIdFromSessionId(prev.sessionId) === endpointId)
+          ? null
+          : prev,
+      );
+      if (
+        getEndpointIdFromSessionId(selectedSessionIdRef.current) === endpointId
+      ) {
+        if (childStackRef.current.length > 0) {
+          retireChildViewKeys(childStackRef.current);
+          setChildStack([]);
+          announceStatus("Parent session is no longer available");
+        }
+        selectedSessionIdRef.current = null;
+        setSelectedSessionId(null);
+        setSessionQueue(null);
+        setPeerStreamError(null);
+      }
+      setForkDialog((prev) =>
+        prev && prev.owner.endpointId === endpointId ? null : prev,
+      );
+      setDeleteDialog((prev) =>
+        prev && prev.owner.endpointId === endpointId ? null : prev,
+      );
+    },
+    [announceStatus, retireChildViewKeys],
+  );
 
   const purgeEndpointState = useCallback(
     (endpointId: string) => {
@@ -1050,6 +1219,11 @@ export function App() {
       if (selectedSessionIdRef.current !== sessionId) {
         return;
       }
+      if (childStackRef.current.length > 0) {
+        retireChildViewKeys(childStackRef.current);
+        setChildStack([]);
+        announceStatus("Parent session is no longer available");
+      }
       selectedSessionIdRef.current = null;
       setSelectedSessionId(null);
       setSessionQueue(null);
@@ -1085,7 +1259,7 @@ export function App() {
         void loadWorkspaces(targetEp);
       }
     },
-    [loadWorkspaces, drafts],
+    [loadWorkspaces, drafts, announceStatus, retireChildViewKeys],
   );
 
   const requestAgentConfigOptions = useCallback(
@@ -1163,7 +1337,7 @@ export function App() {
       const [agentList, sessionList, settings, endpointsResp] =
         await Promise.all([
           fetchAgents(),
-          fetchSessions(50),
+          fetchSessions(50, { includeSubagents: showSubagentsRef.current }),
           fetchPodiumSettings().catch(() => null),
           fetchEndpoints().catch(() => null),
         ]);
@@ -1556,6 +1730,7 @@ export function App() {
               created: createdSessionIdsRef.current,
               removed: removedSessionReasonsRef.current,
               excluded,
+              preserveSubagents: showSubagentsRef.current,
               titles: keepTitles,
               configs: keepConfigs,
             }),
@@ -1910,6 +2085,10 @@ export function App() {
   ]);
 
   // Per-session SSE stream with automatic reconnect from highest received seq.
+  // Suspended (closing the EventSource without wiping parent state) while a
+  // nested child subagent transcript is open, keeping at most 1 transcript SSE
+  // stream open per tab.
+  const parentStreamPausedForChild = Boolean(activeChild);
   useEffect(() => {
     if (!isAuthorized || !selectedSessionId) {
       prevStreamSessionIdRef.current = null;
@@ -1918,6 +2097,7 @@ export function App() {
         activityMemory.current.clear();
         setPendingTarget(undefined);
         setPendingTargets([]);
+        setChildStack([]);
       }
       setTranscriptReplay(null);
       setEvents([]);
@@ -1936,6 +2116,18 @@ export function App() {
       setHistory({ outcomes: [] });
       setSessionQueue(null);
       setSessionTaskSnapshot(null);
+    }
+    if (parentStreamPausedForChild) {
+      if (sessionChanged) {
+        prevStreamSessionIdRef.current = selectedSessionId;
+        setEvents([]);
+        const initialSnapshot = sessionsRef.current.find(
+          (s) => s.id === selectedSessionId,
+        );
+        setPendingInteractions(initialSnapshot?.pendingInteractions ?? []);
+        highestSeqRef.current = 0;
+      }
+      return;
     }
     if (selectedEndpointDegraded) {
       if (sessionChanged) {
@@ -1971,6 +2163,8 @@ export function App() {
       );
       setPendingInteractions(initialSnapshot?.pendingInteractions ?? []);
       highestSeqRef.current = 0;
+      setEventsLoading(true);
+    } else if (highestSeqRef.current === 0) {
       setEventsLoading(true);
     }
     setPeerStreamError(null);
@@ -2495,6 +2689,7 @@ export function App() {
     isAuthorized,
     selectedSessionId,
     selectedEndpointDegraded,
+    parentStreamPausedForChild,
     liveRetryNonce,
     streamRetryNonce,
     readSessionRow,
@@ -2502,6 +2697,474 @@ export function App() {
     checkAuth,
     handleDeadSelectedSession,
     applySessionQueue,
+    applySessionTaskSnapshot,
+  ]);
+
+  // Clear child navigation stack whenever the parent session or its verified
+  // owner changes (e.g. peer nodeId replacement or switching sessions).
+  const activeChildOwnerKey =
+    selectedSessionEndpointId === "local"
+      ? localNode?.nodeId
+      : selectedPeer?.nodeId;
+  useLayoutEffect(() => {
+    setChildStack((prev) => {
+      if (!prev.length) return prev;
+      const top = prev[0];
+      if (!isAuthorized || !selectedSessionId) {
+        retireChildViewKeys(prev);
+        return [];
+      }
+      if (top.parentSessionId !== selectedSessionId) {
+        retireChildViewKeys(prev);
+        return [];
+      }
+      if (
+        top.ownerNodeId &&
+        activeChildOwnerKey &&
+        top.ownerNodeId !== activeChildOwnerKey
+      ) {
+        retireChildViewKeys(prev);
+        announceStatus("Parent session is no longer available");
+        return [];
+      }
+      return prev;
+    });
+  }, [
+    isAuthorized,
+    selectedSessionId,
+    activeChildOwnerKey,
+    announceStatus,
+    retireChildViewKeys,
+  ]);
+
+  // Dedicated read-only SSE stream for the top entry of `childStack`.
+  // Active strictly while a child transcript is open; closes automatically on
+  // pop so parent SSE can resume from `highestSeqRef.current`.
+  const activeChildOwnerSessionId = activeChild?.ownerSessionId ?? null;
+  const activeChildTaskId = activeChild?.taskId ?? null;
+  useEffect(() => {
+    if (
+      !isAuthorized ||
+      !selectedSessionId ||
+      !childViewKey ||
+      !activeChildOwnerSessionId ||
+      !activeChildTaskId
+    ) {
+      prevChildViewKeyRef.current = null;
+      childHighestSeqRef.current = 0;
+      childSubscription.current = {};
+      setChildHistory({ outcomes: [] });
+      setChildReplay(null);
+      setChildEvents([]);
+      setChildTaskSnapshot(null);
+      setChildStreamError(null);
+      setChildEventsLoading(false);
+      setChildConn("offline");
+      return;
+    }
+
+    const viewChanged = prevChildViewKeyRef.current !== childViewKey;
+    if (viewChanged) {
+      prevChildViewKeyRef.current = childViewKey;
+      childHighestSeqRef.current = 0;
+      childSubscription.current = {};
+      setChildHistory({ outcomes: [] });
+      setChildEvents([]);
+      setChildTaskSnapshot(null);
+      setChildReplay({ viewKey: childViewKey, complete: false });
+      setChildEventsLoading(true);
+    }
+    if (selectedEndpointDegraded) {
+      setChildTaskSnapshot((prev) => downgradeTaskSnapshotOnDisconnect(prev));
+      setChildConn("offline");
+      setChildEventsLoading(false);
+      return;
+    }
+
+    let closed = false;
+    let source: EventSource | null = null;
+    let reconnectTimer: number | undefined;
+    let dropRetryAttempt = 0;
+    let errorRetryAttempt = 0;
+    let initialReplayDone = !viewChanged && childHighestSeqRef.current > 0;
+    const isRemote = activeChildOwnerSessionId.startsWith("ep:");
+
+    setChildStreamError(null);
+    setChildConn("reconnecting");
+
+    let batch: UnifiedEvent[] = [];
+    let batchTimer: number | undefined;
+    const flush = () => {
+      window.clearTimeout(batchTimer);
+      if (!batch.length) return;
+      const incoming = batch;
+      batch = [];
+      setChildEvents((prev) => prev.concat(incoming));
+      setChildEventsLoading(false);
+    };
+
+    const openChildStream = (afterSeq: number) => {
+      if (closed) return;
+      if (!afterSeq) {
+        initialReplayDone = false;
+      }
+      setChildReplay((prev) => ({
+        viewKey: childViewKey,
+        complete: false,
+        ...(afterSeq > 0 && prev?.viewKey === childViewKey
+          ? { replayHeadSeq: prev.replayHeadSeq }
+          : {}),
+      }));
+      let replayComplete = false;
+      let sawTaskState = false;
+      const epoch = childSubscription.current;
+      const staged: UnifiedEvent[] = [];
+      const facts: TurnOutcome[] = [];
+      let terminalPeerError = false;
+      let handledPeerError = false;
+
+      const position = readingPositions.current.get(childViewKey);
+      source = new EventSource(
+        getTaskEventsStreamUrl(
+          activeChildOwnerSessionId,
+          activeChildTaskId,
+          afterSeq,
+          position?.seq,
+          position?.key,
+          epoch.generation ? epoch.first : undefined,
+        ),
+        { withCredentials: true },
+      );
+
+      const stream = source;
+      source.onopen = () => {
+        if (!closed && stream === source) {
+          if (!isRemote) {
+            dropRetryAttempt = 0;
+            errorRetryAttempt = 0;
+          }
+          setChildStreamError(null);
+          setChildConn("connected");
+        }
+      };
+
+      const resetChild = () => {
+        if (closed || source !== stream) return;
+        closed = true;
+        activityMemory.current.delete(childViewKey);
+        childSubscription.current = {};
+        setChildHistory({ outcomes: [] });
+        window.clearTimeout(batchTimer);
+        batch = [];
+        source?.close();
+        childHighestSeqRef.current = 0;
+        setChildReplay({ viewKey: childViewKey, complete: false });
+        setChildReplayEpoch((n) => n + 1);
+        setChildEvents([]);
+        setChildTaskSnapshot((prev) => downgradeTaskSnapshotOnDisconnect(prev));
+        setChildEventsLoading(true);
+        setChildStreamRetryNonce((n) => n + 1);
+      };
+      epoch.reset = resetChild;
+
+      source.addEventListener("reset", resetChild);
+      source.addEventListener("turn_outcome", (raw: MessageEvent) => {
+        if (closed || stream !== source) return;
+        try {
+          const fact = JSON.parse(raw.data) as TurnOutcome;
+          if (!replayComplete) facts.push(fact);
+          else
+            setChildHistory((h) =>
+              childSubscription.current === epoch
+                ? mergeOutcomes(h, [fact], epoch.first)
+                : h,
+            );
+        } catch {
+          /* Ignore malformed turn_outcome payload. */
+        }
+      });
+      source.addEventListener("peer_error", (raw: MessageEvent) => {
+        if (closed || source !== stream) return;
+        try {
+          const payload = JSON.parse(raw.data) as PeerStreamErrorEvent;
+          handledPeerError = true;
+          flush();
+          setChildTaskSnapshot((prev) =>
+            downgradeTaskSnapshotOnDisconnect(prev),
+          );
+          source?.close();
+          source = null;
+
+          if (payload.code === "stream_dropped") {
+            if (selectedEndpointDegradedRef.current) {
+              setChildConn("offline");
+              setChildStreamError({
+                viewKey: childViewKey,
+                code: payload.code,
+                message: payload.message,
+              });
+              return;
+            }
+            const delay = Math.min(
+              15_000,
+              2_000 * Math.pow(2, dropRetryAttempt++),
+            );
+            setChildStreamError(null);
+            setChildConn("reconnecting");
+            reconnectTimer = window.setTimeout(() => {
+              openChildStream(childHighestSeqRef.current);
+            }, delay);
+            return;
+          }
+
+          terminalPeerError = true;
+          setChildConn("offline");
+          setChildEventsLoading(false);
+          setChildStreamError({
+            viewKey: childViewKey,
+            code: payload.code,
+            message: payload.message,
+          });
+        } catch {
+          // Ignore malformed peer_error payload.
+        }
+      });
+
+      const receive = (ev: UnifiedEvent) => {
+        epoch.first ??= ev.seq;
+        childHighestSeqRef.current = ev.seq;
+        if (initialReplayDone) {
+          setChildEvents((prev) => [...prev, ev]);
+        } else {
+          batch.push(ev);
+          if (batch.length === 1) {
+            batchTimer = window.setTimeout(flush, 1500);
+          }
+        }
+      };
+
+      source.addEventListener("event", (raw: MessageEvent) => {
+        if (closed || source !== stream) return;
+        let ev: UnifiedEvent;
+        try {
+          ev = JSON.parse(raw.data);
+        } catch {
+          return;
+        }
+        if (
+          !Number.isSafeInteger(ev?.seq) ||
+          ev.seq <= (staged.at(-1)?.seq ?? childHighestSeqRef.current)
+        ) {
+          return;
+        }
+        if (afterSeq && !replayComplete) staged.push(ev);
+        else receive(ev);
+      });
+
+      source.addEventListener("task_state", (raw: MessageEvent) => {
+        if (closed || source !== stream) return;
+        try {
+          const snapshot = JSON.parse(raw.data) as SessionTaskSnapshot;
+          if (
+            snapshot &&
+            typeof snapshot.sessionId === "string" &&
+            typeof snapshot.generation === "string" &&
+            typeof snapshot.revision === "number" &&
+            snapshot.counts &&
+            Array.isArray(snapshot.tasks)
+          ) {
+            sawTaskState = true;
+            setChildTaskSnapshot((prev) =>
+              mergeSessionTaskSnapshot(prev, snapshot),
+            );
+          }
+        } catch {
+          // Ignore malformed task_state payload.
+        }
+      });
+
+      source.addEventListener("replay_complete", (raw: MessageEvent) => {
+        if (closed || source !== stream) return;
+        let marker: {
+          sessionId?: string;
+          generation?: string;
+          outcomePages?: boolean;
+        };
+        try {
+          marker = raw.data ? (JSON.parse(raw.data) ?? {}) : {};
+        } catch {
+          return;
+        }
+        const gen =
+          (typeof marker.generation === "string" &&
+            marker.generation.length <= 128 &&
+            marker.generation) ||
+          undefined;
+        if (
+          afterSeq &&
+          (gen !== epoch.generation ||
+            (gen && !epoch.first) ||
+            (epoch.outcomePages && marker.outcomePages !== true))
+        ) {
+          resetChild();
+          return;
+        }
+        epoch.generation = gen;
+        epoch.outcomePages = marker.outcomePages === true;
+        replayComplete = true;
+        for (const item of staged) receive(item);
+        staged.length = 0;
+        setChildHistory((h) =>
+          childSubscription.current === epoch
+            ? mergeOutcomes(
+                {
+                  generation: gen,
+                  outcomePages: !!gen && marker.outcomePages === true,
+                  outcomes: afterSeq && h.generation === gen ? h.outcomes : [],
+                },
+                facts,
+                epoch.first,
+              )
+            : h,
+        );
+        flush();
+        const wasInitialReplay = !initialReplayDone;
+        initialReplayDone = true;
+        if (!sawTaskState) {
+          setChildTaskSnapshot(null);
+        }
+        setChildEventsLoading(false);
+        const replayHead = childHighestSeqRef.current;
+        setChildReplay((prev) => ({
+          viewKey: childViewKey,
+          complete: true,
+          replayHeadSeq:
+            !wasInitialReplay && prev?.viewKey === childViewKey
+              ? (prev.replayHeadSeq ?? replayHead)
+              : replayHead,
+        }));
+        dropRetryAttempt = 0;
+        errorRetryAttempt = 0;
+      });
+
+      source.onerror = () => {
+        if (
+          closed ||
+          source !== stream ||
+          terminalPeerError ||
+          handledPeerError
+        ) {
+          return;
+        }
+        flush();
+        setChildTaskSnapshot((prev) => downgradeTaskSnapshotOnDisconnect(prev));
+        if (selectedEndpointDegradedRef.current) {
+          setChildConn("offline");
+          setChildEventsLoading(false);
+          source?.close();
+          source = null;
+          return;
+        }
+        source?.close();
+        source = null;
+
+        const scheduleRetry = () => {
+          if (
+            closed ||
+            terminalPeerError ||
+            selectedEndpointDegradedRef.current
+          ) {
+            return;
+          }
+          const delay = isRemote
+            ? Math.min(15_000, 2_000 * Math.pow(2, errorRetryAttempt++))
+            : 2_000;
+          setChildConn("reconnecting");
+          reconnectTimer = window.setTimeout(() => {
+            openChildStream(childHighestSeqRef.current);
+          }, delay);
+        };
+
+        // Probe once via JSON GET to surface 404/501/403 instead of spinning forever.
+        const probeUrl = `/api/v1/sessions/${encodeURIComponent(activeChildOwnerSessionId)}/tasks/${encodeURIComponent(activeChildTaskId)}/events?turnLimit=1&includeNotices=1`;
+        void fetch(probeUrl, {
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+        })
+          .then(async (res) => {
+            if (closed) return;
+            if (res.ok) {
+              scheduleRetry();
+              return;
+            }
+            let message = `Request failed (${res.status})`;
+            let code: string | undefined;
+            try {
+              const body = (await res.json()) as {
+                message?: string;
+                code?: string;
+              };
+              if (body.message) message = body.message;
+              if (body.code) code = body.code;
+            } catch {
+              // Ignore body parse failure.
+            }
+            if (res.status === 401) {
+              void checkAuth();
+              return;
+            }
+            if (
+              res.status === 404 ||
+              res.status === 501 ||
+              res.status === 403 ||
+              res.status === 502 ||
+              res.status === 503
+            ) {
+              terminalPeerError = true;
+              setChildConn("offline");
+              setChildEventsLoading(false);
+              setChildStreamError({
+                viewKey: childViewKey,
+                code:
+                  code ??
+                  (res.status === 501
+                    ? "endpoint_feature_unsupported"
+                    : res.status === 404
+                      ? "task_not_found"
+                      : "endpoint_unreachable"),
+                message,
+              });
+              return;
+            }
+            scheduleRetry();
+          })
+          .catch(() => {
+            scheduleRetry();
+          });
+      };
+    };
+
+    openChildStream(childHighestSeqRef.current);
+
+    return () => {
+      if (!closed && activeChildRef.current?.viewKey === childViewKey) flush();
+      else window.clearTimeout(batchTimer);
+      closed = true;
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+      }
+      source?.close();
+    };
+  }, [
+    isAuthorized,
+    selectedSessionId,
+    childViewKey,
+    activeChildOwnerSessionId,
+    activeChildTaskId,
+    selectedEndpointDegraded,
+    liveRetryNonce,
+    childStreamRetryNonce,
+    checkAuth,
   ]);
 
   const handleSelectNewChatEndpoint = useCallback(
@@ -2666,11 +3329,96 @@ export function App() {
           prev && prev.sessionId === sessionId ? prev : null,
         );
       }
+      if (childStackRef.current.length > 0) {
+        retireChildViewKeys(childStackRef.current);
+        childStackRef.current = [];
+        setChildStack([]);
+        if (
+          sessionId === selectedSessionIdRef.current &&
+          window.history.state?.podiumChild
+        ) {
+          window.history.back();
+        }
+      }
       selectedSessionIdRef.current = sessionId;
       setSelectedSessionId(sessionId);
       dismissSessionOsNotifications(sessionId);
     },
-    [dismissSessionOsNotifications],
+    [dismissSessionOsNotifications, retireChildViewKeys],
+  );
+
+  const handleToggleShowSubagents = useCallback(() => {
+    const next = !showSubagentsRef.current;
+    showSubagentsRef.current = next;
+    setShowSubagents(next);
+    if (!next) {
+      setSessions((prev) =>
+        prev.filter(
+          (s) =>
+            !isConfirmedSubagentSession(s) ||
+            s.id === selectedSessionIdRef.current,
+        ),
+      );
+      return;
+    }
+    void loadInitialData();
+  }, [loadInitialData]);
+
+  const handleSelectSubagentSession = useCallback(
+    (child: UnifiedSession) => {
+      const parentId = child.lineage?.parentSessionId;
+      if (!parentId) {
+        handleSelectSession(child.id);
+        return;
+      }
+      setPendingTarget(undefined);
+      draftNavEpochRef.current += 1;
+      pendingForkRef.current = null;
+      setNewChatView(hasNewChatPrompt.current ? "list" : "closed");
+      if (!hasNewChatPrompt.current) setRestoredDraft(null);
+      if (parentId !== selectedSessionIdRef.current) {
+        setSessionConfigOptions(null);
+        setOptimisticUserMessage((prev) =>
+          prev && prev.sessionId === parentId ? prev : null,
+        );
+      }
+      if (childStackRef.current.length > 0) {
+        retireChildViewKeys(childStackRef.current);
+      }
+      selectedSessionIdRef.current = parentId;
+      setSelectedSessionId(parentId);
+      dismissSessionOsNotifications(parentId);
+      const taskId =
+        child.lineage?.taskId || safeChildTaskIdFallback(child.nativeId);
+      const owner = resolveOwnerForSession(parentId);
+      const viewKey = `${parentId}::task:${taskId}:${++childViewSeqRef.current}`;
+      setChildStack([
+        {
+          viewKey,
+          parentSessionId: parentId,
+          ownerNodeId: owner.ownerNodeId,
+          ownerSessionId: parentId,
+          taskId,
+          label: child.lineage?.label?.trim() || child.title,
+          ...(child.title &&
+          child.lineage?.label &&
+          child.title !== child.lineage.label
+            ? { detail: child.title }
+            : {}),
+          childSessionId: child.id,
+          ...(child.lineage?.spawnCallId
+            ? { originCallId: child.lineage.spawnCallId }
+            : {}),
+          fallbackJumpToOriginCall: true,
+        },
+      ]);
+    },
+    [
+      handleSelectSession,
+      dismissSessionOsNotifications,
+      resolveOwnerForSession,
+      retireChildViewKeys,
+    ],
   );
 
   const goToPending = () => {
@@ -2801,6 +3549,17 @@ export function App() {
   );
   const loadedToolCallIds = useMemo(() => {
     const ids = new Set<string>();
+    if (activeChild) {
+      if (childReplay?.viewKey !== activeChild.viewKey) {
+        return ids;
+      }
+      for (const ev of childEvents) {
+        if (ev.type === "tool_call") {
+          ids.add(ev.callId);
+        }
+      }
+      return ids;
+    }
     if (!selectedSessionId || transcriptReplay?.id !== selectedSessionId) {
       return ids;
     }
@@ -2810,13 +3569,21 @@ export function App() {
       }
     }
     return ids;
-  }, [selectedSessionId, transcriptReplay?.id, events]);
+  }, [
+    activeChild,
+    childReplay?.viewKey,
+    childEvents,
+    selectedSessionId,
+    transcriptReplay?.id,
+    events,
+  ]);
   const handleJumpToCallFromDrawer = useCallback(
     (callId: string) => {
-      if (!selectedSessionId) return;
+      const targetKey = activeChildRef.current?.viewKey ?? selectedSessionId;
+      if (!targetKey) return;
       setJumpToCallRequest({
         id: ++jumpToCallSeqRef.current,
-        sessionId: selectedSessionId,
+        sessionId: targetKey,
         callId,
       });
     },
@@ -2832,6 +3599,160 @@ export function App() {
     },
     [selectedSessionId],
   );
+  const openTaskTranscript = useCallback(
+    (
+      target: TaskTranscriptTarget,
+      options?: { fromActivityDrawer?: boolean },
+    ) => {
+      if (!selectedSessionId) return;
+      setActivityDrawer(null);
+      if (preview.current) {
+        if (
+          window.history.state?.podiumPreview &&
+          childStackRef.current.length === 0
+        ) {
+          // Opening the first child transcript directly from a covering
+          // ResourcePreview replaces the preview sentinel with the child
+          // sentinel in place so we do not trigger an asynchronous
+          // `history.back()` that would race with the newly pushed child view.
+          // When already inside a child view (`childStack.length > 0`), a
+          // `podiumChild` sentinel already sits beneath `podiumPreview`, so a
+          // normal `preview.close(false)` unwinds cleanly onto it without
+          // stacking two consecutive `podiumChild` entries.
+          const state = { ...window.history.state };
+          delete state.podiumPreview;
+          state.podiumChild = true;
+          window.history.replaceState(state, "", window.location.href);
+          preview.close(false, { skipHistoryBack: true });
+        } else {
+          preview.close(false);
+        }
+      }
+      const owner = resolveOwnerForSession(selectedSessionId);
+      setChildStack((prev) => {
+        if (prev.length >= MAX_CHILD_STACK_DEPTH) {
+          return prev;
+        }
+        const top = prev.at(-1);
+        const ownerSessionId = top
+          ? (top.childSessionId ?? top.ownerSessionId)
+          : selectedSessionId;
+        const viewKey = `${selectedSessionId}::task:${ownerSessionId}:${target.taskId}:${++childViewSeqRef.current}`;
+        return [
+          ...prev,
+          {
+            viewKey,
+            parentSessionId: selectedSessionId,
+            ownerNodeId: top?.ownerNodeId ?? owner.ownerNodeId,
+            ownerSessionId,
+            taskId: target.taskId,
+            label: target.label,
+            ...(target.detail ? { detail: target.detail } : {}),
+            ...(target.childSessionId
+              ? { childSessionId: target.childSessionId }
+              : {}),
+            ...(target.originCallId
+              ? { originCallId: target.originCallId }
+              : {}),
+            ...(options?.fromActivityDrawer && prev.length === 0
+              ? { fallbackJumpToOriginCall: true }
+              : {}),
+          },
+        ];
+      });
+    },
+    [selectedSessionId, preview, resolveOwnerForSession],
+  );
+  const handleOpenTaskTranscriptFromInline = useCallback(
+    (target: TaskTranscriptTarget) => openTaskTranscript(target),
+    [openTaskTranscript],
+  );
+  const handleOpenTaskTranscriptFromDrawer = useCallback(
+    (target: TaskTranscriptTarget) =>
+      openTaskTranscript(target, { fromActivityDrawer: true }),
+    [openTaskTranscript],
+  );
+  const popChildFromHistory = useCallback(() => {
+    setActivityDrawer(null);
+    const currentStack = childStackRef.current;
+    if (!currentStack.length) return;
+    const popped = currentStack[currentStack.length - 1];
+    retireChildViewKeys([popped]);
+    const leavingRoot = currentStack.length === 1 ? currentStack[0] : undefined;
+    const nextStack = currentStack.slice(0, -1);
+    setChildStack(nextStack);
+    if (
+      leavingRoot &&
+      leavingRoot.fallbackJumpToOriginCall &&
+      leavingRoot.originCallId &&
+      !readingPositions.current.has(leavingRoot.parentSessionId)
+    ) {
+      setJumpToCallRequest({
+        id: ++jumpToCallSeqRef.current,
+        sessionId: leavingRoot.parentSessionId,
+        callId: leavingRoot.originCallId,
+      });
+    }
+  }, [retireChildViewKeys]);
+  const handlePopChild = useCallback(() => {
+    if (window.history.state?.podiumChild) {
+      window.history.back();
+      return;
+    }
+    popChildFromHistory();
+  }, [popChildFromHistory]);
+  const handlePopChildToDepth = useCallback(
+    (targetDepth: number) => {
+      setActivityDrawer(null);
+      const currentStack = childStackRef.current;
+      if (targetDepth <= 0) {
+        const rootEntry = currentStack[0];
+        retireChildViewKeys(currentStack);
+        childStackRef.current = [];
+        setChildStack([]);
+        if (window.history.state?.podiumChild) {
+          window.history.back();
+        }
+        if (
+          rootEntry &&
+          rootEntry.fallbackJumpToOriginCall &&
+          rootEntry.originCallId &&
+          !readingPositions.current.has(rootEntry.parentSessionId)
+        ) {
+          setJumpToCallRequest({
+            id: ++jumpToCallSeqRef.current,
+            sessionId: rootEntry.parentSessionId,
+            callId: rootEntry.originCallId,
+          });
+        }
+        return;
+      }
+      if (targetDepth < currentStack.length) {
+        retireChildViewKeys(currentStack.slice(targetDepth));
+        setChildStack(currentStack.slice(0, targetDepth));
+      }
+    },
+    [retireChildViewKeys],
+  );
+  const handleReturnToParent = useCallback(() => {
+    if (
+      childStackRef.current.length === 1 &&
+      window.history.state?.podiumChild
+    ) {
+      window.history.back();
+      return;
+    }
+    handlePopChildToDepth(0);
+  }, [handlePopChildToDepth]);
+  const childHistoryControl = useMemo(
+    () => ({
+      depth: childStack.length,
+      pop: () => {
+        popChildFromHistory();
+      },
+    }),
+    [childStack.length, popChildFromHistory],
+  );
   const handleBackMobile = useSessionHistory(
     selectedSessionId,
     isCreatingChat,
@@ -2839,6 +3760,7 @@ export function App() {
     handleStartNewChat,
     showSessionList,
     preview,
+    childHistoryControl,
   );
   const handleBackMobileRef = useRef(handleBackMobile);
   handleBackMobileRef.current = handleBackMobile;
@@ -3564,6 +4486,9 @@ export function App() {
     setForkFallbackError(null);
     setActivityDrawer(null);
     setJumpToCallRequest(null);
+    setChildStack([]);
+    setShowSubagents(false);
+    showSubagentsRef.current = false;
     // Remove ONLY this browser's Podium-owned push subscription while the session cookie is still valid.
     try {
       let currentDeviceSubId =
@@ -4892,11 +5817,29 @@ export function App() {
   // Selection changes before the new stream replaces the previous transcript.
   const currentHistory = transcriptReplay?.id === selectedSessionId;
   const replayComplete = currentHistory && !!transcriptReplay?.complete;
+  const currentChildHistory =
+    Boolean(activeChild) && childReplay?.viewKey === activeChild?.viewKey;
+  const childReplayComplete =
+    currentChildHistory && Boolean(childReplay?.complete);
   const selectedPeerOffline = Boolean(
     selectedPeer && isEndpointOffline(selectedPeer),
   );
-  const streamError =
-    selectedRow && selectedPeerOffline
+  const streamError = activeChild
+    ? selectedRow && selectedPeerOffline
+      ? null
+      : childStreamError?.viewKey === activeChild.viewKey
+        ? {
+            code: childStreamError.code,
+            message: childStreamError.message,
+          }
+        : !selectedRow && selectedEndpointDegraded
+          ? {
+              code: selectedPeer?.status ?? "unreachable",
+              message:
+                selectedPeer?.lastError || "The remote host is unavailable.",
+            }
+          : null
+    : selectedRow && selectedPeerOffline
       ? null
       : peerStreamError?.sessionId === selectedSessionId
         ? peerStreamError
@@ -4908,7 +5851,7 @@ export function App() {
             }
           : null;
   const startup = useSessionStartup({
-    sessionId: isAuthorized ? selectedSessionId : null,
+    sessionId: isAuthorized && !activeChild ? selectedSessionId : null,
     replayEpoch,
     paused: selectedEndpointDegraded || !!streamError,
     ready:
@@ -4919,8 +5862,8 @@ export function App() {
     progress: startupProgress,
     refresh: refreshLiveSession,
   });
-  const earlierTurns = useEarlierTurns(
-    isAuthorized && replayComplete ? selectedSessionId : null,
+  const parentEarlierTurns = useEarlierTurns(
+    isAuthorized && !activeChild && replayComplete ? selectedSessionId : null,
     events[0]?.seq,
     setEvents,
     handleSessionError,
@@ -4928,6 +5871,117 @@ export function App() {
     pageArrived,
     retireStream,
   );
+  const handleChildEarlierError = useCallback(
+    (_viewKey: string, error: unknown) => {
+      if (isAuthOrOriginError(error)) {
+        void checkAuth();
+      }
+    },
+    [checkAuth],
+  );
+  const childEarlierTaskTarget = useMemo(
+    () =>
+      activeChild
+        ? {
+            ownerSessionId: activeChild.ownerSessionId,
+            taskId: activeChild.taskId,
+          }
+        : null,
+    [activeChild?.ownerSessionId, activeChild?.taskId],
+  );
+  const childEarlierTurns = useEarlierTurns(
+    isAuthorized && activeChild && childReplayComplete
+      ? activeChild.viewKey
+      : null,
+    childEvents[0]?.seq,
+    setChildEvents,
+    handleChildEarlierError,
+    childHistory.outcomePages ? childHistory.generation : undefined,
+    childPageArrived,
+    retireChildStream,
+    childEarlierTaskTarget,
+  );
+  const activeEarlierTurns = activeChild
+    ? childEarlierTurns
+    : parentEarlierTurns;
+
+  const activeChildParentFallbackState = useMemo<
+    "running" | "terminal" | "unknown"
+  >(() => {
+    if (
+      !activeChild ||
+      childStack.length !== 1 ||
+      sessionTaskSnapshot?.sessionId !== selectedSessionId
+    ) {
+      return "unknown";
+    }
+    const matchingTask = sessionTaskSnapshot.tasks.find(
+      (t) =>
+        t.id === activeChild.taskId ||
+        (activeChild.childSessionId &&
+          t.childSessionId === activeChild.childSessionId),
+    );
+    if (!matchingTask) return "unknown";
+    if (
+      matchingTask.state === "running" &&
+      matchingTask.stateEvidence === "runtime"
+    ) {
+      return "running";
+    }
+    if (
+      matchingTask.state === "completed" ||
+      matchingTask.state === "failed" ||
+      matchingTask.state === "cancelled" ||
+      matchingTask.state === "idle"
+    ) {
+      return "terminal";
+    }
+    return "unknown";
+  }, [activeChild, childStack.length, sessionTaskSnapshot, selectedSessionId]);
+  const childLiveStatus = useMemo(
+    () =>
+      activeChild
+        ? deriveChildLiveStatusFromEvents(
+            currentChildHistory ? childEvents : [],
+            activeChildParentFallbackState,
+            childReplay?.viewKey === activeChild.viewKey
+              ? childReplay.replayHeadSeq
+              : undefined,
+          )
+        : "idle",
+    [
+      activeChild,
+      currentChildHistory,
+      childEvents,
+      activeChildParentFallbackState,
+      childReplay,
+    ],
+  );
+  const childViewProps = useMemo<ChildTranscriptViewProps | undefined>(() => {
+    if (!activeChild || !selectedSession) return undefined;
+    return {
+      viewKey: activeChild.viewKey,
+      parentTitle: selectedSession.title,
+      breadcrumbs: childStack.map((entry, idx) => ({
+        label: entry.label,
+        depth: idx + 1,
+      })),
+      label: activeChild.label,
+      detail: activeChild.detail,
+      liveStatus: childLiveStatus,
+      onPopChild: handlePopChild,
+      onPopToDepth: handlePopChildToDepth,
+      onReturnToParent: handleReturnToParent,
+    };
+  }, [
+    activeChild,
+    selectedSession,
+    childStack,
+    childLiveStatus,
+    handlePopChild,
+    handlePopChildToDepth,
+    handleReturnToParent,
+  ]);
 
   if (!authStatus) {
     return (
@@ -5014,6 +6068,13 @@ export function App() {
             selectedEndpointFilter={selectedEndpointFilter}
             onSelectEndpointFilter={setSelectedEndpointFilter}
             selectedSessionId={selectedSessionId}
+            viewedSessionId={
+              isCreatingChat || childStack.length > 0 ? null : selectedSessionId
+            }
+            showSubagents={showSubagents}
+            onToggleShowSubagents={handleToggleShowSubagents}
+            activeChildSessionId={activeChild?.childSessionId ?? null}
+            onSelectSubagentSession={handleSelectSubagentSession}
             isCreatingChat={isCreatingChat}
             selectedAgent={selectedSidebarAgent}
             onSelectAgentFilter={setSelectedSidebarAgent}
@@ -5120,29 +6181,65 @@ export function App() {
                     : null
                 }
                 configOptionsLoading={configOptionsLoading}
-                events={currentHistory ? events : []}
-                history={currentHistory ? history : undefined}
+                events={
+                  activeChild
+                    ? currentChildHistory
+                      ? childEvents
+                      : []
+                    : currentHistory
+                      ? events
+                      : []
+                }
+                history={
+                  activeChild
+                    ? currentChildHistory
+                      ? childHistory
+                      : undefined
+                    : currentHistory
+                      ? history
+                      : undefined
+                }
                 readingPositions={readingPositions.current}
                 activityMemory={activityMemory.current}
-                replayEpoch={replayEpoch}
+                replayEpoch={activeChild ? childReplayEpoch : replayEpoch}
                 previewCovering={preview.covering}
-                earlierTurns={earlierTurns}
-                replayComplete={replayComplete}
-                startup={startup.phase}
+                earlierTurns={activeEarlierTurns}
+                replayComplete={
+                  activeChild ? childReplayComplete : replayComplete
+                }
+                startup={activeChild ? undefined : startup.phase}
                 optimisticUserText={
+                  !activeChild &&
                   optimisticUserMessage?.sessionId === selectedSessionId
                     ? optimisticUserMessage.text
                     : null
                 }
-                pendingInteractions={currentHistory ? pendingInteractions : []}
-                loading={!currentHistory || eventsLoading}
-                connectionState={selectedSessionId ? sessionConn : globalConn}
+                pendingInteractions={
+                  activeChild ? [] : currentHistory ? pendingInteractions : []
+                }
+                loading={
+                  activeChild
+                    ? !currentChildHistory || childEventsLoading
+                    : !currentHistory || eventsLoading
+                }
+                connectionState={
+                  activeChild
+                    ? childConn
+                    : selectedSessionId
+                      ? sessionConn
+                      : globalConn
+                }
                 globalConnectionState={globalConn}
                 podiumSettings={podiumSettings}
                 resolvedTheme={resolvedTheme}
                 hasRemoteEndpoints={endpoints.length > 0}
                 streamError={streamError}
                 onRetryStream={() => {
+                  if (activeChild) {
+                    setChildStreamError(null);
+                    setChildStreamRetryNonce((n) => n + 1);
+                    return;
+                  }
                   if (selectedEndpointDegraded && selectedPeer) {
                     const epId = selectedPeer.id;
                     const sessionId = selectedSessionId;
@@ -5271,15 +6368,19 @@ export function App() {
                 onRefreshSession={handleRefreshSelectedSession}
                 onSendMessage={handleSendMessage}
                 sessionQueue={
-                  sessionQueue?.sessionId === selectedSessionId
+                  !activeChild && sessionQueue?.sessionId === selectedSessionId
                     ? sessionQueue
                     : null
                 }
                 taskSnapshot={
-                  sessionTaskSnapshot?.sessionId === selectedSessionId
-                    ? sessionTaskSnapshot
-                    : null
+                  activeChild
+                    ? childTaskSnapshot
+                    : sessionTaskSnapshot?.sessionId === selectedSessionId
+                      ? sessionTaskSnapshot
+                      : null
                 }
+                childView={childViewProps}
+                onOpenTaskTranscript={handleOpenTaskTranscriptFromInline}
                 activityDrawerOpen={activityDrawerOpen}
                 onToggleActivityDrawer={handleToggleActivityDrawer}
                 onOpenActivityDrawer={handleOpenActivityDrawer}
@@ -5307,26 +6408,35 @@ export function App() {
         {activityDrawerOpen &&
           selectedSession &&
           (() => {
-            const activeTaskSnapshot =
-              sessionTaskSnapshot?.sessionId === selectedSession.id
+            const activeTaskSnapshot = activeChild
+              ? childTaskSnapshot
+              : sessionTaskSnapshot?.sessionId === selectedSession.id
                 ? sessionTaskSnapshot
                 : null;
             return (
               <ActivityDrawer
                 open={activityDrawerOpen}
                 session={selectedSession}
+                subtitle={activeChild?.label}
+                isChildView={Boolean(activeChild)}
                 taskSnapshot={activeTaskSnapshot}
-                pendingInteractions={currentHistory ? pendingInteractions : []}
+                pendingInteractions={
+                  activeChild ? [] : currentHistory ? pendingInteractions : []
+                }
                 loadedToolCallIds={loadedToolCallIds}
                 runtimeLive={
                   ownerReady &&
                   globalConn === "connected" &&
-                  (activeTaskSnapshot === null || sessionConn === "connected")
+                  (activeChild
+                    ? childConn === "connected"
+                    : activeTaskSnapshot === null ||
+                      sessionConn === "connected")
                 }
                 returnFocusTo={activityDrawer?.triggerEl}
                 onClose={() => setActivityDrawer(null)}
                 onJumpToCall={handleJumpToCallFromDrawer}
                 onJumpToInteraction={handleJumpToInteractionFromDrawer}
+                onOpenTaskTranscript={handleOpenTaskTranscriptFromDrawer}
               />
             );
           })()}

@@ -11,9 +11,11 @@ import { logger } from "../../utils/logger";
 import {
   ManagedBackgroundTaskTracker,
   PHASE1_TASK_CAPABILITIES,
+  READ_ONLY_SUBAGENT_CAPABILITIES,
   SessionTaskProjectionStore,
   activitySummariesEqual,
   deriveSessionActivitySummary,
+  isConfirmedSubagentSession,
   sanitizeTaskId,
   truncateTaskMultiline,
   truncateTaskSingleLine,
@@ -57,6 +59,7 @@ import {
   type SessionConfigOptions,
   type SessionControlMode,
   type SessionDelta,
+  type SessionLineage,
   type SessionLockState,
   type SessionQueueSnapshot,
   type SessionStatus,
@@ -704,6 +707,7 @@ interface RolloutMeta {
   config?: SessionConfig;
   hasTurnContext: boolean;
   forkedFromId?: string;
+  lineage?: SessionLineage;
   agentLabel?: string;
   diskUnknownCount?: number;
 }
@@ -1099,6 +1103,52 @@ function extractCodexSubagentLabel(
   return nickname || agentPath || undefined;
 }
 
+function extractCodexSubagentLineage(
+  payload: Record<string, unknown>,
+  source: string,
+): SessionLineage | undefined {
+  const subagent = asRecord(asRecord(payload.source)?.subagent);
+  const spawn = asRecord(subagent?.thread_spawn);
+  if (source !== "subagent" && !subagent && !spawn) {
+    return undefined;
+  }
+  const rawParentId =
+    asString(payload.parent_thread_id)?.trim() ||
+    asString(spawn?.parent_thread_id)?.trim();
+  const parentSessionId =
+    rawParentId && isSafeNativeId(rawParentId)
+      ? makeSessionId("codex", rawParentId)
+      : undefined;
+  const label = extractCodexSubagentLabel(payload);
+  const agentPath =
+    asString(payload.agent_path)?.trim() || asString(spawn?.agent_path)?.trim();
+  const rawDepth = spawn?.depth ?? payload.depth;
+  const depth =
+    typeof rawDepth === "number" &&
+    Number.isInteger(rawDepth) &&
+    rawDepth >= 1 &&
+    rawDepth <= 64
+      ? rawDepth
+      : undefined;
+  return {
+    ...(parentSessionId ? { parentSessionId } : {}),
+    relation: "subagent",
+    ...(label ? { label: truncateTaskSingleLine(label, 160) } : {}),
+    ...(agentPath ? { agentPath: truncateTaskSingleLine(agentPath, 256) } : {}),
+    ...(depth !== undefined ? { depth } : {}),
+  };
+}
+
+function extractCodexSubagentHistoryStartOrdinal(
+  payload: Record<string, unknown>,
+): number | undefined {
+  const raw = payload.subagent_history_start_ordinal;
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
+    return raw;
+  }
+  return undefined;
+}
+
 const CODEX_COLLAB_COMPANION_TOOLS = new Set([
   "list_agents",
   "wait_agent",
@@ -1334,16 +1384,35 @@ function isoFromEpochMs(raw: unknown): string | undefined {
   return new Date(ms).toISOString();
 }
 
-function extractCodexAgentMessagePayload(raw: string): string | undefined {
+function hasCodexDelegationEnvelope(raw: string): boolean {
+  const normalized = raw.replace(/\r\n/g, "\n").trim();
+  const typeMatch = /^Message Type:\s*([A-Z0-9_-]+)/im.exec(normalized);
+  if (typeMatch) {
+    const msgType = typeMatch[1].toUpperCase();
+    return (
+      msgType === "NEW_TASK" ||
+      msgType === "FOLLOW_UP" ||
+      msgType === "USER_INPUT" ||
+      msgType === "TASK" ||
+      msgType === "MESSAGE"
+    );
+  }
+  return /\nPayload:\s*\n[\s\S]+$/i.test(normalized);
+}
+
+function extractCodexAgentMessagePayload(
+  raw: string,
+  maxLength = 2000,
+): string | undefined {
   const normalized = raw.replace(/\r\n/g, "\n").trim();
   if (!normalized) {
     return undefined;
   }
   const payloadMatch = /\nPayload:\s*\n([\s\S]+)$/i.exec(normalized);
-  if (payloadMatch?.[1]) {
-    return truncateTaskMultiline(payloadMatch[1], 2000);
-  }
-  return truncateTaskMultiline(normalized, 2000);
+  const body = payloadMatch?.[1] ?? normalized;
+  return maxLength === Infinity
+    ? body.trim() || undefined
+    : truncateTaskMultiline(body, maxLength);
 }
 
 function extractYieldedCodexProcessIds(rawOutput: unknown): string[] {
@@ -1448,6 +1517,9 @@ export class CodexRolloutNormalizer {
   private hasTurnContextFlag = false;
   private turnContextCount = 0;
   private forkedFromId: string | undefined;
+  private lineage: SessionLineage | undefined;
+  private subagentHistoryStartOrdinal: number | undefined;
+  private nextRecordOrdinal = 0;
   private currentTurnId: string | undefined;
   private readonly started = new Map<string | undefined, number>();
   private ambiguousStart = false;
@@ -1533,6 +1605,13 @@ export class CodexRolloutNormalizer {
       return [];
     }
 
+    const explicitOrdinal =
+      typeof record.ordinal === "number" && Number.isFinite(record.ordinal)
+        ? record.ordinal
+        : undefined;
+    const recordOrdinal = explicitOrdinal ?? this.nextRecordOrdinal;
+    this.nextRecordOrdinal = recordOrdinal + 1;
+
     const recordType = asString(record.type);
     const ts = asString(record.timestamp) ?? this.updatedAt;
     if (ts) {
@@ -1542,6 +1621,10 @@ export class CodexRolloutNormalizer {
     if (!payload) {
       return [];
     }
+
+    const skipCopiedParentHistory =
+      this.subagentHistoryStartOrdinal !== undefined &&
+      recordOrdinal < this.subagentHistoryStartOrdinal;
 
     switch (recordType) {
       case "session_meta":
@@ -1568,8 +1651,14 @@ export class CodexRolloutNormalizer {
         return [];
       }
       case "event_msg":
+        if (skipCopiedParentHistory) {
+          return [];
+        }
         return this.handleEventMsg(payload, ts, asString(record.timestamp));
       case "response_item":
+        if (skipCopiedParentHistory) {
+          return [];
+        }
         return this.handleResponseItem(payload, ts, asString(record.timestamp));
       default:
         return [];
@@ -1629,11 +1718,16 @@ export class CodexRolloutNormalizer {
     const updatedIso =
       mtimeMs > 0 ? new Date(mtimeMs).toISOString() : this.updatedAt;
     const sessionConfig = mergeConfigValues(this.config);
+    const isSubagent =
+      this.source === "subagent" || this.lineage?.relation === "subagent";
     return {
       id: makeSessionId("codex", this.nativeId),
       agentId: "codex",
       nativeId: this.nativeId,
-      title: this.title || "Untitled Codex Session",
+      title:
+        this.title ||
+        (isSubagent ? this.lineage?.label : undefined) ||
+        "Untitled Codex Session",
       ...(this.questionId ? { observedRequestId: this.questionId } : {}),
       cwd: this.cwd,
       source: this.source,
@@ -1642,11 +1736,14 @@ export class CodexRolloutNormalizer {
       ...((status === "running" || this.questionId) && this.currentTurnId
         ? { activeTurnId: this.currentTurnId }
         : {}),
-      capabilities: { ...READ_ONLY_CODEX_CAPABILITIES },
+      capabilities: isSubagent
+        ? { ...READ_ONLY_SUBAGENT_CAPABILITIES }
+        : { ...READ_ONLY_CODEX_CAPABILITIES },
       ...(sessionConfig ? { config: sessionConfig } : {}),
       ...(this.forkedFromId
         ? { forkedFrom: makeSessionId("codex", this.forkedFromId) }
         : {}),
+      ...(this.lineage ? { lineage: { ...this.lineage } } : {}),
       createdAt: this.createdAt,
       updatedAt: updatedIso,
     };
@@ -1669,6 +1766,12 @@ export class CodexRolloutNormalizer {
       payload.originator,
       payload.thread_source,
     );
+    const rawLineage = extractCodexSubagentLineage(payload, this.source);
+    this.lineage = rawLineage
+      ? { ...rawLineage, taskId: sanitizeTaskId("sub", this.nativeId) }
+      : undefined;
+    this.subagentHistoryStartOrdinal =
+      extractCodexSubagentHistoryStartOrdinal(payload);
     const created = asString(payload.timestamp) ?? ts;
     if (created) {
       this.createdAt = created;
@@ -2293,6 +2396,7 @@ export class CodexRolloutNormalizer {
         ? {
             taskId: sanitizeTaskId("sub", childThreadId),
             kind: "subagent",
+            openTranscript: true,
             childSessionId: makeSessionId("codex", childThreadId),
           }
         : undefined;
@@ -2311,6 +2415,7 @@ export class CodexRolloutNormalizer {
 
     if (itemType === "agent_message") {
       const author = asString(payload.author)?.trim();
+      const recipient = asString(payload.recipient)?.trim();
       const childThreadId = author
         ? this.agentPathToChildThread.get(author)
         : undefined;
@@ -2321,6 +2426,56 @@ export class CodexRolloutNormalizer {
         const summary = extractCodexAgentMessagePayload(rawText);
         if (existing && summary) {
           existing.resultSummary = summary;
+        }
+        return [];
+      }
+      const isSubagent =
+        this.source === "subagent" || this.lineage?.relation === "subagent";
+      const selfPath = this.lineage?.agentPath?.trim();
+      const rawText = extractTextFromContent(payload.content, "user");
+      const delegatedPayload = extractCodexAgentMessagePayload(
+        rawText,
+        Infinity,
+      );
+      const isSelfOrDescendantAuthor = Boolean(
+        selfPath &&
+        author &&
+        (author === selfPath || author.startsWith(`${selfPath}/`)),
+      );
+      const addressedToSelf =
+        isSubagent &&
+        !isSelfOrDescendantAuthor &&
+        (selfPath
+          ? !recipient || recipient === selfPath
+          : hasCodexDelegationEnvelope(rawText) &&
+            Boolean(recipient && author !== recipient));
+      if (addressedToSelf) {
+        const promptText = delegatedPayload ?? rawText.trim();
+        if (promptText && !isBoilerplateUserMessage(promptText)) {
+          this.identifyAnonymousStart(explicitTurnId);
+          if (!this.title) {
+            this.title = truncateTitle(promptText);
+          }
+          const identity =
+            recordTime ?? (explicitTurnId ? { turnId: explicitTurnId } : null);
+          const id =
+            asString(payload.id) ??
+            "amsg_" +
+              createHash("sha256")
+                .update(
+                  JSON.stringify([identity, author, recipient, promptText]),
+                )
+                .digest("hex");
+          return [
+            {
+              seq: this.nextSeq++,
+              ts,
+              ...(turnId ? { turnId } : {}),
+              type: "user_message",
+              id,
+              text: promptText,
+            },
+          ];
         }
       }
       return [];
@@ -2434,6 +2589,8 @@ async function scanRolloutMetadata(
     let headerId: string | undefined;
     let foundTitle = false;
     let fallbackUserTitle = "";
+    let subagentHistoryStartOrdinal: number | undefined;
+    let nextRecordOrdinal = 0;
     let position = 0;
     let partial = "";
     const maxBytes = Math.min(stat.size, METADATA_SCAN_MAX_BYTES);
@@ -2464,10 +2621,25 @@ async function scanRolloutMetadata(
         if (!line) {
           continue;
         }
+        const currentOrdinal = nextRecordOrdinal;
+        nextRecordOrdinal += 1;
+        const resolveRecordOrdinal = (
+          obj: Record<string, unknown> | undefined,
+        ): number => {
+          if (
+            typeof obj?.ordinal === "number" &&
+            Number.isFinite(obj.ordinal)
+          ) {
+            nextRecordOrdinal = obj.ordinal + 1;
+            return obj.ordinal;
+          }
+          return currentOrdinal;
+        };
         // Quick substring pre-filter avoids JSON.parse on giant tool outputs or world_state lines.
         if (!foundMeta && line.includes('"session_meta"')) {
           try {
             const obj = asRecord(JSON.parse(line));
+            resolveRecordOrdinal(obj);
             if (obj?.type === "session_meta") {
               const payload = asRecord(obj.payload);
               if (payload) {
@@ -2482,6 +2654,18 @@ async function scanRolloutMetadata(
                   payload.originator,
                   payload.thread_source,
                 );
+                meta.lineage = extractCodexSubagentLineage(
+                  payload,
+                  meta.source,
+                );
+                if (meta.lineage) {
+                  meta.lineage = {
+                    ...meta.lineage,
+                    taskId: sanitizeTaskId("sub", meta.nativeId),
+                  };
+                }
+                subagentHistoryStartOrdinal =
+                  extractCodexSubagentHistoryStartOrdinal(payload);
                 meta.agentLabel = extractCodexSubagentLabel(payload);
                 meta.createdAt =
                   asString(payload.timestamp) ??
@@ -2507,6 +2691,7 @@ async function scanRolloutMetadata(
         if (line.includes('"turn_context"')) {
           try {
             const obj = asRecord(JSON.parse(line));
+            resolveRecordOrdinal(obj);
             if (obj?.type === "turn_context") {
               meta.hasTurnContext = true;
               const payload = asRecord(obj.payload);
@@ -2526,6 +2711,13 @@ async function scanRolloutMetadata(
         if (!foundTitle && line.includes('"UserMessage"')) {
           try {
             const obj = asRecord(JSON.parse(line));
+            const recordOrdinal = resolveRecordOrdinal(obj);
+            if (
+              subagentHistoryStartOrdinal !== undefined &&
+              recordOrdinal < subagentHistoryStartOrdinal
+            ) {
+              continue;
+            }
             const payload = asRecord(obj?.payload);
             const item = asRecord(payload?.item);
             if (
@@ -2552,10 +2744,70 @@ async function scanRolloutMetadata(
           !foundTitle &&
           !fallbackUserTitle &&
           line.includes('"response_item"') &&
+          line.includes('"agent_message"') &&
+          (meta.source === "subagent" || meta.lineage?.relation === "subagent")
+        ) {
+          try {
+            const obj = asRecord(JSON.parse(line));
+            const recordOrdinal = resolveRecordOrdinal(obj);
+            if (
+              subagentHistoryStartOrdinal !== undefined &&
+              recordOrdinal < subagentHistoryStartOrdinal
+            ) {
+              continue;
+            }
+            const payload = asRecord(obj?.payload);
+            if (
+              obj?.type === "response_item" &&
+              payload?.type === "agent_message"
+            ) {
+              const author = asString(payload.author)?.trim();
+              const recipient = asString(payload.recipient)?.trim();
+              const selfPath = meta.lineage?.agentPath?.trim();
+              const rawText = extractTextFromContent(payload.content, "user");
+              const delegatedPayload = extractCodexAgentMessagePayload(
+                rawText,
+                Infinity,
+              );
+              const isSelfOrDescendantAuthor = Boolean(
+                selfPath &&
+                author &&
+                (author === selfPath || author.startsWith(`${selfPath}/`)),
+              );
+              const addressedToSelf =
+                !isSelfOrDescendantAuthor &&
+                (selfPath
+                  ? !recipient || recipient === selfPath
+                  : hasCodexDelegationEnvelope(rawText) &&
+                    Boolean(recipient && author !== recipient));
+              if (addressedToSelf) {
+                const promptText = delegatedPayload ?? rawText.trim();
+                if (promptText && !isBoilerplateUserMessage(promptText)) {
+                  fallbackUserTitle = truncateTitle(promptText);
+                }
+              }
+            }
+          } catch {
+            // Ignore malformed line.
+          }
+          continue;
+        }
+
+        if (
+          !foundTitle &&
+          !fallbackUserTitle &&
+          line.includes('"response_item"') &&
           line.includes('"user"')
         ) {
           try {
             const obj = asRecord(JSON.parse(line));
+            const recordOrdinal = resolveRecordOrdinal(obj);
+            if (
+              subagentHistoryStartOrdinal !== undefined &&
+              recordOrdinal < subagentHistoryStartOrdinal
+            ) {
+              continue;
+            }
             const payload = asRecord(obj?.payload);
             if (
               obj?.type === "response_item" &&
@@ -3379,6 +3631,13 @@ export class CodexDriver implements AgentDriver {
   private readonly reconcileTimers = new Map<string, NodeJS.Timeout>();
   /** Sessions explicitly watched by an SSE subscriber (also polled via fallback timer). */
   private readonly viewedNativeIds = new Set<string>();
+  /** Read-only child transcript SSE subscribers keyed by child thread nativeId. */
+  private readonly childTaskSubscribers = new Map<
+    string,
+    Set<(event: SessionStreamEvent) => void>
+  >();
+  /** Ref count of active watchers (direct session + child task subscriptions) per nativeId. */
+  private readonly watchRefCounts = new Map<string, number>();
 
   /** Interactive runtimes keyed by nativeId (decoupled from file-watcher lifecycle). */
   private readonly runtimes = new Map<string, ThreadRuntimeState>();
@@ -3545,6 +3804,38 @@ export class CodexDriver implements AgentDriver {
     this.createClientFn =
       options.createAppServerClient ??
       ((opts) => new CodexAppServerClient(opts));
+    this.taskProjection.setOnChanged((nativeId, snapshot) => {
+      this.onTaskStateChangedCb?.(nativeId, snapshot);
+      this.notifyChildTaskSubscribers(nativeId, {
+        kind: "task_state",
+        snapshot,
+      });
+    });
+  }
+
+  private notifyChildTaskSubscribers(
+    nativeId: string,
+    event: SessionStreamEvent,
+  ): void {
+    const childListeners = this.childTaskSubscribers.get(nativeId);
+    if (!childListeners || childListeners.size === 0) {
+      return;
+    }
+    for (const listener of Array.from(childListeners)) {
+      try {
+        listener(event);
+      } catch (error) {
+        logger.debug(
+          `Codex child task subscriber error for ${nativeId}:`,
+          error,
+        );
+      }
+    }
+  }
+
+  private emitStreamEvent(nativeId: string, event: SessionStreamEvent): void {
+    this.onEventCb?.(nativeId, event);
+    this.notifyChildTaskSubscribers(nativeId, event);
   }
 
   setOnQueueStateChanged(
@@ -3553,11 +3844,16 @@ export class CodexDriver implements AgentDriver {
     this.onQueueStateChangedCb = callback;
   }
 
+  private onTaskStateChangedCb?: (
+    nativeId: string,
+    snapshot: SessionTaskSnapshot,
+  ) => void;
+
   setOnTaskStateChanged(
     callback:
       ((nativeId: string, snapshot: SessionTaskSnapshot) => void) | undefined,
   ): void {
-    this.taskProjection.setOnChanged(callback);
+    this.onTaskStateChangedCb = callback;
   }
 
   getCachedTaskSnapshot(nativeId: string): SessionTaskSnapshot | undefined {
@@ -3606,7 +3902,10 @@ export class CodexDriver implements AgentDriver {
             ? { durationMs: disk.durationMs }
             : {}),
           ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
-          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          capabilities: {
+            ...PHASE1_TASK_CAPABILITIES,
+            ...(disk.kind === "subagent" ? { openTranscript: true } : {}),
+          },
         });
       }
     }
@@ -3761,7 +4060,10 @@ export class CodexDriver implements AgentDriver {
             nativeTaskId: childId,
             label: resolvedLabel,
             childSessionId: makeSessionId("codex", childId),
-            capabilities: { ...PHASE1_TASK_CAPABILITIES },
+            capabilities: {
+              ...PHASE1_TASK_CAPABILITIES,
+              openTranscript: true,
+            },
           }),
           label: resolvedLabel,
           childSessionId:
@@ -3779,7 +4081,10 @@ export class CodexDriver implements AgentDriver {
           ...(pendingIds && pendingIds.length > 0
             ? { pendingInteractionIds: pendingIds }
             : {}),
-          capabilities: { ...PHASE1_TASK_CAPABILITIES },
+          capabilities: {
+            ...PHASE1_TASK_CAPABILITIES,
+            openTranscript: true,
+          },
         });
       }
     }
@@ -4397,29 +4702,34 @@ export class CodexDriver implements AgentDriver {
       foregroundPending.length === 0 &&
       status !== "waiting_approval" &&
       status !== "waiting_question";
-    const capabilities: AgentCapabilities = canWrite
-      ? {
-          ...INTERACTIVE_CODEX_CAPABILITIES,
-          queueMessage: this.queueRpcSupported !== false,
-          // Codex `thread/name/set` updates `session_index.jsonl` via app-server
-          // without needing `thread/resume`, so it works cleanly even mid-turn.
-          forkSession: canFork,
-          renameSession: true,
-          configureSession:
-            !isConfigTransitioning &&
-            (!isBusyWithTurn || canConfigureRunningRuntime),
-          createSession: true,
-          deleteSession: !isBusyWithTurn && controlMode !== "attached",
-        }
-      : {
-          ...READ_ONLY_CODEX_CAPABILITIES,
-          forkSession: canFork,
-        };
+    const isSubagent = isConfirmedSubagentSession(base);
+    const capabilities: AgentCapabilities = isSubagent
+      ? { ...READ_ONLY_SUBAGENT_CAPABILITIES }
+      : canWrite
+        ? {
+            ...INTERACTIVE_CODEX_CAPABILITIES,
+            queueMessage: this.queueRpcSupported !== false,
+            // Codex `thread/name/set` updates `session_index.jsonl` via app-server
+            // without needing `thread/resume`, so it works cleanly even mid-turn.
+            forkSession: canFork,
+            renameSession: true,
+            configureSession:
+              !isConfigTransitioning &&
+              (!isBusyWithTurn || canConfigureRunningRuntime),
+            createSession: true,
+            deleteSession: !isBusyWithTurn && controlMode !== "attached",
+          }
+        : {
+            ...READ_ONLY_CODEX_CAPABILITIES,
+            forkSession: canFork,
+          };
     const customTitle = this.getCustomTitle(base.nativeId);
     const fallbackTitle =
       base.title && base.title !== "Untitled Codex Session"
         ? base.title
-        : (created?.session.title ?? base.title);
+        : ((isSubagent ? base.lineage?.label : undefined) ??
+          created?.session.title ??
+          base.title);
     const effectiveCwd =
       base.cwd || sidecar?.canonicalCwd || created?.session.cwd || "";
     const forkPermissionConfig: SessionConfig | undefined =
@@ -4643,6 +4953,354 @@ export class CodexDriver implements AgentDriver {
     return results.slice(0, boundedLimit);
   }
 
+  async listSubagentSessions(
+    parentNativeIds: ReadonlySet<string>,
+    limit: number,
+  ): Promise<UnifiedSession[]> {
+    const boundedLimit = Math.max(0, Math.min(limit, 50));
+    if (this.disposed || boundedLimit === 0 || parentNativeIds.size === 0) {
+      return [];
+    }
+    const targetParentIds = new Set<string>();
+    for (const nativeId of parentNativeIds) {
+      targetParentIds.add(makeSessionId("codex", nativeId));
+    }
+
+    const found = new Map<string, UnifiedSession>();
+    const addCandidate = (session: UnifiedSession) => {
+      if (
+        !isConfirmedSubagentSession(session) ||
+        !session.lineage?.parentSessionId ||
+        !targetParentIds.has(session.lineage.parentSessionId)
+      ) {
+        return;
+      }
+      const prev = found.get(session.nativeId);
+      if (!prev || session.updatedAt > prev.updatedAt) {
+        found.set(session.nativeId, this.decorateSession(session));
+      }
+    };
+
+    for (const indexed of this.metaCache.values()) {
+      const active = this.activeTails.get(indexed.nativeId);
+      const session = active?.initialized ? active.session : indexed.session;
+      addCandidate(session);
+    }
+
+    // Bounded scan of recent rollouts to find subagents whose rollouts were not
+    // yet in `metaCache` (e.g. cold boot with `Show subagents` enabled).
+    const maxCandidates = Math.max(DIRECT_LOOKUP_LIMIT, boundedLimit * 6);
+    let scanned = 0;
+    for await (const { filePath, dayRevisions } of this.recentRolloutCandidates(
+      this.getSessionsRoot(),
+    )) {
+      scanned += 1;
+      if (scanned > maxCandidates && found.size >= boundedLimit) {
+        break;
+      }
+      if (scanned > maxCandidates * 2) {
+        break;
+      }
+      const indexed = await this.indexFileMetadata(filePath, dayRevisions);
+      if (!indexed) {
+        continue;
+      }
+      const active = this.activeTails.get(indexed.nativeId);
+      const session = active?.initialized ? active.session : indexed.session;
+      addCandidate(session);
+    }
+
+    // Overlay any managed live child threads whose rollouts haven't flushed yet.
+    for (const [parentId, runtime] of this.runtimes) {
+      if (runtime.mode !== "managed" || !parentNativeIds.has(parentId)) {
+        continue;
+      }
+      const parentSession =
+        this.activeTails.get(parentId)?.session ??
+        (this.idToPath.get(parentId)
+          ? this.metaCache.get(this.idToPath.get(parentId)!)?.session
+          : undefined);
+      for (const [childId, child] of runtime.childThreads) {
+        const existing = found.get(childId);
+        const ts =
+          child.endedAt ??
+          child.startedAt ??
+          existing?.updatedAt ??
+          new Date(this.now()).toISOString();
+        const label =
+          child.label ??
+          existing?.lineage?.label ??
+          this.resolveCachedChildLabel(runtime, childId) ??
+          child.agentPath?.replace(/^\/root\//, "") ??
+          "Subagent";
+        if (existing) {
+          found.set(childId, {
+            ...existing,
+            status: child.active
+              ? "running"
+              : child.status === "error"
+                ? "error"
+                : existing.status,
+            updatedAt: ts > existing.updatedAt ? ts : existing.updatedAt,
+            lineage: {
+              ...existing.lineage,
+              relation: "subagent",
+              parentSessionId: makeSessionId("codex", parentId),
+              taskId: sanitizeTaskId("sub", childId),
+              ...(label ? { label } : {}),
+              ...(child.agentPath ? { agentPath: child.agentPath } : {}),
+            },
+          });
+        } else {
+          found.set(childId, {
+            id: makeSessionId("codex", childId),
+            agentId: "codex",
+            nativeId: childId,
+            title: label,
+            cwd: parentSession?.cwd ?? "",
+            source: "subagent",
+            controlMode: "discovered",
+            status: child.active
+              ? "running"
+              : child.status === "error"
+                ? "error"
+                : "idle",
+            capabilities: { ...READ_ONLY_SUBAGENT_CAPABILITIES },
+            lineage: {
+              parentSessionId: makeSessionId("codex", parentId),
+              relation: "subagent",
+              taskId: sanitizeTaskId("sub", childId),
+              label,
+              ...(child.agentPath ? { agentPath: child.agentPath } : {}),
+            },
+            createdAt: child.startedAt ?? ts,
+            updatedAt: ts,
+          });
+        }
+      }
+    }
+
+    return Array.from(found.values())
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, boundedLimit);
+  }
+
+  private async resolveOwnedChildThreadId(
+    parentNativeId: string,
+    taskId: string,
+  ): Promise<string | undefined> {
+    if (!isSafeNativeId(parentNativeId)) {
+      return undefined;
+    }
+    const parentRuntime = this.runtimes.get(parentNativeId);
+    if (parentRuntime?.mode === "managed") {
+      for (const childId of parentRuntime.childThreads.keys()) {
+        if (sanitizeTaskId("sub", childId) === taskId) {
+          return childId;
+        }
+      }
+    }
+    const parentTail = await this.ensureActiveTail(parentNativeId);
+    if (parentTail) {
+      await this.pollActiveTail(
+        parentTail,
+        this.viewedNativeIds.has(parentNativeId),
+      );
+      for (const disk of parentTail.normalizer.getProjectedDiskTasks()) {
+        if (
+          disk.kind === "subagent" &&
+          disk.id === taskId &&
+          isSafeNativeId(disk.nativeTaskId)
+        ) {
+          return disk.nativeTaskId;
+        }
+      }
+    }
+    // Fallback for subagent threads linked via `session_meta.parent_thread_id`
+    // (e.g. opened from Sidebar `Show subagents` before parent tail saw a spawn record).
+    const expectedParentSessionId = makeSessionId("codex", parentNativeId);
+    for (const indexed of this.metaCache.values()) {
+      if (
+        indexed.session.lineage?.parentSessionId === expectedParentSessionId &&
+        sanitizeTaskId("sub", indexed.nativeId) === taskId
+      ) {
+        return indexed.nativeId;
+      }
+    }
+    if (taskId.startsWith("sub-")) {
+      const candidate = taskId.slice("sub-".length);
+      if (isSafeNativeId(candidate)) {
+        const childSession = await this.getSession(candidate);
+        if (
+          childSession?.lineage?.parentSessionId === expectedParentSessionId
+        ) {
+          return candidate;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  async getTaskEvents(
+    nativeId: string,
+    taskId: string,
+    afterSeq = 0,
+  ): Promise<UnifiedEvent[] | undefined> {
+    const childThreadId = await this.resolveOwnedChildThreadId(
+      nativeId,
+      taskId,
+    );
+    if (!childThreadId) {
+      return undefined;
+    }
+    const active = await this.ensureActiveTail(childThreadId);
+    if (!active) {
+      // Newly spawned live child thread may not have flushed rollout bytes yet.
+      const parentRuntime = this.runtimes.get(nativeId);
+      if (parentRuntime?.childThreads.has(childThreadId)) {
+        return [];
+      }
+      return undefined;
+    }
+    await this.pollActiveTail(active, this.viewedNativeIds.has(childThreadId));
+    if (afterSeq <= 0) {
+      return active.events.slice();
+    }
+    return active.events.filter((event) => event.seq > afterSeq);
+  }
+
+  requiresTaskReplayOnResume(nativeId: string, taskId: string): boolean {
+    const cachedChildId = this.findCachedOwnedChildThreadId(nativeId, taskId);
+    return cachedChildId ? this.revisedThreads.has(cachedChildId) : false;
+  }
+
+  getCachedTaskChildSnapshot(
+    nativeId: string,
+    taskId: string,
+  ): SessionTaskSnapshot | undefined {
+    const childThreadId = this.findCachedOwnedChildThreadId(nativeId, taskId);
+    if (!childThreadId) {
+      return undefined;
+    }
+    return this.getCachedTaskSnapshot(childThreadId);
+  }
+
+  async refreshTaskChildSnapshot(
+    nativeId: string,
+    taskId: string,
+  ): Promise<SessionTaskSnapshot | undefined> {
+    const childThreadId = await this.resolveOwnedChildThreadId(
+      nativeId,
+      taskId,
+    );
+    if (!childThreadId) {
+      return undefined;
+    }
+    return this.refreshTaskSnapshot(childThreadId);
+  }
+
+  async subscribeTaskEvents(
+    nativeId: string,
+    taskId: string,
+    listener: (event: SessionStreamEvent) => void,
+  ): Promise<(() => void) | undefined> {
+    if (this.disposed) {
+      return undefined;
+    }
+    const childThreadId = await this.resolveOwnedChildThreadId(
+      nativeId,
+      taskId,
+    );
+    if (!childThreadId || this.disposed) {
+      return undefined;
+    }
+    let set = this.childTaskSubscribers.get(childThreadId);
+    if (!set) {
+      set = new Set();
+      this.childTaskSubscribers.set(childThreadId, set);
+    }
+    set.add(listener);
+    this.acquireWatch(childThreadId);
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      const current = this.childTaskSubscribers.get(childThreadId);
+      if (current) {
+        current.delete(listener);
+        if (current.size === 0) {
+          this.childTaskSubscribers.delete(childThreadId);
+        }
+      }
+      this.releaseWatch(childThreadId);
+    };
+  }
+
+  private findCachedOwnedChildThreadId(
+    parentNativeId: string,
+    taskId: string,
+  ): string | undefined {
+    const parentRuntime = this.runtimes.get(parentNativeId);
+    if (parentRuntime?.mode === "managed") {
+      for (const childId of parentRuntime.childThreads.keys()) {
+        if (sanitizeTaskId("sub", childId) === taskId) {
+          return childId;
+        }
+      }
+    }
+    const parentTail = this.activeTails.get(parentNativeId);
+    if (parentTail) {
+      for (const disk of parentTail.normalizer.getProjectedDiskTasks()) {
+        if (
+          disk.kind === "subagent" &&
+          disk.id === taskId &&
+          isSafeNativeId(disk.nativeTaskId)
+        ) {
+          return disk.nativeTaskId;
+        }
+      }
+    }
+    const expectedParentSessionId = makeSessionId("codex", parentNativeId);
+    for (const indexed of this.metaCache.values()) {
+      if (
+        indexed.session.lineage?.parentSessionId === expectedParentSessionId &&
+        sanitizeTaskId("sub", indexed.nativeId) === taskId
+      ) {
+        return indexed.nativeId;
+      }
+    }
+    for (const [childId, tail] of this.activeTails.entries()) {
+      if (
+        tail.session.lineage?.parentSessionId === expectedParentSessionId &&
+        sanitizeTaskId("sub", childId) === taskId
+      ) {
+        return childId;
+      }
+    }
+    return undefined;
+  }
+
+  private acquireWatch(nativeId: string): void {
+    const next = (this.watchRefCounts.get(nativeId) ?? 0) + 1;
+    this.watchRefCounts.set(nativeId, next);
+    this.viewedNativeIds.add(nativeId);
+    if (next === 1) {
+      void this.ensureActiveTail(nativeId, { emitInitial: true });
+    }
+  }
+
+  private releaseWatch(nativeId: string): void {
+    const next = (this.watchRefCounts.get(nativeId) ?? 1) - 1;
+    if (next <= 0) {
+      this.watchRefCounts.delete(nativeId);
+      this.viewedNativeIds.delete(nativeId);
+    } else {
+      this.watchRefCounts.set(nativeId, next);
+    }
+  }
+
   async getSession(nativeId: string): Promise<UnifiedSession | undefined> {
     await Promise.all([
       this.ensureCliAvailable(),
@@ -4659,7 +5317,7 @@ export class CodexDriver implements AgentDriver {
         }
       } else {
         if (active.events.length > 0 || active.lastSize > 0) {
-          this.onEventCb?.(nativeId, { kind: "reset" });
+          this.emitStreamEvent(nativeId, { kind: "reset" });
         }
         this.activeTails.delete(nativeId);
         this.metaCache.delete(active.filePath);
@@ -4684,7 +5342,20 @@ export class CodexDriver implements AgentDriver {
     return this.activeTails.get(nativeId)?.journal;
   }
 
-  private readonly newJournal = createJournalFactory(() => this.onEventCb);
+  getTaskTurnJournal(
+    nativeId: string,
+    taskId: string,
+  ): TurnJournal | undefined {
+    const childThreadId = this.findCachedOwnedChildThreadId(nativeId, taskId);
+    if (!childThreadId) {
+      return undefined;
+    }
+    return this.activeTails.get(childThreadId)?.journal;
+  }
+
+  private readonly newJournal = createJournalFactory(
+    () => (nativeId, event) => this.emitStreamEvent(nativeId, event),
+  );
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
     const active = await this.ensureActiveTail(nativeId);
@@ -9253,6 +9924,8 @@ export class CodexDriver implements AgentDriver {
     this.activityEmitTimers.clear();
     this.lastEmittedActivityBySession.clear();
     this.viewedNativeIds.clear();
+    this.watchRefCounts.clear();
+    this.childTaskSubscribers.clear();
     this.watchedDayKey = "";
   }
 
@@ -11842,12 +12515,11 @@ export class CodexDriver implements AgentDriver {
   }
 
   watchSession(nativeId: string): void {
-    this.viewedNativeIds.add(nativeId);
-    void this.ensureActiveTail(nativeId, { emitInitial: true });
+    this.acquireWatch(nativeId);
   }
 
   unwatchSession(nativeId: string): void {
-    this.viewedNativeIds.delete(nativeId);
+    this.releaseWatch(nativeId);
   }
 
   startWatching(
@@ -11855,11 +12527,13 @@ export class CodexDriver implements AgentDriver {
     onEvent: (nativeId: string, event: SessionStreamEvent) => void,
   ): void {
     this.onSessionCb = (delta) => {
-      if (delta.session?.source !== "subagent") {
+      if (!isConfirmedSubagentSession(delta.session)) {
         onSession(delta);
       }
     };
-    this.onEventCb = onEvent;
+    this.onEventCb = (nativeId, event) => {
+      onEvent(nativeId, event);
+    };
     if (this.watching) {
       return;
     }
@@ -12108,11 +12782,16 @@ export class CodexDriver implements AgentDriver {
         stat.mtimeMs,
         nowMs,
       );
+      const isSubagent =
+        meta.source === "subagent" || meta.lineage?.relation === "subagent";
       const session: UnifiedSession = {
         id: makeSessionId("codex", meta.nativeId),
         agentId: "codex",
         nativeId: meta.nativeId,
-        title: meta.title || "Untitled Codex Session",
+        title:
+          meta.title ||
+          (isSubagent ? meta.lineage?.label : undefined) ||
+          "Untitled Codex Session",
         ...(meta.observedRequestId
           ? { observedRequestId: meta.observedRequestId }
           : {}),
@@ -12124,11 +12803,14 @@ export class CodexDriver implements AgentDriver {
         meta.activeTurnId
           ? { activeTurnId: meta.activeTurnId }
           : {}),
-        capabilities: { ...READ_ONLY_CODEX_CAPABILITIES },
+        capabilities: isSubagent
+          ? { ...READ_ONLY_SUBAGENT_CAPABILITIES }
+          : { ...READ_ONLY_CODEX_CAPABILITIES },
         ...(meta.config ? { config: meta.config } : {}),
         ...(meta.forkedFromId
           ? { forkedFrom: makeSessionId("codex", meta.forkedFromId) }
           : {}),
+        ...(meta.lineage ? { lineage: { ...meta.lineage } } : {}),
         createdAt: meta.createdAt,
         updatedAt: new Date(stat.mtimeMs).toISOString(),
       };
@@ -12366,7 +13048,7 @@ export class CodexDriver implements AgentDriver {
               this.activeTails.delete(state.nativeId);
             }
             if (shouldEmit || state.pendingEmit) {
-              this.onEventCb?.(state.nativeId, { kind: "reset" });
+              this.emitStreamEvent(state.nativeId, { kind: "reset" });
             }
             return;
           }
@@ -12439,7 +13121,7 @@ export class CodexDriver implements AgentDriver {
           state.events = [];
           state.journal = this.newJournal(state.nativeId);
           if (shouldEmit || state.pendingEmit) {
-            this.onEventCb?.(state.nativeId, { kind: "reset" });
+            this.emitStreamEvent(state.nativeId, { kind: "reset" });
           }
         }
 
@@ -12583,7 +13265,7 @@ export class CodexDriver implements AgentDriver {
           shouldEmit = true;
           state.pendingEmit = false;
           for (const ev of newEvents) {
-            this.onEventCb?.(state.nativeId, { kind: "event", event: ev });
+            this.emitStreamEvent(state.nativeId, { kind: "event", event: ev });
           }
           this.publishTaskSnapshot(state.nativeId, {
             emit: true,
