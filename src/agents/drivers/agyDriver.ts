@@ -1602,45 +1602,52 @@ export function normalizeAgyTranscriptLine(
             : sanitizeTaskId("shell", rawNative);
         resolvedNoticeTaskId = canonicalId;
         const existing = matchedTimer ?? diskTasks.get(canonicalId);
-        const startMs = existing?.startedAt
-          ? Date.parse(existing.startedAt)
-          : Number.NaN;
-        const endMs = Date.parse(ts);
-        const inferredDuration =
-          notice.durationMs ??
-          (Number.isFinite(startMs) &&
-          Number.isFinite(endMs) &&
-          endMs >= startMs
-            ? endMs - startMs
-            : existing?.durationMs);
-        const summary = isSubagent
-          ? truncateTaskMultiline(notice.text, 2_000)
-          : existing?.resultSummary;
-        diskTasks.set(canonicalId, {
-          ...(existing ?? {
-            id: canonicalId,
-            kind: isSubagent ? "subagent" : "shell",
-            nativeTaskId: rawNative,
-            label:
-              notice.label ??
-              (isSubagent
-                ? `Subagent ${rawNative.slice(0, 8)}`
-                : `Task ${rawNative.replace(/^task-/, "")}`),
-            ...(isSubagent
-              ? { childSessionId: makeSessionId("antigravity", rawNative) }
+        // Only record a UUID `SYSTEM_MESSAGE` sender as an owned subagent task
+        // when this transcript has confirmed spawning it (via
+        // `"Created the following subagent"` / `knownSubagentIds`), so a
+        // parent-to-child follow-up `<SYSTEM_MESSAGE>[Message] sender=<parentId>`
+        // inside a child transcript cannot expose the parent as a nested child.
+        if (!isSubagent || existing || state.knownSubagentIds?.has(rawNative)) {
+          const startMs = existing?.startedAt
+            ? Date.parse(existing.startedAt)
+            : Number.NaN;
+          const endMs = Date.parse(ts);
+          const inferredDuration =
+            notice.durationMs ??
+            (Number.isFinite(startMs) &&
+            Number.isFinite(endMs) &&
+            endMs >= startMs
+              ? endMs - startMs
+              : existing?.durationMs);
+          const summary = isSubagent
+            ? truncateTaskMultiline(notice.text, 2_000)
+            : existing?.resultSummary;
+          diskTasks.set(canonicalId, {
+            ...(existing ?? {
+              id: canonicalId,
+              kind: isSubagent ? "subagent" : "shell",
+              nativeTaskId: rawNative,
+              label:
+                notice.label ??
+                (isSubagent
+                  ? `Subagent ${rawNative.slice(0, 8)}`
+                  : `Task ${rawNative.replace(/^task-/, "")}`),
+              ...(isSubagent
+                ? { childSessionId: makeSessionId("antigravity", rawNative) }
+                : {}),
+            }),
+            state: notice.status,
+            stateEvidence: "transcript",
+            endedAt: ts,
+            ...(inferredDuration !== undefined
+              ? { durationMs: inferredDuration }
               : {}),
-          }),
-          state: notice.status,
-          stateEvidence: "transcript",
-          endedAt: ts,
-          ...(inferredDuration !== undefined
-            ? { durationMs: inferredDuration }
-            : {}),
-          ...(notice.exitCode !== undefined
-            ? { exitCode: notice.exitCode }
-            : {}),
-          ...(summary ? { resultSummary: summary } : {}),
-        });
+            ...(notice.exitCode !== undefined
+              ? { exitCode: notice.exitCode }
+              : {}),
+            ...(summary ? { resultSummary: summary } : {}),
+          });
+        }
       }
       // Passive `agent_notice` (`opensTurn` omitted): deliberately do NOT
       // mutate `hasPrompt`, `lastStepKind`, `contentStep`, or `finalStep`.
@@ -3091,6 +3098,12 @@ export class AgyDriver implements AgentDriver {
         const cancelledAt = cancelMatchesInvocation
           ? cancelledEntry?.cancelledAt
           : undefined;
+        const canOpenChild =
+          disk.kind === "subagent" &&
+          Boolean(
+            tail.normalizer.knownSubagentIds?.has(disk.nativeTaskId) ||
+            descriptors?.has(disk.nativeTaskId),
+          );
         tasks.set(disk.id, {
           id: disk.id,
           kind: disk.kind,
@@ -3099,7 +3112,7 @@ export class AgyDriver implements AgentDriver {
           ...(disk.detail ? { detail: disk.detail } : {}),
           ...(disk.resultSummary ? { resultSummary: disk.resultSummary } : {}),
           ...(disk.originCallId ? { originCallId: disk.originCallId } : {}),
-          ...(disk.childSessionId
+          ...(canOpenChild && disk.childSessionId
             ? { childSessionId: disk.childSessionId }
             : {}),
           state: cancelledAt ? "cancelled" : normalizedState,
@@ -3116,7 +3129,7 @@ export class AgyDriver implements AgentDriver {
           ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
           capabilities: {
             ...PHASE1_TASK_CAPABILITIES,
-            ...(disk.kind === "subagent" ? { openTranscript: true } : {}),
+            ...(canOpenChild ? { openTranscript: true } : {}),
           },
         });
       }
@@ -3638,27 +3651,25 @@ export class AgyDriver implements AgentDriver {
     }
 
     const parentTail = this.activeTails.get(parentNativeId);
-    if (parentTail?.normalizer.diskTasks) {
-      for (const task of parentTail.normalizer.diskTasks.values()) {
+    if (parentTail?.normalizer.knownSubagentIds) {
+      for (const childId of parentTail.normalizer.knownSubagentIds) {
         if (
-          task.kind === "subagent" &&
-          task.id === taskId &&
-          isSafeNativeId(task.nativeTaskId)
+          isSafeNativeId(childId) &&
+          sanitizeTaskId("sub", childId) === taskId
         ) {
-          return task.nativeTaskId;
+          return childId;
         }
       }
     }
 
     const parentChildTail = this.childTaskTails.get(parentNativeId);
-    if (parentChildTail?.normalizer.diskTasks) {
-      for (const task of parentChildTail.normalizer.diskTasks.values()) {
+    if (parentChildTail?.normalizer.knownSubagentIds) {
+      for (const childId of parentChildTail.normalizer.knownSubagentIds) {
         if (
-          task.kind === "subagent" &&
-          task.id === taskId &&
-          isSafeNativeId(task.nativeTaskId)
+          isSafeNativeId(childId) &&
+          sanitizeTaskId("sub", childId) === taskId
         ) {
-          return task.nativeTaskId;
+          return childId;
         }
       }
     }
@@ -3705,14 +3716,13 @@ export class AgyDriver implements AgentDriver {
           );
           await this.pollChildTaskTail(tempParentTail, false);
           this.recordNormalizerSubagentIds(tempParentTail.normalizer);
-          for (const task of tempParentTail.normalizer.diskTasks?.values() ??
+          for (const childId of tempParentTail.normalizer.knownSubagentIds ??
             []) {
             if (
-              task.kind === "subagent" &&
-              task.id === taskId &&
-              isSafeNativeId(task.nativeTaskId)
+              isSafeNativeId(childId) &&
+              sanitizeTaskId("sub", childId) === taskId
             ) {
-              return task.nativeTaskId;
+              return childId;
             }
           }
         }
@@ -3721,13 +3731,12 @@ export class AgyDriver implements AgentDriver {
         if (hydrated) {
           await this.pollTail(hydrated, false);
           this.recordNormalizerSubagentIds(hydrated.normalizer);
-          for (const task of hydrated.normalizer.diskTasks?.values() ?? []) {
+          for (const childId of hydrated.normalizer.knownSubagentIds ?? []) {
             if (
-              task.kind === "subagent" &&
-              task.id === taskId &&
-              isSafeNativeId(task.nativeTaskId)
+              isSafeNativeId(childId) &&
+              sanitizeTaskId("sub", childId) === taskId
             ) {
-              return task.nativeTaskId;
+              return childId;
             }
           }
         }
@@ -3796,6 +3805,9 @@ export class AgyDriver implements AgentDriver {
   private buildChildProjectedTasks(tail: AgyChildTaskTail): SessionTask[] {
     const out: SessionTask[] = [];
     for (const disk of tail.normalizer.diskTasks?.values() ?? []) {
+      const canOpenChild =
+        disk.kind === "subagent" &&
+        Boolean(tail.normalizer.knownSubagentIds?.has(disk.nativeTaskId));
       out.push({
         id: disk.id,
         kind: disk.kind,
@@ -3804,7 +3816,9 @@ export class AgyDriver implements AgentDriver {
         ...(disk.detail ? { detail: disk.detail } : {}),
         ...(disk.resultSummary ? { resultSummary: disk.resultSummary } : {}),
         ...(disk.originCallId ? { originCallId: disk.originCallId } : {}),
-        ...(disk.childSessionId ? { childSessionId: disk.childSessionId } : {}),
+        ...(canOpenChild && disk.childSessionId
+          ? { childSessionId: disk.childSessionId }
+          : {}),
         state: disk.state === "running" ? "unknown" : disk.state,
         stateEvidence: disk.stateEvidence,
         ...(disk.startedAt ? { startedAt: disk.startedAt } : {}),
@@ -3815,7 +3829,7 @@ export class AgyDriver implements AgentDriver {
         ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
         capabilities: {
           ...PHASE1_TASK_CAPABILITIES,
-          ...(disk.kind === "subagent" ? { openTranscript: true } : {}),
+          ...(canOpenChild ? { openTranscript: true } : {}),
         },
       });
     }

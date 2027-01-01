@@ -1038,9 +1038,15 @@ suite("Phase 3 Subagent Child Drill-Down & Show Subagents", () => {
               err instanceof AgentControlError && err.code === "unsupported",
           );
 
-          // Regression (P3-R4-01): a `SYSTEM_MESSAGE` inside a child transcript
-          // with `sender=<parentA>` must NEVER mark `parentA` as an isolated
-          // subagent or hide it from `getSession()` / `listSessions()`.
+          // Regression (P3-R4-01 & PR #372 Copilot review): a parent-to-child
+          // follow-up `<SYSTEM_MESSAGE>[Message] sender=<parentA> content=…`
+          // inside `childA`'s transcript must NEVER:
+          //   (a) mark `parentA` as an isolated subagent or hide it from
+          //       `getSession()` / `listSessions()`,
+          //   (b) project `parentA` as an openable nested subagent task in
+          //       `childA`'s task snapshot, or
+          //   (c) let `getTaskEvents(childA, "sub-" + parentA)` expose the root
+          //       parent transcript as a nested child.
           await fs.appendFile(
             childTranscriptPath,
             jsonl({
@@ -1049,7 +1055,7 @@ suite("Phase 3 Subagent Child Drill-Down & Show Subagents", () => {
               type: "SYSTEM_MESSAGE",
               status: "DONE",
               created_at: "2026-12-31T12:00:07.500Z",
-              content: `<message sender="${parentA}" type="message">\nPlease double check the index.\n</message>`,
+              content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-31T12:00:07.500Z sender=${parentA} priority=MESSAGE_PRIORITY_HIGH content=Please double check the index.\n</SYSTEM_MESSAGE>`,
             }),
             "utf8",
           );
@@ -1062,12 +1068,26 @@ suite("Phase 3 Subagent Child Drill-Down & Show Subagents", () => {
           );
           assert.ok(
             await driver.getSession(parentA),
-            "parent conversation must remain visible in getSession() after reading child transcript with sender=<parentId>",
+            "parent conversation must remain visible in getSession() after reading child transcript with [Message] sender=<parentId>",
           );
           const listedAfterChildRead = await driver.listSessions(20);
           assert.ok(
             listedAfterChildRead.some((s) => s.id === `antigravity:${parentA}`),
-            "parent conversation must remain visible in listSessions() after reading child transcript with sender=<parentId>",
+            "parent conversation must remain visible in listSessions() after reading child transcript with [Message] sender=<parentId>",
+          );
+          const childTaskSnap = await driver.refreshTaskChildSnapshot(
+            parentA,
+            `sub-${childA}`,
+          );
+          assert.equal(
+            childTaskSnap?.tasks.some((t) => t.id === `sub-${parentA}`),
+            false,
+            "parent follow-up SYSTEM_MESSAGE must not project parentA as a child task",
+          );
+          assert.equal(
+            await driver.getTaskEvents(childA, `sub-${parentA}`),
+            undefined,
+            "getTaskEvents(childA, sub-<parentA>) must refuse unconfirmed UUID sender as an owned child",
           );
 
           // Regression (P3-R3-02, P3-R4-M2): watcher rescan must neither admit
@@ -1635,6 +1655,71 @@ suite("Phase 3 Subagent Child Drill-Down & Show Subagents", () => {
         assert.equal(dynamicTarget.agentId, "agent-alpha");
         assert.equal(startEvs[0]?.type, "turn_status");
         assert.equal(startEvs[0]?.status, "running");
+
+        // Regression (PR #372 Copilot review): `started(call1) -> completed(call1)
+        // -> started(call2) -> delayed completed(call1)` for the same agentId
+        // must reject the stale delayed completion so call2 stays running.
+        const done1 = normalizeCopilotChildEventLine(
+          JSON.stringify({
+            type: "subagent.completed",
+            id: "sa-done-1",
+            timestamp: TS,
+            agentId: "agent-alpha",
+            data: { toolCallId: "call-sub-1" },
+          }),
+          childState,
+          dynamicTarget,
+        );
+        assert.equal(done1.length, 1);
+        assert.equal(done1[0]?.type, "turn_status");
+        assert.equal(done1[0]?.status, "idle");
+        const start2 = normalizeCopilotChildEventLine(
+          JSON.stringify({
+            type: "subagent.started",
+            id: "sa-start-2",
+            timestamp: TS,
+            agentId: "agent-alpha",
+            data: { toolCallId: "call-sub-2" },
+          }),
+          childState,
+          dynamicTarget,
+        );
+        assert.equal(start2.length, 1);
+        assert.equal(start2[0]?.type, "turn_status");
+        assert.equal(start2[0]?.status, "running");
+        assert.equal(childState.turnRunning, true);
+        const staleDone1 = normalizeCopilotChildEventLine(
+          JSON.stringify({
+            type: "subagent.completed",
+            id: "sa-done-1-delayed",
+            timestamp: TS,
+            agentId: "agent-alpha",
+            data: { toolCallId: "call-sub-1" },
+          }),
+          childState,
+          dynamicTarget,
+        );
+        assert.deepEqual(
+          staleDone1,
+          [],
+          "delayed completion for superseded call-sub-1 must be ignored while call-sub-2 is running",
+        );
+        assert.equal(childState.turnRunning, true);
+        const done2 = normalizeCopilotChildEventLine(
+          JSON.stringify({
+            type: "subagent.completed",
+            id: "sa-done-2",
+            timestamp: TS,
+            agentId: "agent-alpha",
+            data: { toolCallId: "call-sub-2" },
+          }),
+          childState,
+          dynamicTarget,
+        );
+        assert.equal(done2.length, 1);
+        assert.equal(done2[0]?.type, "turn_status");
+        assert.equal(done2[0]?.status, "idle");
+        assert.equal(childState.turnRunning, false);
 
         const driver = new CopilotDriver({
           getCopilotHome: () => tmpDir,

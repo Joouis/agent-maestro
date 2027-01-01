@@ -530,6 +530,10 @@ interface CopilotBackgroundRuntimeState {
 interface CopilotChildTarget {
   agentId?: string;
   originCallId?: string;
+  /** Currently active `toolCallId` invocation for this child (guards against delayed terminal records from earlier invocations). */
+  activeCallId?: string;
+  /** Invocation `toolCallId`s whose terminal `subagent.completed` / `subagent.failed` has already been processed. */
+  completedCallIds?: Set<string>;
 }
 
 interface CopilotChildTaskTail {
@@ -2299,11 +2303,30 @@ export function normalizeCopilotChildEventLine(
     }
     const ts = asString(record.timestamp) ?? new Date().toISOString();
     if (type === "subagent.started") {
+      if (recordToolCallId) {
+        target.activeCallId = recordToolCallId;
+      }
       state.turnRunning = true;
       state.seq += 1;
       return [{ seq: state.seq, ts, type: "turn_status", status: "running" }];
     }
     if (type === "subagent.completed" || type === "subagent.failed") {
+      if (recordToolCallId) {
+        if (target.activeCallId && target.activeCallId !== recordToolCallId) {
+          // Reject stale delayed completion from an earlier invocation while a
+          // newer invocation (`target.activeCallId`) is still running.
+          return [];
+        }
+        if (target.completedCallIds?.has(recordToolCallId)) {
+          return [];
+        }
+        (target.completedCallIds ??= new Set()).add(recordToolCallId);
+        if (target.activeCallId === recordToolCallId) {
+          target.activeCallId = undefined;
+        }
+      } else {
+        target.activeCallId = undefined;
+      }
       state.turnRunning = false;
       state.seq += 1;
       const failed = type === "subagent.failed";
@@ -3996,6 +4019,8 @@ export class CopilotDriver implements AgentDriver {
       if (didReset) {
         tail.events = [];
         tail.normalizer = createCopilotNormalizerState();
+        tail.target.activeCallId = undefined;
+        tail.target.completedCallIds?.clear();
         tail.journal = new TurnJournal((outcome) => {
           for (const listener of Array.from(tail.listeners)) {
             try {
