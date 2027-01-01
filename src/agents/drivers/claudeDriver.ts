@@ -2816,9 +2816,10 @@ async function scanClaudeSessionMetadata(
             callId: callId ?? (isRelaunch ? undefined : existing?.callId),
           });
         };
-        const recordColdTerminal = (
+        const recordColdNotice = (
           rawId: string | undefined,
           noticeCallId: string | undefined,
+          incomingIsTerminal: boolean,
         ) => {
           if (!rawId) {
             return;
@@ -2843,11 +2844,16 @@ async function scanClaudeSessionMetadata(
           if (isNewerCompletion && existing?.callId) {
             supersededCallIds.add(existing.callId);
           }
-          if (noticeCallId) {
+          const nextState: "unknown" | "terminal" = incomingIsTerminal
+            ? "terminal"
+            : isNewerCompletion
+              ? "unknown"
+              : (existing?.state ?? "unknown");
+          if (nextState === "terminal" && noticeCallId) {
             completedCallIds.add(noticeCallId);
           }
           coldTasks.set(rawId, {
-            state: "terminal",
+            state: nextState,
             callId: isNewerCompletion
               ? noticeCallId
               : (existing?.callId ?? noticeCallId),
@@ -2922,9 +2928,11 @@ async function scanClaudeSessionMetadata(
                 parsedNotice.status === "completed" ||
                 parsedNotice.status === "failed" ||
                 parsedNotice.status === "cancelled";
-              if (isTerminal) {
-                recordColdTerminal(parsedNotice.taskId, parsedNotice.toolUseId);
-              }
+              recordColdNotice(
+                parsedNotice.taskId,
+                parsedNotice.toolUseId,
+                isTerminal,
+              );
             }
             continue;
           }
@@ -2969,9 +2977,11 @@ async function scanClaudeSessionMetadata(
               parsedNotice.status === "completed" ||
               parsedNotice.status === "failed" ||
               parsedNotice.status === "cancelled";
-            if (isTerminal) {
-              recordColdTerminal(parsedNotice.taskId, parsedNotice.toolUseId);
-            }
+            recordColdNotice(
+              parsedNotice.taskId,
+              parsedNotice.toolUseId,
+              isTerminal,
+            );
           }
         }
         let diskUnknownCount = 0;

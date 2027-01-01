@@ -651,7 +651,20 @@ describe("ActivityDrawer & header summary helpers", () => {
       fireEvent.keyDown(document, { key: "Escape" });
       expect(onCloseSplit).not.toHaveBeenCalled();
 
+      // Split mode also ignores Escape while a floating [role="menu"] (e.g.
+      // SessionActionMenu) is open so Escape closes only the topmost menu.
       appRoot.inert = false;
+      const floatingMenu = document.createElement("div");
+      floatingMenu.setAttribute("role", "menu");
+      const menuItem = document.createElement("button");
+      menuItem.setAttribute("role", "menuitem");
+      floatingMenu.appendChild(menuItem);
+      document.body.appendChild(floatingMenu);
+      menuItem.focus();
+      fireEvent.keyDown(menuItem, { key: "Escape" });
+      expect(onCloseSplit).not.toHaveBeenCalled();
+      floatingMenu.remove();
+
       const splitClose = screen.getByRole("button", { name: "Close activity" });
       splitClose.focus();
       fireEvent.keyDown(document, { key: "Escape" });

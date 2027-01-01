@@ -5342,6 +5342,64 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
               },
               "cold scan must still track a genuine relaunch on a distinct callId",
             );
+
+            // Standalone non-terminal `<task-notification>` (both user record and
+            // attachment) without an in-window launch record must still surface as
+            // `unknown`, while a later non-terminal notice on an already-completed
+            // task must NOT reopen it.
+            await fs.appendFile(
+              filePath,
+              jsonl(
+                {
+                  type: "user",
+                  uuid: "u-nonterm-only",
+                  sessionId: sid,
+                  timestamp: TS,
+                  message: {
+                    role: "user",
+                    content:
+                      "<task-notification><task-id>borphan_user</task-id><status>running</status><summary>started before tail window</summary></task-notification>",
+                  },
+                },
+                {
+                  type: "attachment",
+                  uuid: "att-nonterm-only",
+                  sessionId: sid,
+                  timestamp: TS,
+                  attachment: {
+                    commandMode: "task-notification",
+                    content:
+                      "<task-notification><task-id>borphan_att</task-id><status>running</status><summary>attachment running</summary></task-notification>",
+                  },
+                },
+                {
+                  type: "user",
+                  uuid: "u-batt01-late-running",
+                  sessionId: sid,
+                  timestamp: TS,
+                  message: {
+                    role: "user",
+                    content:
+                      "<task-notification><task-id>batt01</task-id><status>running</status><summary>late progress on finished task</summary></task-notification>",
+                  },
+                },
+              ),
+              "utf8",
+            );
+            const listAfterOrphanNonterm = await driver.listSessions();
+            const rowAfterOrphanNonterm = listAfterOrphanNonterm.find(
+              (s) => s.nativeId === sid,
+            );
+            assert.deepEqual(
+              rowAfterOrphanNonterm?.activity,
+              {
+                backgroundRunning: 0,
+                subagentsRunning: 0,
+                unknown: 6,
+                evidence: "transcript",
+              },
+              "cold scan must track standalone non-terminal notices while preserving already-completed tasks",
+            );
           } finally {
             await driver.dispose();
           }

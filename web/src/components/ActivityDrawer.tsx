@@ -502,7 +502,7 @@ export function ActivityDrawer({
         event.key === "Escape" &&
         !event.defaultPrevented &&
         !document.getElementById("root")?.inert &&
-        !document.querySelector("dialog[open]")
+        !document.querySelector('dialog[open], [role="menu"]')
       ) {
         event.preventDefault();
         const focusWasInside = Boolean(
