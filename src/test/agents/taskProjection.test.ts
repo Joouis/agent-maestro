@@ -1125,6 +1125,75 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
       assert.equal(afterCloseCompleted.state, "completed");
       assert.equal(afterCloseCompleted.resultSummary, "V1_CHILD_RESULT_OK");
       assert.equal(afterCloseCompleted.endedAt, beforeNoopResume.endedAt);
+
+      // Trailing `<subagent_notification>` with `shutdown` (string or tagged
+      // object form) must preserve cancellation after `close_agent`, preserve
+      // failure after `errored`, and map an unfinished child to `cancelled`.
+      const shutdownNotifString = {
+        timestamp: "2027-01-01T12:06:37.000Z",
+        ordinal: 22,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "msg_v1_shutdown_str",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: `<subagent_notification>\n${JSON.stringify({
+                agent_path: childId,
+                status: "shutdown",
+              })}\n</subagent_notification>`,
+            },
+          ],
+        },
+      };
+      const shutdownNotifObject = {
+        timestamp: "2027-01-01T12:06:37.500Z",
+        ordinal: 23,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "msg_v1_shutdown_obj",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: `<subagent_notification>\n${JSON.stringify({
+                agent_path: childId,
+                status: { shutdown: null },
+              })}\n</subagent_notification>`,
+            },
+          ],
+        },
+      };
+      // 1) Active child closed -> cancelled, followed by `shutdown` notification stays cancelled.
+      const beforeCloseShutdown = normalizerClose.getProjectedDiskTasks()[0];
+      normalizerClose.feedLine(JSON.stringify(shutdownNotifString));
+      normalizerClose.feedLine(JSON.stringify(shutdownNotifObject));
+      const afterCloseShutdown = normalizerClose.getProjectedDiskTasks()[0];
+      assert.equal(afterCloseShutdown.state, "cancelled");
+      assert.equal(afterCloseShutdown.endedAt, beforeCloseShutdown.endedAt);
+
+      // 2) Failed child followed by `shutdown` notification stays failed with its error summary.
+      normalizerWait.feedLine(JSON.stringify(shutdownNotifString));
+      normalizerWait.feedLine(JSON.stringify(shutdownNotifObject));
+      const afterFailShutdown = normalizerWait.getProjectedDiskTasks()[0];
+      assert.equal(afterFailShutdown.state, "failed");
+      assert.equal(afterFailShutdown.resultSummary, "CHILD_FAILED_REASON");
+
+      // 3) Unfinished child receiving only a `shutdown` notification transitions to cancelled.
+      const normalizerUnfinishedShutdown = new CodexRolloutNormalizer(
+        parentId,
+        "2027-01-01T12:06:32.000Z",
+      );
+      for (const rec of [...spawnRecords, shutdownNotifObject]) {
+        normalizerUnfinishedShutdown.feedLine(JSON.stringify(rec));
+      }
+      assert.equal(
+        normalizerUnfinishedShutdown.getProjectedDiskTasks()[0].state,
+        "cancelled",
+      );
     });
 
     test("overlays live thread/backgroundTerminals/list, degrades gracefully on -32601, and downgrades on runtime close", async () => {

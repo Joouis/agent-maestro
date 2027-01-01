@@ -974,6 +974,8 @@ function isBoilerplateUserMessage(text: string): boolean {
 interface CodexCollabStateUpdate {
   state: SessionTaskState;
   resultSummary?: string;
+  /** True for lifecycle-only `shutdown` events that must not overwrite an existing terminal outcome. */
+  isShutdown?: boolean;
 }
 
 function parseCodexCollabAgentState(
@@ -984,8 +986,11 @@ function parseCodexCollabAgentState(
     if (lower === "pending_init" || lower === "running") {
       return { state: "unknown" };
     }
-    if (lower === "completed" || lower === "shutdown") {
+    if (lower === "completed") {
       return { state: "completed" };
+    }
+    if (lower === "shutdown") {
+      return { state: "cancelled", isShutdown: true };
     }
     if (
       lower === "errored" ||
@@ -1062,7 +1067,7 @@ function parseCodexCollabAgentState(
     };
   }
   if ("shutdown" in rec) {
-    return { state: "completed" };
+    return { state: "cancelled", isShutdown: true };
   }
   if ("pending_init" in rec || "running" in rec) {
     return { state: "unknown" };
@@ -2605,29 +2610,37 @@ export class CodexRolloutNormalizer {
             resultSummary = undefined;
             lastTerminalItemId = undefined;
           } else if (isTerminalState && stateUpdate) {
-            // `wait` / no-op `resume_agent` snapshots repeat the same
-            // completion state for an already-finished run: keep the recorded
-            // `endedAt` and `resultSummary` when the observed state/summary
-            // did not change, while replacing stale fields if a new outcome
-            // arrives (e.g. a `send_input` run or a distinct outcome).
-            const isSameRunObservation =
-              existingIsTerminal &&
-              !isNewRunTerminal &&
-              existing?.state === parsedState &&
-              (!stateUpdate.resultSummary ||
-                !existing?.resultSummary ||
-                existing.resultSummary === stateUpdate.resultSummary);
-            nextState = parsedState;
-            if (isSameRunObservation) {
+            // Lifecycle-only `shutdown` observations (e.g. from `wait` or
+            // `resume_agent` after `close_agent`) must not overwrite an
+            // already-finished child's outcome, timing, or summary.
+            if (stateUpdate.isShutdown && existingIsTerminal) {
+              nextState = existing!.state;
               endedAt = existing?.endedAt ?? completedIso;
-              if (stateUpdate.resultSummary && !resultSummary) {
-                resultSummary = stateUpdate.resultSummary;
-              }
             } else {
-              endedAt = completedIso;
-              durationMs = undefined;
-              resultSummary = stateUpdate.resultSummary;
-              lastTerminalItemId = collabTerminalKey;
+              // `wait` / no-op `resume_agent` snapshots repeat the same
+              // completion state for an already-finished run: keep the recorded
+              // `endedAt` and `resultSummary` when the observed state/summary
+              // did not change, while replacing stale fields if a new outcome
+              // arrives (e.g. a `send_input` run or a distinct outcome).
+              const isSameRunObservation =
+                existingIsTerminal &&
+                !isNewRunTerminal &&
+                existing?.state === parsedState &&
+                (!stateUpdate.resultSummary ||
+                  !existing?.resultSummary ||
+                  existing.resultSummary === stateUpdate.resultSummary);
+              nextState = parsedState;
+              if (isSameRunObservation) {
+                endedAt = existing?.endedAt ?? completedIso;
+                if (stateUpdate.resultSummary && !resultSummary) {
+                  resultSummary = stateUpdate.resultSummary;
+                }
+              } else {
+                endedAt = completedIso;
+                durationMs = undefined;
+                resultSummary = stateUpdate.resultSummary;
+                lastTerminalItemId = collabTerminalKey;
+              }
             }
           }
           if (endedAt && startedAt) {
@@ -2990,12 +3003,18 @@ export class CodexRolloutNormalizer {
         const notifId = asString(payload.id);
         const notifKey = `notif:${notifId ?? ts}`;
         if (existing && isCodexCollabTerminalState(nextState)) {
+          // A lifecycle-only `shutdown` notification emitted after
+          // `close_agent` (or after a child already completed/failed) must
+          // never overwrite an existing terminal outcome, timing, or summary.
+          const isPriorRunTerminal = isCodexCollabTerminalState(existing.state);
+          if (subNotif.update.isShutdown && isPriorRunTerminal) {
+            return [];
+          }
           // Each `<subagent_notification>` represents a child turn finishing.
           // Preserve timing/summary only when the notification duplicates an
           // identical notification or mirrors a `wait` `CollabAgentToolCall`
           // for the same run; otherwise drop stale timing/summary from earlier
           // runs instead of inheriting them.
-          const isPriorRunTerminal = isCodexCollabTerminalState(existing.state);
           const isDuplicateNotif =
             isPriorRunTerminal && existing.lastTerminalItemId === notifKey;
           const isMirrorOfWait =
