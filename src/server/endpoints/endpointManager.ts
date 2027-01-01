@@ -170,10 +170,12 @@ export const SUPPORTED_PODIUM_PROTOCOL_VERSION = 1;
 export const PEER_RESPONDER_FEATURE = "peer_responder";
 export const REMOTE_COPILOT_CONNECTOR_FEATURE = "remote_copilot_connector";
 export const BACKGROUND_TASKS_V1_FEATURE = "background_tasks_v1";
+export const SUBAGENT_TRANSCRIPTS_V1_FEATURE = "subagent_transcripts_v1";
 export const LOCAL_PODIUM_NODE_FEATURES: readonly string[] = [
   PEER_RESPONDER_FEATURE,
   REMOTE_COPILOT_CONNECTOR_FEATURE,
   BACKGROUND_TASKS_V1_FEATURE,
+  SUBAGENT_TRANSCRIPTS_V1_FEATURE,
 ];
 export const PEER_CONNECTION_ID_HEADER = "X-AM-Peer-Connection-Id";
 export const PEER_RESPONDER_HEADER = "X-AM-Peer-Responder";
@@ -284,6 +286,17 @@ interface EndpointRuntimeState {
   sessionsCache: UnifiedSession[];
   syncedAt?: number;
   inFlightSessionsRefresh?: Promise<UnifiedSession[]>;
+  /** Bounded opt-in cache for `includeSubagents=1` peer listings (kept strictly separate from parent-only `sessionsCache`). */
+  subagentSessionsCache?: {
+    sessions: UnifiedSession[];
+    fetchedAt: number;
+    agentId?: AgentId;
+    limit: number;
+  };
+  inFlightSubagentSessionsRefresh?: {
+    key: string;
+    promise: Promise<UnifiedSession[]>;
+  };
   sseAbort?: AbortController;
   reconnectTimer?: NodeJS.Timeout;
   /** Backed-off HTTP recovery timer when a foreground read failed while global SSE stayed open. */
@@ -3539,6 +3552,15 @@ export class EndpointManager {
           ...s,
           endpointName: nextName,
         }));
+        if (existing.subagentSessionsCache) {
+          existing.subagentSessionsCache = {
+            ...existing.subagentSessionsCache,
+            sessions: existing.subagentSessionsCache.sessions.map((s) => ({
+              ...s,
+              endpointName: nextName,
+            })),
+          };
+        }
         this.broadcast({
           event: "endpoint_sessions_sync",
           data: {
@@ -3553,6 +3575,8 @@ export class EndpointManager {
         existing.generation++;
         this.stopEndpointUpstream(existing);
         existing.sessionsCache = [];
+        existing.subagentSessionsCache = undefined;
+        existing.inFlightSubagentSessionsRefresh = undefined;
         existing.syncedAt = undefined;
         this.setEndpointStatus(existing, "disabled");
         this.broadcast({
@@ -4312,42 +4336,102 @@ export class EndpointManager {
   /**
    * On-demand peer list fetch including opt-in subagent rows. Never writes
    * child rows into `state.sessionsCache` so default parent-only listings and
-   * SSE snapshots stay free of subagent rows. Peers that do not advertise
-   * `background_tasks_v1` degrade cleanly to parent-only rows.
+   * SSE snapshots stay free of subagent rows; retains the latest completed
+   * snapshot in the separate bounded `state.subagentSessionsCache` so peers
+   * slower than `fastProbeWaitMs` still surface their children on refresh.
+   * Peers that do not advertise `subagent_transcripts_v1` degrade cleanly to
+   * parent-only rows.
    */
   private async fetchPeerSessionsWithSubagents(
     state: EndpointRuntimeState,
     filter?: { agentId?: AgentId; limit?: number },
   ): Promise<UnifiedSession[]> {
-    const rawSessions = await this.requestPeerJson(state, {
-      path: (features) => {
-        const params = new URLSearchParams({
-          scope: "local",
-          limit: String(
-            Math.max(1, Math.min(filter?.limit ?? 100, MAX_UNIFIED_SESSIONS)),
-          ),
-        });
-        if (filter?.agentId) {
-          params.set("agentId", filter.agentId);
+    const requestedLimit = Math.max(
+      1,
+      Math.min(filter?.limit ?? 100, MAX_UNIFIED_SESSIONS),
+    );
+    const key = `${filter?.agentId ?? "*"}:${requestedLimit}`;
+    if (state.inFlightSubagentSessionsRefresh?.key === key) {
+      return state.inFlightSubagentSessionsRefresh.promise;
+    }
+    const gen = state.generation;
+    const promise = (async () => {
+      const rawSessions = await this.requestPeerJson(state, {
+        path: (features) => {
+          const params = new URLSearchParams({
+            scope: "local",
+            limit: String(requestedLimit),
+          });
+          if (filter?.agentId) {
+            params.set("agentId", filter.agentId);
+          }
+          if (features?.includes(SUBAGENT_TRANSCRIPTS_V1_FEATURE)) {
+            params.set("includeSubagents", "1");
+          }
+          if (features?.includes(BACKGROUND_TASKS_V1_FEATURE)) {
+            params.set("includeSubagentInteractions", "1");
+          }
+          return `/api/v1/sessions?${params.toString()}`;
+        },
+        method: "GET",
+        schema: z.array(UnifiedSessionSchema),
+        maxBodyBytes: SESSIONS_LIST_MAX_BYTES,
+      });
+      const federated: UnifiedSession[] = [];
+      for (const raw of rawSessions) {
+        const normalized = federateSession(state.record, raw);
+        if (normalized) {
+          federated.push(normalized);
         }
-        if (features?.includes(BACKGROUND_TASKS_V1_FEATURE)) {
-          params.set("includeSubagents", "1");
-          params.set("includeSubagentInteractions", "1");
-        }
-        return `/api/v1/sessions?${params.toString()}`;
-      },
-      method: "GET",
-      schema: z.array(UnifiedSessionSchema),
-      maxBodyBytes: SESSIONS_LIST_MAX_BYTES,
-    });
-    const federated: UnifiedSession[] = [];
-    for (const raw of rawSessions) {
-      const normalized = federateSession(state.record, raw);
-      if (normalized) {
-        federated.push(normalized);
+      }
+      if (
+        state.generation === gen &&
+        state.record.enabled &&
+        this.endpoints.get(state.record.id) === state
+      ) {
+        state.subagentSessionsCache = {
+          sessions: this.filterCachedSessions(federated, {
+            agentId: filter?.agentId,
+            limit: requestedLimit,
+            includeSubagents: true,
+          }),
+          fetchedAt: this.now(),
+          agentId: filter?.agentId,
+          limit: requestedLimit,
+        };
+      }
+      return federated;
+    })();
+    const entry = { key, promise };
+    state.inFlightSubagentSessionsRefresh = entry;
+    try {
+      return await promise;
+    } finally {
+      if (state.inFlightSubagentSessionsRefresh === entry) {
+        state.inFlightSubagentSessionsRefresh = undefined;
       }
     }
-    return federated;
+  }
+
+  private getUsableSubagentSessionsCache(
+    state: EndpointRuntimeState,
+    filter?: { agentId?: AgentId; limit?: number; includeSubagents?: boolean },
+  ): UnifiedSession[] | undefined {
+    const cached = state.subagentSessionsCache;
+    if (!cached) {
+      return undefined;
+    }
+    const requestedLimit = Math.max(
+      1,
+      Math.min(filter?.limit ?? 100, MAX_UNIFIED_SESSIONS),
+    );
+    if (cached.agentId !== undefined && cached.agentId !== filter?.agentId) {
+      return undefined;
+    }
+    if (cached.limit < requestedLimit) {
+      return undefined;
+    }
+    return cached.sessions;
   }
 
   /** Direct coalesced refresh for a single remote endpoint (`?endpointId=<id>`). */
@@ -4368,8 +4452,9 @@ export class EndpointManager {
    * Non-blocking fan-out across all enabled remote endpoints for unified
    * `GET /api/v1/sessions`. Fresh caches return in 0ms; cold/stale peers get a
    * bounded fast probe (`1_500ms`) so sleeping peers never block Local rendering.
-   * When `includeSubagents` is requested, peers advertising `background_tasks_v1`
-   * perform an on-demand fetch without mutating the parent-only `sessionsCache`.
+   * When `includeSubagents` is requested, peers advertising `subagent_transcripts_v1`
+   * perform an on-demand fetch backed by a separate bounded peer cache without
+   * mutating the parent-only `sessionsCache`.
    */
   async listAllRemoteSessionsNonBlocking(filter?: {
     agentId?: AgentId;
@@ -4387,14 +4472,26 @@ export class EndpointManager {
     const perPeerResults = await Promise.all(
       enabledStates.map(async (state): Promise<UnifiedSession[]> => {
         if (filter?.includeSubagents) {
-          // Older peers known not to advertise `background_tasks_v1` can reuse
+          // Older peers known not to advertise `subagent_transcripts_v1` can reuse
           // their fresh parent-only cache without an extra round-trip.
           const knowsFeatures = state.record.features !== undefined;
           const peerSupportsSubagents = this.hasPeerFeature(
             state,
-            BACKGROUND_TASKS_V1_FEATURE,
+            SUBAGENT_TRANSCRIPTS_V1_FEATURE,
           );
           if (!knowsFeatures || peerSupportsSubagents) {
+            const cachedSubagents = this.getUsableSubagentSessionsCache(
+              state,
+              filter,
+            );
+            const subagentCacheFresh =
+              cachedSubagents !== undefined &&
+              state.subagentSessionsCache !== undefined &&
+              now - state.subagentSessionsCache.fetchedAt <
+                DEFAULT_CACHE_FRESH_MS;
+            if (subagentCacheFresh) {
+              return this.filterCachedSessions(cachedSubagents, filter);
+            }
             const subagentPromise = this.fetchPeerSessionsWithSubagents(
               state,
               filter,
@@ -4403,7 +4500,7 @@ export class EndpointManager {
                 `Subagent session fetch failed for endpoint "${state.record.id}":`,
                 err,
               );
-              return state.sessionsCache;
+              return cachedSubagents ?? state.sessionsCache;
             });
             if (this.fastProbeWaitMs <= 0) {
               const rows = await subagentPromise;
@@ -4421,7 +4518,10 @@ export class EndpointManager {
             if (timed.ready) {
               return this.filterCachedSessions(timed.sessions, filter);
             }
-            return this.filterCachedSessions(state.sessionsCache, filter);
+            return this.filterCachedSessions(
+              cachedSubagents ?? state.sessionsCache,
+              filter,
+            );
           }
         }
 
@@ -5833,7 +5933,7 @@ export class EndpointManager {
       {
         ...options,
         requiredFeature: {
-          feature: BACKGROUND_TASKS_V1_FEATURE,
+          feature: SUBAGENT_TRANSCRIPTS_V1_FEATURE,
           message: `Remote host "${peerLabel}" does not support subagent transcript drill-down. Update Agent Maestro on that machine.`,
         },
       },
@@ -5988,6 +6088,16 @@ export class EndpointManager {
       state.sessionsCache = state.sessionsCache.filter(
         (s) => s.id !== federatedId,
       );
+      if (state.subagentSessionsCache) {
+        state.subagentSessionsCache = {
+          ...state.subagentSessionsCache,
+          sessions: state.subagentSessionsCache.sessions.filter(
+            (s) =>
+              s.id !== federatedId &&
+              s.lineage?.parentSessionId !== federatedId,
+          ),
+        };
+      }
       state.syncVersion++;
       const delta: SessionDelta = {
         type: "session_removed",
@@ -7400,6 +7510,16 @@ export class EndpointManager {
       state.sessionsCache = state.sessionsCache.filter(
         (s) => s.id !== delta.sessionId,
       );
+      if (state.subagentSessionsCache) {
+        state.subagentSessionsCache = {
+          ...state.subagentSessionsCache,
+          sessions: state.subagentSessionsCache.sessions.filter(
+            (s) =>
+              s.id !== delta.sessionId &&
+              s.lineage?.parentSessionId !== delta.sessionId,
+          ),
+        };
+      }
     } else if (delta.session) {
       const next = state.sessionsCache.filter(
         (s) => s.id !== delta.session!.id,

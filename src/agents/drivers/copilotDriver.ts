@@ -4043,6 +4043,32 @@ export class CopilotDriver implements AgentDriver {
         }
       }
       tail.journal.reconcile(this.id, tail.events, tail.tailer.hasPartialLine);
+      if (didReset || result.lines.length > 0) {
+        const childTasks = this.buildCopilotChildProjectedTasks(tail);
+        if (
+          childTasks.length > 0 ||
+          tail.taskProjection.getCached(tail.key) !== undefined
+        ) {
+          const { snapshot, changed } = tail.taskProjection.publish(tail.key, {
+            sessionId: makeSessionId(
+              "copilot",
+              `${tail.parentNativeId}:${tail.taskId}`,
+            ),
+            tasks: childTasks,
+            rotateGeneration: didReset,
+            emit: false,
+          });
+          if (changed && shouldEmit) {
+            for (const listener of Array.from(tail.listeners)) {
+              try {
+                listener({ kind: "task_state", snapshot });
+              } catch {
+                // Ignore listener errors.
+              }
+            }
+          }
+        }
+      }
     };
     tail.polling = run().finally(() => {
       tail.polling = undefined;
@@ -4087,6 +4113,91 @@ export class CopilotDriver implements AgentDriver {
     return afterSeq > 0
       ? tempTail.events.filter((e) => e.seq > afterSeq)
       : tempTail.events.slice();
+  }
+
+  private buildCopilotChildProjectedTasks(
+    tail: CopilotChildTaskTail,
+  ): SessionTask[] {
+    if (!tail.normalizer.diskTasks) {
+      return [];
+    }
+    const tasks: SessionTask[] = [];
+    for (const disk of tail.normalizer.diskTasks.values()) {
+      tasks.push({
+        id: disk.id,
+        kind: disk.kind,
+        nativeTaskId: disk.nativeTaskId,
+        label: disk.label,
+        ...(disk.detail ? { detail: disk.detail } : {}),
+        ...(disk.resultSummary ? { resultSummary: disk.resultSummary } : {}),
+        ...(disk.originCallId ? { originCallId: disk.originCallId } : {}),
+        state: disk.state === "running" ? "unknown" : disk.state,
+        stateEvidence: disk.stateEvidence,
+        ...(disk.startedAt ? { startedAt: disk.startedAt } : {}),
+        ...(disk.endedAt ? { endedAt: disk.endedAt } : {}),
+        ...(disk.durationMs !== undefined
+          ? { durationMs: disk.durationMs }
+          : {}),
+        ...(disk.exitCode !== undefined ? { exitCode: disk.exitCode } : {}),
+        ...(disk.toolCalls !== undefined || disk.tokens !== undefined
+          ? {
+              usage: {
+                ...(disk.toolCalls !== undefined
+                  ? { toolCalls: disk.toolCalls }
+                  : {}),
+                ...(disk.tokens !== undefined ? { tokens: disk.tokens } : {}),
+              },
+            }
+          : {}),
+        capabilities: {
+          ...PHASE1_TASK_CAPABILITIES,
+          ...(disk.kind === "subagent" ? { openTranscript: true } : {}),
+        },
+      });
+    }
+    return tasks;
+  }
+
+  getCachedTaskChildSnapshot(
+    nativeId: string,
+    taskId: string,
+  ): SessionTaskSnapshot | undefined {
+    const key = `${nativeId}:${taskId}`;
+    return this.childTaskTails.get(key)?.taskProjection.getCached(key);
+  }
+
+  async refreshTaskChildSnapshot(
+    nativeId: string,
+    taskId: string,
+  ): Promise<SessionTaskSnapshot | undefined> {
+    if (this.disposed) {
+      return undefined;
+    }
+    const resolved = await this.resolveOwnedChildTarget(nativeId, taskId);
+    if (!resolved) {
+      return undefined;
+    }
+    const key = `${nativeId}:${taskId}`;
+    const existing = this.childTaskTails.get(key);
+    if (existing) {
+      if (resolved.target.agentId && !existing.target.agentId) {
+        existing.target.agentId = resolved.target.agentId;
+      }
+      if (resolved.target.originCallId && !existing.target.originCallId) {
+        existing.target.originCallId = resolved.target.originCallId;
+      }
+      await this.pollChildTaskTail(existing, existing.listeners.size > 0);
+      return existing.taskProjection.getCached(key);
+    }
+    const tempTail = this.createCopilotChildTaskTail(
+      key,
+      nativeId,
+      taskId,
+      resolved.target,
+      resolved.eventsPath,
+    );
+    await this.pollChildTaskTail(tempTail, false);
+    return tempTail.taskProjection.getCached(key);
   }
 
   getTaskTurnJournal(

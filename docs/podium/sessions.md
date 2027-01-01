@@ -43,7 +43,7 @@ A paired endpoint receives the same paging parameters. The primary checks event 
 - **Claude Code** reads `<project>/<parentId>/subagents/agent-<agentId>.jsonl` with sidechain records enabled inside isolated child tails outside `metaCache`/`idToPath`, keeping parent deletion unambiguous.
 - **GitHub Copilot CLI** projects records matching the child's `agentId` (with dynamic binding for `sub-call-*` launches) from the parent `events.jsonl` in an isolated normalizer.
 
-For paired endpoints, the primary routes `GET /api/v1/sessions/{id}/tasks/{taskId}/events` single-hop to the parent's owning peer (requiring `background_tasks_v1`; older peers return HTTP `501 endpoint_feature_unsupported`).
+For paired endpoints, the primary routes `GET /api/v1/sessions/{id}/tasks/{taskId}/events` single-hop to the parent's owning peer (requiring `subagent_transcripts_v1`; older peers return HTTP `501 endpoint_feature_unsupported`).
 
 ## New Chat
 

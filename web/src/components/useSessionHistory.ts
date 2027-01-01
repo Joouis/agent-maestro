@@ -72,7 +72,7 @@ export function useSessionHistory(
         const alreadyUnwinding = unwindChildTarget.current !== null;
         unwindChildTarget.current = { sessionId, creating, childDepth };
         if (!alreadyUnwinding) {
-          history.back();
+          history.go(history.state?.podiumPreview === true ? -2 : -1);
         }
         return;
       }

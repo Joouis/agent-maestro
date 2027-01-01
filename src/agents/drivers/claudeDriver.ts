@@ -2454,13 +2454,14 @@ export class ClaudeTranscriptNormalizer {
     }
 
     // Claude sidechain subagent files omit `system/turn_duration` records;
-    // emit a terminal idle `turn_status` on terminal stop reasons without tool calls.
+    // emit a terminal idle `turn_status` on terminal stop reasons without tool
+    // calls, and always emit a failed outcome on `max_tokens` even if the
+    // response was truncated mid-`tool_use`.
     if (
       this.acceptSidechain &&
-      !sawToolUse &&
-      (stopReason === "end_turn" ||
-        stopReason === "stop_sequence" ||
-        stopReason === "max_tokens")
+      (stopReason === "max_tokens" ||
+        (!sawToolUse &&
+          (stopReason === "end_turn" || stopReason === "stop_sequence")))
     ) {
       this.lastTurnSignal = "idle";
       out.push({

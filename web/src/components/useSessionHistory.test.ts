@@ -28,6 +28,7 @@ function setup(mobile: boolean, id: string | null) {
     list = vi.fn();
   const push = vi.spyOn(history, "pushState");
   const back = vi.spyOn(history, "back").mockImplementation(() => {});
+  const go = vi.spyOn(history, "go").mockImplementation(() => {});
   const initialProps: {
     session: string | null;
     creating: boolean;
@@ -49,7 +50,7 @@ function setup(mobile: boolean, id: string | null) {
       ),
     { initialProps },
   );
-  return { select, newChat, list, push, back, media, ...hook };
+  return { select, newChat, list, push, back, go, media, ...hook };
 }
 it("keeps one list entry for a cold link, switches, reload and browser forward", () => {
   const first = "codex:one",
@@ -321,9 +322,9 @@ it("keeps child view open when closing a covering preview programmatically (pops
   expect(popChild).not.toHaveBeenCalled();
 
   // Switching directly to another session from a child view on mobile unwinds
-  // the `podiumChild` sentinel via `history.back()` and updates the exposed
+  // the `podiumChild` sentinel via `history.go(-1)` and updates the exposed
   // `podiumDetail` entry to `second` without bouncing back to `first`.
-  const backCountBefore = h.back.mock.calls.length;
+  const goCountBefore = h.go.mock.calls.length;
   h.rerender({
     session: second,
     creating: false,
@@ -332,7 +333,8 @@ it("keeps child view open when closing a covering preview programmatically (pops
     childDepth: 0,
     popChild,
   });
-  expect(h.back.mock.calls.length).toBe(backCountBefore + 1);
+  expect(h.go.mock.calls.length).toBe(goCountBefore + 1);
+  expect(h.go).toHaveBeenLastCalledWith(-1);
   act(() => {
     history.replaceState(parentState, "", parentUrl);
     window.dispatchEvent(new PopStateEvent("popstate", { state: parentState }));
@@ -364,7 +366,7 @@ it("unwinds child sentinel across direct cross-parent child-to-child switches an
   expect(history.state).toEqual({ ...parentAState, podiumChild: true });
 
   // Switch directly to Child B under Parent B (childDepth stays 1).
-  const backBeforeSwitch = h.back.mock.calls.length;
+  const goBeforeSwitch = h.go.mock.calls.length;
   h.rerender({
     session: parentB,
     creating: false,
@@ -373,7 +375,8 @@ it("unwinds child sentinel across direct cross-parent child-to-child switches an
     childDepth: 1,
     popChild,
   });
-  expect(h.back.mock.calls.length).toBe(backBeforeSwitch + 1);
+  expect(h.go.mock.calls.length).toBe(goBeforeSwitch + 1);
+  expect(h.go).toHaveBeenLastCalledWith(-1);
   // Popstate exposes parentA's detail entry -> hook rewrites it to parentB and pushes fresh podiumChild.
   act(() => {
     history.replaceState(parentAState, "", parentAUrl);
@@ -388,7 +391,7 @@ it("unwinds child sentinel across direct cross-parent child-to-child switches an
   expect(popChild).not.toHaveBeenCalled();
 
   // Parent B disappears while viewing Child B -> unwinds podiumChild and strips podiumDetail back to list URL.
-  const backBeforeDelete = h.back.mock.calls.length;
+  const goBeforeDelete = h.go.mock.calls.length;
   h.rerender({
     session: null,
     creating: false,
@@ -397,7 +400,8 @@ it("unwinds child sentinel across direct cross-parent child-to-child switches an
     childDepth: 0,
     popChild,
   });
-  expect(h.back.mock.calls.length).toBe(backBeforeDelete + 1);
+  expect(h.go.mock.calls.length).toBe(goBeforeDelete + 1);
+  expect(h.go).toHaveBeenLastCalledWith(-1);
   const exposedParentBState = { podiumDetail: true };
   act(() => {
     history.replaceState(
@@ -434,7 +438,7 @@ it("issues only a single history.back() when starting New Chat from a child view
   });
   expect(history.state).toEqual({ ...parentState, podiumChild: true });
 
-  const backBeforeNewChat = h.back.mock.calls.length;
+  const goBeforeNewChat = h.go.mock.calls.length;
   // Render 1: New Chat clears sessionId while childDepth is still 1 before the layout effect clears childStack.
   h.rerender({
     session: null,
@@ -444,9 +448,10 @@ it("issues only a single history.back() when starting New Chat from a child view
     childDepth: 1,
     popChild,
   });
-  expect(h.back.mock.calls.length).toBe(backBeforeNewChat + 1);
+  expect(h.go.mock.calls.length).toBe(goBeforeNewChat + 1);
+  expect(h.go).toHaveBeenLastCalledWith(-1);
 
-  // Render 2 (before async popstate arrives): childDepth drops to 0. Must NOT call history.back() a second time!
+  // Render 2 (before async popstate arrives): childDepth drops to 0. Must NOT call history.go() a second time!
   h.rerender({
     session: null,
     creating: true,
@@ -455,7 +460,7 @@ it("issues only a single history.back() when starting New Chat from a child view
     childDepth: 0,
     popChild,
   });
-  expect(h.back.mock.calls.length).toBe(backBeforeNewChat + 1);
+  expect(h.go.mock.calls.length).toBe(goBeforeNewChat + 1);
 
   // Now async popstate lands on parentState -> hook rewrites exposed entry to /podium keeping podiumDetail for New Chat.
   act(() => {
@@ -466,4 +471,63 @@ it("issues only a single history.back() when starting New Chat from a child view
   expect(history.state.podiumDetail).toBe(true);
   expect(history.state.podiumChild).toBeUndefined();
   expect(h.list).not.toHaveBeenCalled();
+});
+
+it("unwinds both preview and child history entries with history.go(-2) when leaving a covering preview over a child transcript", () => {
+  const parentA = "codex:parentA";
+  const parentB = "codex:parentB";
+  const h = setup(true, parentA);
+  const popPreview = vi.fn();
+  const popChild = vi.fn();
+  const parentAState = history.state;
+  const parentAUrl = location.href;
+
+  // Open Child A, then open covering ResourcePreview on top of Child A.
+  h.rerender({
+    session: parentA,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 1,
+    popChild,
+  });
+  h.rerender({
+    session: parentA,
+    creating: false,
+    depth: 1,
+    pop: popPreview,
+    childDepth: 1,
+    popChild,
+  });
+  expect(history.state.podiumDetail).toBe(true);
+  expect(history.state.podiumChild).toBe(true);
+  expect(history.state.podiumPreview).toBe(true);
+
+  // Switching directly to Parent B while both preview and child sentinels are stacked
+  // must unwind two entries (`history.go(-2)`) so Parent A's detail entry is rewritten
+  // directly rather than leaving Parent A underneath.
+  const goBefore = h.go.mock.calls.length;
+  h.rerender({
+    session: parentB,
+    creating: false,
+    depth: 0,
+    pop: popPreview,
+    childDepth: 0,
+    popChild,
+  });
+  expect(h.go.mock.calls.length).toBe(goBefore + 1);
+  expect(h.go).toHaveBeenLastCalledWith(-2);
+
+  // Popstate exposes parentA's detail entry -> hook rewrites it to parentB cleanly.
+  act(() => {
+    history.replaceState(parentAState, "", parentAUrl);
+    window.dispatchEvent(
+      new PopStateEvent("popstate", { state: parentAState }),
+    );
+  });
+  expect(readSelectedSessionFromUrl()).toBe(parentB);
+  expect(history.state.podiumDetail).toBe(true);
+  expect(history.state.podiumChild).toBeUndefined();
+  expect(history.state.podiumPreview).toBeUndefined();
+  expect(h.select).not.toHaveBeenCalled();
 });

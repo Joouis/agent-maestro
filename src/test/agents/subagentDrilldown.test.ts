@@ -39,6 +39,7 @@ import {
   BACKGROUND_TASKS_V1_FEATURE,
   EndpointManager,
   LOCAL_PODIUM_NODE_FEATURES,
+  SUBAGENT_TRANSCRIPTS_V1_FEATURE,
 } from "../../server/endpoints/endpointManager";
 import * as transport from "../../server/endpoints/safePeerTransport";
 import { normalizeAndValidateEndpointUrl } from "../../server/endpoints/urlSafety";
@@ -1311,6 +1312,36 @@ suite("Phase 3 Subagent Child Drill-Down & Show Subagents", () => {
           assert.equal(maxStatus.status, "idle");
           assert.equal(maxStatus.completion?.outcome, "failed");
 
+          // Regression (PR #372 Copilot review): `stop_reason: "max_tokens"` must
+          // still emit a failed turn_status even when truncated mid-`tool_use`.
+          const maxTokensToolEvents = childNorm.feedLine(
+            JSON.stringify({
+              type: "assistant",
+              isSidechain: true,
+              uuid: "s3",
+              timestamp: TS,
+              message: {
+                id: "msg_max_tool",
+                role: "assistant",
+                stop_reason: "max_tokens",
+                content: [
+                  {
+                    type: "tool_use",
+                    id: "toolu_trunc_1",
+                    name: "Bash",
+                    input: { command: "echo truncated" },
+                  },
+                ],
+              },
+            }),
+          );
+          const maxToolStatus = maxTokensToolEvents.find(
+            (e) => e.type === "turn_status",
+          );
+          assert.ok(maxToolStatus && maxToolStatus.type === "turn_status");
+          assert.equal(maxToolStatus.status, "idle");
+          assert.equal(maxToolStatus.completion?.outcome, "failed");
+
           const driver = new ClaudeDriver({
             getClaudeHome: () => tmpDir,
             checkCliAvailable: async () => true,
@@ -1710,6 +1741,76 @@ suite("Phase 3 Subagent Child Drill-Down & Show Subagents", () => {
                   e.event.text === "Beta noise",
               ),
               false,
+            );
+
+            // Regression (PR #372 Copilot review): Copilot child async shell
+            // background tasks must publish isolated `task_state` events and
+            // surface through `getCachedTaskChildSnapshot` /
+            // `refreshTaskChildSnapshot` without leaking parent tasks.
+            await fs.appendFile(
+              eventsPath,
+              jsonl(
+                {
+                  type: "tool.execution_start",
+                  id: "child-sh-start",
+                  timestamp: "2026-12-31T12:00:06.200Z",
+                  agentId: "agent-alpha",
+                  data: {
+                    toolCallId: "call-child-sh-1",
+                    toolName: "bash",
+                    arguments: {
+                      command: "npm run watch",
+                      description: "Child watcher",
+                      mode: "async",
+                    },
+                  },
+                },
+                {
+                  type: "tool.execution_complete",
+                  id: "child-sh-done",
+                  timestamp: "2026-12-31T12:00:06.400Z",
+                  agentId: "agent-alpha",
+                  data: {
+                    toolCallId: "call-child-sh-1",
+                    success: true,
+                    result: {
+                      content: "Started async shell (shellId: child-sh-1)",
+                      shellId: "child-sh-1",
+                    },
+                  },
+                },
+              ),
+              "utf8",
+            );
+            await waitFor(() =>
+              streamed.some(
+                (e) =>
+                  e.kind === "task_state" &&
+                  e.snapshot.tasks.some((t) => t.id === "shell-child-sh-1"),
+              ),
+            );
+            const cachedChildSnap = driver.getCachedTaskChildSnapshot(
+              parentId,
+              "sub-agent-alpha",
+            );
+            assert.ok(
+              cachedChildSnap?.tasks.some((t) => t.id === "shell-child-sh-1"),
+              "expected isolated child background shell task in cached child snapshot",
+            );
+            assert.equal(
+              cachedChildSnap?.tasks.some((t) => t.id === "sub-agent-alpha"),
+              false,
+              "child task snapshot must never include parent's own subagent task",
+            );
+            const refreshedChildSnap = await driver.refreshTaskChildSnapshot(
+              parentId,
+              "sub-agent-alpha",
+            );
+            assert.ok(
+              refreshedChildSnap?.tasks.some(
+                (t) => t.id === "shell-child-sh-1",
+              ),
+              "expected isolated child background shell task in refreshed child snapshot",
             );
 
             // Regression (P3-R2-04): child `abort` record passes through child
@@ -2418,7 +2519,7 @@ suite("Phase 3 Subagent Child Drill-Down & Show Subagents", () => {
                 authRequired: true,
                 features: isLegacy
                   ? LOCAL_PODIUM_NODE_FEATURES.filter(
-                      (f) => f !== BACKGROUND_TASKS_V1_FEATURE,
+                      (f) => f !== SUBAGENT_TRANSCRIPTS_V1_FEATURE,
                     )
                   : [...LOCAL_PODIUM_NODE_FEATURES],
               }),
@@ -2559,7 +2660,221 @@ suite("Phase 3 Subagent Child Drill-Down & Show Subagents", () => {
         assert.equal(legacyTaskRes.status, 501);
         const legacyBody = (await legacyTaskRes.json()) as { code?: string };
         assert.equal(legacyBody.code, "endpoint_feature_unsupported");
+
+        // Pre-Phase-3 peer (advertises `background_tasks_v1` but NOT
+        // `subagent_transcripts_v1`) must also fail closed with 501 on SSE.
+        const legacySseRes = await localRequest(
+          app,
+          `/sessions/${encodeURIComponent(`ep:${peerLegacyId}:codex:r-parent`)}/tasks/sub-r-child/events?stream=1`,
+          { headers: { accept: "text/event-stream" } },
+        );
+        assert.equal(legacySseRes.status, 501);
+        const legacySseBody = (await legacySseRes.json()) as { code?: string };
+        assert.equal(legacySseBody.code, "endpoint_feature_unsupported");
       } finally {
+        unsubFed();
+        await mgr.stop();
+        hub.dispose();
+        streamMock.mock.restore();
+        jsonMock.mock.restore();
+      }
+    });
+
+    test("retains completed includeSubagents=1 peer snapshot after fastProbeWaitMs without polluting parent-only sessionsCache", async () => {
+      const slowPeerId = "peer3333";
+      const context = createFakeExtensionContext(
+        "local-node-p3-slow",
+        {
+          [PODIUM_ENDPOINTS_STATE_KEY]: [
+            {
+              id: slowPeerId,
+              name: "Slow Modern Peer",
+              baseUrl: "http://127.0.0.1:26333",
+              enabled: true,
+              hasApiKey: true,
+              secretRef: "sec-slow",
+              nodeId: "node-slow",
+              createdAt: TS,
+              updatedAt: TS,
+            },
+          ],
+        },
+        {
+          [`agent-maestro.endpointApiKey.${slowPeerId}.sec-slow`]:
+            JSON.stringify({
+              v: 1,
+              baseUrl: "http://127.0.0.1:26333",
+              apiKey: "slow-admin-key-0123456789",
+            }),
+        },
+      );
+
+      const remoteParent = makeParentSession({
+        id: "codex:slow-parent",
+        nativeId: "slow-parent",
+        title: "Slow Parent",
+      });
+      const remoteChild: UnifiedSession = {
+        ...makeParentSession({
+          id: "codex:slow-child",
+          nativeId: "slow-child",
+          title: "Slow Child",
+          source: "subagent",
+          controlMode: "discovered",
+          capabilities: { ...READ_ONLY_SUBAGENT_CAPABILITIES },
+        }),
+        lineage: {
+          parentSessionId: "codex:slow-parent",
+          relation: "subagent",
+          label: "Slow Worker",
+        },
+      };
+
+      let slowFetchCount = 0;
+      let releaseSlowFetch!: () => void;
+      const slowFetchGate = new Promise<void>((resolve) => {
+        releaseSlowFetch = resolve;
+      });
+      const jsonMock = mock.method(
+        transport,
+        "safePeerJsonRequest",
+        async (input: transport.PeerJsonRequestInput) => {
+          const target = normalizeAndValidateEndpointUrl(input.baseUrl);
+          if (input.path === "/health") {
+            return {
+              target,
+              status: 200,
+              headers: { "content-type": "application/json" },
+              bodyText: JSON.stringify({ name: "Agent Maestro" }),
+            };
+          }
+          if (input.path === "/api/v1/podium/node") {
+            return {
+              target,
+              status: 200,
+              headers: { "content-type": "application/json" },
+              bodyText: JSON.stringify({
+                nodeId: "node-slow",
+                hostname: "slow",
+                version: "3.0.0",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: 1,
+                authRequired: true,
+                features: [...LOCAL_PODIUM_NODE_FEATURES],
+              }),
+            };
+          }
+          if (input.path.includes("includeSubagents=1")) {
+            slowFetchCount += 1;
+            await slowFetchGate;
+            return {
+              target,
+              status: 200,
+              headers: { "content-type": "application/json" },
+              bodyText: JSON.stringify([remoteParent, remoteChild]),
+            };
+          }
+          if (input.path.startsWith("/api/v1/sessions")) {
+            return {
+              target,
+              status: 200,
+              headers: { "content-type": "application/json" },
+              bodyText: JSON.stringify([remoteParent]),
+            };
+          }
+          return {
+            target,
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify([]),
+          };
+        },
+      );
+      const streamMock = mock.method(
+        transport,
+        "safePeerSseRequest",
+        async (input: transport.PeerSseRequestInput) => {
+          input.onOpen?.(
+            { status: 200, headers: {} },
+            { pause() {}, resume() {} },
+          );
+          await new Promise<void>((resolve) => {
+            if (input.signal?.aborted) {
+              resolve();
+              return;
+            }
+            input.signal?.addEventListener("abort", () => resolve(), {
+              once: true,
+            });
+          });
+        },
+      );
+
+      const hub = new SessionHub([]);
+      const mgr = new EndpointManager({
+        context,
+        getAuthRequired: () => true,
+        probeErrorFloorMs: 0,
+        fastProbeWaitMs: 30,
+      });
+      const app = new OpenAPIHono();
+      registerPodiumRoutes(app, { hub, endpointManager: mgr });
+      mgr.resume();
+      const unsubFed = mgr.subscribeFederatedEvents(() => undefined);
+
+      try {
+        await waitFor(
+          () =>
+            mgr.listPublicEndpoints().filter((e) => e.status === "connected")
+              .length === 1,
+          5_000,
+        );
+
+        // First call exceeds `fastProbeWaitMs` and falls back to parent-only cache.
+        const firstRes = await localRequest(
+          app,
+          "/sessions?includeSubagents=1",
+        );
+        assert.equal(firstRes.status, 200);
+        const firstRows = (await firstRes.json()) as UnifiedSession[];
+        assert.ok(
+          firstRows.some((r) => r.id === `ep:${slowPeerId}:codex:slow-parent`),
+        );
+        assert.equal(
+          firstRows.some((r) => r.id === `ep:${slowPeerId}:codex:slow-child`),
+          false,
+        );
+
+        // Complete the in-flight slow opt-in fetch and verify subsequent
+        // refresh immediately surfaces the retained subagent row without
+        // starting a duplicate slow fetch or polluting parent-only `sessionsCache`.
+        releaseSlowFetch();
+        await waitFor(async () => {
+          const nextRes = await localRequest(
+            app,
+            "/sessions?includeSubagents=1",
+          );
+          const nextRows = (await nextRes.json()) as UnifiedSession[];
+          return nextRows.some(
+            (r) => r.id === `ep:${slowPeerId}:codex:slow-child`,
+          );
+        }, 5_000);
+        assert.equal(
+          slowFetchCount,
+          1,
+          "subsequent refresh should serve retained opt-in subagent cache without re-fetching",
+        );
+
+        const defaultRes = await localRequest(app, "/sessions");
+        const defaultRows = (await defaultRes.json()) as UnifiedSession[];
+        assert.equal(
+          defaultRows.some((r) => isConfirmedSubagentSession(r)),
+          false,
+          "parent-only sessionsCache must remain free of subagent rows",
+        );
+      } finally {
+        releaseSlowFetch();
         unsubFed();
         await mgr.stop();
         hub.dispose();

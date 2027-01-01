@@ -57,6 +57,7 @@ import {
   PEER_CONNECTION_ID_HEADER,
   PEER_RESPONDER_FEATURE,
   PEER_RESPONDER_HEADER,
+  SUBAGENT_TRANSCRIPTS_V1_FEATURE,
 } from "../endpoints/endpointManager";
 import { FLEET_BUNDLE_MAX_BYTES } from "../endpoints/fleetBundle";
 import type { PeerSseStreamControls } from "../endpoints/safePeerTransport";
@@ -4328,7 +4329,7 @@ export function registerPodiumRoutes(
           isTaskStream
             ? {
                 requiredFeature: {
-                  feature: BACKGROUND_TASKS_V1_FEATURE,
+                  feature: SUBAGENT_TRANSCRIPTS_V1_FEATURE,
                 },
               }
             : undefined,
