@@ -1934,6 +1934,10 @@ export class AcpManagedSessionController {
       const hadTurnInFlight = runtime.turnInFlight;
       if (hadTurnInFlight) {
         runtime.interruptRequested = true;
+        this.cancelResolvingPermissions(runtime, {
+          turnOnly: false,
+          sendCancelResponse: !runtime.client.isClosed,
+        });
       }
       if (entry.form) {
         runtime.client.respondElicitation(entry.rpcId);
@@ -1941,6 +1945,30 @@ export class AcpManagedSessionController {
         runtime.client.respondPermission(entry.rpcId, {
           outcome: "cancelled",
         });
+      }
+      // When cancelling a foreground approval during an active turn, also
+      // cancel any sibling pending permissions (including child-origin or
+      // uncertain requests) so a CLI waiting for those replies before settling
+      // `session/cancel` cannot deadlock, matching `interruptTurn`.
+      if (hadTurnInFlight) {
+        for (const other of this.getPendingEntriesForSession(nativeId)) {
+          if (other.pending.requestId === requestId) {
+            continue;
+          }
+          this.pendingInteractions.delete(other.pending.requestId);
+          try {
+            if (other.form) {
+              runtime.client.respondElicitation(other.rpcId);
+            } else {
+              runtime.client.respondPermission(other.rpcId, {
+                outcome: "cancelled",
+              });
+            }
+          } catch {
+            // Ignore send errors on closing child.
+          }
+          this.emitInteractionResolved(other, "cancelled");
+        }
       }
       let cancelSent = false;
       try {

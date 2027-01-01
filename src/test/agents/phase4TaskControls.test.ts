@@ -1808,6 +1808,139 @@ suite(
             });
             await waitFor(() => !driver.hasActiveManagedTurn(nativeId));
             assert.equal(driver.getPendingInteractions(nativeId).length, 0);
+
+            // Also verify cancelling a foreground approval (decision: "cancel") during
+            // an active turn cleans up sibling child approvals AND in-flight async
+            // permission resolutions symmetrically with interruptTurn!
+            // First finish the subagent so a foreground approval can register cleanly,
+            // then start a third turn with a foreground approval, a child approval,
+            // and an in-flight async resolving permission.
+            await fs.appendFile(
+              eventsPath,
+              jsonl({
+                type: "subagent.completed",
+                id: "sa-int-1-done",
+                timestamp: TS,
+                agentId: "agent-int-1",
+                data: { toolCallId: "call-sub-int" },
+              }),
+              "utf8",
+            );
+            await driver.refreshTaskSnapshot(nativeId);
+            await driver.sendMessage(nativeId, { text: "Third turn" });
+            transport.emit({
+              jsonrpc: "2.0",
+              id: 960,
+              method: "session/request_permission",
+              params: {
+                sessionId: nativeId,
+                toolCall: {
+                  toolCallId: "fg-call-960",
+                  title: "Foreground tool 960",
+                  kind: "execute",
+                },
+                options: [
+                  { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+                ],
+              },
+            });
+            await waitFor(
+              () => driver.getPendingInteractions(nativeId).length === 1,
+            );
+            const fgReqId =
+              driver.getPendingInteractions(nativeId)[0].requestId;
+            await fs.appendFile(
+              eventsPath,
+              jsonl(
+                {
+                  type: "subagent.started",
+                  id: "sa-int-2",
+                  timestamp: TS,
+                  agentId: "agent-int-2",
+                  data: {
+                    toolCallId: "call-sub-int-2",
+                    agentName: "Explore",
+                    agentDisplayName: "Sibling Worker",
+                  },
+                },
+                {
+                  type: "permission.requested",
+                  id: "pr-int-2",
+                  timestamp: TS,
+                  agentId: "agent-int-2",
+                  data: {
+                    requestId: "pr-req-int-2",
+                    permissionRequest: {
+                      kind: "shell",
+                      toolCallId: "child-call-int-961",
+                    },
+                  },
+                },
+              ),
+              "utf8",
+            );
+            await driver.refreshTaskSnapshot(nativeId);
+            // Register sibling child approval 961.
+            transport.emit({
+              jsonrpc: "2.0",
+              id: 961,
+              method: "session/request_permission",
+              params: {
+                sessionId: nativeId,
+                toolCall: {
+                  toolCallId: "child-call-int-961",
+                  title: "Sibling child tool 961",
+                  kind: "execute",
+                },
+                options: [
+                  { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+                ],
+              },
+            });
+            await waitFor(
+              () => driver.getPendingInteractions(nativeId).length === 2,
+            );
+            // Trigger in-flight async resolving permission 962 right before cancelling fg 960.
+            transport.emit({
+              jsonrpc: "2.0",
+              id: 962,
+              method: "session/request_permission",
+              params: {
+                sessionId: nativeId,
+                toolCall: {
+                  toolCallId: "slow-resolving-962",
+                  title: "Slow resolving 962",
+                  kind: "execute",
+                },
+                options: [
+                  { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+                ],
+              },
+            });
+            await driver.respondInteraction(nativeId, fgReqId, {
+              kind: "approval",
+              decision: "cancel",
+            });
+            // All three (fg 960, sibling child 961, in-flight resolving 962) must be
+            // cancelled immediately BEFORE the prompt settles!
+            for (const expectedId of [960, 961, 962]) {
+              assert.ok(
+                transport.sent.some(
+                  (m) =>
+                    m.id === expectedId &&
+                    (m.result as { outcome?: { outcome?: string } } | undefined)
+                      ?.outcome?.outcome === "cancelled",
+                ),
+                `expected permission ${expectedId} to receive cancelled response`,
+              );
+            }
+            assert.ok(transport.pendingPromptId !== undefined);
+            transport.replyResult(transport.pendingPromptId, {
+              stopReason: "cancelled",
+            });
+            await waitFor(() => !driver.hasActiveManagedTurn(nativeId));
+            await sleep(120);
+            assert.equal(driver.getPendingInteractions(nativeId).length, 0);
           } finally {
             driver.dispose();
           }
