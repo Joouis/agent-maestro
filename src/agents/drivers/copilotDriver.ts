@@ -19,6 +19,7 @@ import {
   PHASE1_TASK_CAPABILITIES,
   SessionTaskProjectionStore,
   activitySummariesEqual,
+  deriveSessionActivitySummary,
   sanitizeTaskId,
   truncateTaskMultiline,
   truncateTaskSingleLine,
@@ -2306,6 +2307,12 @@ export class CopilotDriver implements AgentDriver {
     CopilotBackgroundRuntimeState
   >();
   private readonly taskProjection = new SessionTaskProjectionStore();
+  /** Per-session coalesced `session_upsert` timers and last emitted activity summaries (covers both managed runtime and disk-only `unknown` transitions). */
+  private readonly activityEmitTimers = new Map<string, NodeJS.Timeout>();
+  private readonly lastEmittedActivityBySession = new Map<
+    string,
+    SessionActivitySummary | undefined
+  >();
   private disposed = false;
 
   private cliAvailableCache?: { value: boolean; checkedAt: number };
@@ -3262,23 +3269,12 @@ export class CopilotDriver implements AgentDriver {
       ? this.backgroundTrackers.get(nativeId)
       : undefined;
     if (bgState) {
-      const canonicalizeTrackedId = (tracked: {
-        id: string;
-        kind: SessionTaskKind;
-      }): string =>
-        tracked.id.startsWith("shell-")
-          ? sanitizeTaskId("shell", tracked.id.slice("shell-".length))
-          : tracked.id.startsWith("sub-call-")
-            ? sanitizeTaskId("sub-call", tracked.id.slice("sub-call-".length))
-            : tracked.id.startsWith("sub-")
-              ? sanitizeTaskId("sub", tracked.id.slice("sub-".length))
-              : sanitizeTaskId(tracked.kind, tracked.id);
       const verifiedActiveByCanonicalId = new Map<
         string,
         { id: string; kind: SessionTaskKind; label?: string; startedAt: number }
       >();
       for (const tracked of bgState.tracker.getActiveTasks()) {
-        const canonicalId = canonicalizeTrackedId(tracked);
+        const canonicalId = this.canonicalizeTrackedTaskId(tracked);
         if (bgState.unverifiedReplayIds.has(canonicalId)) {
           continue;
         }
@@ -3435,7 +3431,73 @@ export class CopilotDriver implements AgentDriver {
       rotateGeneration: options?.rotateGeneration,
       emit: options?.emit,
     });
+    if (options?.emit !== false) {
+      this.scheduleActivityUpdate(nativeId);
+    }
     return snapshot;
+  }
+
+  private canonicalizeTrackedTaskId(tracked: {
+    id: string;
+    kind: SessionTaskKind;
+  }): string {
+    return tracked.id.startsWith("shell-")
+      ? sanitizeTaskId("shell", tracked.id.slice("shell-".length))
+      : tracked.id.startsWith("sub-call-")
+        ? sanitizeTaskId("sub-call", tracked.id.slice("sub-call-".length))
+        : tracked.id.startsWith("sub-")
+          ? sanitizeTaskId("sub", tracked.id.slice("sub-".length))
+          : sanitizeTaskId(tracked.kind, tracked.id);
+  }
+
+  private computeVerifiedRuntimeActivitySummary(
+    nativeId: string,
+  ): SessionActivitySummary | undefined {
+    const bgState = this.backgroundTrackers.get(nativeId);
+    if (!bgState) {
+      return undefined;
+    }
+    let backgroundRunning = 0;
+    let subagentsRunning = 0;
+    for (const tracked of bgState.tracker.getActiveTasks()) {
+      const canonicalId = this.canonicalizeTrackedTaskId(tracked);
+      if (bgState.unverifiedReplayIds.has(canonicalId)) {
+        continue;
+      }
+      if (tracked.kind === "subagent") {
+        subagentsRunning += 1;
+      } else {
+        backgroundRunning += 1;
+      }
+    }
+    if (backgroundRunning === 0 && subagentsRunning === 0) {
+      return undefined;
+    }
+    return {
+      backgroundRunning,
+      subagentsRunning,
+      unknown: 0,
+      evidence: "runtime",
+    };
+  }
+
+  private computeSessionActivitySummary(
+    nativeId: string,
+  ): SessionActivitySummary | undefined {
+    const runtime = this.managed.hasRuntime(nativeId);
+    const runtimeSummary = runtime
+      ? this.computeVerifiedRuntimeActivitySummary(nativeId)
+      : undefined;
+    const projectedCounts = this.taskProjection.getCached(nativeId)?.counts;
+    return deriveSessionActivitySummary(runtimeSummary, projectedCounts);
+  }
+
+  private clearSessionActivityEmitTimer(nativeId: string): void {
+    const timer = this.activityEmitTimers.get(nativeId);
+    if (timer) {
+      clearTimeout(timer);
+      this.activityEmitTimers.delete(nativeId);
+    }
   }
 
   setOnTurnFinished(cb: (event: TurnFinishedEvent) => void): void {
@@ -5706,6 +5768,8 @@ export class CopilotDriver implements AgentDriver {
     this.activeTails.delete(nativeId);
     this.pendingTails.delete(nativeId);
     this.taskProjection.delete(nativeId);
+    this.clearSessionActivityEmitTimer(nativeId);
+    this.lastEmittedActivityBySession.delete(nativeId);
     this.viewedNativeIds.delete(nativeId);
     this.lastEmittedState.delete(nativeId);
     this.createdSessions.delete(nativeId);
@@ -6024,6 +6088,20 @@ export class CopilotDriver implements AgentDriver {
     }
     const fingerprint = this.computeSessionFingerprint(updated);
     this.lastEmittedState.set(nativeId, fingerprint);
+    this.lastEmittedActivityBySession.set(
+      nativeId,
+      updated.activity ? { ...updated.activity } : undefined,
+    );
+    const currentActivity = this.computeSessionActivitySummary(nativeId);
+    if (activitySummariesEqual(updated.activity, currentActivity)) {
+      this.clearSessionActivityEmitTimer(nativeId);
+      const bgState = this.backgroundTrackers.get(nativeId);
+      if (bgState) {
+        bgState.lastEmittedActivity = updated.activity
+          ? { ...updated.activity }
+          : undefined;
+      }
+    }
     this.onSessionCb?.({
       type: "session_upsert",
       sessionId: updated.id,
@@ -6106,6 +6184,11 @@ export class CopilotDriver implements AgentDriver {
         this.taskProjection.delete(nativeId);
       }
     }
+    for (const timer of this.activityEmitTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.activityEmitTimers.clear();
+    this.lastEmittedActivityBySession.clear();
     this.activeTails.clear();
     this.lastEmittedState.clear();
   }
@@ -7678,9 +7761,7 @@ export class CopilotDriver implements AgentDriver {
           })
         : rawSessionConfig;
 
-    const activity = runtime
-      ? this.backgroundTrackers.get(nativeId)?.tracker.toActivitySummary()
-      : undefined;
+    const activity = this.computeSessionActivitySummary(nativeId);
 
     return {
       id: makeSessionId(this.id, nativeId),
@@ -7759,6 +7840,20 @@ export class CopilotDriver implements AgentDriver {
       return;
     }
     this.lastEmittedState.set(nativeId, fingerprint);
+    this.lastEmittedActivityBySession.set(
+      nativeId,
+      session.activity ? { ...session.activity } : undefined,
+    );
+    const currentActivity = this.computeSessionActivitySummary(nativeId);
+    if (activitySummariesEqual(session.activity, currentActivity)) {
+      this.clearSessionActivityEmitTimer(nativeId);
+      const bgState = this.backgroundTrackers.get(nativeId);
+      if (bgState) {
+        bgState.lastEmittedActivity = session.activity
+          ? { ...session.activity }
+          : undefined;
+      }
+    }
     // The initial list already includes this request. Only later writes are live alerts.
     if (
       !previous &&
@@ -7949,38 +8044,57 @@ export class CopilotDriver implements AgentDriver {
   }
 
   private scheduleActivityUpdate(nativeId: string): void {
-    const state = this.backgroundTrackers.get(nativeId);
-    if (!state || !this.watching || !this.onSessionCb) {
+    if (this.disposed || !this.watching || !this.onSessionCb) {
       return;
     }
-    const next = state.tracker.toActivitySummary();
-    if (activitySummariesEqual(state.lastEmittedActivity, next)) {
+    const next = this.computeSessionActivitySummary(nativeId);
+    if (
+      this.lastEmittedActivityBySession.has(nativeId) &&
+      activitySummariesEqual(
+        this.lastEmittedActivityBySession.get(nativeId),
+        next,
+      )
+    ) {
       return;
     }
-    if (state.activityEmitTimer) {
+    if (this.activityEmitTimers.has(nativeId)) {
       return;
     }
-    state.activityEmitTimer = setTimeout(() => {
-      state.activityEmitTimer = undefined;
+    const timer = setTimeout(() => {
+      this.activityEmitTimers.delete(nativeId);
       this.flushActivityUpdate(nativeId);
     }, ACTIVITY_UPSERT_DEBOUNCE_MS);
-    state.activityEmitTimer.unref();
+    timer.unref();
+    this.activityEmitTimers.set(nativeId, timer);
   }
 
   private flushActivityUpdate(nativeId: string): void {
+    this.clearSessionActivityEmitTimer(nativeId);
     const state = this.backgroundTrackers.get(nativeId);
-    if (!state) {
-      return;
-    }
-    if (state.activityEmitTimer) {
+    if (state?.activityEmitTimer) {
       clearTimeout(state.activityEmitTimer);
       state.activityEmitTimer = undefined;
     }
-    const next = state.tracker.toActivitySummary();
-    if (activitySummariesEqual(state.lastEmittedActivity, next)) {
+    if (this.disposed) {
       return;
     }
-    state.lastEmittedActivity = next ? { ...next } : undefined;
+    const next = this.computeSessionActivitySummary(nativeId);
+    if (
+      this.lastEmittedActivityBySession.has(nativeId) &&
+      activitySummariesEqual(
+        this.lastEmittedActivityBySession.get(nativeId),
+        next,
+      )
+    ) {
+      return;
+    }
+    this.lastEmittedActivityBySession.set(
+      nativeId,
+      next ? { ...next } : undefined,
+    );
+    if (state) {
+      state.lastEmittedActivity = next ? { ...next } : undefined;
+    }
     if (this.watching && this.onSessionCb) {
       void this.emitSessionUpdate(nativeId);
     }
@@ -8042,7 +8156,6 @@ export class CopilotDriver implements AgentDriver {
       );
     }
     if (changed) {
-      this.scheduleActivityUpdate(nativeId);
       this.publishTaskSnapshot(nativeId);
     }
   }
@@ -8330,12 +8443,13 @@ export class CopilotDriver implements AgentDriver {
       const existingKey = state.subagentKeyByToolCallId.get(toolCallId);
       if (existingKey && existingKey !== canonicalKey) {
         const metaId = toLiveMetaId(existingKey);
+        let promoted = false;
         if (options?.isUnverifiedReplay) {
           if (!state.tracker.hasTask(existingKey)) {
             state.unverifiedReplayIds.add(metaId);
           }
         } else {
-          state.unverifiedReplayIds.delete(metaId);
+          promoted = state.unverifiedReplayIds.delete(metaId);
           const prevMeta = state.liveTaskMeta.get(metaId);
           state.liveTaskMeta.set(metaId, {
             id: metaId,
@@ -8355,11 +8469,12 @@ export class CopilotDriver implements AgentDriver {
             state: "running",
           });
         }
-        return state.tracker.upsertTask({
+        const upserted = state.tracker.upsertTask({
           id: existingKey,
           kind: "subagent",
           ...(label ? { label } : {}),
         });
+        return upserted || promoted;
       }
       state.subagentKeyByToolCallId.set(toolCallId, canonicalKey);
     }
@@ -8371,7 +8486,9 @@ export class CopilotDriver implements AgentDriver {
         state.unverifiedReplayIds.add(metaId);
       }
     } else {
-      state.unverifiedReplayIds.delete(metaId);
+      if (state.unverifiedReplayIds.delete(metaId)) {
+        changed = true;
+      }
       const prevMeta = state.liveTaskMeta.get(metaId);
       const isRelaunch = Boolean(
         toolCallId &&
@@ -8877,6 +8994,7 @@ export class CopilotDriver implements AgentDriver {
       const isReplayShell = Boolean(
         options?.isUnverifiedReplay || pendingShell.unverifiedReplay,
       );
+      let promoted = false;
       if (isReplayShell) {
         // Retire any stale terminal runtime metadata for a reused shell ID so
         // an unverified historical launch cannot inherit an earlier replayed
@@ -8886,7 +9004,7 @@ export class CopilotDriver implements AgentDriver {
           state.unverifiedReplayIds.add(canonicalId);
         }
       } else {
-        state.unverifiedReplayIds.delete(canonicalId);
+        promoted = state.unverifiedReplayIds.delete(canonicalId);
         state.liveTaskMeta.set(canonicalId, {
           id: canonicalId,
           kind: "shell",
@@ -8900,11 +9018,12 @@ export class CopilotDriver implements AgentDriver {
           state: "running",
         });
       }
-      return state.tracker.upsertTask({
+      const upserted = state.tracker.upsertTask({
         id: trackerKey,
         kind: "shell",
         ...(pendingShell.label ? { label: pendingShell.label } : {}),
       });
+      return upserted || promoted;
     }
     return false;
   }
@@ -8931,6 +9050,8 @@ export class CopilotDriver implements AgentDriver {
       }
       this.activeTails.delete(tail.nativeId);
       this.taskProjection.delete(tail.nativeId);
+      this.clearSessionActivityEmitTimer(tail.nativeId);
+      this.lastEmittedActivityBySession.delete(tail.nativeId);
     }
   }
 }

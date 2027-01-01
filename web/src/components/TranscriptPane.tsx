@@ -1,9 +1,11 @@
 import {
+  Activity,
   AlertCircle,
   ArrowDown,
   ArrowLeft,
   Check,
   Ellipsis,
+  HelpCircle,
   ListChecks,
   Loader2,
   RotateCcw,
@@ -44,6 +46,7 @@ import {
   normalizeSessionTitle,
 } from "../types";
 import { isActionRequiredErrorCode } from "../utils/endpointHealth";
+import { formatCappedCount, summarizeHeaderTasks } from "./ActivityDrawer";
 import { BrandIcon } from "./BrandIcon";
 import { Composer } from "./Composer";
 import { InteractionTray } from "./InteractionTray";
@@ -150,6 +153,15 @@ interface TranscriptPaneProps {
   ) => Promise<void>;
   sessionQueue?: SessionQueueSnapshot | null;
   taskSnapshot?: SessionTaskSnapshot | null;
+  activityDrawerOpen?: boolean;
+  onToggleActivityDrawer?: (triggerEl?: HTMLElement | null) => void;
+  onOpenActivityDrawer?: (triggerEl?: HTMLElement | null) => void;
+  jumpToCallRequest?: {
+    id: number;
+    sessionId: string;
+    callId: string;
+  } | null;
+  onJumpToCallHandled?: (id: number) => void;
   onEnqueueMessage?: (text: string, clientRequestId?: string) => Promise<void>;
   onUpdateQueueItem?: (itemId: string, text: string) => Promise<void>;
   onDeleteQueueItem?: (itemId: string) => Promise<void>;
@@ -238,6 +250,11 @@ export function TranscriptPane({
   onSendMessage,
   sessionQueue = null,
   taskSnapshot = null,
+  activityDrawerOpen = false,
+  onToggleActivityDrawer,
+  onOpenActivityDrawer,
+  jumpToCallRequest = null,
+  onJumpToCallHandled,
   onEnqueueMessage,
   onUpdateQueueItem,
   onDeleteQueueItem,
@@ -271,6 +288,7 @@ export function TranscriptPane({
   const menuMode: "sheet" | "popover" = narrowSheet ? "sheet" : "popover";
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const actionsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const activityTriggerRef = useRef<HTMLButtonElement | null>(null);
   const turnNavigatorRef = useRef<TurnNavigatorHandle | null>(null);
   const [approvalHost, setApprovalHost] = useState<HTMLDivElement | null>(null);
   const [localDrafts] = useState(() => new ReplyDrafts());
@@ -1124,6 +1142,18 @@ export function TranscriptPane({
     },
     [session?.id, events, activity],
   );
+  const handledExternalJumpIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!jumpToCallRequest || jumpToCallRequest.sessionId !== session?.id) {
+      return;
+    }
+    if (handledExternalJumpIdRef.current === jumpToCallRequest.id) {
+      return;
+    }
+    handledExternalJumpIdRef.current = jumpToCallRequest.id;
+    handleJumpToCall(jumpToCallRequest.callId);
+    onJumpToCallHandled?.(jumpToCallRequest.id);
+  }, [jumpToCallRequest, session?.id, handleJumpToCall, onJumpToCallHandled]);
   useLayoutEffect(() => {
     if (!activeJumpCall) return;
     const frame = requestAnimationFrame(() => {
@@ -1556,6 +1586,93 @@ export function TranscriptPane({
       turnNavigatorRef.current?.open(triggerEl);
     });
   };
+  const hasSessionTaskSnapshot = Boolean(
+    taskSnapshot && taskSnapshot.sessionId === session.id,
+  );
+  // Before the session's own `task_state` snapshot arrives, `summarizeHeaderTasks`
+  // reads `session.activity` (kept fresh by the global session stream), so avoid
+  // flickering `running` -> `unverified` while `connectionState` is initially
+  // `"reconnecting"`. Once a cached `taskSnapshot` exists, require the session
+  // stream itself to be connected to trust its runtime liveness.
+  const runtimeActivityLive = hasSessionTaskSnapshot
+    ? connectionState === "connected" && ownerReady && !hostBlocked
+    : globalConnectionState === "connected" && ownerReady && !hostBlocked;
+  const headerTasks = summarizeHeaderTasks(
+    session,
+    taskSnapshot,
+    pendingInteractions,
+    runtimeActivityLive,
+  );
+  const hasAnyHeaderTasks =
+    headerTasks.totalCount > 0 || headerTasks.childPendingCount > 0;
+  const hasUnresolvedOrChildPending =
+    headerTasks.activeCount > 0 ||
+    headerTasks.unknownCount > 0 ||
+    headerTasks.childPendingCount > 0;
+  const hasActivityTrigger = Boolean(
+    hasAnyHeaderTasks && (onToggleActivityDrawer || onOpenActivityDrawer),
+  );
+  const openActivityFromActionsMenu = () => {
+    // Close the actions popover/sheet first to avoid stacked showModal()
+    // dialogs on mobile, then open ActivityDrawer with focus restoring to `…`.
+    setActionsMenuOpen(false);
+    const triggerEl = actionsTriggerRef.current;
+    const opener = onOpenActivityDrawer ?? onToggleActivityDrawer;
+    window.requestAnimationFrame(() => {
+      opener?.(triggerEl);
+    });
+  };
+  const foldedTaskBadgeCount =
+    headerTasks.totalCount > 0
+      ? headerTasks.totalCount
+      : headerTasks.childPendingCount;
+  const compactTasksEntry = !hasActivityTrigger
+    ? undefined
+    : compactRequest
+      ? {
+          label: `Tasks (${foldedTaskBadgeCount})`,
+          onOpen: openActivityFromActionsMenu,
+        }
+      : narrowSheet &&
+          !hasUnresolvedOrChildPending &&
+          headerTasks.finishedCount > 0
+        ? {
+            label: `Finished tasks (${headerTasks.finishedCount})`,
+            onOpen: openActivityFromActionsMenu,
+          }
+        : undefined;
+  const showHeaderActivityChip =
+    hasActivityTrigger && !compactRequest && !compactTasksEntry;
+  const headerActivityAriaLabel = (() => {
+    const parts: string[] = [];
+    if (headerTasks.activeCount > 0) {
+      parts.push(`${headerTasks.activeCount} active`);
+    }
+    if (headerTasks.unknownCount > 0) {
+      parts.push(`${headerTasks.unknownCount} unverified`);
+    }
+    if (headerTasks.childPendingCount > 0) {
+      parts.push(
+        `${headerTasks.childPendingCount} subagent ${headerTasks.childPendingCount === 1 ? "request" : "requests"} waiting`,
+      );
+    }
+    if (parts.length === 0 && headerTasks.finishedCount > 0) {
+      parts.push(`${headerTasks.finishedCount} finished`);
+    }
+    return `Session activity (${parts.join(", ")})`;
+  })();
+  const headerActivityBadgeCount =
+    headerTasks.activeCount > 0
+      ? headerTasks.activeCount
+      : headerTasks.unknownCount > 0
+        ? headerTasks.unknownCount
+        : headerTasks.childPendingCount > 0
+          ? headerTasks.childPendingCount
+          : headerTasks.finishedCount;
+  const handleToggleActivityChip = () => {
+    const handler = onToggleActivityDrawer ?? onOpenActivityDrawer;
+    handler?.(activityTriggerRef.current);
+  };
   const headerMenuModel: SessionActionMenuModel = {
     session,
     ownerName: sessionOwner?.ownerName,
@@ -1583,6 +1700,7 @@ export function TranscriptPane({
       compactRequest && hasTurns
         ? { onOpen: openTurnsFromActionsSheet }
         : undefined,
+    compactTasks: compactTasksEntry,
     compactNextPending:
       compactRequest && onNextPending ? { onNext: onNextPending } : undefined,
   };
@@ -1797,6 +1915,133 @@ export function TranscriptPane({
                 if (!readingPositions?.has(session.id)) rememberPosition();
               }}
             />
+          )}
+          {showHeaderActivityChip && (
+            <button
+              ref={activityTriggerRef}
+              type="button"
+              data-testid="header-activity-chip"
+              aria-label={headerActivityAriaLabel}
+              title={headerActivityAriaLabel}
+              aria-expanded={activityDrawerOpen}
+              onClick={handleToggleActivityChip}
+              className={
+                !narrow
+                  ? headerTasks.activeCount > 0
+                    ? `inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium tabular-nums transition-colors ${
+                        activityDrawerOpen
+                          ? "border-emerald-300 bg-emerald-100 text-emerald-900 dark:border-emerald-700 dark:bg-emerald-900/60 dark:text-emerald-200"
+                          : "border-emerald-200/90 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+                      }`
+                    : headerTasks.unknownCount > 0
+                      ? `inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium tabular-nums transition-colors ${
+                          activityDrawerOpen
+                            ? "border-amber-300 bg-amber-100 text-amber-900 dark:border-amber-700 dark:bg-amber-900/60 dark:text-amber-200"
+                            : "border-amber-200/90 bg-amber-50 text-amber-900 hover:bg-amber-100 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300 dark:hover:bg-amber-900/60"
+                        }`
+                      : headerTasks.childPendingCount > 0
+                        ? `inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium tabular-nums transition-colors ${
+                            activityDrawerOpen
+                              ? "border-sky-300 bg-sky-100 text-sky-900 dark:border-indigo-500/60 dark:bg-indigo-950/70 dark:text-indigo-200"
+                              : "border-sky-200/90 bg-sky-50 text-podium-status hover:bg-sky-100 dark:border-indigo-400/30 dark:bg-indigo-400/10 dark:hover:bg-indigo-400/20"
+                          }`
+                        : `inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium tabular-nums transition-colors ${
+                            activityDrawerOpen
+                              ? "bg-slate-200/80 text-slate-900 dark:bg-slate-800 dark:text-slate-100"
+                              : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                          }`
+                  : `relative inline-flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                      activityDrawerOpen
+                        ? "bg-indigo-100/80 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-200"
+                        : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                    }`
+              }
+            >
+              {!narrow ? (
+                headerTasks.activeCount > 0 ? (
+                  <>
+                    <span
+                      aria-hidden="true"
+                      className="size-1.5 rounded-full bg-emerald-600 motion-safe:animate-pulse dark:bg-emerald-400"
+                    />
+                    <span>
+                      {formatCappedCount(headerTasks.activeCount)} active
+                    </span>
+                  </>
+                ) : headerTasks.unknownCount > 0 ? (
+                  <>
+                    <HelpCircle
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0"
+                    />
+                    <span>
+                      {formatCappedCount(headerTasks.unknownCount)}? unverified
+                    </span>
+                  </>
+                ) : headerTasks.childPendingCount > 0 ? (
+                  <>
+                    <ShieldAlert
+                      aria-hidden="true"
+                      className="podium-pending-icon size-3.5 shrink-0"
+                    />
+                    <span>
+                      {formatCappedCount(headerTasks.childPendingCount)} waiting
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Activity
+                      aria-hidden="true"
+                      className="size-4 shrink-0"
+                      strokeWidth={1.75}
+                    />
+                    <span>{formatCappedCount(headerActivityBadgeCount)}</span>
+                  </>
+                )
+              ) : (
+                <>
+                  {headerTasks.activeCount === 0 &&
+                  headerTasks.unknownCount > 0 ? (
+                    <HelpCircle
+                      aria-hidden="true"
+                      className="size-4 text-amber-700 dark:text-amber-300"
+                      strokeWidth={1.75}
+                    />
+                  ) : headerTasks.activeCount === 0 &&
+                    headerTasks.childPendingCount > 0 ? (
+                    <ShieldAlert
+                      aria-hidden="true"
+                      className="podium-pending-icon size-4"
+                      strokeWidth={1.75}
+                    />
+                  ) : (
+                    <Activity
+                      aria-hidden="true"
+                      className={`size-4 ${
+                        headerTasks.activeCount > 0
+                          ? "text-emerald-700 dark:text-emerald-300"
+                          : ""
+                      }`}
+                      strokeWidth={1.75}
+                    />
+                  )}
+                  <span
+                    aria-hidden="true"
+                    className={`absolute top-0.5 right-0.5 min-w-4 rounded-full px-1 text-center text-[10px] leading-4 font-semibold tabular-nums ${
+                      headerTasks.activeCount > 0
+                        ? "bg-emerald-600 text-white dark:bg-emerald-400 dark:text-slate-950"
+                        : headerTasks.unknownCount > 0
+                          ? "bg-amber-600 text-white dark:bg-amber-400 dark:text-slate-950"
+                          : headerTasks.childPendingCount > 0
+                            ? "bg-sky-600 text-white dark:bg-indigo-400 dark:text-slate-950"
+                            : "bg-slate-600 text-white dark:bg-slate-300 dark:text-slate-950"
+                    }`}
+                  >
+                    {formatCappedCount(headerActivityBadgeCount)}
+                  </span>
+                </>
+              )}
+            </button>
           )}
           {!compactRequest && onNextPending && (
             <button

@@ -6347,4 +6347,273 @@ describe("inline turn disclosure", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(onRetryStream).toHaveBeenCalledTimes(1);
   });
+
+  it("renders header Activity chip across desktop active/unverified/finished, tablet compactRequest popover, and mobile sheet rules", () => {
+    const mockWidth = (widthPx: number) => {
+      vi.spyOn(window, "matchMedia").mockImplementation((query: string) => {
+        const lt = query.match(/width\s*<\s*(\d+)rem/);
+        const gte = query.match(/width\s*>=\s*(\d+)rem/);
+        const matches = lt
+          ? widthPx < Number(lt[1]) * 16
+          : gte
+            ? widthPx >= Number(gte[1]) * 16
+            : query.includes("pointer: coarse")
+              ? widthPx < 768
+              : false;
+        return {
+          media: query,
+          matches,
+          onchange: null,
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+          addListener: () => undefined,
+          removeListener: () => undefined,
+          dispatchEvent: () => true,
+        } as unknown as MediaQueryList;
+      });
+    };
+
+    const onToggle = vi.fn();
+    const onOpen = vi.fn();
+
+    // Desktop (>= 64rem): active pill, unverified pill, and subtle finished icon button.
+    mockWidth(1280);
+    const { rerender } = renderPane([], {
+      session: makeSession({
+        id: "codex:h1",
+        activity: {
+          backgroundRunning: 1,
+          subagentsRunning: 1,
+          unknown: 0,
+          evidence: "runtime",
+        },
+      }),
+      onToggleActivityDrawer: onToggle,
+      onOpenActivityDrawer: onOpen,
+    });
+    const activeChip = screen.getByTestId("header-activity-chip");
+    expect(activeChip.textContent).toContain("2 active");
+    fireEvent.click(activeChip);
+    expect(onToggle).toHaveBeenCalledTimes(1);
+
+    rerender(
+      pane([], {
+        session: makeSession({
+          id: "codex:h1",
+          activity: {
+            backgroundRunning: 0,
+            subagentsRunning: 0,
+            unknown: 2,
+            evidence: "transcript",
+          },
+        }),
+        onToggleActivityDrawer: onToggle,
+        onOpenActivityDrawer: onOpen,
+      }),
+    );
+    expect(screen.getByTestId("header-activity-chip").textContent).toContain(
+      "2? unverified",
+    );
+
+    const finishedSnap = {
+      sessionId: "codex:h1",
+      generation: "g1",
+      revision: 1,
+      counts: {
+        backgroundRunning: 0,
+        subagentsRunning: 0,
+        unknown: 0,
+        evidence: "transcript" as const,
+      },
+      tasks: [
+        {
+          id: "shell-1",
+          kind: "shell" as const,
+          nativeTaskId: "1",
+          label: "npm test",
+          state: "completed" as const,
+          stateEvidence: "transcript" as const,
+          capabilities: {
+            stop: false,
+            readOutput: false,
+            openTranscript: false,
+          },
+        },
+      ],
+    };
+    rerender(
+      pane([], {
+        session: makeSession({ id: "codex:h1" }),
+        taskSnapshot: finishedSnap,
+        onToggleActivityDrawer: onToggle,
+        onOpenActivityDrawer: onOpen,
+      }),
+    );
+    expect(screen.getByTestId("header-activity-chip").textContent).toContain(
+      "1",
+    );
+    cleanup();
+
+    // Tablet (48rem–64rem) with compactRequest folds Tasks (N) into popover menu.
+    mockWidth(900);
+    renderPane([], {
+      session: makeSession({
+        id: "codex:h2",
+        status: "waiting_approval",
+        activity: {
+          backgroundRunning: 2,
+          subagentsRunning: 0,
+          unknown: 0,
+          evidence: "runtime",
+        },
+      }),
+      pendingInteractions: [
+        {
+          requestId: "fg-1",
+          sessionId: "codex:h2",
+          ts: "2026-12-31T10:00:00.000Z",
+          kind: "command_approval",
+          title: "Run command",
+          actions: ["accept", "decline"],
+        },
+      ],
+      onToggleActivityDrawer: onToggle,
+      onOpenActivityDrawer: onOpen,
+    });
+    expect(screen.queryByTestId("header-activity-chip")).toBeNull();
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    const compactItem = screen.getByTestId("session-actions-compact-tasks");
+    expect(compactItem.textContent).toContain("Tasks (2)");
+    cleanup();
+
+    // Mobile (< 48rem): finished-only hides header chip and folds Finished tasks (1) into Ellipsis sheet;
+    // active/unknown keeps compact header icon+badge.
+    mockWidth(390);
+    const { rerender: rerenderMobile } = renderPane([], {
+      session: makeSession({ id: "codex:h1" }),
+      taskSnapshot: finishedSnap,
+      onToggleActivityDrawer: onToggle,
+      onOpenActivityDrawer: onOpen,
+    });
+    expect(screen.queryByTestId("header-activity-chip")).toBeNull();
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    expect(
+      screen.getByTestId("session-actions-compact-tasks").textContent,
+    ).toContain("Finished tasks (1)");
+
+    rerenderMobile(
+      pane([], {
+        session: makeSession({
+          id: "codex:h1",
+          activity: {
+            backgroundRunning: 0,
+            subagentsRunning: 1,
+            unknown: 0,
+            evidence: "runtime",
+          },
+        }),
+        onToggleActivityDrawer: onToggle,
+        onOpenActivityDrawer: onOpen,
+      }),
+    );
+    expect(screen.getByTestId("header-activity-chip").textContent).toContain(
+      "1",
+    );
+    cleanup();
+
+    // Desktop with pending child interaction only (active=0, unknown=0) uses attention styling ("1 waiting").
+    mockWidth(1280);
+    renderPane([], {
+      session: makeSession({ id: "codex:h3" }),
+      pendingInteractions: [
+        {
+          requestId: "child-req-1",
+          sessionId: "codex:h3",
+          ts: "2026-12-31T10:00:00.000Z",
+          kind: "command_approval",
+          title: "Run subagent command",
+          actions: ["accept", "decline"],
+          origin: { taskId: "sub-1", label: "Explorer" },
+        },
+      ],
+      onToggleActivityDrawer: onToggle,
+      onOpenActivityDrawer: onOpen,
+    });
+    const waitingChip = screen.getByTestId("header-activity-chip");
+    expect(waitingChip.textContent).toContain("1 waiting");
+    cleanup();
+
+    // Connecting transition: before session `task_state` arrives (`taskSnapshot === null`),
+    // `connectionState === "reconnecting"` with healthy `globalConnectionState === "connected"`
+    // keeps `session.activity` runtime counts as running (no `1?` unverified flicker);
+    // once a cached `taskSnapshot` exists, disconnected `connectionState` downgrades it.
+    mockWidth(1280);
+    const { rerender: rerenderConnecting } = renderPane([], {
+      session: makeSession({
+        id: "codex:h4",
+        activity: {
+          backgroundRunning: 1,
+          subagentsRunning: 0,
+          unknown: 0,
+          evidence: "runtime",
+        },
+      }),
+      connectionState: "reconnecting",
+      globalConnectionState: "connected",
+      ownerReady: true,
+      taskSnapshot: null,
+      onToggleActivityDrawer: onToggle,
+      onOpenActivityDrawer: onOpen,
+    });
+    expect(screen.getByTestId("header-activity-chip").textContent).toContain(
+      "1 active",
+    );
+    rerenderConnecting(
+      pane([], {
+        session: makeSession({
+          id: "codex:h4",
+          activity: {
+            backgroundRunning: 1,
+            subagentsRunning: 0,
+            unknown: 0,
+            evidence: "runtime",
+          },
+        }),
+        connectionState: "reconnecting",
+        globalConnectionState: "connected",
+        ownerReady: true,
+        taskSnapshot: {
+          sessionId: "codex:h4",
+          generation: "g1",
+          revision: 1,
+          tasks: [
+            {
+              id: "shell-1",
+              kind: "shell",
+              nativeTaskId: "1",
+              label: "sleep 30",
+              state: "running",
+              stateEvidence: "runtime",
+              capabilities: {
+                stop: false,
+                readOutput: false,
+                openTranscript: false,
+              },
+            },
+          ],
+          counts: {
+            backgroundRunning: 1,
+            subagentsRunning: 0,
+            unknown: 0,
+            evidence: "runtime",
+          },
+        },
+        onToggleActivityDrawer: onToggle,
+        onOpenActivityDrawer: onOpen,
+      }),
+    );
+    expect(screen.getByTestId("header-activity-chip").textContent).toContain(
+      "1?",
+    );
+  });
 });

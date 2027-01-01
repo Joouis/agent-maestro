@@ -1485,4 +1485,191 @@ describe("SessionSidebar", () => {
       );
     });
   });
+
+  it("renders runtime-confirmed sidebar activity indicators with strict priority, 9+ cap, zero unknown badges, and excludes idle bg rows from Activity Running", () => {
+    const waitingWithBg = makeSession({
+      id: "codex:wait",
+      title: "Waiting with bg",
+      status: "idle",
+      pendingInteractions: [
+        {
+          requestId: "r-wait",
+          sessionId: "codex:wait",
+          ts: "2026-12-31T10:00:00.000Z",
+          kind: "command_approval",
+          title: "Allow subagent tool",
+          actions: ["accept", "decline"],
+          origin: { taskId: "sub-1", label: "Hubble" },
+        },
+      ],
+      activity: {
+        backgroundRunning: 1,
+        subagentsRunning: 2,
+        unknown: 0,
+        evidence: "runtime",
+      },
+    });
+    const runningWithBg = makeSession({
+      id: "codex:run",
+      title: "Running with bg",
+      status: "running",
+      activity: {
+        backgroundRunning: 1,
+        subagentsRunning: 2,
+        unknown: 0,
+        evidence: "runtime",
+      },
+    });
+    const idleWithBg = makeSession({
+      id: "codex:idle-bg",
+      title: "Idle with many bg",
+      status: "idle",
+      activity: {
+        backgroundRunning: 4,
+        subagentsRunning: 7,
+        unknown: 0,
+        evidence: "runtime",
+      },
+    });
+    const idleWithUnknownOnly = makeSession({
+      id: "codex:idle-unk",
+      title: "Idle with unknown only",
+      status: "idle",
+      activity: {
+        backgroundRunning: 0,
+        subagentsRunning: 0,
+        unknown: 3,
+        evidence: "transcript",
+      },
+    });
+
+    renderSidebar({
+      sessions: [waitingWithBg, runningWithBg, idleWithBg, idleWithUnknownOnly],
+    });
+
+    // 1. Approval / Question always wins over background indicator.
+    const waitRow = document.querySelector<HTMLElement>(
+      '[data-session-row="codex:wait"]',
+    )!;
+    expect(waitRow.textContent).toContain("Approval");
+    expect(
+      within(waitRow).queryByTestId("session-row-background-activity"),
+    ).toBeNull();
+    expect(
+      within(waitRow).queryByTestId("session-row-running-activity"),
+    ).toBeNull();
+
+    // 2. Running foreground + active background -> spinner · count + accessible breakdown.
+    const runRow = document.querySelector<HTMLElement>(
+      '[data-session-row="codex:run"]',
+    )!;
+    const runIndicator = within(runRow).getByTestId(
+      "session-row-running-activity",
+    );
+    expect(runIndicator.textContent).toContain("·3");
+    expect(runIndicator.getAttribute("title")).toBe(
+      "Running · 2 subagents running, 1 background command",
+    );
+
+    // 3. Idle foreground + runtime-confirmed background -> compact icon + 9+ capped total.
+    const idleBgRow = document.querySelector<HTMLElement>(
+      '[data-session-row="codex:idle-bg"]',
+    )!;
+    const bgIndicator = within(idleBgRow).getByTestId(
+      "session-row-background-activity",
+    );
+    expect(bgIndicator.textContent).toContain("9+");
+    expect(bgIndicator.getAttribute("title")).toBe(
+      "7 subagents running, 4 background commands",
+    );
+
+    // 4. Disk-only `unknown` tasks NEVER badge the sidebar.
+    const unknownRow = document.querySelector<HTMLElement>(
+      '[data-session-row="codex:idle-unk"]',
+    )!;
+    expect(
+      within(unknownRow).queryByTestId("session-row-background-activity"),
+    ).toBeNull();
+    expect(
+      within(unknownRow).queryByTestId("session-row-running-activity"),
+    ).toBeNull();
+
+    // 5. Activity view grouping: idle-with-bg does NOT enter Running group; waiting-with-child-approval enters Needs you.
+    const runningHeading = screen.getByText("Running");
+    const runningSection = runningHeading.closest("section")!;
+    expect(runningSection.textContent).toContain("Running with bg");
+    expect(runningSection.textContent).not.toContain("Idle with many bg");
+  });
+
+  it("hides stale runtime activity badges when the connection is offline or the owning remote host is unreachable", () => {
+    const localBg = makeSession({
+      id: "codex:local-bg",
+      title: "Local with bg",
+      status: "idle",
+      activity: {
+        backgroundRunning: 1,
+        subagentsRunning: 1,
+        unknown: 0,
+        evidence: "runtime",
+      },
+    });
+    const remoteOfflineBg = makeSession({
+      id: "ep:peer1:codex:remote-bg",
+      title: "Remote offline with bg",
+      status: "idle",
+      endpointId: "peer1",
+      endpointName: "Workstation",
+      activity: {
+        backgroundRunning: 2,
+        subagentsRunning: 0,
+        unknown: 0,
+        evidence: "runtime",
+      },
+    });
+
+    // Global reconnecting suppresses all runtime activity badges.
+    const { rerenderWith } = renderSidebar({
+      sessions: [localBg, remoteOfflineBg],
+      connectionState: "reconnecting",
+    });
+    expect(screen.queryByTestId("session-row-background-activity")).toBeNull();
+
+    // Global connected, local ready, remote host offline -> only local row shows runtime activity.
+    rerenderWith({
+      sessions: [localBg, remoteOfflineBg],
+      connectionState: "connected",
+      resolveOwner: (id) =>
+        id.startsWith("ep:peer1:")
+          ? {
+              endpointId: "peer1",
+              isRemote: true,
+              ownerName: "Workstation",
+              ready: false,
+              primaryReady: true,
+              peerStatus: "unreachable",
+              hasApiKey: true,
+            }
+          : {
+              endpointId: "local",
+              isRemote: false,
+              ownerNodeId: "local-node",
+              ownerName: "Local",
+              ready: true,
+              primaryReady: true,
+              hasApiKey: true,
+            },
+    });
+    const localRow = document.querySelector<HTMLElement>(
+      '[data-session-row="codex:local-bg"]',
+    )!;
+    expect(
+      within(localRow).getByTestId("session-row-background-activity"),
+    ).toBeTruthy();
+    const remoteRow = document.querySelector<HTMLElement>(
+      '[data-session-row="ep:peer1:codex:remote-bg"]',
+    )!;
+    expect(
+      within(remoteRow).queryByTestId("session-row-background-activity"),
+    ).toBeNull();
+  });
 });

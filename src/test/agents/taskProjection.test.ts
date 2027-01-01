@@ -16,6 +16,7 @@ import {
   PHASE1_TASK_CAPABILITIES,
   SessionTaskProjectionStore,
   buildBoundedSessionTaskSnapshot,
+  deriveSessionActivitySummary,
   reboundTaskSnapshotToByteCeiling,
   sanitizeTaskId,
   taskSnapshotsStructurallyEqual,
@@ -27,6 +28,7 @@ import { CodexRolloutNormalizer } from "../../agents/drivers/codexDriver";
 import { normalizeCopilotEventLine } from "../../agents/drivers/copilotDriver";
 import { SessionHub } from "../../agents/sessionHub";
 import {
+  AgentControlError,
   SAFE_TASK_ID_PATTERN,
   type SessionStreamEvent,
   type SessionTask,
@@ -2110,6 +2112,23 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
           );
           assert.equal(supersededRun3?.resultSummary, "Disk run 3 failed");
           assert.equal(snapAfterDiskSupersede?.counts.subagentsRunning, 0);
+          const sessionAfterDiskSupersede = await driver.getSession(okSid);
+          assert.equal(
+            sessionAfterDiskSupersede?.activity,
+            undefined,
+            "session.activity must reconcile terminal disk supersede instead of reporting stale running subagent",
+          );
+          // Reconciled disk completion MUST persist even after `stopWatching()` drops `activeTails`!
+          driver.stopWatching();
+          const coldListAfterSupersede = await driver.listSessions();
+          const coldRowAfterSupersede = coldListAfterSupersede.find(
+            (s) => s.nativeId === okSid,
+          );
+          assert.equal(
+            coldRowAfterSupersede?.activity,
+            undefined,
+            "disk-reconciled completion must persist across stopWatching() and cold listSessions()",
+          );
 
           // Live invocation ownership: after `fallbackAgentId` is relaunched on `call_fb_4`,
           // a delayed live `task_notification` for superseded `call_fb_3` MUST NOT complete
@@ -3198,6 +3217,17 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
           );
           assert.equal(histShell.stateEvidence, "transcript");
           assert.equal(snapAfterReplace.counts.backgroundRunning, 0);
+          const sessionAfterReplace = await driver.getSession(sid);
+          assert.deepEqual(
+            sessionAfterReplace?.activity,
+            {
+              backgroundRunning: 0,
+              subagentsRunning: 0,
+              unknown: 1,
+              evidence: "transcript",
+            },
+            "session.activity must exclude unverifiedReplayIds from runtime counts after replacement",
+          );
 
           // Truncate-to-zero followed by repopulation on the NEXT poll MUST also preserve
           // unverified replay provenance instead of promoting replayed launches to `running`!
@@ -3326,6 +3356,99 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
           );
           assert.equal(replayedReusedShell.stateEvidence, "transcript");
           assert.equal(replayedReusedShell.exitCode, undefined);
+
+          // Replay-to-live promotion: an unverified replayed `subagent.started` followed
+          // by an identical live vendor `subagent.started` MUST promote both the cached
+          // snapshot and `session.activity` from `unknown` to `running` without double-counting!
+          const promoAgentId = "agent-promo-live";
+          const tmpPromoPath = path.join(sessionDir, "events.jsonl.promo");
+          await fs.writeFile(
+            tmpPromoPath,
+            jsonl(
+              {
+                type: "session.start",
+                id: "s-promo-rep",
+                timestamp: "2026-12-31T12:07:20Z",
+                data: { sessionId: sid, context: { cwd: workspaceDir } },
+              },
+              {
+                type: "subagent.started",
+                id: "promo-disk-1",
+                timestamp: "2026-12-31T12:07:21Z",
+                agentId: promoAgentId,
+                data: {
+                  toolCallId: "call-promo-1",
+                  agentDisplayName: "Promo Explorer",
+                  executionMode: "background",
+                },
+              },
+            ),
+            "utf8",
+          );
+          await fs.rename(tmpPromoPath, eventsPath);
+          const snapAfterPromoReplay = await driver.refreshTaskSnapshot(sid);
+          const promoBeforeLive = snapAfterPromoReplay?.tasks.find(
+            (t) => t.id === sanitizeTaskId("sub", promoAgentId),
+          );
+          assert.equal(promoBeforeLive?.state, "unknown");
+          assert.equal(snapAfterPromoReplay?.counts.subagentsRunning, 0);
+          const sessBeforeLivePromo = await driver.getSession(sid);
+          assert.deepEqual(sessBeforeLivePromo?.activity, {
+            backgroundRunning: 0,
+            subagentsRunning: 0,
+            unknown: 1,
+            evidence: "transcript",
+          });
+
+          transport.emit({
+            jsonrpc: "2.0",
+            method: "github.com/copilot/sessionEvent",
+            params: {
+              sessionId: sid,
+              type: "subagent.started",
+              timestamp: "2026-12-31T12:07:21Z",
+              agentId: promoAgentId,
+              data: {
+                toolCallId: "call-promo-1",
+                agentDisplayName: "Promo Explorer",
+                executionMode: "background",
+              },
+            },
+          });
+          await waitFor(
+            () =>
+              driver
+                .getCachedTaskSnapshot(sid)
+                ?.tasks.find(
+                  (t) => t.id === sanitizeTaskId("sub", promoAgentId),
+                )?.state === "running",
+          );
+          const snapAfterPromoLive = driver.getCachedTaskSnapshot(sid);
+          assert.equal(snapAfterPromoLive?.counts.subagentsRunning, 1);
+          assert.equal(snapAfterPromoLive?.counts.unknown, 0);
+          const sessAfterPromoLive = await driver.getSession(sid);
+          assert.deepEqual(sessAfterPromoLive?.activity, {
+            backgroundRunning: 0,
+            subagentsRunning: 1,
+            unknown: 0,
+            evidence: "runtime",
+          });
+          // Clean up promo agent so subsequent shell-0 assertions start from clean state.
+          transport.emit({
+            jsonrpc: "2.0",
+            method: "github.com/copilot/sessionEvent",
+            params: {
+              sessionId: sid,
+              type: "subagent.completed",
+              timestamp: "2026-12-31T12:07:25Z",
+              agentId: promoAgentId,
+              data: { toolCallId: "call-promo-1", agentId: promoAgentId },
+            },
+          });
+          await waitFor(
+            () =>
+              driver.getCachedTaskSnapshot(sid)?.counts.subagentsRunning === 0,
+          );
 
           // Live runtime guard: launch a fresh live `shell-0` at 12:08:00Z, then
           // deliver a delayed `shell_completed` whose `startedAt` is 12:07:01Z ->
@@ -4379,4 +4502,1486 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
       }
     });
   });
+
+  suite(
+    "Phase 2 SessionActivitySummary projection & coalesced session_upsert",
+    () => {
+      test("deriveSessionActivitySummary enforces runtime vs transcript evidence honesty and ignores stale cached runtime counts", () => {
+        // Zero everything -> undefined.
+        assert.equal(
+          deriveSessionActivitySummary(undefined, undefined, 0),
+          undefined,
+        );
+        assert.equal(
+          deriveSessionActivitySummary(
+            undefined,
+            {
+              backgroundRunning: 0,
+              subagentsRunning: 0,
+              unknown: 0,
+              evidence: "transcript",
+            },
+            3,
+          ),
+          undefined,
+          "authoritative projectedCounts with 0 unknown must supersede fallbackDiskUnknown",
+        );
+
+        // Disk-only unknown -> transcript evidence, never runtime.
+        assert.deepEqual(
+          deriveSessionActivitySummary(undefined, undefined, 2),
+          {
+            backgroundRunning: 0,
+            subagentsRunning: 0,
+            unknown: 2,
+            evidence: "transcript",
+          },
+        );
+
+        // No live managed runtime -> stale projected runtime counts are ignored.
+        assert.deepEqual(
+          deriveSessionActivitySummary(undefined, {
+            backgroundRunning: 2,
+            subagentsRunning: 1,
+            unknown: 1,
+            evidence: "runtime",
+          }),
+          {
+            backgroundRunning: 0,
+            subagentsRunning: 0,
+            unknown: 1,
+            evidence: "transcript",
+          },
+        );
+
+        // Live managed runtime counts are authoritative even if projectedCounts lags higher.
+        assert.deepEqual(
+          deriveSessionActivitySummary(
+            {
+              backgroundRunning: 1,
+              subagentsRunning: 0,
+              unknown: 0,
+              evidence: "runtime",
+            },
+            {
+              backgroundRunning: 2,
+              subagentsRunning: 1,
+              unknown: 1,
+              evidence: "runtime",
+            },
+          ),
+          {
+            backgroundRunning: 1,
+            subagentsRunning: 0,
+            unknown: 1,
+            evidence: "runtime",
+          },
+        );
+
+        // When live runtime work exists and no cached projection exists yet, ignore
+        // fallbackDiskUnknown so a single running task is not double-counted as unknown.
+        assert.deepEqual(
+          deriveSessionActivitySummary(
+            {
+              backgroundRunning: 1,
+              subagentsRunning: 0,
+              unknown: 0,
+              evidence: "runtime",
+            },
+            undefined,
+            1,
+          ),
+          {
+            backgroundRunning: 1,
+            subagentsRunning: 0,
+            unknown: 0,
+            evidence: "runtime",
+          },
+        );
+      });
+
+      test("Codex cold listSessions/getSession surfaces disk unknown activity and emits coalesced session_upsert when unknown resolves", async () => {
+        await withTempDir("podium-p2-codex-", async (codexHome) => {
+          const threadId = "019a0000-0000-7000-8000-000000000201";
+          const childId = "019a0000-0000-7000-8000-000000000202";
+          const filePath = await writeCodexRollout(codexHome, threadId, {
+            title: "Spawn helper",
+            cwd: "/workspace/codex-p2",
+            extraRecords: [
+              {
+                timestamp: TS,
+                type: "event_msg",
+                payload: {
+                  type: "item_completed",
+                  item: {
+                    type: "SubAgentActivity",
+                    id: "spawn-1",
+                    kind: "started",
+                    agent_thread_id: childId,
+                    agent_path: "/root/helper",
+                  },
+                },
+              },
+            ],
+          });
+
+          const { driver } = makeCodexDriver(codexHome);
+          const upserts: UnifiedSession[] = [];
+          try {
+            const coldList = await driver.listSessions();
+            const coldRow = coldList.find((s) => s.nativeId === threadId);
+            assert.ok(coldRow, "expected cold Codex session in listSessions");
+            assert.deepEqual(coldRow.activity, {
+              backgroundRunning: 0,
+              subagentsRunning: 0,
+              unknown: 1,
+              evidence: "transcript",
+            });
+
+            const coldDetail = await driver.getSession(threadId);
+            assert.deepEqual(coldDetail?.activity, {
+              backgroundRunning: 0,
+              subagentsRunning: 0,
+              unknown: 1,
+              evidence: "transcript",
+            });
+
+            // Watch and append terminal SubAgentActivity -> activity clears via session_upsert.
+            driver.startWatching(
+              (ev) => {
+                if (ev.type === "session_upsert" && ev.session) {
+                  upserts.push(ev.session);
+                }
+              },
+              () => undefined,
+            );
+            // Seed initial watcher state via watchSession + getEvents so the
+            // driver emits the initial unknown activity and then clears it when
+            // the terminal SubAgentActivity record arrives.
+            driver.watchSession(threadId);
+            await driver.getEvents(threadId, 0);
+            upserts.length = 0;
+
+            await fs.appendFile(
+              filePath,
+              jsonl({
+                timestamp: "2026-12-31T11:14:00.000Z",
+                type: "event_msg",
+                payload: {
+                  type: "item_completed",
+                  item: {
+                    type: "SubAgentActivity",
+                    id: "done-1",
+                    kind: "completed",
+                    agent_thread_id: childId,
+                    agent_path: "/root/helper",
+                  },
+                },
+              }),
+              "utf8",
+            );
+            await driver.getEvents(threadId, 0);
+            await waitFor(
+              () =>
+                upserts.some(
+                  (s) => s.nativeId === threadId && s.activity === undefined,
+                ),
+              1_500,
+            );
+          } finally {
+            driver.stopWatching();
+            await driver.dispose();
+          }
+        });
+      });
+
+      test("Claude cold listSessions/getSession surfaces disk unknown activity and clears it after task-notification", async () => {
+        await withTempDir("podium-p2-claude-", async (claudeHome) => {
+          const sessionId = "claude-p2-cold-1";
+          const launchRecords = [
+            {
+              type: "user",
+              uuid: "u-1",
+              sessionId,
+              cwd: "/workspace/claude-p2",
+              timestamp: TS,
+              message: { role: "user", content: "Start dev server" },
+            },
+            {
+              type: "assistant",
+              uuid: "a-1",
+              sessionId,
+              cwd: "/workspace/claude-p2",
+              timestamp: TS,
+              message: {
+                role: "assistant",
+                content: [
+                  {
+                    type: "tool_use",
+                    id: "toolu_bg1",
+                    name: "Bash",
+                    input: {
+                      command: "npm run dev",
+                      run_in_background: true,
+                    },
+                  },
+                ],
+              },
+            },
+            {
+              type: "user",
+              uuid: "u-2",
+              sessionId,
+              cwd: "/workspace/claude-p2",
+              timestamp: TS,
+              message: {
+                role: "user",
+                content: [
+                  {
+                    type: "tool_result",
+                    tool_use_id: "toolu_bg1",
+                    content: "Command running in background with ID: bbg001",
+                  },
+                ],
+              },
+              toolUseResult: {
+                backgrounded: true,
+                backgroundTaskId: "bbg001",
+              },
+            },
+          ];
+          const workspaceDir = path.join(claudeHome, "workspace-claude-p2");
+          await fs.mkdir(workspaceDir, { recursive: true });
+          const filePath = await writeClaudeSession(claudeHome, sessionId, {
+            cwd: workspaceDir,
+            title: "Start dev server",
+          });
+          await fs.appendFile(
+            filePath,
+            jsonl(...launchRecords.slice(1)),
+            "utf8",
+          );
+
+          const { driver } = makeClaudeDriver(claudeHome);
+          const upserts: UnifiedSession[] = [];
+          try {
+            const coldList = await driver.listSessions();
+            const coldRow = coldList.find((s) => s.nativeId === sessionId);
+            assert.ok(coldRow, "expected cold Claude session in listSessions");
+            assert.deepEqual(coldRow.activity, {
+              backgroundRunning: 0,
+              subagentsRunning: 0,
+              unknown: 1,
+              evidence: "transcript",
+            });
+
+            const coldDetail = await driver.getSession(sessionId);
+            assert.deepEqual(coldDetail?.activity, {
+              backgroundRunning: 0,
+              subagentsRunning: 0,
+              unknown: 1,
+              evidence: "transcript",
+            });
+
+            driver.startWatching(
+              (ev) => {
+                if (ev.type === "session_upsert" && ev.session) {
+                  upserts.push(ev.session);
+                }
+              },
+              () => undefined,
+            );
+            await driver.getEvents(sessionId, 0);
+            upserts.length = 0;
+
+            await fs.appendFile(
+              filePath,
+              jsonl({
+                type: "user",
+                uuid: "u-3",
+                sessionId,
+                cwd: "/workspace/claude-p2",
+                timestamp: "2026-12-31T11:14:00.000Z",
+                message: {
+                  role: "user",
+                  content:
+                    "<task-notification><task-id>bbg001</task-id><status>completed</status><summary>dev server stopped</summary></task-notification>",
+                },
+              }),
+              "utf8",
+            );
+            await driver.getEvents(sessionId, 0);
+            await waitFor(
+              () =>
+                upserts.some(
+                  (s) => s.nativeId === sessionId && s.activity === undefined,
+                ),
+              2_000,
+            );
+          } finally {
+            driver.stopWatching();
+            await driver.dispose();
+          }
+        });
+      });
+
+      test("Claude cold bounded-tail scan handles attachment completions, CronCreate timers, non-terminal notices, and isMeta filtering", async () => {
+        await withTempDir("podium-p2-claude-scan-", async (claudeHome) => {
+          const sid = "claude-p2-cold-scan-1";
+          const workspaceDir = path.join(claudeHome, "ws-scan");
+          await fs.mkdir(workspaceDir, { recursive: true });
+          const filePath = await writeClaudeSession(claudeHome, sid, {
+            cwd: workspaceDir,
+            title: "Cold scan parity",
+          });
+          await fs.appendFile(
+            filePath,
+            jsonl(
+              // 1. Background shell completed via mid-turn `type: "attachment"` notice -> resolved (0 unknown).
+              {
+                type: "assistant",
+                uuid: "a-att-1",
+                sessionId: sid,
+                timestamp: TS,
+                message: {
+                  role: "assistant",
+                  content: [
+                    {
+                      type: "tool_use",
+                      id: "call_att_1",
+                      name: "Bash",
+                      input: { command: "echo hi", run_in_background: true },
+                    },
+                  ],
+                },
+              },
+              {
+                type: "user",
+                uuid: "u-att-1",
+                sessionId: sid,
+                timestamp: TS,
+                toolUseResult: {
+                  backgrounded: true,
+                  backgroundTaskId: "batt01",
+                },
+                message: {
+                  role: "user",
+                  content: [
+                    {
+                      type: "tool_result",
+                      tool_use_id: "call_att_1",
+                      content: "Launched batt01",
+                    },
+                  ],
+                },
+              },
+              {
+                type: "attachment",
+                uuid: "att-done-1",
+                sessionId: sid,
+                timestamp: TS,
+                attachment: {
+                  commandMode: "task-notification",
+                  content:
+                    "<task-notification><task-id>batt01</task-id><status>completed</status><summary>echo done</summary></task-notification>",
+                },
+              },
+              // 2. CronCreate timer without completion -> counts as 1 unknown.
+              {
+                type: "assistant",
+                uuid: "a-cron-1",
+                sessionId: sid,
+                timestamp: TS,
+                message: {
+                  role: "assistant",
+                  content: [
+                    {
+                      type: "tool_use",
+                      id: "call_cron_cold",
+                      name: "CronCreate",
+                      input: { prompt: "Check build", cron: "*/5 * * * *" },
+                    },
+                  ],
+                },
+              },
+              {
+                type: "user",
+                uuid: "u-cron-1",
+                sessionId: sid,
+                timestamp: TS,
+                toolUseResult: { id: "cron_cold_1", status: "scheduled" },
+                message: {
+                  role: "user",
+                  content: [
+                    {
+                      type: "tool_result",
+                      tool_use_id: "call_cron_cold",
+                      content: "Scheduled cron_cold_1",
+                    },
+                  ],
+                },
+              },
+              // 3. Background shell that receives a NON-terminal `<task-notification>` -> stays unknown (total 2).
+              {
+                type: "user",
+                uuid: "u-nonterm-1",
+                sessionId: sid,
+                timestamp: TS,
+                toolUseResult: {
+                  backgrounded: true,
+                  backgroundTaskId: "bnonterm1",
+                },
+                message: {
+                  role: "user",
+                  content: [
+                    {
+                      type: "tool_result",
+                      tool_use_id: "call_nonterm_1",
+                      content: "Launched bnonterm1",
+                    },
+                  ],
+                },
+              },
+              {
+                type: "user",
+                uuid: "u-nonterm-notice",
+                sessionId: sid,
+                timestamp: TS,
+                message: {
+                  role: "user",
+                  content:
+                    "<task-notification><task-id>bnonterm1</task-id><status>running</status><summary>still running</summary></task-notification>",
+                },
+              },
+              // 4. Synthetic isMeta & isCompactSummary user records must be ignored (not added to unknown).
+              {
+                type: "user",
+                uuid: "u-meta-ignored",
+                sessionId: sid,
+                isMeta: true,
+                timestamp: TS,
+                toolUseResult: {
+                  backgrounded: true,
+                  backgroundTaskId: "bmeta99",
+                },
+                message: {
+                  role: "user",
+                  content: [
+                    {
+                      type: "tool_result",
+                      tool_use_id: "call_meta_1",
+                      content: "Synthetic echo",
+                    },
+                  ],
+                },
+              },
+              {
+                type: "user",
+                uuid: "u-compact-ignored",
+                sessionId: sid,
+                isCompactSummary: true,
+                timestamp: TS,
+                toolUseResult: {
+                  backgrounded: true,
+                  backgroundTaskId: "bcomp99",
+                },
+                message: {
+                  role: "user",
+                  content: [
+                    {
+                      type: "tool_result",
+                      tool_use_id: "call_comp_1",
+                      content: "Compact summary echo",
+                    },
+                  ],
+                },
+              },
+            ),
+            "utf8",
+          );
+
+          const { driver } = makeClaudeDriver(claudeHome);
+          try {
+            const list = await driver.listSessions();
+            const row = list.find((s) => s.nativeId === sid);
+            assert.deepEqual(row?.activity, {
+              backgroundRunning: 0,
+              subagentsRunning: 0,
+              unknown: 2,
+              evidence: "transcript",
+            });
+
+            // Delayed `<task-notification>` for a superseded invocation (`call_reused_1`)
+            // must NOT clear the newer invocation (`call_reused_2`) from cold `diskUnknownCount`!
+            await fs.appendFile(
+              filePath,
+              jsonl(
+                {
+                  type: "assistant",
+                  uuid: "a-reused-1",
+                  sessionId: sid,
+                  timestamp: TS,
+                  message: {
+                    role: "assistant",
+                    content: [
+                      {
+                        type: "tool_use",
+                        id: "call_reused_1",
+                        name: "Agent",
+                        input: {
+                          description: "Run 1",
+                          run_in_background: true,
+                        },
+                      },
+                    ],
+                  },
+                },
+                {
+                  type: "user",
+                  uuid: "u-reused-1",
+                  sessionId: sid,
+                  timestamp: TS,
+                  toolUseResult: {
+                    status: "async_launched",
+                    agentId: "areused01",
+                  },
+                  message: {
+                    role: "user",
+                    content: [
+                      {
+                        type: "tool_result",
+                        tool_use_id: "call_reused_1",
+                        content: "launched run 1",
+                      },
+                    ],
+                  },
+                },
+                {
+                  type: "assistant",
+                  uuid: "a-reused-2",
+                  sessionId: sid,
+                  timestamp: TS,
+                  message: {
+                    role: "assistant",
+                    content: [
+                      {
+                        type: "tool_use",
+                        id: "call_reused_2",
+                        name: "Agent",
+                        input: {
+                          description: "Run 2",
+                          run_in_background: true,
+                        },
+                      },
+                    ],
+                  },
+                },
+                {
+                  type: "user",
+                  uuid: "u-reused-2",
+                  sessionId: sid,
+                  timestamp: TS,
+                  toolUseResult: {
+                    status: "async_launched",
+                    agentId: "areused01",
+                  },
+                  message: {
+                    role: "user",
+                    content: [
+                      {
+                        type: "tool_result",
+                        tool_use_id: "call_reused_2",
+                        content: "launched run 2",
+                      },
+                    ],
+                  },
+                },
+                {
+                  type: "user",
+                  uuid: "u-reused-1-delayed",
+                  sessionId: sid,
+                  timestamp: TS,
+                  message: {
+                    role: "user",
+                    content:
+                      "<task-notification><task-id>areused01</task-id><tool-use-id>call_reused_1</tool-use-id><status>completed</status><result>Stale run 1 done</result></task-notification>",
+                  },
+                },
+              ),
+              "utf8",
+            );
+            const listAfterDelayed = await driver.listSessions();
+            const rowAfterDelayed = listAfterDelayed.find(
+              (s) => s.nativeId === sid,
+            );
+            assert.deepEqual(rowAfterDelayed?.activity, {
+              backgroundRunning: 0,
+              subagentsRunning: 0,
+              unknown: 3,
+              evidence: "transcript",
+            });
+          } finally {
+            await driver.dispose();
+          }
+        });
+      });
+
+      test("Claude disk supersede preserves unrelated count-only subagents and reused-ID background_tasks_changed Delete guard", async () => {
+        await withTempDir("podium-p2-claude-del-guard-", async (claudeHome) => {
+          const sid = "claude-p2-del-guard-1";
+          const workspaceDir = path.join(claudeHome, "ws-del-guard");
+          await fs.mkdir(workspaceDir, { recursive: true });
+          const sessionFile = await writeClaudeSession(claudeHome, sid, {
+            cwd: workspaceDir,
+            title: "Delete guard safety",
+          });
+
+          const { driver, transports } = makeClaudeDriver(claudeHome, {
+            createTransport: () => new ScriptedClaudeTransport(),
+          });
+          try {
+            // Turn 1: launch tracked subagent A (`a100001`), then turn finishes idle.
+            // Use future-safe timestamps anchored to `now + 10s` so disk `turn_duration`
+            // is strictly newer than `sendMessage`'s `liveBgEvidenceWatermarkMs`.
+            const t0 = Date.now() + 10_000;
+            const iso = (offsetMs: number) =>
+              new Date(t0 + offsetMs).toISOString();
+            await driver.sendMessage(sid, { text: "Launch agent A" });
+            const transport = transports[0];
+            assert.ok(transport);
+            transport.emit({
+              type: "system",
+              subtype: "task_started",
+              task_id: "a100001",
+              tool_use_id: "call_agent_a",
+              task_type: "local_agent",
+              description: "Agent A",
+              start_time: t0,
+            });
+            transport.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+            });
+            await waitFor(
+              () =>
+                driver.getCachedTaskSnapshot(sid)?.counts.subagentsRunning ===
+                1,
+            );
+
+            // Disk records: Agent A completed at t0 + 5s (stdout completion missed),
+            // and a newer turn_duration at t0 + 10s reports pendingBackgroundAgentCount: 1
+            // for an unrelated untracked subagent B.
+            await fs.appendFile(
+              sessionFile,
+              jsonl(
+                {
+                  type: "assistant",
+                  uuid: "a-guard-1",
+                  sessionId: sid,
+                  timestamp: iso(0),
+                  message: {
+                    role: "assistant",
+                    content: [
+                      {
+                        type: "tool_use",
+                        id: "call_agent_a",
+                        name: "Agent",
+                        input: {
+                          description: "Agent A",
+                          run_in_background: true,
+                        },
+                      },
+                    ],
+                  },
+                },
+                {
+                  type: "user",
+                  uuid: "u-guard-1",
+                  sessionId: sid,
+                  timestamp: iso(1_000),
+                  toolUseResult: {
+                    status: "async_launched",
+                    agentId: "a100001",
+                  },
+                  message: {
+                    role: "user",
+                    content: [
+                      {
+                        type: "tool_result",
+                        tool_use_id: "call_agent_a",
+                        content: "launched A",
+                      },
+                    ],
+                  },
+                },
+                {
+                  type: "user",
+                  uuid: "u-guard-a-done",
+                  sessionId: sid,
+                  timestamp: iso(5_000),
+                  message: {
+                    role: "user",
+                    content:
+                      "<task-notification><task-id>a100001</task-id><tool-use-id>call_agent_a</tool-use-id><status>completed</status><result>A finished</result></task-notification>",
+                  },
+                },
+                {
+                  type: "system",
+                  subtype: "turn_duration",
+                  uuid: "td-guard-b",
+                  sessionId: sid,
+                  timestamp: iso(10_000),
+                  durationMs: 1000,
+                  pendingBackgroundAgentCount: 1,
+                },
+              ),
+              "utf8",
+            );
+            const snapWithB = await driver.refreshTaskSnapshot(sid);
+            assert.equal(
+              snapWithB?.tasks.find((t) => t.id === "sub-a100001")?.state,
+              "completed",
+            );
+            assert.equal(
+              snapWithB?.counts.subagentsRunning,
+              1,
+              "Agent B's newer pendingBackgroundAgentCount must survive Agent A's earlier disk completion",
+            );
+            const sessionWithB = await driver.getSession(sid);
+            assert.equal(sessionWithB?.activity?.subagentsRunning, 1);
+            await assert.rejects(
+              () => driver.deleteSession(sid),
+              (err: unknown) =>
+                err instanceof AgentControlError &&
+                err.code === "background_tasks_running",
+              "unconfirmed deleteSession must still block while count-only Agent B is active",
+            );
+
+            // Now clear Agent B via empty `background_tasks_changed`, then relaunch the
+            // SAME finished ID `a100001` via `background_tasks_changed` (no `task_started` yet).
+            transport.emit({
+              type: "system",
+              subtype: "background_tasks_changed",
+              tasks: [],
+              timestamp: iso(20_000),
+            });
+            await waitFor(
+              () =>
+                driver.getCachedTaskSnapshot(sid)?.counts.subagentsRunning ===
+                0,
+            );
+            transport.emit({
+              type: "system",
+              subtype: "background_tasks_changed",
+              tasks: [
+                {
+                  task_id: "a100001",
+                  task_type: "local_agent",
+                  description: "Agent A relaunch",
+                  start_time: t0 + 30_000,
+                },
+              ],
+              timestamp: iso(30_000),
+            });
+            await waitFor(
+              () =>
+                driver.getCachedTaskSnapshot(sid)?.counts.subagentsRunning ===
+                1,
+            );
+            const sessionAfterRelaunch = await driver.getSession(sid);
+            assert.equal(
+              sessionAfterRelaunch?.activity?.subagentsRunning,
+              1,
+              "reused task ID relaunched via background_tasks_changed must report running",
+            );
+            // Relaunched task must NOT inherit Run 1's superseded `originCallId`.
+            const relaunchedTask = driver
+              .getCachedTaskSnapshot(sid)
+              ?.tasks.find((t) => t.id === "sub-a100001");
+            assert.equal(
+              relaunchedTask?.originCallId,
+              undefined,
+              "relaunched task without task_started must not inherit previous invocation's originCallId",
+            );
+            // A delayed disk `<task-notification>` for Run 1 (`call_agent_a`) with a
+            // later timestamp MUST NOT retire the relaunched task before its new callId arrives!
+            await fs.appendFile(
+              sessionFile,
+              jsonl({
+                type: "user",
+                uuid: "u-guard-a-delayed-run1",
+                sessionId: sid,
+                timestamp: iso(35_000),
+                message: {
+                  role: "user",
+                  content:
+                    "<task-notification><task-id>a100001</task-id><tool-use-id>call_agent_a</tool-use-id><status>completed</status><result>Delayed Run 1 echo</result></task-notification>",
+                },
+              }),
+              "utf8",
+            );
+            const snapAfterDelayedRun1 = await driver.refreshTaskSnapshot(sid);
+            assert.equal(
+              snapAfterDelayedRun1?.counts.subagentsRunning,
+              1,
+              "delayed disk completion for superseded call_agent_a must not retire relaunched a100001",
+            );
+            await assert.rejects(
+              () => driver.deleteSession(sid),
+              (err: unknown) =>
+                err instanceof AgentControlError &&
+                err.code === "background_tasks_running",
+              "unconfirmed deleteSession must block when a finished task ID is relaunched via background_tasks_changed",
+            );
+
+            // Late buffered `background_tasks_changed` predating completion must NOT
+            // revive a completed task or supersede its own delayed `task_notification`.
+            transport.emit({
+              type: "system",
+              subtype: "task_started",
+              task_id: "a100001",
+              tool_use_id: "call_agent_a_2",
+              task_type: "local_agent",
+              description: "Agent A run 2",
+              start_time: t0 + 30_000,
+            });
+            transport.emit({
+              type: "system",
+              subtype: "task_updated",
+              task_id: "a100001",
+              patch: { status: "completed", end_time: t0 + 40_000 },
+            });
+            await waitFor(
+              () =>
+                driver.getCachedTaskSnapshot(sid)?.counts.subagentsRunning ===
+                0,
+            );
+            // Older buffered list with `start_time <= endedAt` -> ignored (stays completed).
+            transport.emit({
+              type: "system",
+              subtype: "background_tasks_changed",
+              tasks: [
+                {
+                  task_id: "a100001",
+                  task_type: "local_agent",
+                  description: "Agent A run 2",
+                  start_time: t0 + 30_000,
+                },
+              ],
+              timestamp: iso(31_000),
+            });
+            await sleep(20);
+            assert.equal(
+              driver.getCachedTaskSnapshot(sid)?.counts.subagentsRunning,
+              0,
+              "late buffered background_tasks_changed with start_time <= endedAt must not revive completed task",
+            );
+            // Unstamped late list followed by the run's own `task_notification` -> notification still accepted!
+            transport.emit({
+              type: "system",
+              subtype: "background_tasks_changed",
+              tasks: [
+                {
+                  task_id: "a100001",
+                  task_type: "local_agent",
+                  description: "Agent A run 2",
+                },
+              ],
+            });
+            await waitFor(
+              () =>
+                driver.getCachedTaskSnapshot(sid)?.counts.subagentsRunning ===
+                1,
+            );
+            transport.emit({
+              type: "system",
+              subtype: "task_notification",
+              task_id: "a100001",
+              tool_use_id: "call_agent_a_2",
+              status: "completed",
+              summary: "Agent A run 2 finished",
+            });
+            await waitFor(
+              () =>
+                driver.getCachedTaskSnapshot(sid)?.counts.subagentsRunning ===
+                0,
+            );
+
+            // Unstamped disk `<task-notification>` right after a newer `turn_duration`
+            // must NOT inherit the fallback timestamp to decrement an unrelated count-only subagent C!
+            await driver.sendMessage(sid, {
+              text: "Turn 2 with unstamped notice",
+            });
+            transport.emit({
+              type: "system",
+              subtype: "task_started",
+              task_id: "a200002",
+              tool_use_id: "call_agent_c_old",
+              task_type: "local_agent",
+              description: "Agent Old",
+              start_time: t0 + 50_000,
+            });
+            transport.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+            });
+            await waitFor(
+              () =>
+                driver.getCachedTaskSnapshot(sid)?.counts.subagentsRunning ===
+                1,
+            );
+            // First append a newer `turn_duration` (pendingBackgroundAgentCount: 1 at t0 + 60s),
+            // poll so `pendingBackgroundAgentCount === 1`, then append an UNSTAMPED disk
+            // `<task-notification>` for `a200002` (missing `timestamp`, so normalizer falls back to t0 + 60s).
+            await fs.appendFile(
+              sessionFile,
+              jsonl(
+                {
+                  type: "assistant",
+                  uuid: "a-unstamped-1",
+                  sessionId: sid,
+                  timestamp: iso(50_000),
+                  message: {
+                    role: "assistant",
+                    content: [
+                      {
+                        type: "tool_use",
+                        id: "call_agent_c_old",
+                        name: "Agent",
+                        input: {
+                          description: "Agent Old",
+                          run_in_background: true,
+                        },
+                      },
+                    ],
+                  },
+                },
+                {
+                  type: "user",
+                  uuid: "u-unstamped-1",
+                  sessionId: sid,
+                  timestamp: iso(51_000),
+                  toolUseResult: {
+                    status: "async_launched",
+                    agentId: "a200002",
+                  },
+                  message: {
+                    role: "user",
+                    content: [
+                      {
+                        type: "tool_result",
+                        tool_use_id: "call_agent_c_old",
+                        content: "launched old",
+                      },
+                    ],
+                  },
+                },
+                {
+                  type: "system",
+                  subtype: "turn_duration",
+                  uuid: "td-unstamped-c",
+                  sessionId: sid,
+                  timestamp: iso(60_000),
+                  durationMs: 1000,
+                  pendingBackgroundAgentCount: 1,
+                },
+              ),
+              "utf8",
+            );
+            await driver.refreshTaskSnapshot(sid);
+            await fs.appendFile(
+              sessionFile,
+              jsonl({
+                type: "user",
+                uuid: "u-unstamped-done",
+                sessionId: sid,
+                // Intentionally NO `timestamp` field!
+                message: {
+                  role: "user",
+                  content:
+                    "<task-notification><task-id>a200002</task-id><tool-use-id>call_agent_c_old</tool-use-id><status>completed</status><result>Old finished without timestamp</result></task-notification>",
+                },
+              }),
+              "utf8",
+            );
+            const snapAfterUnstamped = await driver.refreshTaskSnapshot(sid);
+            assert.equal(
+              snapAfterUnstamped?.counts.subagentsRunning,
+              1,
+              "unstamped disk completion must not use normalizer fallback timestamp to decrement pendingBackgroundAgentCount",
+            );
+            await assert.rejects(
+              () => driver.deleteSession(sid),
+              (err: unknown) =>
+                err instanceof AgentControlError &&
+                err.code === "background_tasks_running",
+              "unconfirmed deleteSession must stay blocked after unstamped disk completion when pendingBackgroundAgentCount > 0",
+            );
+          } finally {
+            await driver.dispose();
+          }
+        });
+      });
+
+      test("Claude emits clearing session_upsert after stopWatching -> startWatching reconnect when runtime task completes with no intervening upsert", async () => {
+        await withTempDir("podium-p2-claude-reconn-", async (claudeHome) => {
+          const sid = "claude-p2-reconn-1";
+          const workspaceDir = path.join(claudeHome, "ws-reconn");
+          await fs.mkdir(workspaceDir, { recursive: true });
+          await writeClaudeSession(claudeHome, sid, {
+            cwd: workspaceDir,
+            title: "Reconnect clear",
+          });
+
+          const { driver, transports } = makeClaudeDriver(claudeHome, {
+            createTransport: () => new ScriptedClaudeTransport(),
+          });
+          const upserts: UnifiedSession[] = [];
+          try {
+            driver.startWatching(
+              (ev) => {
+                if (ev.type === "session_upsert" && ev.session) {
+                  upserts.push(ev.session);
+                }
+              },
+              () => undefined,
+            );
+            await driver.sendMessage(sid, { text: "Start long job" });
+            const transport = transports[0];
+            assert.ok(transport);
+            transport.emit({
+              type: "system",
+              subtype: "task_started",
+              task_id: "breconn01",
+              tool_use_id: "call_reconn_1",
+              task_type: "local_bash",
+              description: "sleep 30",
+            });
+            await waitFor(
+              () =>
+                driver.getCachedTaskSnapshot(sid)?.counts.backgroundRunning ===
+                1,
+            );
+
+            // Disconnect watcher (clears lastEmittedActivityBySession) and reconnect.
+            driver.stopWatching();
+            upserts.length = 0;
+            driver.startWatching(
+              (ev) => {
+                if (ev.type === "session_upsert" && ev.session) {
+                  upserts.push(ev.session);
+                }
+              },
+              () => undefined,
+            );
+            // Initial list returns active runtime count; no upsert has set baseline yet.
+            const listed = await driver.listSessions();
+            const row = listed.find((s) => s.nativeId === sid);
+            assert.equal(row?.activity?.backgroundRunning, 1);
+
+            // Task finishes with no intervening upsert -> clearing session_upsert MUST still fire.
+            transport.emit({
+              type: "system",
+              subtype: "task_notification",
+              task_id: "breconn01",
+              tool_use_id: "call_reconn_1",
+              status: "completed",
+              summary: "sleep done",
+            });
+            await waitFor(
+              () =>
+                upserts.some(
+                  (s) => s.nativeId === sid && s.activity === undefined,
+                ),
+              2_000,
+            );
+          } finally {
+            driver.stopWatching();
+            await driver.dispose();
+          }
+        });
+      });
+
+      test("Antigravity cancelled shell does not leak cancellation onto a reused task ID after transcript reset", async () => {
+        await withTempDir("podium-p2-agy-reset-", async (rootDir) => {
+          const agyHome = path.join(rootDir, ".gemini", "antigravity-cli");
+          const workspaceDir = path.join(rootDir, "workspace");
+          await fs.mkdir(workspaceDir, { recursive: true });
+          const agyId = "33333333-3333-4333-8333-333333333301";
+          await seedAgyManagedSession(agyHome, agyId);
+          const transcriptPath = path.join(
+            agyHome,
+            "brain",
+            agyId,
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+          );
+          const { driver, transports } = makeAgyDriver(agyHome, {
+            getHomeDir: () => rootDir,
+            fetchAcpSessionList: async () => [
+              { sessionId: agyId, cwd: workspaceDir, title: "Agy reset test" },
+            ],
+            createTransport: () => new ScriptedAcpTransport({ pid: 7301 }),
+          });
+          try {
+            await driver.sendMessage(agyId, { text: "Run first shell" });
+            assert.equal(transports.length, 1);
+            await fs.appendFile(
+              transcriptPath,
+              jsonl(
+                {
+                  step_index: 10,
+                  source: "MODEL",
+                  type: "PLANNER_RESPONSE",
+                  status: "DONE",
+                  created_at: "2026-12-31T12:00:00Z",
+                  tool_calls: [
+                    {
+                      id: "call-agy-1",
+                      name: "run_command",
+                      args: { CommandLine: "sleep 60", WaitMsBeforeAsync: 500 },
+                    },
+                  ],
+                },
+                {
+                  step_index: 11,
+                  source: "MODEL",
+                  type: "GENERIC",
+                  status: "RUNNING",
+                  created_at: "2026-12-31T12:00:01Z",
+                  tool_call_id: "call-agy-1",
+                  content: `Tool is running as a background task with task id: ${agyId}/task-11\nTask Description: first shell`,
+                },
+              ),
+              "utf8",
+            );
+            await driver.refreshTaskSnapshot(agyId);
+            assert.equal(
+              driver.getCachedTaskSnapshot(agyId)?.counts.backgroundRunning,
+              1,
+            );
+
+            // Interrupt kills shell-task-11 -> projected as cancelled.
+            const interruptPromise = driver.interruptTurn(agyId);
+            transports[0].resolvePrompt("cancelled");
+            await interruptPromise;
+            const afterCancel = await driver.refreshTaskSnapshot(agyId);
+            assert.equal(
+              afterCancel?.tasks.find((t) => t.id === "shell-task-11")?.state,
+              "cancelled",
+            );
+
+            // Switching from compact `transcript.jsonl` to full `transcript_full.jsonl`
+            // containing the SAME invocation MUST retain the cancelled state!
+            const fullTranscriptPath = path.join(
+              path.dirname(transcriptPath),
+              "transcript_full.jsonl",
+            );
+            const compactContent = await fs.readFile(transcriptPath, "utf8");
+            await fs.writeFile(fullTranscriptPath, compactContent, "utf8");
+            const afterSourceSwitch = await driver.refreshTaskSnapshot(agyId);
+            assert.equal(
+              afterSourceSwitch?.tasks.find((t) => t.id === "shell-task-11")
+                ?.state,
+              "cancelled",
+              "compact-to-full transcript source switch for the same invocation must retain cancelled state",
+            );
+
+            // Replace/truncate transcript reusing task-11 on a brand-new invocation
+            // (remove compact fallback so the shorter full transcript is accepted as
+            // an authoritative reset) -> MUST NOT inherit prior cancelled state.
+            await fs.unlink(transcriptPath);
+            await fs.writeFile(
+              fullTranscriptPath,
+              jsonl(
+                {
+                  step_index: 10,
+                  source: "MODEL",
+                  type: "PLANNER_RESPONSE",
+                  status: "DONE",
+                  created_at: "2026-12-31T12:05:00Z",
+                  tool_calls: [
+                    {
+                      id: "call-agy-2",
+                      name: "run_command",
+                      args: { CommandLine: "sleep 99", WaitMsBeforeAsync: 500 },
+                    },
+                  ],
+                },
+                {
+                  step_index: 11,
+                  source: "MODEL",
+                  type: "GENERIC",
+                  status: "RUNNING",
+                  created_at: "2026-12-31T12:05:01Z",
+                  tool_call_id: "call-agy-2",
+                  content: `Tool is running as a background task with task id: ${agyId}/task-11\nTask Description: second shell`,
+                },
+              ),
+              "utf8",
+            );
+            const afterReset = await driver.refreshTaskSnapshot(agyId);
+            const reused = afterReset?.tasks.find(
+              (t) => t.id === "shell-task-11",
+            );
+            assert.ok(reused);
+            assert.notEqual(
+              reused.state,
+              "cancelled",
+              "reused task-11 after transcript reset must not inherit earlier cancellation",
+            );
+          } finally {
+            await driver.dispose();
+          }
+        });
+      });
+
+      test("Copilot & Antigravity cold listSessions expose transcript unknown activity without claiming runtime evidence", async () => {
+        await withTempDir("podium-p2-acp-", async (root) => {
+          const copilotHome = path.join(root, "copilot");
+          const agyHome = path.join(root, "agy");
+          const copilotId = "11111111-1111-4111-8111-111111111201";
+          const agyId = "22222222-2222-4222-8222-222222222201";
+
+          const copilotWs = path.join(root, "ws-copilot-p2");
+          await fs.mkdir(copilotWs, { recursive: true });
+          const copilotSessionDir = await seedCopilotSession(
+            copilotHome,
+            copilotId,
+            copilotWs,
+          );
+          await fs.appendFile(
+            path.join(copilotSessionDir, "events.jsonl"),
+            jsonl({
+              type: "subagent.started",
+              timestamp: TS,
+              data: {
+                toolCallId: "tc-sub-1",
+                agentName: "explorer",
+                agentDisplayName: "Explorer",
+              },
+            }),
+            "utf8",
+          );
+
+          await seedAgyManagedSession(agyHome, agyId);
+          const agyTranscriptPath = path.join(
+            agyHome,
+            "brain",
+            agyId,
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+          );
+          await fs.appendFile(
+            agyTranscriptPath,
+            jsonl(
+              {
+                step_index: 10,
+                source: "MODEL",
+                type: "PLANNER_RESPONSE",
+                status: "DONE",
+                created_at: TS,
+                tool_calls: [
+                  {
+                    id: "tc-agy-bg-1",
+                    name: "run_command",
+                    args: { CommandLine: "sleep 60", WaitMsBeforeAsync: 500 },
+                  },
+                ],
+              },
+              {
+                step_index: 11,
+                source: "MODEL",
+                type: "GENERIC",
+                status: "RUNNING",
+                created_at: TS,
+                content: `Tool is running as a background task with task id: ${agyId}/task-12\nTask Description: sleep 60`,
+              },
+            ),
+            "utf8",
+          );
+
+          const { driver: copilotDriver } = makeCopilotDriver(copilotHome);
+          const { driver: agyDriver } = makeAgyDriver(agyHome);
+          try {
+            const copilotSessions = await copilotDriver.listSessions();
+            const copilotRow = copilotSessions.find(
+              (s) => s.nativeId === copilotId,
+            );
+            assert.deepEqual(copilotRow?.activity, {
+              backgroundRunning: 0,
+              subagentsRunning: 0,
+              unknown: 1,
+              evidence: "transcript",
+            });
+
+            const agySessions = await agyDriver.listSessions();
+            const agyRow = agySessions.find((s) => s.nativeId === agyId);
+            assert.deepEqual(agyRow?.activity, {
+              backgroundRunning: 0,
+              subagentsRunning: 0,
+              unknown: 1,
+              evidence: "transcript",
+            });
+          } finally {
+            await copilotDriver.dispose();
+            await agyDriver.dispose();
+          }
+        });
+      });
+
+      test("EndpointManager federation preserves session.activity on list and session_upsert", async () => {
+        const peerNodeId = "33333333-3333-4333-8333-333333333333";
+        const globalStateMap = new Map<string, unknown>([
+          [
+            "agent-maestro.podiumNodeId",
+            "11111111-1111-4111-8111-111111111111",
+          ],
+          [
+            PODIUM_ENDPOINTS_STATE_KEY,
+            [
+              {
+                id: "peer5678",
+                name: "Workstation",
+                baseUrl: "http://127.0.0.1:25555",
+                nodeId: peerNodeId,
+                enabled: true,
+                hasApiKey: true,
+                secretRef: "sec2",
+              },
+            ],
+          ],
+        ]);
+        const secretsMap = new Map<string, string>([
+          [
+            "agent-maestro.endpointApiKey.peer5678.sec2",
+            JSON.stringify({
+              v: 1,
+              baseUrl: "http://127.0.0.1:25555",
+              apiKey: "test-remote-admin-key-9876543210",
+            }),
+          ],
+        ]);
+        const context = {
+          extensionPath: process.cwd(),
+          extension: { packageJSON: { version: "3.0.0-test" } },
+          subscriptions: [],
+          globalState: {
+            get: <T>(key: string, def?: T) =>
+              (globalStateMap.has(key) ? globalStateMap.get(key) : def) as T,
+            update: async (key: string, value: unknown) => {
+              globalStateMap.set(key, value);
+            },
+            keys: () => Array.from(globalStateMap.keys()),
+          },
+          secrets: {
+            get: async (key: string) => secretsMap.get(key),
+            store: async (key: string, val: string) => {
+              secretsMap.set(key, val);
+            },
+            delete: async (key: string) => {
+              secretsMap.delete(key);
+            },
+            onDidChange: () => ({ dispose: () => undefined }),
+          },
+        } as unknown as vscode.ExtensionContext;
+
+        const remoteSession = makeSession({
+          id: "codex:remote-bg",
+          nativeId: "remote-bg",
+          activity: {
+            backgroundRunning: 1,
+            subagentsRunning: 2,
+            unknown: 1,
+            evidence: "runtime",
+          },
+        });
+        const jsonMock = mock.method(
+          transport,
+          "safePeerJsonRequest",
+          async (input: transport.PeerJsonRequestInput) => {
+            const target = normalizeAndValidateEndpointUrl(input.baseUrl);
+            if (input.path === "/health") {
+              return {
+                target,
+                status: 200,
+                headers: { "content-type": "application/json" },
+                bodyText: JSON.stringify({ name: "Agent Maestro" }),
+              };
+            }
+            if (input.path === "/api/v1/podium/node") {
+              return {
+                target,
+                status: 200,
+                headers: { "content-type": "application/json" },
+                bodyText: JSON.stringify({
+                  nodeId: peerNodeId,
+                  hostname: "workstation",
+                  version: "3.0.0",
+                  platform: "linux",
+                  pathSeparator: "/",
+                  protocolVersion: 1,
+                  authRequired: true,
+                  features: [...LOCAL_PODIUM_NODE_FEATURES],
+                }),
+              };
+            }
+            if (input.path.startsWith("/api/v1/sessions/codex%3Aremote-bg")) {
+              return {
+                target,
+                status: 200,
+                headers: { "content-type": "application/json" },
+                bodyText: JSON.stringify(remoteSession),
+              };
+            }
+            if (input.path.startsWith("/api/v1/sessions")) {
+              return {
+                target,
+                status: 200,
+                headers: { "content-type": "application/json" },
+                bodyText: JSON.stringify([remoteSession]),
+              };
+            }
+            return {
+              target,
+              status: 200,
+              headers: { "content-type": "application/json" },
+              bodyText: JSON.stringify([]),
+            };
+          },
+        );
+        const streamMock = mock.method(
+          transport,
+          "safePeerSseRequest",
+          async () => undefined,
+        );
+
+        const mgr = new EndpointManager({
+          context,
+          getAuthRequired: () => true,
+          probeErrorFloorMs: 0,
+        });
+        mgr.resume();
+        try {
+          const fetched = await mgr.proxyGetSession(
+            "peer5678",
+            "codex:remote-bg",
+            false,
+            { includeSubagentInteractions: true },
+          );
+          assert.ok(fetched, "expected federated session detail");
+          assert.equal(fetched.id, "ep:peer5678:codex:remote-bg");
+          assert.deepEqual(fetched.activity, remoteSession.activity);
+        } finally {
+          await mgr.stop();
+          streamMock.mock.restore();
+          jsonMock.mock.restore();
+        }
+      });
+    },
+  );
 });

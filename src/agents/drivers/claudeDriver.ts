@@ -14,6 +14,7 @@ import {
   PHASE1_TASK_CAPABILITIES,
   SessionTaskProjectionStore,
   activitySummariesEqual,
+  deriveSessionActivitySummary,
   isTurnOpener,
   sanitizeTaskId,
   truncateTaskMultiline,
@@ -437,6 +438,7 @@ interface IndexedFile {
   forkExplicitMode?: string;
   forkCwdIdentity?: AuthorizedCwdIdentity;
   hasPostForkTurn: boolean;
+  diskUnknownCount?: number;
   session: UnifiedSession;
 }
 
@@ -1532,6 +1534,8 @@ export interface ClaudeDiskTaskProjection {
   state: SessionTaskState;
   startedAt?: string;
   endedAt?: string;
+  /** Original producer timestamp (ms) directly from the terminal JSONL record, undefined when the record was unstamped and `endedAt` used a fallback timestamp. */
+  endedAtProducerMs?: number;
   durationMs?: number;
   exitCode?: number;
 }
@@ -1587,6 +1591,7 @@ export class ClaudeTranscriptNormalizer {
   private applyDiskTaskNotification(
     parsed: ReturnType<typeof parseClaudeTaskNotification>,
     ts: string,
+    producerTimestampMs?: number,
   ):
     | { canonicalTaskId: string; origin: "background_task" | "subagent" }
     | undefined {
@@ -1708,6 +1713,9 @@ export class ClaudeTranscriptNormalizer {
       state: nextState,
       ...(startedAt ? { startedAt } : {}),
       ...(isTerminal ? { endedAt: ts } : {}),
+      ...(isTerminal && producerTimestampMs !== undefined
+        ? { endedAtProducerMs: producerTimestampMs }
+        : {}),
       ...(isTerminal && durationMs !== undefined ? { durationMs } : {}),
       ...(nextExitCode !== undefined ? { exitCode: nextExitCode } : {}),
     });
@@ -1750,8 +1758,13 @@ export class ClaudeTranscriptNormalizer {
       }
     }
 
-    const ts = asString(rec.timestamp) ?? this.updatedAt;
-    if (asString(rec.timestamp)) {
+    const rawRecordTs = asString(rec.timestamp);
+    const parsedRecordTsMs = rawRecordTs ? Date.parse(rawRecordTs) : Number.NaN;
+    const producerTimestampMs = Number.isFinite(parsedRecordTsMs)
+      ? parsedRecordTsMs
+      : undefined;
+    const ts = rawRecordTs ?? this.updatedAt;
+    if (rawRecordTs) {
       if (this.createdAt === this.updatedAt && this.nextSeq === 1) {
         this.createdAt = ts;
       }
@@ -1825,7 +1838,7 @@ export class ClaudeTranscriptNormalizer {
     }
 
     if (type === "attachment") {
-      return this.handleAttachmentRecord(rec, ts);
+      return this.handleAttachmentRecord(rec, ts, producerTimestampMs);
     }
 
     if (isQualifyingClaudeTurnRecord(rec)) {
@@ -1835,7 +1848,7 @@ export class ClaudeTranscriptNormalizer {
       }
     }
     if (type === "user") {
-      return this.handleUserRecord(rec, ts);
+      return this.handleUserRecord(rec, ts, producerTimestampMs);
     }
 
     if (type === "assistant") {
@@ -1913,6 +1926,7 @@ export class ClaudeTranscriptNormalizer {
   private handleAttachmentRecord(
     rec: Record<string, unknown>,
     ts: string,
+    producerTimestampMs?: number,
   ): UnifiedEvent[] {
     const attachment = asRecord(rec.attachment);
     if (!attachment) {
@@ -1940,7 +1954,11 @@ export class ClaudeTranscriptNormalizer {
       return [];
     }
     const parsed = parseClaudeTaskNotification(rawText);
-    const resolvedNotice = this.applyDiskTaskNotification(parsed, ts);
+    const resolvedNotice = this.applyDiskTaskNotification(
+      parsed,
+      ts,
+      producerTimestampMs,
+    );
     const noticeId = asString(rec.uuid) ?? `notice_${this.nextSeq}`;
     const noticeTaskId = resolvedNotice?.canonicalTaskId ?? parsed.taskId;
     // Mid-turn attachment notices are always passive: preserve `currentTurnId`,
@@ -1963,6 +1981,7 @@ export class ClaudeTranscriptNormalizer {
   private handleUserRecord(
     rec: Record<string, unknown>,
     ts: string,
+    producerTimestampMs?: number,
   ): UnifiedEvent[] {
     if (rec.isMeta === true || rec.isCompactSummary === true) {
       return [];
@@ -2206,7 +2225,11 @@ export class ClaudeTranscriptNormalizer {
     }
     if (isClaudeTaskNotificationRecord(rec, text)) {
       const parsed = parseClaudeTaskNotification(text);
-      const resolvedNotice = this.applyDiskTaskNotification(parsed, ts);
+      const resolvedNotice = this.applyDiskTaskNotification(
+        parsed,
+        ts,
+        producerTimestampMs,
+      );
       const noticeId = asString(rec.uuid) ?? `notice_${this.nextSeq}`;
       const noticeTaskId = resolvedNotice?.canonicalTaskId ?? parsed.taskId;
       const opensTurn = this.lastTurnSignal !== "running";
@@ -2397,6 +2420,7 @@ interface ScannedClaudeMetadata {
   forkExplicitMode?: string;
   forkCwdIdentity?: AuthorizedCwdIdentity;
   hasPostForkTurn: boolean;
+  diskUnknownCount?: number;
 }
 
 function nativeIdFromFilename(filePath: string): string {
@@ -2722,6 +2746,186 @@ async function scanClaudeSessionMetadata(
           break;
         }
       }
+
+      // Lightweight bounded-tail scan for unresolved background tasks so cold
+      // `listSessions`/`getSession` can report disk `unknown` counts before an
+      // active tail is opened.
+      if (
+        rawTail.includes("toolUseResult") ||
+        rawTail.includes("tool_use_result") ||
+        rawTail.includes("<task-notification>") ||
+        rawTail.includes("task-notification") ||
+        rawTail.includes("task_notification")
+      ) {
+        const unknownTasks = new Map<string, string | undefined>();
+        const supersededCallIds = new Set<string>();
+        const completedCallIds = new Set<string>();
+        const toolCallNames = new Map<string, string>();
+        const recordColdLaunch = (
+          rawId: string,
+          callId: string | undefined,
+        ) => {
+          if (
+            callId &&
+            (supersededCallIds.has(callId) || completedCallIds.has(callId))
+          ) {
+            return;
+          }
+          const prevCallId = unknownTasks.get(rawId);
+          if (callId && prevCallId && prevCallId !== callId) {
+            supersededCallIds.add(prevCallId);
+          }
+          unknownTasks.set(rawId, callId);
+        };
+        const recordColdTerminal = (
+          rawId: string | undefined,
+          noticeCallId: string | undefined,
+        ) => {
+          if (!rawId) {
+            return;
+          }
+          if (noticeCallId && supersededCallIds.has(noticeCallId)) {
+            return;
+          }
+          const activeCallId = unknownTasks.get(rawId);
+          if (
+            noticeCallId &&
+            unknownTasks.has(rawId) &&
+            activeCallId &&
+            activeCallId !== noticeCallId
+          ) {
+            return;
+          }
+          if (noticeCallId) {
+            completedCallIds.add(noticeCallId);
+          }
+          unknownTasks.delete(rawId);
+        };
+        for (const rawLine of tailLines) {
+          const trimmed = rawLine.trim();
+          if (
+            !trimmed ||
+            (!trimmed.includes("toolUseResult") &&
+              !trimmed.includes("tool_use_result") &&
+              !trimmed.includes("<task-notification>") &&
+              !trimmed.includes("task-notification") &&
+              !trimmed.includes("task_notification") &&
+              !trimmed.includes('"tool_use"'))
+          ) {
+            continue;
+          }
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(trimmed);
+          } catch {
+            continue;
+          }
+          const rec = asRecord(parsed);
+          if (!rec || rec.isSidechain === true) {
+            continue;
+          }
+          if (rec.type === "assistant") {
+            const content = asRecord(rec.message)?.content;
+            if (Array.isArray(content)) {
+              for (const block of content) {
+                const b = asRecord(block);
+                if (b?.type !== "tool_use") {
+                  continue;
+                }
+                const callId = asString(b.id);
+                const toolName = asString(b.name);
+                if (callId && toolName) {
+                  toolCallNames.set(callId, toolName.toLowerCase());
+                }
+              }
+            }
+            continue;
+          }
+          if (rec.type === "attachment") {
+            const attachment = asRecord(rec.attachment);
+            if (!attachment) {
+              continue;
+            }
+            const commandMode = (
+              asString(attachment.commandMode) ??
+              asString(attachment.type) ??
+              asString(rec.commandMode)
+            )?.toLowerCase();
+            const rawText = (
+              asString(attachment.content) ||
+              asString(attachment.prompt) ||
+              asString(attachment.text) ||
+              asString(attachment.message) ||
+              extractUserText(attachment.content) ||
+              extractUserText(attachment.prompt)
+            ).trim();
+            const isTaskAttachment =
+              commandMode === "task-notification" ||
+              commandMode === "task_notification" ||
+              (rawText.length > 0 &&
+                CLAUDE_TASK_NOTIFICATION_TAG_PATTERN.test(rawText));
+            if (isTaskAttachment && rawText) {
+              const parsedNotice = parseClaudeTaskNotification(rawText);
+              const isTerminal =
+                parsedNotice.status === "completed" ||
+                parsedNotice.status === "failed" ||
+                parsedNotice.status === "cancelled";
+              if (isTerminal) {
+                recordColdTerminal(parsedNotice.taskId, parsedNotice.toolUseId);
+              }
+            }
+            continue;
+          }
+          if (
+            rec.type !== "user" ||
+            rec.isMeta === true ||
+            rec.isCompactSummary === true
+          ) {
+            continue;
+          }
+          const msg = asRecord(rec.message);
+          const content = msg?.content;
+          if (Array.isArray(content) && content.length === 1) {
+            const toolUseResultRec = getClaudeToolUseResultRecord(rec);
+            if (toolUseResultRec) {
+              const backgrounded =
+                isClaudeToolUseResultBackgrounded(toolUseResultRec);
+              const evidence =
+                extractClaudeToolUseResultTaskEvidence(toolUseResultRec);
+              const resultBlock = asRecord(content[0]);
+              const callId =
+                resultBlock?.type === "tool_result"
+                  ? asString(resultBlock.tool_use_id)
+                  : undefined;
+              const isCronCreate =
+                callId !== undefined &&
+                toolCallNames.get(callId) === "croncreate";
+              const rawShellOrTimerId =
+                evidence.shellTaskId ??
+                (isCronCreate ? evidence.timerId : undefined);
+              if (rawShellOrTimerId) {
+                recordColdLaunch(rawShellOrTimerId, callId);
+              } else if (evidence.agentId && backgrounded) {
+                recordColdLaunch(evidence.agentId, callId);
+              }
+            }
+          }
+          const text = extractUserText(content).trim();
+          if (text && isClaudeTaskNotificationRecord(rec, text)) {
+            const parsedNotice = parseClaudeTaskNotification(text);
+            const isTerminal =
+              parsedNotice.status === "completed" ||
+              parsedNotice.status === "failed" ||
+              parsedNotice.status === "cancelled";
+            if (isTerminal) {
+              recordColdTerminal(parsedNotice.taskId, parsedNotice.toolUseId);
+            }
+          }
+        }
+        if (unknownTasks.size > 0) {
+          meta.diskUnknownCount = unknownTasks.size;
+        }
+      }
     }
 
     // 3. If the session exceeds the tail window and custom-title or fork metadata
@@ -3015,6 +3219,12 @@ export class ClaudeDriver implements AgentDriver {
   private onSessionCb?: (delta: SessionDelta) => void;
   private onEventCb?: (nativeId: string, event: SessionStreamEvent) => void;
   private readonly taskProjection = new SessionTaskProjectionStore();
+  /** Per-session coalesced `session_upsert` timers and last emitted activity summaries (covers both managed runtime and disk-only `unknown` transitions). */
+  private readonly activityEmitTimers = new Map<string, NodeJS.Timeout>();
+  private readonly lastEmittedActivityBySession = new Map<
+    string,
+    SessionActivitySummary | undefined
+  >();
   /** Best-effort cached metadata from `<proj>/<sid>/subagents/agent-<id>.meta.json` (never used for liveness). */
   private readonly subagentMetaCache = new Map<
     string,
@@ -3083,6 +3293,88 @@ export class ClaudeDriver implements AgentDriver {
       clearTimeout(runtime.activityEmitTimer);
       runtime.activityEmitTimer = undefined;
     }
+    this.clearSessionActivityEmitTimer(runtime.nativeId);
+  }
+
+  private clearSessionActivityEmitTimer(nativeId: string): void {
+    const timer = this.activityEmitTimers.get(nativeId);
+    if (timer) {
+      clearTimeout(timer);
+      this.activityEmitTimers.delete(nativeId);
+    }
+  }
+
+  private computeSessionActivitySummary(
+    nativeId: string,
+  ): SessionActivitySummary | undefined {
+    const runtimeSummary = this.runtimes
+      .get(nativeId)
+      ?.backgroundTasks.toActivitySummary();
+    const projectedCounts = this.taskProjection.getCached(nativeId)?.counts;
+    const filePath = this.idToPath.get(nativeId);
+    const fallbackDiskUnknown = filePath
+      ? this.metaCache.get(filePath)?.diskUnknownCount
+      : undefined;
+    return deriveSessionActivitySummary(
+      runtimeSummary,
+      projectedCounts,
+      fallbackDiskUnknown,
+    );
+  }
+
+  private scheduleActivitySessionEmitForThread(
+    nativeId: string,
+    options?: { immediate?: boolean },
+  ): void {
+    if (this.disposed || !this.onSessionCb) {
+      return;
+    }
+    const next = this.computeSessionActivitySummary(nativeId);
+    if (
+      this.lastEmittedActivityBySession.has(nativeId) &&
+      activitySummariesEqual(
+        this.lastEmittedActivityBySession.get(nativeId),
+        next,
+      )
+    ) {
+      return;
+    }
+    const emitNow = () => {
+      this.activityEmitTimers.delete(nativeId);
+      if (this.disposed || !this.onSessionCb) {
+        return;
+      }
+      const current = this.computeSessionActivitySummary(nativeId);
+      if (
+        this.lastEmittedActivityBySession.has(nativeId) &&
+        activitySummariesEqual(
+          this.lastEmittedActivityBySession.get(nativeId),
+          current,
+        )
+      ) {
+        return;
+      }
+      this.lastEmittedActivityBySession.set(
+        nativeId,
+        current ? { ...current } : undefined,
+      );
+      const liveRuntime = this.runtimes.get(nativeId);
+      if (liveRuntime) {
+        liveRuntime.lastEmittedActivity = current;
+      }
+      void this.emitSessionUpdateForThread(nativeId);
+    };
+    if (options?.immediate) {
+      this.clearSessionActivityEmitTimer(nativeId);
+      emitNow();
+      return;
+    }
+    if (this.activityEmitTimers.has(nativeId)) {
+      return;
+    }
+    const timer = setTimeout(emitNow, CLAUDE_ACTIVITY_COALESCE_MS);
+    timer.unref();
+    this.activityEmitTimers.set(nativeId, timer);
   }
 
   private scheduleActivitySessionEmit(
@@ -3092,35 +3384,7 @@ export class ClaudeDriver implements AgentDriver {
     if (this.disposed || this.runtimes.get(runtime.nativeId) !== runtime) {
       return;
     }
-    const next = runtime.backgroundTasks.toActivitySummary();
-    if (activitySummariesEqual(runtime.lastEmittedActivity, next)) {
-      return;
-    }
-    const emitNow = () => {
-      runtime.activityEmitTimer = undefined;
-      if (this.disposed || this.runtimes.get(runtime.nativeId) !== runtime) {
-        return;
-      }
-      const current = runtime.backgroundTasks.toActivitySummary();
-      if (activitySummariesEqual(runtime.lastEmittedActivity, current)) {
-        return;
-      }
-      runtime.lastEmittedActivity = current;
-      void this.emitSessionUpdateForThread(runtime.nativeId);
-    };
-    if (options?.immediate) {
-      this.clearActivityEmitTimer(runtime);
-      emitNow();
-      return;
-    }
-    if (runtime.activityEmitTimer) {
-      return;
-    }
-    runtime.activityEmitTimer = setTimeout(
-      emitNow,
-      CLAUDE_ACTIVITY_COALESCE_MS,
-    );
-    runtime.activityEmitTimer.unref();
+    this.scheduleActivitySessionEmitForThread(runtime.nativeId, options);
   }
 
   private formatActivityKey(activity?: SessionActivitySummary): string {
@@ -3140,15 +3404,18 @@ export class ClaudeDriver implements AgentDriver {
       configKey: this.formatConfigKey(session.config),
       activityKey: this.formatActivityKey(session.activity),
     });
+    this.lastEmittedActivityBySession.set(
+      nativeId,
+      session.activity ? { ...session.activity } : undefined,
+    );
+    const current = this.computeSessionActivitySummary(nativeId);
+    if (activitySummariesEqual(session.activity, current)) {
+      this.clearSessionActivityEmitTimer(nativeId);
+    }
     const runtime = this.runtimes.get(nativeId);
     if (runtime) {
       runtime.lastEmittedActivity = session.activity;
-      if (
-        activitySummariesEqual(
-          session.activity,
-          runtime.backgroundTasks.toActivitySummary(),
-        )
-      ) {
+      if (activitySummariesEqual(session.activity, current)) {
         this.clearActivityEmitTimer(runtime);
       }
     }
@@ -3188,27 +3455,118 @@ export class ClaudeDriver implements AgentDriver {
         if (subtype === "background_tasks_changed") {
           const rawTasks = Array.isArray(message.tasks) ? message.tasks : [];
           const bgProducerTs = parseClaudeProducerTimestampMs(message);
+          const activeDiskTasks =
+            this.activeTails
+              .get(nativeId)
+              ?.normalizer.getProjectedDiskTasks() ?? [];
+          const knownTimerRawIds = new Set(
+            activeDiskTasks
+              .filter((t) => t.kind === "timer")
+              .map((t) => t.nativeTaskId),
+          );
           const entries: Array<{
             id: string;
             kind: "shell" | "subagent";
             label?: string;
             startedAtMs?: number;
           }> = [];
+          const activeCanonicalIds = new Set<string>();
           for (const raw of rawTasks) {
             const rec = asRecord(raw);
-            const id = asString(rec?.task_id)?.trim();
-            if (!id) {
+            const rawTaskId = asString(rec?.task_id)?.trim();
+            if (!rawTaskId) {
               continue;
             }
             const taskType = asString(rec?.task_type)?.toLowerCase();
-            const label = asString(rec?.description)?.trim();
-            const startedAtMs =
-              parseClaudeEpochMs(rec?.start_time) ?? bgProducerTs;
+            const existingTimerMeta = runtime.liveTaskMeta.get(
+              claudeCanonicalTaskId("timer", rawTaskId),
+            );
+            const kind: SessionTaskKind =
+              taskType === "local_agent"
+                ? "subagent"
+                : taskType === "cron" ||
+                    taskType === "timer" ||
+                    Boolean(existingTimerMeta) ||
+                    knownTimerRawIds.has(rawTaskId)
+                  ? "timer"
+                  : "shell";
+            const cid = claudeCanonicalTaskId(kind, rawTaskId);
+            const prev = runtime.liveTaskMeta.get(cid);
+            const desc = asString(rec?.description)?.trim();
+            const subType = asString(rec?.subagent_type)?.trim();
+            const explicitStartMs = parseClaudeEpochMs(rec?.start_time);
+            const startMs = explicitStartMs ?? bgProducerTs;
+            const prevEndedMs = prev?.endedAt
+              ? Date.parse(prev.endedAt)
+              : Number.NaN;
+            // Distinguish a genuine relaunch of a finished task ID from a late
+            // buffered `background_tasks_changed` snapshot that predates completion:
+            // - If `start_time` is present and <= `prev.endedAt`, it belongs to
+            //   the already-finished run — skip reviving both tracker and metadata.
+            // - Only mark `prev.originCallId` superseded when `start_time` is
+            //   strictly after `prev.endedAt` (or `prev.endedAt` is unknown with
+            //   an explicit `start_time`); when unstamped, reset display metadata
+            //   without blocking the run's own delayed `task_notification`.
+            const isStalePriorList = Boolean(
+              prev &&
+              prev.state !== "running" &&
+              explicitStartMs !== undefined &&
+              Number.isFinite(prevEndedMs) &&
+              explicitStartMs <= prevEndedMs,
+            );
+            if (isStalePriorList) {
+              continue;
+            }
             entries.push({
-              id,
+              id: rawTaskId,
               kind: taskType === "local_agent" ? "subagent" : "shell",
-              ...(label ? { label: trimSummary(label, 80) } : {}),
-              ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+              ...(desc ? { label: trimSummary(desc, 80) } : {}),
+              ...(startMs !== undefined ? { startedAtMs: startMs } : {}),
+            });
+            activeCanonicalIds.add(cid);
+            const isRelaunch = Boolean(prev && prev.state !== "running");
+            const hasConfirmedNewerStart = Boolean(
+              isRelaunch &&
+              explicitStartMs !== undefined &&
+              (!Number.isFinite(prevEndedMs) || explicitStartMs > prevEndedMs),
+            );
+            if (hasConfirmedNewerStart && prev?.originCallId) {
+              runtime.supersededTaskCallIds.add(prev.originCallId);
+            }
+            runtime.liveTaskMeta.set(cid, {
+              ...(isRelaunch
+                ? {
+                    id: cid,
+                    nativeTaskId: rawTaskId,
+                    kind,
+                    state: "running" as const,
+                  }
+                : (prev ?? {
+                    id: cid,
+                    nativeTaskId: rawTaskId,
+                    kind,
+                    state: "running" as const,
+                  })),
+              kind,
+              ...(desc ? { label: desc } : {}),
+              ...((isRelaunch || !prev?.detail) && subType
+                ? { detail: subType }
+                : {}),
+              state: "running",
+              startedAt:
+                (!isRelaunch ? prev?.startedAt : undefined) ??
+                (startMs !== undefined
+                  ? new Date(startMs).toISOString()
+                  : new Date(this.now()).toISOString()),
+              endedAt: undefined,
+              ...(isRelaunch
+                ? {
+                    durationMs: undefined,
+                    exitCode: undefined,
+                    resultSummary: undefined,
+                    usage: undefined,
+                  }
+                : {}),
             });
           }
           runtime.authoritativeBgSnapshotTurnEpoch = runtime.turnEpoch;
@@ -3230,64 +3588,18 @@ export class ClaudeDriver implements AgentDriver {
           const reconciled = runtime.backgroundTasks.reconcileTasks(entries);
           const countUpdate =
             runtime.backgroundTasks.setPendingBackgroundAgentCount(0);
-          // Sync liveTaskMeta with authoritative active set.
-          const activeCanonicalIds = new Set<string>();
-          const activeDiskTasks =
-            this.activeTails
-              .get(nativeId)
-              ?.normalizer.getProjectedDiskTasks() ?? [];
-          const knownTimerRawIds = new Set(
-            activeDiskTasks
-              .filter((t) => t.kind === "timer")
-              .map((t) => t.nativeTaskId),
-          );
-          for (const raw of rawTasks) {
-            const rec = asRecord(raw);
-            const rawTaskId = asString(rec?.task_id)?.trim();
-            if (!rawTaskId) {
-              continue;
-            }
-            const taskType = asString(rec?.task_type)?.toLowerCase();
-            const existingTimerMeta = runtime.liveTaskMeta.get(
-              claudeCanonicalTaskId("timer", rawTaskId),
-            );
-            const kind: SessionTaskKind =
-              taskType === "local_agent"
-                ? "subagent"
-                : taskType === "cron" ||
-                    taskType === "timer" ||
-                    Boolean(existingTimerMeta) ||
-                    knownTimerRawIds.has(rawTaskId)
-                  ? "timer"
-                  : "shell";
-            const cid = claudeCanonicalTaskId(kind, rawTaskId);
-            activeCanonicalIds.add(cid);
-            const prev = runtime.liveTaskMeta.get(cid);
-            const desc = asString(rec?.description)?.trim();
-            const subType = asString(rec?.subagent_type)?.trim();
-            const startMs = parseClaudeEpochMs(rec?.start_time) ?? bgProducerTs;
-            runtime.liveTaskMeta.set(cid, {
-              ...(prev ?? {
-                id: cid,
-                nativeTaskId: rawTaskId,
-                kind,
-                state: "running" as const,
-              }),
-              kind,
-              ...(desc ? { label: desc } : {}),
-              ...(!prev?.detail && subType ? { detail: subType } : {}),
-              state: "running",
-              startedAt:
-                prev?.startedAt ??
-                (startMs !== undefined
-                  ? new Date(startMs).toISOString()
-                  : new Date(this.now()).toISOString()),
-              endedAt: undefined,
-            });
-          }
           for (const [cid, meta] of runtime.liveTaskMeta) {
             if (meta.state === "running" && !activeCanonicalIds.has(cid)) {
-              meta.state = "unknown";
+              const hasDiskRecord = activeDiskTasks.some((t) => t.id === cid);
+              if (hasDiskRecord) {
+                meta.state = "unknown";
+              } else {
+                // Authoritative `background_tasks_changed` dropped a live-only
+                // task with no corresponding disk launch record (e.g. completed
+                // before any disk write); remove it rather than leaving a phantom
+                // `unknown` task in `SessionTaskSnapshot` and `activity`.
+                runtime.liveTaskMeta.delete(cid);
+              }
             }
           }
           const changed = reconciled.changed || countUpdate.changed;
@@ -4068,15 +4380,75 @@ export class ClaudeDriver implements AgentDriver {
     }
   }
 
+  private evaluateLiveVsDiskTaskMatch(
+    runtime: ClaudeRuntimeState,
+    live: ClaudeLiveTaskMeta,
+    existing: {
+      originCallId?: string;
+      state: SessionTaskState;
+      endedAt?: string;
+      endedAtProducerMs?: number;
+    },
+  ): {
+    isDifferentInvocation: boolean;
+    existingIsTerminal: boolean;
+    diskSupersedesLiveRunning: boolean;
+    verifiedCompletedAtMs?: number;
+  } {
+    const existingIsTerminal =
+      existing.state === "completed" ||
+      existing.state === "failed" ||
+      existing.state === "cancelled";
+    const existingEndedMs = existing.endedAt
+      ? Date.parse(existing.endedAt)
+      : Number.NaN;
+    const verifiedCompletedAtMs = existing.endedAtProducerMs;
+    const liveStartedMs = live.startedAt
+      ? Date.parse(live.startedAt)
+      : Number.NaN;
+    const hasBothOriginCallIds = Boolean(
+      live.originCallId && existing.originCallId,
+    );
+    const isSupersededDiskCall = Boolean(
+      existing.originCallId &&
+      runtime.supersededTaskCallIds.has(existing.originCallId),
+    );
+    const isDifferentInvocation =
+      isSupersededDiskCall ||
+      (hasBothOriginCallIds
+        ? live.originCallId !== existing.originCallId
+        : Number.isFinite(existingEndedMs) &&
+          Number.isFinite(liveStartedMs) &&
+          liveStartedMs > existingEndedMs);
+    const hasVerifiedProvenance =
+      !isDifferentInvocation &&
+      (hasBothOriginCallIds
+        ? live.originCallId === existing.originCallId
+        : verifiedCompletedAtMs !== undefined &&
+          (!Number.isFinite(liveStartedMs) ||
+            verifiedCompletedAtMs >= liveStartedMs));
+    const diskSupersedesLiveRunning = Boolean(
+      live.state === "running" && existingIsTerminal && hasVerifiedProvenance,
+    );
+    return {
+      isDifferentInvocation,
+      existingIsTerminal,
+      diskSupersedesLiveRunning,
+      verifiedCompletedAtMs,
+    };
+  }
+
   private collectProjectedTasks(nativeId: string): {
     tasks: SessionTask[];
     extraRunningSubagents: number;
   } {
     const byId = new Map<string, SessionTask>();
+    const diskById = new Map<string, ClaudeDiskTaskProjection>();
     const metaByAgent = this.subagentMetaCache.get(nativeId);
     const activeTail = this.activeTails.get(nativeId);
     if (activeTail) {
       for (const disk of activeTail.normalizer.getProjectedDiskTasks()) {
+        diskById.set(disk.id, disk);
         const meta =
           disk.kind === "subagent"
             ? metaByAgent?.get(disk.nativeTaskId)
@@ -4114,51 +4486,28 @@ export class ClaudeDriver implements AgentDriver {
     const runtime = this.runtimes.get(nativeId);
     let extraRunningSubagents = 0;
     if (runtime) {
-      const liveIds = new Set<string>();
       for (const live of runtime.liveTaskMeta.values()) {
         const existing = byId.get(live.id);
+        const existingDisk = diskById.get(live.id);
         const meta =
           live.kind === "subagent"
             ? metaByAgent?.get(live.nativeTaskId)
             : undefined;
         const isLiveRunning = live.state === "running";
-        if (isLiveRunning) {
-          liveIds.add(live.id);
-        }
-        // Only fall back to disk-projected result/timing/exit fields when the
-        // live entry matches the disk invocation (same `originCallId`, or at
-        // least one side lacks an `originCallId` and live did not start
-        // strictly after the disk invocation already ended).
-        const existingEndedMs = existing?.endedAt
-          ? Date.parse(existing.endedAt)
-          : Number.NaN;
-        const liveStartedMs = live.startedAt
-          ? Date.parse(live.startedAt)
-          : Number.NaN;
-        const hasBothOriginCallIds = Boolean(
-          live.originCallId && existing?.originCallId,
-        );
-        const isDifferentInvocation = Boolean(
-          existing &&
-          (hasBothOriginCallIds
-            ? live.originCallId !== existing.originCallId
-            : Number.isFinite(existingEndedMs) &&
-              Number.isFinite(liveStartedMs) &&
-              liveStartedMs > existingEndedMs),
-        );
-        const existingIsTerminal = Boolean(
-          existing &&
-          (existing.state === "completed" ||
-            existing.state === "failed" ||
-            existing.state === "cancelled"),
-        );
-        // When a matching (non-older) terminal disk `<task-notification>` is
-        // recorded for a live `running` task whose stdout completion frame was
-        // delayed or dropped, let the terminal disk record supersede the stale
-        // live launch instead of sticking at `"running"`.
-        const diskSupersedesLiveRunning = Boolean(
-          isLiveRunning && existingIsTerminal && !isDifferentInvocation,
-        );
+        const match = existing
+          ? this.evaluateLiveVsDiskTaskMatch(runtime, live, {
+              originCallId: existing.originCallId,
+              state: existing.state,
+              endedAt: existing.endedAt,
+              endedAtProducerMs: existingDisk?.endedAtProducerMs,
+            })
+          : {
+              isDifferentInvocation: false,
+              existingIsTerminal: false,
+              diskSupersedesLiveRunning: false,
+              verifiedCompletedAtMs: undefined,
+            };
+        const { isDifferentInvocation, diskSupersedesLiveRunning } = match;
         const effectiveLiveRunning =
           isLiveRunning && !diskSupersedesLiveRunning;
         const allowDiskFallback =
@@ -4195,6 +4544,9 @@ export class ClaudeDriver implements AgentDriver {
           : !isDifferentInvocation && existing?.stateEvidence === "transcript"
             ? "transcript"
             : "runtime";
+        const resolvedOriginCallId =
+          live.originCallId ??
+          (!isDifferentInvocation ? existing?.originCallId : undefined);
         byId.set(live.id, {
           id: live.id,
           kind: existing?.kind ?? live.kind,
@@ -4202,8 +4554,8 @@ export class ClaudeDriver implements AgentDriver {
           label,
           ...(detail ? { detail } : {}),
           ...(resultSummary ? { resultSummary } : {}),
-          ...(live.originCallId || existing?.originCallId
-            ? { originCallId: live.originCallId ?? existing?.originCallId }
+          ...(resolvedOriginCallId
+            ? { originCallId: resolvedOriginCallId }
             : {}),
           state: resolvedState,
           stateEvidence,
@@ -4240,7 +4592,6 @@ export class ClaudeDriver implements AgentDriver {
       const trackerSummary = runtime.backgroundTasks.toActivitySummary();
       if (trackerSummary && trackerSummary.subagentsRunning > 0) {
         let projectedRunningSubagents = 0;
-        let supersededLiveSubagents = 0;
         for (const t of byId.values()) {
           if (
             t.kind === "subagent" &&
@@ -4248,19 +4599,11 @@ export class ClaudeDriver implements AgentDriver {
             t.stateEvidence === "runtime"
           ) {
             projectedRunningSubagents += 1;
-          } else if (
-            t.kind === "subagent" &&
-            liveIds.has(t.id) &&
-            t.state !== "running"
-          ) {
-            supersededLiveSubagents += 1;
           }
         }
         extraRunningSubagents = Math.max(
           0,
-          trackerSummary.subagentsRunning -
-            projectedRunningSubagents -
-            supersededLiveSubagents,
+          trackerSummary.subagentsRunning - projectedRunningSubagents,
         );
       }
     }
@@ -4293,6 +4636,9 @@ export class ClaudeDriver implements AgentDriver {
       emit: options?.emit ?? true,
       rotateGeneration: options?.rotateGeneration,
     });
+    if (options?.emit !== false) {
+      this.scheduleActivitySessionEmitForThread(nativeId);
+    }
     return snapshot;
   }
 
@@ -4855,7 +5201,7 @@ export class ClaudeDriver implements AgentDriver {
       restored,
       queued,
     );
-    const activity = runtime?.backgroundTasks.toActivitySummary();
+    const activity = this.computeSessionActivitySummary(base.nativeId);
 
     return {
       ...cleanBase,
@@ -8690,6 +9036,8 @@ export class ClaudeDriver implements AgentDriver {
     this.activeTails.delete(nativeId);
     this.pendingActiveTails.delete(nativeId);
     this.taskProjection.delete(nativeId);
+    this.clearSessionActivityEmitTimer(nativeId);
+    this.lastEmittedActivityBySession.delete(nativeId);
     this.subagentMetaCache.delete(nativeId);
     this.viewedNativeIds.delete(nativeId);
     this.createdSessions.delete(nativeId);
@@ -8767,6 +9115,11 @@ export class ClaudeDriver implements AgentDriver {
         this.pendingActiveTails.delete(nativeId);
       }
     }
+    for (const timer of this.activityEmitTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.activityEmitTimers.clear();
+    this.lastEmittedActivityBySession.clear();
     this.viewedNativeIds.clear();
     this.lastEmittedState.clear();
   }
@@ -10865,6 +11218,9 @@ export class ClaudeDriver implements AgentDriver {
           ? { forkCwdIdentity: meta.forkCwdIdentity }
           : {}),
         hasPostForkTurn: meta.hasPostForkTurn,
+        ...(meta.diskUnknownCount
+          ? { diskUnknownCount: meta.diskUnknownCount }
+          : {}),
         session,
       };
       this.metaCache.set(filePath, indexed);
@@ -11337,6 +11693,115 @@ export class ClaudeDriver implements AgentDriver {
               diskEvidence.pendingBackgroundAgentTimestampMs,
             );
           }
+          // Reconcile verified terminal disk `<task-notification>` records into
+          // `liveRuntime.backgroundTasks` & `liveTaskMeta` BEFORE applying any
+          // `turn_duration.pendingBackgroundAgentCount` from this poll so:
+          // - timestamp-aware tracker membership (`completedSubagentIntervals` &
+          //   `pendingCountSubagentIds`) preserves unrelated count-only subagents,
+          // - reconciliation persists across `stopWatching()` after `activeTails`
+          //   is dropped, and
+          // - unconfirmed `deleteSession` stays fail-closed on `hasActiveWork()`.
+          if (liveRuntime.liveTaskMeta.size > 0) {
+            const diskById = new Map<string, ClaudeDiskTaskProjection>();
+            for (const disk of state.normalizer.getProjectedDiskTasks()) {
+              diskById.set(disk.id, disk);
+            }
+            let diskReconcileChanged = false;
+            let diskReconcileBecameEmpty = false;
+            for (const live of liveRuntime.liveTaskMeta.values()) {
+              if (live.state !== "running") {
+                continue;
+              }
+              const existing = diskById.get(live.id);
+              if (!existing) {
+                continue;
+              }
+              const match = this.evaluateLiveVsDiskTaskMatch(
+                liveRuntime,
+                live,
+                existing,
+              );
+              if (!match.diskSupersedesLiveRunning) {
+                continue;
+              }
+              const completedAtMs = match.verifiedCompletedAtMs;
+              const existingStartedMs = existing.startedAt
+                ? Date.parse(existing.startedAt)
+                : Number.NaN;
+              const liveStartedMs = live.startedAt
+                ? Date.parse(live.startedAt)
+                : Number.NaN;
+              const startedAtMs = Number.isFinite(existingStartedMs)
+                ? existingStartedMs
+                : Number.isFinite(liveStartedMs)
+                  ? liveStartedMs
+                  : undefined;
+              const trackerKind =
+                live.kind === "subagent" ? "subagent" : "shell";
+              // Only decrement a pending count-only subagent snapshot when the
+              // disk record carries an original producer completion timestamp
+              // (never a normalizer fallback timestamp), so
+              // `ManagedBackgroundTaskTracker.completeTask` can verify
+              // `!predatesPendingSnapshot` without clearing an unrelated
+              // subagent B's later `pendingBackgroundAgentCount`.
+              if (
+                trackerKind === "subagent" &&
+                liveRuntime.backgroundTasks.pendingAgentCount > 0 &&
+                completedAtMs === undefined
+              ) {
+                continue;
+              }
+              const res = liveRuntime.backgroundTasks.completeTask(
+                live.nativeTaskId,
+                {
+                  kind: trackerKind,
+                  ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+                  ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+                },
+              );
+              if (res.removed) {
+                diskReconcileChanged = true;
+              }
+              if (res.becameEmpty) {
+                diskReconcileBecameEmpty = true;
+              }
+              if (live.originCallId) {
+                liveRuntime.completedTaskCallIds.add(live.originCallId);
+              } else if (existing.originCallId) {
+                liveRuntime.completedTaskCallIds.add(existing.originCallId);
+              }
+              live.state = existing.state;
+              if (existing.endedAt) {
+                live.endedAt = existing.endedAt;
+              }
+              if (
+                live.durationMs === undefined &&
+                existing.durationMs !== undefined
+              ) {
+                live.durationMs = existing.durationMs;
+              }
+              if (
+                live.exitCode === undefined &&
+                existing.exitCode !== undefined
+              ) {
+                live.exitCode = existing.exitCode;
+              }
+              if (!live.resultSummary && existing.resultSummary) {
+                live.resultSummary = existing.resultSummary;
+              }
+            }
+            if (
+              diskReconcileBecameEmpty &&
+              liveRuntime.status !== "running" &&
+              !liveRuntime.dispatching &&
+              this.getPendingInteractions(state.nativeId).length === 0
+            ) {
+              this.scheduleIdleRelease(liveRuntime, false);
+            }
+            if (diskReconcileChanged) {
+              this.scheduleActivitySessionEmit(liveRuntime);
+            }
+          }
           // Only apply disk `turn_duration.pendingBackgroundAgentCount` when:
           // 1. no authoritative live `system/background_tasks_changed` snapshot
           //    has already reconciled the current turn epoch, AND
@@ -11441,6 +11906,12 @@ export class ClaudeDriver implements AgentDriver {
             ? { forkCwdIdentity: forkMeta.forkCwdIdentity }
             : {}),
           hasPostForkTurn: forkMeta.hasPostForkTurn,
+          ...(() => {
+            const diskUnknownCount = state.normalizer
+              .getProjectedDiskTasks()
+              .filter((t) => t.state === "unknown").length;
+            return diskUnknownCount > 0 ? { diskUnknownCount } : {};
+          })(),
           session: nextSession,
         });
         this.idToPath.set(nextSession.nativeId, state.filePath);

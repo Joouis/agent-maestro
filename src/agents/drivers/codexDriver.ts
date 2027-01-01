@@ -13,6 +13,7 @@ import {
   PHASE1_TASK_CAPABILITIES,
   SessionTaskProjectionStore,
   activitySummariesEqual,
+  deriveSessionActivitySummary,
   sanitizeTaskId,
   truncateTaskMultiline,
   truncateTaskSingleLine,
@@ -704,6 +705,7 @@ interface RolloutMeta {
   hasTurnContext: boolean;
   forkedFromId?: string;
   agentLabel?: string;
+  diskUnknownCount?: number;
 }
 
 type DayRevisions = ReadonlyMap<string, readonly string[]>;
@@ -722,6 +724,7 @@ interface IndexedFile {
   hasTurnContext: boolean;
   forkedFromId?: string;
   agentLabel?: string;
+  diskUnknownCount?: number;
   session: UnifiedSession;
 }
 
@@ -2733,6 +2736,52 @@ async function scanRolloutMetadata(
         ) {
           meta.lastTurnSignal = "running";
         }
+        // Lightweight bounded-tail scan for unresolved `SubAgentActivity`
+        // launches so cold `listSessions`/`getSession` can report disk
+        // `unknown` counts before an active tail is opened.
+        if (tailLines.some((line) => line.includes('"SubAgentActivity"'))) {
+          const unknownSubagents = new Set<string>();
+          for (const rawTailLine of tailLines) {
+            if (!rawTailLine.includes('"SubAgentActivity"')) {
+              continue;
+            }
+            try {
+              const record = asRecord(JSON.parse(rawTailLine));
+              if (record?.type !== "event_msg") {
+                continue;
+              }
+              const payload = asRecord(record.payload);
+              if (payload?.type !== "item_completed") {
+                continue;
+              }
+              const item = asRecord(payload.item);
+              if (item?.type !== "SubAgentActivity") {
+                continue;
+              }
+              const childId = asString(item.agent_thread_id);
+              if (!childId || !isSafeNativeId(childId)) {
+                continue;
+              }
+              const kind = asString(item.kind)?.toLowerCase();
+              if (kind === "started") {
+                unknownSubagents.add(childId);
+              } else if (
+                kind === "completed" ||
+                kind === "failed" ||
+                kind === "cancelled" ||
+                kind === "canceled" ||
+                kind === "interrupted"
+              ) {
+                unknownSubagents.delete(childId);
+              }
+            } catch {
+              /* Partial first line or malformed record. */
+            }
+          }
+          if (unknownSubagents.size > 0) {
+            meta.diskUnknownCount = unknownSubagents.size;
+          }
+        }
       }
     }
   } finally {
@@ -3360,6 +3409,12 @@ export class CodexDriver implements AgentDriver {
     snapshot: SessionQueueSnapshot,
   ) => void;
   private readonly taskProjection = new SessionTaskProjectionStore();
+  /** Per-session coalesced `session_upsert` timers and last emitted activity summaries (covers both managed runtime and disk-only `unknown` transitions). */
+  private readonly activityEmitTimers = new Map<string, NodeJS.Timeout>();
+  private readonly lastEmittedActivityBySession = new Map<
+    string,
+    SessionActivitySummary | undefined
+  >();
   private nextConnSeq = 1;
   /** Globally unique pending interactive requests keyed by `requestId`. */
   private readonly pendingInteractions = new Map<
@@ -3752,7 +3807,30 @@ export class CodexDriver implements AgentDriver {
       emit: options?.emit ?? true,
       rotateGeneration: options?.rotateGeneration,
     });
+    if (options?.emit !== false) {
+      this.scheduleActivitySessionEmitForThread(nativeId);
+    }
     return snapshot;
+  }
+
+  private computeSessionActivitySummary(
+    nativeId: string,
+  ): SessionActivitySummary | undefined {
+    const runtime = this.runtimes.get(nativeId);
+    const runtimeSummary =
+      runtime?.mode === "managed"
+        ? runtime.backgroundTasks.toActivitySummary()
+        : undefined;
+    const projectedCounts = this.taskProjection.getCached(nativeId)?.counts;
+    const filePath = this.idToPath.get(nativeId);
+    const fallbackDiskUnknown = filePath
+      ? this.metaCache.get(filePath)?.diskUnknownCount
+      : undefined;
+    return deriveSessionActivitySummary(
+      runtimeSummary,
+      projectedCounts,
+      fallbackDiskUnknown,
+    );
   }
 
   hasActiveManagedTurn(nativeId: string): boolean {
@@ -4362,10 +4440,7 @@ export class CodexDriver implements AgentDriver {
       this.pendingConfigOverrides.get(base.nativeId),
     );
     const forkedFrom = base.forkedFrom ?? sidecar?.forkedFrom;
-    const activity =
-      runtime?.mode === "managed"
-        ? runtime.backgroundTasks.toActivitySummary()
-        : undefined;
+    const activity = this.computeSessionActivitySummary(base.nativeId);
     const { activity: _prevActivity, ...cleanBase } = base;
 
     return {
@@ -4400,15 +4475,18 @@ export class CodexDriver implements AgentDriver {
     if (!this.onSessionCb) {
       return;
     }
+    this.lastEmittedActivityBySession.set(
+      decorated.nativeId,
+      decorated.activity ? { ...decorated.activity } : undefined,
+    );
+    const current = this.computeSessionActivitySummary(decorated.nativeId);
+    if (activitySummariesEqual(decorated.activity, current)) {
+      this.clearSessionActivityEmitTimer(decorated.nativeId);
+    }
     const runtime = this.runtimes.get(decorated.nativeId);
     if (runtime && runtime.mode === "managed") {
       runtime.lastEmittedActivity = decorated.activity;
-      if (
-        activitySummariesEqual(
-          decorated.activity,
-          runtime.backgroundTasks.toActivitySummary(),
-        )
-      ) {
+      if (activitySummariesEqual(decorated.activity, current)) {
         this.clearActivityEmitTimer(runtime);
       }
     }
@@ -4679,6 +4757,70 @@ export class CodexDriver implements AgentDriver {
       clearTimeout(runtime.activityEmitTimer);
       runtime.activityEmitTimer = undefined;
     }
+    this.clearSessionActivityEmitTimer(runtime.nativeId);
+  }
+
+  private clearSessionActivityEmitTimer(nativeId: string): void {
+    const timer = this.activityEmitTimers.get(nativeId);
+    if (timer) {
+      clearTimeout(timer);
+      this.activityEmitTimers.delete(nativeId);
+    }
+  }
+
+  private scheduleActivitySessionEmitForThread(
+    nativeId: string,
+    options?: { immediate?: boolean },
+  ): void {
+    if (this.disposed || !this.onSessionCb) {
+      return;
+    }
+    const next = this.computeSessionActivitySummary(nativeId);
+    if (
+      this.lastEmittedActivityBySession.has(nativeId) &&
+      activitySummariesEqual(
+        this.lastEmittedActivityBySession.get(nativeId),
+        next,
+      )
+    ) {
+      return;
+    }
+    const emitNow = () => {
+      this.activityEmitTimers.delete(nativeId);
+      if (this.disposed || !this.onSessionCb) {
+        return;
+      }
+      const current = this.computeSessionActivitySummary(nativeId);
+      if (
+        this.lastEmittedActivityBySession.has(nativeId) &&
+        activitySummariesEqual(
+          this.lastEmittedActivityBySession.get(nativeId),
+          current,
+        )
+      ) {
+        return;
+      }
+      this.lastEmittedActivityBySession.set(
+        nativeId,
+        current ? { ...current } : undefined,
+      );
+      const liveRuntime = this.runtimes.get(nativeId);
+      if (liveRuntime && liveRuntime.mode === "managed") {
+        liveRuntime.lastEmittedActivity = current;
+      }
+      void this.emitSessionUpdateForThread(nativeId);
+    };
+    if (options?.immediate) {
+      this.clearSessionActivityEmitTimer(nativeId);
+      emitNow();
+      return;
+    }
+    if (this.activityEmitTimers.has(nativeId)) {
+      return;
+    }
+    const timer = setTimeout(emitNow, CODEX_ACTIVITY_COALESCE_MS);
+    timer.unref();
+    this.activityEmitTimers.set(nativeId, timer);
   }
 
   private scheduleActivitySessionEmit(
@@ -4688,32 +4830,7 @@ export class CodexDriver implements AgentDriver {
     if (this.disposed || this.runtimes.get(runtime.nativeId) !== runtime) {
       return;
     }
-    const next = runtime.backgroundTasks.toActivitySummary();
-    if (activitySummariesEqual(runtime.lastEmittedActivity, next)) {
-      return;
-    }
-    const emitNow = () => {
-      runtime.activityEmitTimer = undefined;
-      if (this.disposed || this.runtimes.get(runtime.nativeId) !== runtime) {
-        return;
-      }
-      const current = runtime.backgroundTasks.toActivitySummary();
-      if (activitySummariesEqual(runtime.lastEmittedActivity, current)) {
-        return;
-      }
-      runtime.lastEmittedActivity = current;
-      void this.emitSessionUpdateForThread(runtime.nativeId);
-    };
-    if (options?.immediate) {
-      this.clearActivityEmitTimer(runtime);
-      emitNow();
-      return;
-    }
-    if (runtime.activityEmitTimer) {
-      return;
-    }
-    runtime.activityEmitTimer = setTimeout(emitNow, CODEX_ACTIVITY_COALESCE_MS);
-    runtime.activityEmitTimer.unref();
+    this.scheduleActivitySessionEmitForThread(runtime.nativeId, options);
   }
 
   private resolveCachedChildLabel(
@@ -8668,6 +8785,8 @@ export class CodexDriver implements AgentDriver {
     this.activeTails.delete(nativeId);
     this.pendingActiveTails.delete(nativeId);
     this.taskProjection.delete(nativeId);
+    this.clearSessionActivityEmitTimer(nativeId);
+    this.lastEmittedActivityBySession.delete(nativeId);
     this.createdSessions.delete(nativeId);
     this.revisedThreads.delete(nativeId);
     this.viewedNativeIds.delete(nativeId);
@@ -9128,6 +9247,11 @@ export class CodexDriver implements AgentDriver {
         this.taskProjection.delete(nativeId);
       }
     }
+    for (const timer of this.activityEmitTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.activityEmitTimers.clear();
+    this.lastEmittedActivityBySession.clear();
     this.viewedNativeIds.clear();
     this.watchedDayKey = "";
   }
@@ -12017,6 +12141,9 @@ export class CodexDriver implements AgentDriver {
         hasTurnContext: meta.hasTurnContext,
         ...(meta.forkedFromId ? { forkedFromId: meta.forkedFromId } : {}),
         ...(meta.agentLabel ? { agentLabel: meta.agentLabel } : {}),
+        ...(meta.diskUnknownCount
+          ? { diskUnknownCount: meta.diskUnknownCount }
+          : {}),
         session,
       };
       this.metaCache.set(filePath, indexed);
@@ -12411,6 +12538,9 @@ export class CodexDriver implements AgentDriver {
         }
         if (state.lastSize > 0) {
           const prevMeta = this.metaCache.get(state.filePath);
+          const diskUnknownCount = state.normalizer
+            .getProjectedDiskTasks()
+            .filter((t) => t.state === "unknown").length;
           this.metaCache.set(state.filePath, {
             filePath: state.filePath,
             historyParentId: prevMeta?.historyParentId,
@@ -12424,6 +12554,7 @@ export class CodexDriver implements AgentDriver {
             ...(prevMeta?.agentLabel
               ? { agentLabel: prevMeta.agentLabel }
               : {}),
+            ...(diskUnknownCount > 0 ? { diskUnknownCount } : {}),
             session: nextSession,
           });
           // A watcher can select a successor while this read is in flight.
@@ -12442,6 +12573,10 @@ export class CodexDriver implements AgentDriver {
             emit: false,
             rotateGeneration: restarting,
           });
+          // Even when transcript event emission is suppressed (e.g. a non-viewed
+          // `getEvents` / `getSession` poll), still schedule a coalesced
+          // `session_upsert` if `session.activity` changed while watching.
+          this.scheduleActivitySessionEmitForThread(state.nativeId);
         }
 
         if (shouldEmit || state.pendingEmit) {
