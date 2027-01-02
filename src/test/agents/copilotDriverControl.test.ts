@@ -4891,4 +4891,516 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       pollCloseDriver.dispose();
     }
   });
+
+  test("CopilotDriver preserves fileless session metadata when beforePrompt closes a diverged runtime", async () => {
+    const filelessId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f201";
+    const deltas: SessionDelta[] = [];
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      createTransport: (spawnIdx) =>
+        new ScriptedAcpTransport({
+          pid: 9400 + spawnIdx,
+          config: {
+            state: { allow_all: spawnIdx === 0 ? "off" : "on" },
+            build: copilotConfigOptions,
+            newSessionId: () => filelessId,
+          },
+        }),
+    });
+    driver.startWatching(
+      (delta) => deltas.push(delta),
+      () => undefined,
+    );
+
+    try {
+      const created = await driver.createSession({
+        cwd: workspaceDir,
+        text: "Keep My Fileless Copilot",
+      });
+      assert.strictEqual(created.session.nativeId, filelessId);
+      // Queue a deferred permission upgrade while Turn 1 is still running on a fileless session.
+      await driver.updateSessionConfig(filelessId, { permissionMode: "on" });
+      transports[0].resolvePrompt("end_turn");
+      await sleep(25);
+
+      // Simulate an ambiguous timed-out permissionMode RPC in beforePrompt, which closes
+      // the idle child (`client.close()`) and triggers `onRuntimeClosed(..., { silent: true, preserveFileless: true })`.
+      const origApply = (
+        driver as unknown as {
+          applyCopilotAcpConfigPatch: (
+            id: string,
+            client: AcpClient,
+            patch: Record<string, unknown>,
+            appliedOut?: Record<string, unknown>,
+            failureState?: { failedField?: string },
+          ) => Promise<Record<string, unknown>>;
+        }
+      ).applyCopilotAcpConfigPatch.bind(driver);
+      let failOnce = true;
+      (
+        driver as unknown as {
+          applyCopilotAcpConfigPatch: (
+            id: string,
+            client: AcpClient,
+            patch: Record<string, unknown>,
+            appliedOut?: Record<string, unknown>,
+            failureState?: { failedField?: string },
+          ) => Promise<Record<string, unknown>>;
+        }
+      ).applyCopilotAcpConfigPatch = async (
+        id,
+        client,
+        patch,
+        appliedOut,
+        failureState,
+      ) => {
+        if (failOnce && patch.permissionMode === "on") {
+          failOnce = false;
+          if (failureState) {
+            failureState.failedField = "permissionMode";
+          }
+          throw new AcpRpcError(
+            'ACP request "session/set_config_option" timed out after 30000ms',
+            undefined,
+            undefined,
+            true,
+          );
+        }
+        return origApply(id, client, patch, appliedOut, failureState);
+      };
+
+      deltas.length = 0;
+      await assert.rejects(
+        driver.sendMessage(filelessId, {
+          text: "Fileless Turn 2 hits ambiguous timeout",
+        }),
+        isControlError("unsupported"),
+      );
+      // Wait for the preserveFileless runtime close to re-emit a session_upsert
+      // restoring `capabilities.configureSession = true`.
+      const upsertDeadline = Date.now() + 1_000;
+      while (
+        Date.now() < upsertDeadline &&
+        !deltas.some(
+          (d) =>
+            d.type === "session_upsert" &&
+            d.session?.nativeId === filelessId &&
+            d.session.capabilities.configureSession === true,
+        )
+      ) {
+        await sleep(10);
+      }
+
+      assert.strictEqual(transports[0].closed, true);
+      assert.strictEqual(
+        deltas.some(
+          (d) =>
+            d.type === "session_removed" && d.sessionId === created.session.id,
+        ),
+        false,
+        "preserveFileless runtime close must not emit session_removed",
+      );
+      assert.strictEqual(
+        deltas.some(
+          (d) =>
+            d.type === "session_upsert" &&
+            d.session?.nativeId === filelessId &&
+            d.session.capabilities.configureSession === true,
+        ),
+        true,
+        "preserveFileless runtime close must emit session_upsert recovering configureSession",
+      );
+      const preserved = await driver.getSession(filelessId);
+      assert.ok(
+        preserved,
+        "fileless Copilot session must survive beforePrompt runtime close",
+      );
+      assert.strictEqual(preserved.cwd, workspaceDir);
+      assert.strictEqual(preserved.title, "Keep My Fileless Copilot");
+      assert.strictEqual(preserved.capabilities.configureSession, true);
+
+      // Retry must spawn a replacement child using the preserved metadata and replay Manual (`off`).
+      await driver.sendMessage(filelessId, { text: "Fileless Turn 2 retry" });
+      assert.strictEqual(transports.length, 2);
+      assert.deepStrictEqual(configRpcSummary(transports[1]), [
+        "allow_all=off",
+      ]);
+      transports[1].resolvePrompt("end_turn");
+      await sleep(25);
+
+      // Sibling idle live permission timeout path must ALSO preserve fileless metadata.
+      failOnce = true;
+      deltas.length = 0;
+      await assert.rejects(
+        driver.updateSessionConfig(filelessId, { permissionMode: "on" }),
+        isControlError("unsupported"),
+      );
+      assert.strictEqual(transports[1].closed, true);
+      assert.strictEqual(
+        deltas.some(
+          (d) =>
+            d.type === "session_removed" && d.sessionId === created.session.id,
+        ),
+        false,
+        "idle permission timeout release must not emit session_removed for fileless session",
+      );
+      const preservedAfterIdleTimeout = await driver.getSession(filelessId);
+      assert.ok(
+        preservedAfterIdleTimeout,
+        "fileless Copilot session must survive idle permission timeout runtime release",
+      );
+      assert.strictEqual(preservedAfterIdleTimeout.cwd, workspaceDir);
+      assert.strictEqual(
+        preservedAfterIdleTimeout.title,
+        "Keep My Fileless Copilot",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CopilotDriver degrades gracefully on JsonlTailLimitError during sendMessage, fails closed on Delete, and refuses unverified fork permission replay", async () => {
+    const oversizedId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f202";
+    const sessionDir = await seedCopilotSession(
+      tmpDir,
+      oversizedId,
+      workspaceDir,
+    );
+    await fs.writeFile(
+      path.join(sessionDir, "events.jsonl"),
+      `${JSON.stringify({
+        type: "user.message",
+        id: "u-oversized",
+        timestamp: "2026-12-10T04:00:00.000Z",
+        data: { content: "Z".repeat(1024) },
+      })}\n`,
+      "utf8",
+    );
+
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      tailerOptions: { maxUnreadBytes: 512 },
+      createTransport: (spawnIdx) =>
+        new ScriptedAcpTransport({
+          pid: 9450 + spawnIdx,
+          config: {
+            state: { allow_all: "off" },
+            build: copilotConfigOptions,
+          },
+        }),
+    });
+    try {
+      const sendRes = await driver.sendMessage(oversizedId, {
+        text: "Prompt on oversized transcript",
+      });
+      assert.strictEqual(sendRes.action, "started");
+      assert.strictEqual(transports.length, 1);
+
+      // Active managed session stays visible in listSessions() even while transcript hits limit.
+      const listedWhileManaged = await driver.listSessions(10);
+      assert.strictEqual(
+        listedWhileManaged.some((s) => s.nativeId === oversizedId),
+        true,
+        "managed session with oversized transcript must remain visible in listSessions()",
+      );
+
+      const bgState = (
+        driver as unknown as {
+          backgroundTrackers: Map<string, { baselineUnverified: boolean }>;
+        }
+      ).backgroundTrackers.get(oversizedId);
+      assert.ok(bgState);
+      assert.strictEqual(
+        bgState.baselineUnverified,
+        true,
+        "oversized transcript unread span must leave managed background baseline unverified (fail-closed)",
+      );
+
+      transports[0].resolvePrompt("end_turn");
+      await sleep(25);
+
+      // Unconfirmed Delete MUST fail closed with `background_tasks_running`,
+      // while confirmed Delete succeeds cleanly.
+      await assert.rejects(
+        driver.deleteSession(oversizedId),
+        isControlError("background_tasks_running"),
+      );
+      await driver.deleteSession(oversizedId, { confirmBackgroundStop: true });
+
+      // Oversized fork with stored `explicitMode: "on"` MUST fail closed before
+      // spawning or persisting config instead of misclassifying as pre-turn and
+      // replaying stale `allow_all=on`.
+      const forkId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f203";
+      const { dir: forkDir, yamlPath: forkYamlPath } =
+        await seedCopilotForkSession(tmpDir, forkId, workspaceDir, {
+          forkedFrom: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          safeMode: "off",
+          explicitMode: "on",
+          name: "Oversized Post-Turn Fork",
+        });
+      await fs.appendFile(
+        forkYamlPath,
+        "podium_fork_base_user_turns: 1\npodium_fork_base_user_turns_version: 2\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(forkDir, "events.jsonl"),
+        [
+          JSON.stringify({
+            type: "user.message",
+            id: "u-fork-base",
+            timestamp: "2026-12-10T04:00:00.000Z",
+            data: { content: "Base turn" },
+          }),
+          JSON.stringify({
+            type: "user.message",
+            id: "u-fork-post",
+            timestamp: "2026-12-10T04:01:00.000Z",
+            data: { content: "P".repeat(1024) },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const transportsBeforeFork = transports.length;
+      await assert.rejects(
+        driver.sendMessage(forkId, { text: "Must not replay stale Allow All" }),
+        isControlError("runtime_unavailable"),
+      );
+      assert.strictEqual(
+        transports.length,
+        transportsBeforeFork,
+        "unreadable fork sendMessage must reject in beforeSpawn before spawning a child",
+      );
+      await assert.rejects(
+        driver.updateSessionConfig(forkId, { permissionMode: "on" }),
+        isControlError("runtime_unavailable"),
+      );
+
+      // Idle managed fork whose transcript later exceeds maxUnreadBytes MUST reject
+      // permission update BEFORE sending any `session/set_config_option` RPC.
+      const idleForkId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f204";
+      const { dir: idleForkDir, yamlPath: idleForkYaml } =
+        await seedCopilotForkSession(tmpDir, idleForkId, workspaceDir, {
+          forkedFrom: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          safeMode: "off",
+          name: "Idle Fork Becomes Oversized",
+        });
+      await fs.appendFile(
+        idleForkYaml,
+        "podium_fork_base_user_turns: 1\npodium_fork_base_user_turns_version: 2\n",
+        "utf8",
+      );
+      await driver.sendMessage(idleForkId, { text: "Turn 1 on healthy fork" });
+      const idleForkTransport = transports.at(-1)!;
+      idleForkTransport.resolvePrompt("end_turn");
+      await sleep(25);
+      // Append > maxUnreadBytes so the transcript becomes unreadable while idle.
+      await fs.appendFile(
+        path.join(idleForkDir, "events.jsonl"),
+        `${JSON.stringify({
+          type: "user.message",
+          id: "u-idle-fork-huge",
+          timestamp: "2026-12-10T04:05:00.000Z",
+          data: { content: "Q".repeat(1024) },
+        })}\n`,
+        "utf8",
+      );
+      const sentCountBeforePatch = idleForkTransport.sent.length;
+      await assert.rejects(
+        driver.updateSessionConfig(idleForkId, { permissionMode: "on" }),
+        isControlError("runtime_unavailable"),
+      );
+      assert.strictEqual(
+        idleForkTransport.sent
+          .slice(sentCountBeforePatch)
+          .some((m) => m.method === "session/set_config_option"),
+        false,
+        "idle managed fork must reject unreadable permission update before dispatching live RPC",
+      );
+      // Even if the fork transcript disappears (`ENOENT`) while the tail is cached,
+      // permission updates must remain fail-closed rather than clearing `lastReadError`.
+      await fs.unlink(path.join(idleForkDir, "events.jsonl"));
+      await assert.rejects(
+        driver.updateSessionConfig(idleForkId, { permissionMode: "on" }),
+        isControlError("runtime_unavailable"),
+      );
+      assert.strictEqual(
+        idleForkTransport.sent
+          .slice(sentCountBeforePatch)
+          .some((m) => m.method === "session/set_config_option"),
+        false,
+        "missing fork transcript must reject permission update before dispatching live RPC",
+      );
+
+      // Managed session experiencing post-reset oversized inode replacement
+      // (`size - oldOffset <= maxUnreadBytes < size`) must invalidate obsolete
+      // history, keep Delete fail-closed after recovery, and keep observing
+      // post-recovery disk task lines (lastObservedLineCount reset to 0, not MAX_SAFE_INTEGER).
+      const replaceId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f205";
+      const replaceDir = await seedCopilotSession(
+        tmpDir,
+        replaceId,
+        workspaceDir,
+      );
+      const replaceEventsPath = path.join(replaceDir, "events.jsonl");
+      // Initial file ~420 bytes (readable under 512 limit) so oldOffset ≈ 420.
+      await fs.writeFile(
+        replaceEventsPath,
+        `${JSON.stringify({
+          type: "user.message",
+          id: "u-replace-init",
+          timestamp: "2026-12-10T04:10:00.000Z",
+          data: { content: "A".repeat(300) },
+        })}\n`,
+        "utf8",
+      );
+      await driver.sendMessage(replaceId, { text: "Turn 1 before replace" });
+      const replaceTransport = transports.at(-1)!;
+      replaceTransport.resolvePrompt("end_turn");
+      await sleep(25);
+      // Replace inode with a ~600-byte file: `600 - 420 = 180 <= 512` (first read succeeds
+      // and detects inode change), then `reset()` + reread tries 600 > 512 and hits the
+      // second `JsonlTailLimitError` catch (`invalidateReplacedTail`).
+      const replaceTmp = path.join(replaceDir, "events.jsonl.tmp");
+      await fs.writeFile(
+        replaceTmp,
+        `${JSON.stringify({
+          type: "user.message",
+          id: "u-replace-second-catch",
+          timestamp: "2026-12-10T04:11:00.000Z",
+          data: { content: "B".repeat(480) },
+        })}\n`,
+        "utf8",
+      );
+      await fs.rename(replaceTmp, replaceEventsPath);
+      assert.deepStrictEqual(
+        await driver.getEvents(replaceId, 0),
+        [],
+        "post-reset oversized inode replacement must clear obsolete events",
+      );
+      const replaceBgBeforeRewrite = (
+        driver as unknown as {
+          backgroundTrackers: Map<
+            string,
+            {
+              baselineUnverified: boolean;
+              lastObservedLineCount: number;
+              pendingEmptyReplay: boolean;
+            }
+          >;
+        }
+      ).backgroundTrackers.get(replaceId);
+      assert.ok(replaceBgBeforeRewrite);
+      assert.strictEqual(
+        replaceBgBeforeRewrite.baselineUnverified,
+        true,
+        "invalidateReplacedTail must fail-close baselineUnverified immediately",
+      );
+      assert.strictEqual(
+        replaceBgBeforeRewrite.lastObservedLineCount,
+        0,
+        "invalidateReplacedTail must reset lastObservedLineCount to 0 immediately (not MAX_SAFE_INTEGER)",
+      );
+      assert.strictEqual(
+        replaceBgBeforeRewrite.pendingEmptyReplay,
+        true,
+        "invalidateReplacedTail must arm pendingEmptyReplay immediately",
+      );
+      // Rewrite same inode back under limit with a small event and verify
+      // post-recovery line observation still advances and unconfirmed Delete remains fail-closed.
+      await fs.writeFile(
+        replaceEventsPath,
+        `${JSON.stringify({
+          type: "user.message",
+          id: "u-replace-small",
+          timestamp: "2026-12-10T04:12:00.000Z",
+          data: { content: "Small recovered" },
+        })}\n`,
+        "utf8",
+      );
+      const recoveredReplaceEvents = await driver.getEvents(replaceId, 0);
+      assert.strictEqual(recoveredReplaceEvents.length, 1);
+      assert.strictEqual(replaceBgBeforeRewrite.baselineUnverified, true);
+      assert.strictEqual(replaceBgBeforeRewrite.lastObservedLineCount, 1);
+      assert.strictEqual(replaceBgBeforeRewrite.pendingEmptyReplay, false);
+      await assert.rejects(
+        driver.deleteSession(replaceId),
+        isControlError("background_tasks_running"),
+      );
+      await driver.deleteSession(replaceId, { confirmBackgroundStop: true });
+
+      // Closing a previously emitted managed session whose transcript has no readable
+      // events must emit `session_removed` when transitioning from visible -> hidden.
+      const closeHideId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f206";
+      const closeHideDir = await seedCopilotSession(
+        tmpDir,
+        closeHideId,
+        workspaceDir,
+      );
+      await fs.writeFile(
+        path.join(closeHideDir, "events.jsonl"),
+        `${JSON.stringify({
+          type: "user.message",
+          id: "u-close-hide",
+          timestamp: "2026-12-10T04:20:00.000Z",
+          data: { content: "H".repeat(1024) },
+        })}\n`,
+        "utf8",
+      );
+      const closeHideDeltas: SessionDelta[] = [];
+      driver.startWatching(
+        (delta) => closeHideDeltas.push(delta),
+        () => undefined,
+      );
+      await driver.sendMessage(closeHideId, {
+        text: "Start managed runtime over oversized transcript",
+      });
+      const closeHideTransport = transports.at(-1)!;
+      closeHideTransport.resolvePrompt("end_turn");
+      // Wait for at least one visible session_upsert while runtime is active.
+      const upsertDeadline = Date.now() + 1_000;
+      while (
+        !closeHideDeltas.some(
+          (d) =>
+            d.type === "session_upsert" &&
+            d.sessionId === `copilot:${closeHideId}`,
+        ) &&
+        Date.now() < upsertDeadline
+      ) {
+        await sleep(15);
+      }
+      assert.ok(
+        closeHideDeltas.some(
+          (d) =>
+            d.type === "session_upsert" &&
+            d.sessionId === `copilot:${closeHideId}`,
+        ),
+        "managed unreadable session must emit visible session_upsert while runtime is open",
+      );
+      closeHideTransport.simulateCrash("SIGTERM");
+      const removeDeadline = Date.now() + 1_000;
+      while (
+        !closeHideDeltas.some(
+          (d) =>
+            d.type === "session_removed" &&
+            d.sessionId === `copilot:${closeHideId}`,
+        ) &&
+        Date.now() < removeDeadline
+      ) {
+        await sleep(15);
+      }
+      assert.ok(
+        closeHideDeltas.some(
+          (d) =>
+            d.type === "session_removed" &&
+            d.sessionId === `copilot:${closeHideId}`,
+        ),
+        "closing a visible unreadable managed session must emit session_removed",
+      );
+      driver.stopWatching();
+    } finally {
+      driver.dispose();
+    }
+  });
 });

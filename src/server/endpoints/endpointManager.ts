@@ -6416,6 +6416,7 @@ export class EndpointManager {
       method: "PATCH",
       body: { title },
       schema: UnifiedSessionSchema,
+      isMutation: true,
     });
     const session = federateSession(state.record, raw);
     if (!session) {
@@ -6451,6 +6452,7 @@ export class EndpointManager {
       method: "PATCH",
       body: patch,
       schema: UnifiedSessionSchema,
+      isMutation: true,
     });
     const session = federateSession(state.record, raw);
     if (!session) {
@@ -6502,6 +6504,7 @@ export class EndpointManager {
       path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/interrupt`,
       method: "POST",
       schema: InterruptTurnResponseSchema,
+      isMutation: true,
     });
   }
 

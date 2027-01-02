@@ -13,6 +13,7 @@ import type { AgentDriver } from "../../agents/driver";
 import { SessionHub } from "../../agents/sessionHub";
 import { TurnJournal } from "../../agents/turnJournal";
 import type {
+  SessionDelta,
   SessionStreamEvent,
   UnifiedEvent,
   UnifiedSession,
@@ -1919,6 +1920,113 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       "Stalled local replay stream must close after sseStallTimeoutMs",
     );
     stallHub.dispose();
+
+    // 3) Stalled global SSE (/api/v1/events) reader that never consumes is evicted by sseStallTimeoutMs
+    let emitGlobalDelta: ((delta: SessionDelta) => void) | undefined;
+    const globalStallDriver: AgentDriver = {
+      id: "codex",
+      async probe() {
+        return {
+          id: "codex",
+          displayName: "Codex",
+          installed: true,
+          storageReadable: true,
+          sessionCount: 1,
+          capabilities: session.capabilities,
+          warnings: [],
+        };
+      },
+      async listSessions() {
+        return [
+          { ...session, id: "codex:global-stall", nativeId: "global-stall" },
+        ];
+      },
+      async getSession(nativeId) {
+        return nativeId === "global-stall"
+          ? { ...session, id: "codex:global-stall", nativeId: "global-stall" }
+          : undefined;
+      },
+      async getEvents() {
+        return [];
+      },
+      startWatching(onSession) {
+        emitGlobalDelta = onSession;
+      },
+      stopWatching() {
+        emitGlobalDelta = undefined;
+      },
+    };
+    const globalStallHub = new SessionHub([globalStallDriver], {
+      idleGraceMs: 0,
+    });
+    const { app: globalStallApp } = createServer(webDir, globalStallHub, {
+      podiumSseStallTimeoutMs: 120,
+    });
+    const warnSpy = mock.method(logger, "warn");
+    try {
+      const globalStallRes = await localRequest(
+        globalStallApp,
+        "/api/v1/events",
+        { headers: { accept: "text/event-stream" } },
+      );
+      assert.strictEqual(globalStallRes.status, 200);
+      // Queue enough global deltas to fill the stream write buffer without exceeding MAX_SSE_QUEUED_BYTES (4 MiB),
+      // then intentionally do NOT consume so write drain stalls past 120ms.
+      const paddedTitle = "g".repeat(64 * 1024);
+      for (let idx = 0; idx < 16; idx++) {
+        emitGlobalDelta?.({
+          type: "session_upsert",
+          sessionId: "codex:global-stall",
+          session: {
+            ...session,
+            id: "codex:global-stall",
+            nativeId: "global-stall",
+            title: `${paddedTitle}-${idx}`,
+          },
+        });
+      }
+      await new Promise((r) => setTimeout(r, 350));
+      const globalStallReader = globalStallRes.body!.getReader();
+      let globalEnded = false;
+      try {
+        const globalEndDeadline = Date.now() + 2_000;
+        while (!globalEnded && Date.now() < globalEndDeadline) {
+          const remainingMs = Math.max(1, globalEndDeadline - Date.now());
+          const chunk = await Promise.race([
+            globalStallReader.read().catch(() => ({ done: true as const })),
+            new Promise<{ done: false; timedOut: true }>((resolve) =>
+              setTimeout(
+                () => resolve({ done: false, timedOut: true }),
+                remainingMs,
+              ),
+            ),
+          ]);
+          if (chunk.done) {
+            globalEnded = true;
+          } else if ("timedOut" in chunk) {
+            break;
+          }
+        }
+      } finally {
+        await globalStallReader.cancel().catch(() => undefined);
+      }
+      assert.strictEqual(
+        globalEnded,
+        true,
+        "Stalled global SSE stream must close after sseStallTimeoutMs",
+      );
+      assert.ok(
+        warnSpy.mock.calls.some((call) =>
+          String(call.arguments[0] ?? "").includes(
+            "Closing stalled global SSE client after write drain timeout",
+          ),
+        ),
+        "Expected global SSE eviction to be triggered by write drain timeout rather than queue overflow",
+      );
+    } finally {
+      warnSpy.mock.restore();
+      globalStallHub.dispose();
+    }
   });
 
   test("SSE cold driver emitting >4 MiB initial history during watchSession does not evict reader and preserves concurrent live events", async function () {

@@ -1865,6 +1865,87 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       }
     });
 
+    test("dispatched rename, config update, and interrupt get the mutation deadline and leave the peer connected on timeout", async () => {
+      const request = transport.safePeerJsonRequest;
+      const deadlines: Array<{
+        method: string;
+        path: string;
+        timeoutMs: number;
+      }> = [];
+      let mode: "transport" | "gateway" = "transport";
+      const json = mock.method(
+        transport,
+        "safePeerJsonRequest",
+        async (
+          input: transport.PeerJsonRequestInput,
+          options?: Parameters<typeof request>[1],
+        ) => {
+          const isTarget =
+            (input.method === "PATCH" &&
+              (input.path.endsWith("/sessions/codex%3Aremote-1") ||
+                input.path.endsWith("/sessions/codex%3Aremote-1/config"))) ||
+            (input.method === "POST" &&
+              input.path.endsWith("/sessions/codex%3Aremote-1/interrupt"));
+          if (!isTarget) {
+            return request(input, options);
+          }
+          deadlines.push({
+            method: input.method ?? "",
+            path: input.path,
+            timeoutMs: input.timeoutMs,
+          });
+          if (mode === "gateway") {
+            return {
+              target: normalizeAndValidateEndpointUrl(input.baseUrl),
+              status: 504,
+              headers: { "content-type": "text/html" },
+              bodyText: "Gateway timeout",
+            };
+          }
+          throw new PeerTransportError("timeout", "Delayed acknowledgement", {
+            afterDispatch: true,
+          });
+        },
+      );
+      try {
+        for (const nextMode of ["transport", "gateway"] as const) {
+          mode = nextMode;
+          await assert.rejects(
+            manager.proxyRenameSession(id, "codex:remote-1", "Renamed"),
+            { status: 504, code: "endpoint_outcome_unknown" },
+          );
+          assert.strictEqual(
+            manager.listPublicEndpoints()[0].status,
+            "connected",
+          );
+          await assert.rejects(
+            manager.proxyUpdateSessionConfig(id, "codex:remote-1", {
+              effort: "high",
+            }),
+            { status: 504, code: "endpoint_outcome_unknown" },
+          );
+          assert.strictEqual(
+            manager.listPublicEndpoints()[0].status,
+            "connected",
+          );
+          await assert.rejects(
+            manager.proxyInterruptTurn(id, "codex:remote-1"),
+            { status: 504, code: "endpoint_outcome_unknown" },
+          );
+          assert.strictEqual(
+            manager.listPublicEndpoints()[0].status,
+            "connected",
+          );
+        }
+        assert.deepStrictEqual(
+          deadlines.map((entry) => entry.timeoutMs),
+          [75_000, 75_000, 75_000, 75_000, 75_000, 75_000],
+        );
+      } finally {
+        json.mock.restore();
+      }
+    });
+
     test("a session header timeout uses the browser retry path without marking the whole peer offline", async () => {
       const remoteSessionId = "codex:remote-1";
       const prepared = await manager.prepareRemoteSessionStream(
