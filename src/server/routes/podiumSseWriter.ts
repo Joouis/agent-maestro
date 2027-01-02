@@ -257,6 +257,8 @@ export function createPodiumSseWriter(
     }
     try {
       onClose?.({ reason, evicted });
+    } catch (err) {
+      logger.warn(`SSE close handler failed for ${clientLabel}:`, err);
     } finally {
       if (evicted) {
         resolveEvicted?.();

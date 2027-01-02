@@ -771,4 +771,77 @@ suite("Podium SSE Writer", () => {
     assert.strictEqual(addSignalSpy.mock.callCount(), 0);
     assert.strictEqual(setIntervalSpy.mock.callCount(), 0);
   });
+
+  test("eviction still destroys transport and completes budget enforcement when onClose throws", async () => {
+    const budget = createSseMemoryBudget(20);
+    const stalled = createDeferred<void>();
+    const fake1 = createFakeStream(() => stalled.promise);
+    const out1 = createFakeOutgoing();
+    const fake2 = createFakeStream(() => stalled.promise);
+    const out2 = createFakeOutgoing();
+
+    const writer1 = createPodiumSseWriter({
+      stream: fake1.stream,
+      outgoing: out1.outgoing,
+      budget,
+      maxQueuedBytes: 64,
+      stallTimeoutMs: 0,
+      clientLabel: "throwing client",
+      writeErrorLabel: "Write failed",
+      onClose: () => {
+        throw new Error("cleanup boom");
+      },
+    });
+    const writer2 = createPodiumSseWriter({
+      stream: fake2.stream,
+      outgoing: out2.outgoing,
+      budget,
+      maxQueuedBytes: 64,
+      stallTimeoutMs: 0,
+      clientLabel: "sibling client",
+      writeErrorLabel: "Write failed",
+    });
+
+    writer1.attachLifecycle();
+    writer2.attachLifecycle();
+
+    // writer1 has 15 bytes, then writer2 adds 15 bytes (total 30 > 20).
+    // Budget enforcement evicts writer1; its throwing onClose must not prevent
+    // transport teardown or abort budget enforcement.
+    writer1.enqueue("a".repeat(15));
+    writer2.enqueue("b".repeat(15));
+
+    assert.strictEqual(writer1.closed, true);
+    assert.strictEqual(writer1.evicted, true);
+    assert.strictEqual(out1.destroyed, true);
+    assert.strictEqual(fake1.closeCount, 1);
+    assert.strictEqual(writer2.closed, false);
+    assert.strictEqual(budget.activeCount, 1);
+
+    // Direct evict() path (e.g., per-client overflow / stall timeout) also destroys transport.
+    const out3 = createFakeOutgoing();
+    const fake3 = createFakeStream(() => stalled.promise);
+    const writer3 = createPodiumSseWriter({
+      stream: fake3.stream,
+      outgoing: out3.outgoing,
+      budget: createSseMemoryBudget(1024),
+      maxQueuedBytes: 10,
+      stallTimeoutMs: 0,
+      clientLabel: "overflow throwing client",
+      writeErrorLabel: "Write failed",
+      onClose: () => {
+        throw new Error("direct evict cleanup boom");
+      },
+    });
+    writer3.attachLifecycle();
+    writer3.enqueue("z".repeat(20));
+
+    assert.strictEqual(writer3.closed, true);
+    assert.strictEqual(writer3.evicted, true);
+    assert.strictEqual(out3.destroyed, true);
+    assert.strictEqual(fake3.closeCount, 1);
+
+    writer2.close("done");
+    stalled.resolve();
+  });
 });
