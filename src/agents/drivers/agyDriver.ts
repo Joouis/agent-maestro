@@ -92,6 +92,7 @@ import {
   parseAcpConfigOptionsList,
   parseAcpLoadConfigState,
 } from "./acpConfigOptions";
+import { computeAcpCloseConfigRecovery } from "./acpConfigRecovery";
 import { AcpManagedSessionController } from "./acpManagedController";
 import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
 import {
@@ -3086,43 +3087,30 @@ export class AgyDriver implements AgentDriver {
         this.acpConfigBySession.delete(nativeId);
         this.runtimeBypassFlag.delete(nativeId);
         this.pendingDispatchConsume.delete(nativeId);
-        if (closeOpts?.externalLock) {
-          if (replayed) {
-            const restored = applySessionSelection(
-              replayed,
-              this.pendingConfigOverrides.get(nativeId),
-            );
-            if (restored) {
-              this.pendingConfigOverrides.set(nativeId, restored);
-            }
-          }
-          this.clearElevatedPendingOnExternalLock(nativeId);
-        } else if (!closeOpts?.idleRelease) {
-          // Unexpected close before `onPromptDispatched` must re-queue both
-          // cold-replayed config (`model`/`effort`/`permissionMode`) and any
-          // confirmed idle-PATCH `permissionMode` for the replacement child,
-          // with any newer `pendingConfigOverrides` winning over older replay.
-          const restoreBase = applySessionSelection(
-            replayed,
-            confirmedPerm !== undefined
-              ? { permissionMode: confirmedPerm }
-              : undefined,
+        const recovery = computeAcpCloseConfigRecovery({
+          replayed,
+          confirmedLivePermission: confirmedPerm,
+          pendingOverrides: this.pendingConfigOverrides.get(nativeId),
+          externalLock: closeOpts?.externalLock,
+          idleRelease: closeOpts?.idleRelease,
+        });
+        if (recovery.nextPendingOverrides) {
+          this.pendingConfigOverrides.set(
+            nativeId,
+            recovery.nextPendingOverrides,
           );
-          if (restoreBase) {
-            const restored = applySessionSelection(
-              restoreBase,
-              this.pendingConfigOverrides.get(nativeId),
-            );
-            if (restored) {
-              this.pendingConfigOverrides.set(nativeId, restored);
-            }
-            if (restored?.permissionMode !== undefined) {
-              if (restored.permissionMode === AGY_BYPASS_PERMISSION_MODE) {
-                this.sessionBypassEnabled.add(nativeId);
-              } else {
-                this.sessionBypassEnabled.delete(nativeId);
-              }
-            }
+        }
+        if (recovery.clearElevatedPendingOnExternalLock) {
+          this.clearElevatedPendingOnExternalLock(nativeId);
+        }
+        if (recovery.unexpectedCloseRestoredPermissionMode !== undefined) {
+          if (
+            recovery.unexpectedCloseRestoredPermissionMode ===
+            AGY_BYPASS_PERMISSION_MODE
+          ) {
+            this.sessionBypassEnabled.add(nativeId);
+          } else {
+            this.sessionBypassEnabled.delete(nativeId);
           }
         }
         await this.handlePostRuntimeClose(
