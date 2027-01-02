@@ -3971,6 +3971,31 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       fd1.driver.dispose();
       await fd1.driver.waitForIdlePersistence();
     }
+    // Restart BEFORE Turn 1 transcript reaches disk: persisted downgrade (`plan`)
+    // must still override the broader `.podium-fork.json` (`bypassPermissions`)
+    // in snapshot, spawn, and replay.
+    const fdPreDisk = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      const preDiskSnap = await fdPreDisk.driver.getSession(forkDownId);
+      assert.strictEqual(preDiskSnap?.config?.permissionMode, "plan");
+      await fdPreDisk.driver.sendMessage(forkDownId, {
+        text: "Fork Pre-Disk Plan Retry",
+      });
+      assert.strictEqual(fdPreDisk.spawned[0].bypassPermissions, false);
+      assert.ok(hasConfigRpc(fdPreDisk.transports[0], "mode", "plan"));
+      const done = new Promise<void>((r) =>
+        fdPreDisk.driver.setOnTurnFinished(() => r()),
+      );
+      fdPreDisk.transports[0].resolvePrompt("end_turn");
+      await done;
+    } finally {
+      fdPreDisk.driver.dispose();
+      await fdPreDisk.driver.waitForIdlePersistence();
+    }
     // Simulate Turn 1 transcript written on disk, then restart: must restore `plan`, never bypass.
     await seedAgyManagedSession(tmpDir, forkDownId);
     const fd2 = makeAgyDriver(tmpDir, {

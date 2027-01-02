@@ -2122,9 +2122,22 @@ export class AgyDriver implements AgentDriver {
         const pendingPerm =
           this.pendingConfigOverrides.get(nativeId)?.permissionMode;
         const savedConfig = await this.getSavedSessionConfig(nativeId);
+        const savedForkDowngrade =
+          !hasDisk &&
+          forkMarker &&
+          savedConfig?.permissionMode !== undefined &&
+          isAgyPermissionDowngrade(
+            savedConfig.permissionMode,
+            forkMarker.explicitPermissionMode,
+            forkMarker.safePermissionMode,
+          )
+            ? savedConfig.permissionMode
+            : undefined;
+        const effectiveForkBaseline =
+          savedForkDowngrade ?? forkEffectiveBaseline;
         const desiredPermission =
           !hasDisk && forkMarker
-            ? (pendingPerm ?? idlePerm ?? forkEffectiveBaseline)
+            ? (pendingPerm ?? idlePerm ?? effectiveForkBaseline)
             : (pendingPerm ?? idlePerm ?? savedConfig?.permissionMode);
         const bypassPermissions =
           desiredPermission === AGY_BYPASS_PERMISSION_MODE ||
@@ -2133,7 +2146,7 @@ export class AgyDriver implements AgentDriver {
         return {
           hasDisk,
           forkMarker,
-          forkEffectiveBaseline,
+          forkEffectiveBaseline: effectiveForkBaseline,
           savedConfig,
           requiresVerifiedCwd: !hasDisk && Boolean(forkMarker),
           verifiedCwd,
@@ -2205,6 +2218,17 @@ export class AgyDriver implements AgentDriver {
           (!savedConfig.model ||
             !loadedModel ||
             savedConfig.model === loadedModel);
+        const savedForkDowngrade =
+          !hasDisk &&
+          forkMarker &&
+          savedConfig?.permissionMode !== undefined &&
+          isAgyPermissionDowngrade(
+            savedConfig.permissionMode,
+            forkMarker.explicitPermissionMode,
+            forkMarker.safePermissionMode,
+          )
+            ? savedConfig.permissionMode
+            : undefined;
         const effectiveSaved: SessionConfig | undefined = savedConfig
           ? {
               ...(savedConfig.effort && savedEffortMatchesModel
@@ -2212,7 +2236,9 @@ export class AgyDriver implements AgentDriver {
                 : {}),
               ...(!(!hasDisk && forkMarker) && savedConfig.permissionMode
                 ? { permissionMode: savedConfig.permissionMode }
-                : {}),
+                : savedForkDowngrade
+                  ? { permissionMode: savedForkDowngrade }
+                  : {}),
             }
           : undefined;
         const pending = applySessionSelection(effectiveSaved, restored, queued);
@@ -9322,22 +9348,34 @@ export class AgyDriver implements AgentDriver {
     const hasPersistedTail = Boolean(
       tail && (tail.fileStat.size > 0 || tail.events.length > 0),
     );
+    const savedConfig = !externallyLocked
+      ? await this.getSavedSessionConfig(nativeId)
+      : undefined;
+    const isPreTurnForkSnap = !hasPersistedTail && Boolean(forkMarker);
+    const savedForkDowngrade =
+      isPreTurnForkSnap &&
+      forkMarker &&
+      savedConfig?.permissionMode !== undefined &&
+      isAgyPermissionDowngrade(
+        savedConfig.permissionMode,
+        forkMarker.explicitPermissionMode,
+        forkMarker.safePermissionMode,
+      )
+        ? savedConfig.permissionMode
+        : undefined;
     const forkPermissionConfig: SessionConfig | undefined =
-      !hasPersistedTail && forkMarker
+      isPreTurnForkSnap && forkMarker
         ? {
             permissionMode:
+              savedForkDowngrade ??
               forkMarker.explicitPermissionMode ??
               forkMarker.safePermissionMode,
           }
         : undefined;
-    const savedConfig = !externallyLocked
-      ? await this.getSavedSessionConfig(nativeId)
-      : undefined;
     const diskConfig = mergeConfigValues({
       ...(tail?.normalizer.model ? { model: tail.normalizer.model } : {}),
       ...(tail?.normalizer.effort ? { effort: tail.normalizer.effort } : {}),
     });
-    const isPreTurnForkSnap = !hasPersistedTail && Boolean(forkMarker);
     const savedEffortApplicable =
       savedConfig?.effort !== undefined &&
       // Never attach saved effort to a different (e.g. non-effort) transcript model,
