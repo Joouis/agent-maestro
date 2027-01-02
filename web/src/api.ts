@@ -332,6 +332,9 @@ export function testSavedEndpoint(
   if (options?.reconnectPrivateTunnel !== undefined) {
     payload.reconnectPrivateTunnel = options.reconnectPrivateTunnel;
   }
+  if (options?.dryRun !== undefined) {
+    payload.dryRun = options.dryRun;
+  }
   const hasBody = Object.keys(payload).length > 0;
   return requestJson<EndpointTestResult>(
     `/api/v1/endpoints/${encodeURIComponent(endpointId)}/test`,

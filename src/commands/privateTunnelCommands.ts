@@ -2,23 +2,24 @@ import * as vscode from "vscode";
 
 import { devTunnelAddress } from "../devTunnel";
 import type { ProxyServer } from "../server/ProxyServer";
-import { VSCodeTunnelProvider } from "../server/endpoints/devTunnelAccess";
+import {
+  TunnelAccessError,
+  type TunnelProvider,
+} from "../server/endpoints/devTunnelAccess";
+import { logger } from "../utils/logger";
 import { createCommandHandler } from "./commandHandler";
 
 export function registerPrivateTunnelCommands(
   proxy: ProxyServer,
   context: vscode.ExtensionContext,
-  provider = new VSCodeTunnelProvider(),
+  providerOverride?: TunnelProvider,
 ): void {
   const manager = proxy.getEndpointManager();
-  function localHost() {
-    if (
-      vscode.env.remoteName ||
-      !proxy.getStatus().isRunning ||
-      !manager.multiEndpointEnabled
-    ) {
+  const provider = providerOverride ?? manager.getTunnelProvider();
+  function requireServingHost() {
+    if (!proxy.getStatus().isRunning || !manager.multiEndpointEnabled) {
       void vscode.window.showInformationMessage(
-        "Run this command in the local VS Code window serving Podium.",
+        "Run this command in the VS Code window serving Podium.",
       );
       return false;
     }
@@ -35,7 +36,7 @@ export function registerPrivateTunnelCommands(
         const ctrl = new AbortController();
         const listener = cancel.onCancellationRequested(() => ctrl.abort());
         try {
-          return await provider.find(origin, ctrl.signal);
+          return await provider.find?.(origin, ctrl.signal);
         } catch (err) {
           if (!ctrl.signal.aborted) {
             throw err;
@@ -47,37 +48,103 @@ export function registerPrivateTunnelCommands(
       },
     );
   }
-  async function connect() {
-    if (!localHost()) {
+  async function connect(initialMode?: unknown) {
+    if (!requireServingHost()) {
       return;
     }
     const allow = "Allow access";
-    const mode = await vscode.window.showQuickPick(
-      [
-        {
-          label: "Sign in to GitHub for automatic Private Dev Tunnels",
-          description: "Recommended",
-          detail:
-            "Authorize your VS Code GitHub account once so Podium can discover and connect Private Dev Tunnels automatically.",
-          value: "account" as const,
-        },
-        {
-          label: "Authorize a specific Private Dev Tunnel URL",
-          detail:
-            "Paste a single Forwarded Address or Podium link to pre-authorize access for 10 minutes.",
-          value: "url" as const,
-        },
-      ],
-      {
-        title: "Connect Private Dev Tunnel",
-        placeHolder: "Choose how to authorize Private Dev Tunnels on this host",
-      },
-    );
-    if (!mode) {
+    const selectedMode =
+      initialMode === "account"
+        ? "account"
+        : (
+            await vscode.window.showQuickPick(
+              [
+                {
+                  label: "Sign in to GitHub for automatic Private Dev Tunnels",
+                  description: "Recommended",
+                  detail:
+                    "Authorize your VS Code GitHub account once so Podium can discover and connect Private Dev Tunnels automatically.",
+                  value: "account" as const,
+                },
+                {
+                  label: "Authorize a specific Private Dev Tunnel URL",
+                  detail:
+                    "Paste a single Forwarded Address or Podium link to pre-authorize access for 10 minutes.",
+                  value: "url" as const,
+                },
+              ],
+              {
+                title: "Connect Private Dev Tunnel",
+                placeHolder:
+                  "Choose how to authorize Private Dev Tunnels on this host",
+              },
+            )
+          )?.value;
+    if (!selectedMode) {
       return;
     }
-    if (mode.value === "account") {
-      await provider.ensureSignedIn();
+    if (selectedMode === "account") {
+      await provider.ensureSignedIn?.();
+      let tokenRejected = false;
+      let missingSession = false;
+      let cancelled = false;
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: "Verifying GitHub Dev Tunnels access",
+          cancellable: true,
+        },
+        async (_, cancel) => {
+          if (cancel.isCancellationRequested) {
+            cancelled = true;
+            return;
+          }
+          const ctrl = new AbortController();
+          const listener = cancel.onCancellationRequested(() => {
+            cancelled = true;
+            ctrl.abort();
+          });
+          try {
+            await provider.listActive?.(ctrl.signal);
+          } catch (err) {
+            if (cancel.isCancellationRequested || ctrl.signal.aborted) {
+              cancelled = true;
+            } else if (
+              err instanceof TunnelAccessError &&
+              err.code === "tunnel_sign_in_required"
+            ) {
+              if (err.signInReason === "token_rejected") {
+                tokenRejected = true;
+              } else {
+                missingSession = true;
+              }
+            } else {
+              logger.debug(
+                "Skipping post-sign-in Dev Tunnels verification due to transient error:",
+                err,
+              );
+            }
+          } finally {
+            if (cancel.isCancellationRequested) {
+              cancelled = true;
+            }
+            listener.dispose();
+          }
+        },
+      );
+      if (cancelled) {
+        return;
+      }
+      if (missingSession) {
+        throw new TunnelAccessError(
+          "tunnel_sign_in_required",
+          "GitHub sign-in did not complete. Please try again.",
+          "missing_session",
+        );
+      }
+      if (tokenRejected) {
+        await provider.ensureSignedIn?.({ forceNewSession: true });
+      }
       manager.resetPrivateAuthentication("github");
       void vscode.window.showInformationMessage(
         "GitHub Dev Tunnels sign-in is ready. Discover or add Private Dev Tunnel endpoints in Podium.",
@@ -124,7 +191,7 @@ export function registerPrivateTunnelCommands(
     );
   }
   async function disconnect() {
-    if (!localHost()) {
+    if (!requireServingHost()) {
       return;
     }
     const origins = manager.privateTunnelOrigins();
@@ -156,6 +223,13 @@ export function registerPrivateTunnelCommands(
     vscode.commands.registerCommand(
       "agent-maestro.connectPrivateDevTunnel",
       createCommandHandler(connect, "Could not connect the private tunnel"),
+    ),
+    vscode.commands.registerCommand(
+      "agent-maestro.authorizePrivateDevTunnel",
+      createCommandHandler(
+        () => connect("account"),
+        "Could not connect the private tunnel",
+      ),
     ),
     vscode.commands.registerCommand(
       "agent-maestro.disconnectPrivateDevTunnel",

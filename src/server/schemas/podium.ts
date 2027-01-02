@@ -1146,6 +1146,7 @@ export const TestSavedEndpointRequestSchema = z
     apiKey: z.string().max(4096).optional(),
     clearApiKey: z.boolean().optional(),
     reconnectPrivateTunnel: z.boolean().optional(),
+    dryRun: z.boolean().optional(),
   })
   .strict()
   .openapi("TestSavedEndpointRequest");
@@ -1265,6 +1266,7 @@ export const EndpointTestResponseSchema = z
       code: z.string(),
       message: z.string(),
       latencyMs: z.number().nonnegative().optional(),
+      awaitingSignIn: z.boolean().optional(),
     }),
   ])
   .openapi("EndpointTestResponse");

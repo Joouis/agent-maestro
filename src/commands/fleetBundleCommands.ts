@@ -14,22 +14,41 @@ import {
   generateFleetPassphrase,
 } from "../server/endpoints/fleetBundle";
 import { normalizeAndValidateEndpointUrl } from "../server/endpoints/urlSafety";
+import { logger } from "../utils/logger";
 import { createCommandHandler } from "./commandHandler";
+
+const BUNDLE_FILE_NAME = "podium-fleet.am-fleet.json";
+
+function requireHostBundleUri(
+  uri: vscode.Uri,
+  action: "save" | "open",
+): string {
+  // VS Code's extension-host URI transformer maps the extension host's own
+  // filesystem to `file:` (even in WSL/Remote-SSH, where client-side "Show Local"
+  // selections arrive as `vscode-local:`). Reject non-`file` URIs before Node fs
+  // calls so `fsPath` never targets the wrong machine.
+  if (uri.scheme !== "file") {
+    throw new FleetBundleError(
+      "invalid_bundle",
+      vscode.env.remoteName
+        ? `Please ${action} the fleet bundle on the remote host (${vscode.env.remoteName}) filesystem rather than the local client.`
+        : `Please ${action} the fleet bundle using a local file path.`,
+    );
+  }
+  return uri.fsPath;
+}
 
 export function registerFleetBundleCommands(
   proxy: ProxyServer,
   context: vscode.ExtensionContext,
+  clipboard: Pick<vscode.Clipboard, "writeText"> = vscode.env.clipboard,
 ): void {
   const manager = proxy.getEndpointManager();
 
-  function requireLocalHost(): boolean {
-    if (
-      vscode.env.remoteName ||
-      !proxy.getStatus().isRunning ||
-      !manager.multiEndpointEnabled
-    ) {
+  function requireServingHost(): boolean {
+    if (!proxy.getStatus().isRunning || !manager.multiEndpointEnabled) {
       void vscode.window.showInformationMessage(
-        "Run this command in the local VS Code window serving Podium.",
+        "Run this command in the VS Code window serving Podium.",
       );
       return false;
     }
@@ -37,7 +56,7 @@ export function registerFleetBundleCommands(
   }
 
   async function exportFleetBundle(): Promise<void> {
-    if (!requireLocalHost()) {
+    if (!requireServingHost()) {
       return;
     }
 
@@ -180,7 +199,7 @@ export function registerFleetBundleCommands(
     }
 
     const defaultUri = vscode.Uri.file(
-      path.join(os.homedir(), "podium-fleet.am-fleet.json"),
+      path.join(os.homedir(), BUNDLE_FILE_NAME),
     );
     const targetUri = await vscode.window.showSaveDialog({
       title: "Save Encrypted Podium Fleet Bundle",
@@ -193,6 +212,7 @@ export function registerFleetBundleCommands(
     if (!targetUri) {
       return;
     }
+    const targetPath = requireHostBundleUri(targetUri, "save");
 
     const encrypted = await vscode.window.withProgress(
       {
@@ -207,7 +227,7 @@ export function registerFleetBundleCommands(
       },
     );
 
-    const existingStat = await lstat(targetUri.fsPath).catch(() => null);
+    const existingStat = await lstat(targetPath).catch(() => null);
     if (
       existingStat &&
       (!existingStat.isFile() || existingStat.isSymbolicLink())
@@ -218,38 +238,49 @@ export function registerFleetBundleCommands(
       );
     }
 
-    await writeFile(targetUri.fsPath, encrypted, {
+    await writeFile(targetPath, encrypted, {
       encoding: "utf8",
       mode: 0o600,
     });
     if (process.platform !== "win32") {
-      await chmod(targetUri.fsPath, 0o600);
+      try {
+        await chmod(targetPath, 0o600);
+      } catch (err) {
+        logger.warn(
+          `Could not tighten permissions (0600) on fleet bundle ${targetPath}:`,
+          err,
+        );
+      }
     }
 
     if (passphraseMode.value === "generate") {
-      await vscode.env.clipboard.writeText(passphrase);
+      await clipboard.writeText(passphrase);
       const copyAgain = "Copy Passphrase Again";
       const picked = await vscode.window.showInformationMessage(
-        `Encrypted fleet bundle saved to ${targetUri.fsPath}. The one-time passphrase was copied to your clipboard. Delete the bundle file after importing on the new Primary.`,
+        `Encrypted fleet bundle saved to ${targetPath}. The one-time passphrase was copied to your clipboard. Delete the bundle file after importing on the new Primary.`,
         copyAgain,
       );
       if (picked === copyAgain) {
-        await vscode.env.clipboard.writeText(passphrase);
+        await clipboard.writeText(passphrase);
       }
     } else {
       void vscode.window.showInformationMessage(
-        `Encrypted fleet bundle saved to ${targetUri.fsPath}. Delete the bundle file after importing on the new Primary.`,
+        `Encrypted fleet bundle saved to ${targetPath}. Delete the bundle file after importing on the new Primary.`,
       );
     }
   }
 
   async function importFleetBundle(): Promise<void> {
-    if (!requireLocalHost()) {
+    if (!requireServingHost()) {
       return;
     }
 
+    const defaultUri = vscode.Uri.file(
+      path.join(os.homedir(), BUNDLE_FILE_NAME),
+    );
     const pickedFiles = await vscode.window.showOpenDialog({
       title: "Open Encrypted Podium Fleet Bundle",
+      defaultUri,
       canSelectMany: false,
       canSelectFiles: true,
       canSelectFolders: false,
@@ -262,8 +293,9 @@ export function registerFleetBundleCommands(
     if (!fileUri) {
       return;
     }
+    const filePath = requireHostBundleUri(fileUri, "open");
 
-    const stat = await lstat(fileUri.fsPath);
+    const stat = await lstat(filePath);
     if (!stat.isFile()) {
       throw new FleetBundleError(
         "invalid_bundle",
@@ -276,7 +308,7 @@ export function registerFleetBundleCommands(
         `Fleet bundle file exceeds the ${FLEET_BUNDLE_MAX_BYTES} byte limit.`,
       );
     }
-    const rawText = await readFile(fileUri.fsPath, "utf8");
+    const rawText = await readFile(filePath, "utf8");
 
     const passphrase = await vscode.window.showInputBox({
       title: "Import Podium Fleet Bundle — Passphrase",

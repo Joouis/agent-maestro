@@ -14,6 +14,7 @@ export const guideCommands = {
   back: "agent-maestro.backToPortForwarding",
   admin: "agent-maestro.setAdminApiKey",
   start: "agent-maestro.startProxyServer",
+  authorizePrivateTunnel: "agent-maestro.authorizePrivateDevTunnel",
 };
 
 /** Only the forwarded origin may become a scannable URL. Never carry user input into the query or fragment. */
@@ -110,6 +111,7 @@ function scan(port: number, url: string): string {
       </div>
       <div class="address">The QR code contains only the link. ${action(guideCommands.qr, "Change address")}</div>
       <p>Scan the code. Sign in with the same GitHub account as VS Code, then enter your <strong>Admin API Key</strong>.</p>
+      <p class="hint">Connecting multiple computers over Private Dev Tunnels? ${action(guideCommands.authorizePrivateTunnel, "Allow GitHub Dev Tunnels access")} once in VS Code.</p>
     </div>
   </div>`;
 }

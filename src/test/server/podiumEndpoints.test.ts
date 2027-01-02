@@ -19,10 +19,13 @@ import {
   makeFederatedSessionId,
   parseFederatedSessionId,
 } from "../../agents/types";
+import { registerFleetBundleCommands } from "../../commands/fleetBundleCommands";
+import { registerPrivateTunnelCommands } from "../../commands/privateTunnelCommands";
 import { devTunnelAddress } from "../../devTunnel";
 import { ProxyServer } from "../../server/ProxyServer";
 import {
   DevTunnelAccess,
+  TunnelAccessError,
   VSCodeTunnelProvider,
 } from "../../server/endpoints/devTunnelAccess";
 import {
@@ -882,6 +885,701 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         manager.stop();
         sse.mock.restore();
         json.mock.restore();
+      }
+    });
+
+    test("surfaces a throttled non-blocking sign-in prompt on browser silent OBO failures, handles 401/403 re-auth, and recovers when dismissed", async () => {
+      let now = 10_000;
+      let signedIn = false;
+      const sessionCalls: {
+        interactive: boolean;
+        forceNewSession?: boolean;
+      }[] = [];
+      let notifyCount = 0;
+      const seenReasons: string[] = [];
+      let allowHandler: (() => Promise<void>) | undefined;
+      let finishPrompt: (() => void) | undefined;
+      let onSignedInCount = 0;
+
+      const provider = new VSCodeTunnelProvider(
+        async (interactive, forceNewSession) => {
+          sessionCalls.push({ interactive, forceNewSession });
+          if (interactive) {
+            signedIn = true;
+          }
+          return signedIn ? { accessToken: "test-account" } : undefined;
+        },
+        async () => Response.json({ value: [] }),
+        () => now,
+        {
+          notifySignIn: async (onAllow, reason) => {
+            notifyCount++;
+            seenReasons.push(reason);
+            allowHandler = onAllow;
+            await new Promise<void>((resolve) => {
+              finishPrompt = resolve;
+            });
+          },
+        },
+      );
+
+      // Background issue() must never trigger interactive prompts.
+      await assert.rejects(
+        provider.issue(origin, tunnelId, new AbortController().signal),
+        { code: "tunnel_sign_in_required" },
+      );
+      assert.strictEqual(notifyCount, 0);
+      assert.deepStrictEqual(sessionCalls, [
+        { interactive: false, forceNewSession: undefined },
+      ]);
+
+      // First prompt triggers notifySignIn; repeated calls inside the 15s cooldown do not duplicate.
+      assert.strictEqual(
+        provider.requestSignInPrompt({
+          onSignedIn: () => {
+            onSignedInCount++;
+          },
+        }),
+        true,
+      );
+      assert.strictEqual(notifyCount, 1);
+      now += 10_000;
+      assert.strictEqual(provider.requestSignInPrompt(), false);
+      assert.strictEqual(notifyCount, 1);
+
+      // Even if the earlier toast stays pending (collapsed in Notification Center),
+      // advancing past the 15s cooldown allows re-surfacing a fresh prompt.
+      now += 6_000;
+      assert.strictEqual(provider.requestSignInPrompt(), true);
+      assert.strictEqual(notifyCount, 2);
+
+      // Dismissing the earlier toast does not disturb cooldown or re-prompting.
+      finishPrompt?.();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      now += 5_000;
+      assert.strictEqual(provider.requestSignInPrompt(), false);
+      assert.strictEqual(notifyCount, 2);
+
+      // clearCache (e.g. auth session change) clears cooldown; token_rejected forces a fresh session on click.
+      provider.clearCache("github");
+      assert.strictEqual(
+        provider.requestSignInPrompt({
+          reason: "token_rejected",
+          onSignedIn: () => {
+            onSignedInCount++;
+          },
+        }),
+        true,
+      );
+      assert.strictEqual(notifyCount, 3);
+      assert.deepStrictEqual(seenReasons, [
+        "missing_session",
+        "missing_session",
+        "token_rejected",
+      ]);
+
+      // Clicking Re-authenticate runs session(true, true) and invokes onSignedIn.
+      const origInfo = vscode.window.showInformationMessage;
+      try {
+        vscode.window.showInformationMessage = (async () =>
+          undefined) as typeof origInfo;
+        const staleReauthClick = allowHandler!;
+        await allowHandler?.();
+        finishPrompt?.();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.strictEqual(onSignedInCount, 1);
+        assert.deepStrictEqual(sessionCalls.at(-1), {
+          interactive: true,
+          forceNewSession: true,
+        });
+        assert.deepStrictEqual(await provider.listActive(), []);
+
+        // Clicking an older stale Re-authenticate toast after sign-in already succeeded
+        // verifies via silent listActive() and skips a redundant forceNewSession prompt.
+        const callsBeforeStaleClick = sessionCalls.length;
+        await staleReauthClick();
+        assert.strictEqual(onSignedInCount, 2);
+        assert.strictEqual(
+          sessionCalls
+            .slice(callsBeforeStaleClick)
+            .some((c) => c.interactive === true),
+          false,
+        );
+
+        // Port-level 403 rejection: listActive() still returns 200 [], so clicking the
+        // CURRENT Re-authenticate toast (no newer interactive sign-in since prompt) MUST
+        // still run forceNewSession: true rather than silently succeeding without re-auth.
+        now += 20_000;
+        let port403SignedIn = 0;
+        assert.strictEqual(
+          provider.requestSignInPrompt({
+            reason: "token_rejected",
+            onSignedIn: () => {
+              port403SignedIn++;
+            },
+          }),
+          true,
+        );
+        const callsBeforePort403Click = sessionCalls.length;
+        await allowHandler?.();
+        finishPrompt?.();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.strictEqual(port403SignedIn, 1);
+        assert.deepStrictEqual(sessionCalls.slice(callsBeforePort403Click), [
+          { interactive: true, forceNewSession: true },
+        ]);
+
+        // Synchronous notifySignIn throw returns false and does not leave cooldown stuck.
+        let throwOnce = true;
+        const flaky = new VSCodeTunnelProvider(
+          async () => undefined,
+          async () => Response.json({ value: [] }),
+          () => now,
+          {
+            notifySignIn: () => {
+              if (throwOnce) {
+                throwOnce = false;
+                throw new Error("notification host unavailable");
+              }
+            },
+          },
+        );
+        assert.strictEqual(flaky.requestSignInPrompt(), false);
+        assert.strictEqual(flaky.requestSignInPrompt(), true);
+      } finally {
+        vscode.window.showInformationMessage = origInfo;
+      }
+    });
+
+    test("default VS Code sign-in notification surfaces sticky error toast + Accounts badge, handles Allow/cancel/error, and respects canApply", async () => {
+      const origGetSession = vscode.authentication.getSession;
+      const origInfo = vscode.window.showInformationMessage;
+      const origWarn = vscode.window.showWarningMessage;
+      const origError = vscode.window.showErrorMessage;
+      const sessionOptions: vscode.AuthenticationGetSessionOptions[] = [];
+      const infoShown: string[] = [];
+      const warnShown: string[] = [];
+      const errorShown: string[] = [];
+      let interactiveError: Error | undefined;
+      let signedInCalls = 0;
+      let canApplyCalls = 0;
+      let active = true;
+
+      try {
+        vscode.authentication.getSession = (async (
+          _providerId: string,
+          _scopes: readonly string[],
+          opts?: vscode.AuthenticationGetSessionOptions,
+        ) => {
+          sessionOptions.push(opts ?? {});
+          if (opts?.createIfNone === true || opts?.forceNewSession) {
+            if (interactiveError) {
+              throw interactiveError;
+            }
+            return {
+              id: "s1",
+              accessToken: "fresh-token",
+              account: { id: "a1", label: "octocat" },
+              scopes: ["user:email", "read:org"],
+            };
+          }
+          return undefined;
+        }) as unknown as typeof origGetSession;
+        vscode.window.showInformationMessage = (async (message: string) => {
+          infoShown.push(message);
+          return undefined;
+        }) as typeof origInfo;
+        vscode.window.showErrorMessage = (async (
+          message: string,
+          ...items: unknown[]
+        ) => {
+          errorShown.push(message);
+          return typeof items[0] === "string" ? items[0] : undefined;
+        }) as typeof origError;
+        vscode.window.showWarningMessage = (async (message: string) => {
+          warnShown.push(message);
+          return undefined;
+        }) as typeof origWarn;
+
+        let now = 100_000;
+        const provider = new VSCodeTunnelProvider(
+          undefined,
+          async () => Response.json({ value: [] }),
+          () => now,
+        );
+
+        // 1) Missing session: calls quiet consent (createIfNone: false), shows sticky error toast with Allow GitHub Access, runs createIfNone: true on click.
+        assert.strictEqual(
+          provider.requestSignInPrompt({
+            reason: "missing_session",
+            canApply: () => {
+              canApplyCalls++;
+              return active;
+            },
+            onSignedIn: () => {
+              signedInCalls++;
+            },
+          }),
+          true,
+        );
+        await waitForCondition(() => signedInCalls === 1);
+        assert.strictEqual(errorShown.length, 1);
+        assert.match(errorShown[0]!, /Private Dev Tunnels/);
+        assert.strictEqual(sessionOptions[0]?.createIfNone, false);
+        assert.strictEqual(sessionOptions[1]?.createIfNone, true);
+        assert.ok(
+          infoShown.some((m) =>
+            m.includes("GitHub Dev Tunnels sign-in is ready"),
+          ),
+        );
+
+        // 2) Declining consent / cancelling login stays quiet (no failure warning toast).
+        interactiveError = new Error("User did not consent to login.");
+        const cancelCallsBefore = sessionOptions.length;
+        now += 20_000;
+        assert.strictEqual(
+          provider.requestSignInPrompt({ reason: "missing_session" }),
+          true,
+        );
+        await waitForCondition(() =>
+          sessionOptions
+            .slice(cancelCallsBefore)
+            .some((opts) => opts.createIfNone === true),
+        );
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.strictEqual(warnShown.length, 0);
+
+        // 3) Genuine auth error surfaces warning instead of silent failure.
+        interactiveError = new Error("OAuth window blocked");
+        now += 20_000;
+        assert.strictEqual(
+          provider.requestSignInPrompt({ reason: "missing_session" }),
+          true,
+        );
+        await waitForCondition(() => warnShown.length === 1);
+        assert.match(warnShown[0]!, /Connect Private Dev Tunnel/);
+
+        // 4) Stopped host (canApply() === false) actually invokes canApply and skips interactive auth + ready toast.
+        interactiveError = undefined;
+        active = false;
+        const callsBefore = sessionOptions.length;
+        const canApplyBefore = canApplyCalls;
+        now += 20_000;
+        assert.strictEqual(
+          provider.requestSignInPrompt({
+            reason: "token_rejected",
+            canApply: () => {
+              canApplyCalls++;
+              return active;
+            },
+            onSignedIn: () => {
+              signedInCalls++;
+            },
+          }),
+          true,
+        );
+        await waitForCondition(() => canApplyCalls > canApplyBefore);
+        assert.strictEqual(signedInCalls, 1);
+        assert.strictEqual(sessionOptions.length, callsBefore);
+      } finally {
+        vscode.authentication.getSession = origGetSession;
+        vscode.window.showInformationMessage = origInfo;
+        vscode.window.showWarningMessage = origWarn;
+        vscode.window.showErrorMessage = origError;
+      }
+    });
+
+    test("EndpointManager triggers host sign-in prompt, returns awaitingSignIn, and broadcasts debounced verified tunnel_auth_ready SSE", async () => {
+      const fake = createFakeContext("11111111-1111-4111-8111-111111111111");
+      let now = 1_000;
+      let tokenState: "none" | "rejected" | "valid" = "none";
+      const promptReasons: string[] = [];
+      let pendingAllow: (() => Promise<void>) | undefined;
+      const provider = new VSCodeTunnelProvider(
+        async (interactive, forceNewSession) => {
+          if (interactive && forceNewSession) {
+            tokenState = "valid";
+          } else if (interactive && tokenState === "none") {
+            tokenState = "valid";
+          }
+          if (tokenState === "none") {
+            return undefined;
+          }
+          return {
+            accessToken: tokenState === "valid" ? "good-token" : "stale-token",
+          };
+        },
+        async (_input, opts) => {
+          const authHeader = new Headers(opts?.headers).get("Authorization");
+          if (authHeader === "github stale-token") {
+            return new Response("unauthorized", { status: 401 });
+          }
+          return Response.json({ value: [] });
+        },
+        () => now,
+        {
+          notifySignIn: async (onAllow, reason) => {
+            promptReasons.push(reason);
+            pendingAllow = onAllow;
+          },
+        },
+      );
+      const manager = new EndpointManager({
+        context: fake.context,
+        getAuthRequired: () => true,
+        probeErrorFloorMs: 0,
+        tunnelProvider: provider,
+        tunnelAuthReadyDebounceMs: 25,
+      });
+      manager.resume();
+      const readyEvents: Array<{ provider: string }> = [];
+      const unsubscribe = manager.subscribeFederatedEvents((frame) => {
+        if (frame.event === "tunnel_auth_ready") {
+          readyEvents.push(frame.data);
+        }
+      });
+      const origInfo = vscode.window.showInformationMessage;
+      const json = mock.method(
+        transport,
+        "safePeerJsonRequest",
+        async (input: transport.PeerJsonRequestInput) => ({
+          target: normalizeAndValidateEndpointUrl(input.baseUrl),
+          status: 302,
+          headers: { location: auth },
+          bodyText: "",
+        }),
+      );
+      try {
+        vscode.window.showInformationMessage = (async () =>
+          undefined) as typeof origInfo;
+
+        // 1) allowSilentTunnelObo: false must never prompt or set awaitingSignIn.
+        const noObo = await manager.testCandidateEndpoint(
+          { baseUrl: origin, apiKey: PEER_B_KEY },
+          { allowSilentTunnelObo: false },
+        );
+        assert.strictEqual(noObo.ok, false);
+        assert.strictEqual(noObo.code, "tunnel_auth_required");
+        assert.strictEqual(noObo.awaitingSignIn, undefined);
+        assert.deepStrictEqual(promptReasons, []);
+
+        // 2) discoverDevTunnels with missing silent session triggers missing_session prompt.
+        await assert.rejects(
+          () => manager.discoverDevTunnels(23333),
+          (err: unknown) => {
+            assert.ok(err instanceof Error);
+            assert.strictEqual(
+              (err as { code?: string }).code,
+              "tunnel_sign_in_required",
+            );
+            assert.match(err.message, /Allow GitHub Access/);
+            return true;
+          },
+        );
+        assert.deepStrictEqual(promptReasons, ["missing_session"]);
+
+        // 2b) Sign-out / unrelated reset while still signed out must NOT emit tunnel_auth_ready.
+        manager.resetPrivateAuthentication("github");
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        assert.strictEqual(readyEvents.length, 0);
+
+        // 3) Clicking Allow + duplicate VS Code onDidChangeSessions resets coalesce into ONE tunnel_auth_ready event.
+        await pendingAllow?.();
+        manager.resetPrivateAuthentication("github");
+        manager.resetPrivateAuthentication("github");
+        await waitForCondition(() => readyEvents.length === 1);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        assert.deepStrictEqual(readyEvents, [{ provider: "github" }]);
+        assert.deepStrictEqual(await manager.discoverDevTunnels(23333), []);
+
+        // 4) Management API 401 triggers token_rejected prompt, sets awaitingSignIn even during cooldown, and preserves 15s prompt cooldown.
+        tokenState = "rejected";
+        now += 20_000;
+        const rejectedTest = await manager.testCandidateEndpoint(
+          { baseUrl: origin, apiKey: PEER_B_KEY },
+          { allowSilentTunnelObo: true },
+        );
+        assert.strictEqual(rejectedTest.ok, false);
+        assert.strictEqual(rejectedTest.code, "tunnel_sign_in_required");
+        assert.strictEqual(rejectedTest.awaitingSignIn, true);
+        assert.match(rejectedTest.message, /Re-authenticate GitHub/);
+        assert.deepStrictEqual(promptReasons, [
+          "missing_session",
+          "token_rejected",
+        ]);
+
+        // Repeated 401 inside 15s cooldown does NOT re-prompt VS Code, but STILL sets awaitingSignIn: true so UI keeps waiting card.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        now += 5_000;
+        const repeated401 = await manager.testCandidateEndpoint(
+          { baseUrl: origin, apiKey: PEER_B_KEY },
+          { allowSilentTunnelObo: true },
+        );
+        assert.strictEqual(repeated401.ok, false);
+        assert.strictEqual(repeated401.code, "tunnel_sign_in_required");
+        assert.strictEqual(repeated401.awaitingSignIn, true);
+        assert.match(repeated401.message, /Re-authenticate GitHub/);
+        assert.strictEqual(promptReasons.length, 2);
+
+        // Reset while token is STILL rejected must not emit tunnel_auth_ready.
+        manager.resetPrivateAuthentication("github");
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        assert.strictEqual(readyEvents.length, 1);
+
+        // Clicking Re-authenticate invokes forceNewSession: true, emits one more tunnel_auth_ready, and restores discovery.
+        await pendingAllow?.();
+        await waitForCondition(() => readyEvents.length === 2);
+        assert.deepStrictEqual(await manager.discoverDevTunnels(23333), []);
+
+        // 5) URL-mode setPrivateTunnel() for a pending origin while signInWanted is active emits tunnel_auth_ready.
+        tokenState = "none";
+        now += 20_000;
+        await assert.rejects(() => manager.discoverDevTunnels(23333));
+        await manager.setPrivateTunnel(origin, tunnelId);
+        assert.strictEqual(readyEvents.length, 3);
+
+        // 6) Concurrent ensureSignedIn() while notification onAllow is in flight awaits the
+        //    shared interactive sign-in promise instead of resolving prematurely on failure.
+        let finishInteractive!: (
+          session: { accessToken: string } | undefined,
+        ) => void;
+        let concurrentAllow: (() => Promise<void>) | undefined;
+        const concurrentProvider = new VSCodeTunnelProvider(
+          async (interactive) => {
+            if (!interactive) {
+              return undefined;
+            }
+            return new Promise<{ accessToken: string } | undefined>(
+              (resolve) => {
+                finishInteractive = resolve;
+              },
+            );
+          },
+          async () => Response.json({ value: [] }),
+          () => now,
+          {
+            notifySignIn: async (onAllow) => {
+              concurrentAllow = onAllow;
+            },
+          },
+        );
+        assert.strictEqual(
+          concurrentProvider.requestSignInPrompt({ reason: "missing_session" }),
+          true,
+        );
+        const allowPromise = concurrentAllow!();
+        let commandSettled = false;
+        const ensurePromise = concurrentProvider.ensureSignedIn().then(
+          () => {
+            commandSettled = true;
+            return "resolved";
+          },
+          (err: unknown) => {
+            commandSettled = true;
+            return (err as { code?: string }).code ?? "rejected";
+          },
+        );
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.strictEqual(
+          commandSettled,
+          false,
+          "ensureSignedIn must wait for the in-flight notification auth",
+        );
+        // If the in-flight OAuth fails/cancels, ensureSignedIn must reject with tunnel_sign_in_required.
+        finishInteractive(undefined);
+        await allowPromise;
+        assert.strictEqual(await ensurePromise, "tunnel_sign_in_required");
+      } finally {
+        unsubscribe();
+        vscode.window.showInformationMessage = origInfo;
+        await manager.stop();
+        json.mock.restore();
+      }
+    });
+
+    test("Private Dev Tunnel and Fleet Bundle commands run on WSL/Remote hosts, re-auth rejected tokens, and enforce host file: URIs", async () => {
+      const registered = new Map<string, (...args: unknown[]) => unknown>();
+      const origRegister = vscode.commands.registerCommand;
+      const origInfo = vscode.window.showInformationMessage;
+      const origError = vscode.window.showErrorMessage;
+      const origQuickPick = vscode.window.showQuickPick;
+      const origSaveDialog = vscode.window.showSaveDialog;
+      const origOpenDialog = vscode.window.showOpenDialog;
+      const infoMessages: string[] = [];
+      const errorMessages: string[] = [];
+      let quickPickCalls = 0;
+      const envDescriptor = Object.getOwnPropertyDescriptor(
+        vscode.env,
+        "remoteName",
+      );
+      const ensureCalls: Array<{ forceNewSession?: boolean } | undefined> = [];
+      let resetCalls = 0;
+      let tokenRejectedOnce = true;
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "am-wsl-fleet-"));
+      const bundleFile = path.join(tmpDir, "exported.am-fleet.json");
+      const fakeProxy = {
+        getStatus: () => ({ isRunning: true, port: 23333 }),
+        getEndpointManager: () => ({
+          multiEndpointEnabled: true,
+          resetPrivateAuthentication: () => {
+            resetCalls++;
+          },
+          privateTunnelOrigins: () => [],
+          buildFleetBundlePayload: async () => ({
+            exportedAt: new Date().toISOString(),
+            endpoints: [],
+          }),
+        }),
+      } as unknown as ProxyServer;
+      const fakeContext = {
+        subscriptions: [] as vscode.Disposable[],
+      } as unknown as vscode.ExtensionContext;
+      const fakeProvider = {
+        ensureSignedIn: async (opts?: { forceNewSession?: boolean }) => {
+          ensureCalls.push(opts);
+        },
+        listActive: async () => {
+          if (tokenRejectedOnce) {
+            tokenRejectedOnce = false;
+            throw new TunnelAccessError(
+              "tunnel_sign_in_required",
+              "rejected",
+              "token_rejected",
+            );
+          }
+          return [];
+        },
+      } as unknown as VSCodeTunnelProvider;
+
+      let saveDialogReturn: vscode.Uri = vscode.Uri.from({
+        scheme: "vscode-local",
+        path: "/c:/Users/test/wrong-client.am-fleet.json",
+      });
+      try {
+        vscode.commands.registerCommand = (id, fn) => {
+          registered.set(id, fn);
+          return new vscode.Disposable(() => registered.delete(id));
+        };
+        vscode.window.showInformationMessage = (async (message: string) => {
+          infoMessages.push(message);
+          return undefined;
+        }) as typeof origInfo;
+        vscode.window.showErrorMessage = (async (message: string) => {
+          errorMessages.push(message);
+          return undefined;
+        }) as typeof origError;
+        vscode.window.showQuickPick = (async (items: readonly unknown[]) => {
+          quickPickCalls++;
+          // For each exportFleetBundle run: pick "Export saved remote endpoints only" then "Generate passphrase"
+          return quickPickCalls % 2 === 1 ? items[1] : items[0];
+        }) as typeof origQuickPick;
+        const saveOptions: (vscode.SaveDialogOptions | undefined)[] = [];
+        vscode.window.showSaveDialog = (async (
+          opts?: vscode.SaveDialogOptions,
+        ) => {
+          saveOptions.push(opts);
+          return saveDialogReturn;
+        }) as typeof origSaveDialog;
+        vscode.window.showOpenDialog = (async () => [
+          vscode.Uri.from({
+            scheme: "vscode-local",
+            path: "/c:/Users/test/wrong-client.am-fleet.json",
+          }),
+        ]) as typeof origOpenDialog;
+
+        Object.defineProperty(vscode.env, "remoteName", {
+          configurable: true,
+          get: () => "wsl",
+        });
+        assert.strictEqual(vscode.env.remoteName, "wsl");
+
+        const copiedPassphrases: string[] = [];
+        registerPrivateTunnelCommands(fakeProxy, fakeContext, fakeProvider);
+        registerFleetBundleCommands(fakeProxy, fakeContext, {
+          writeText: async (text: string) => {
+            copiedPassphrases.push(text);
+          },
+        });
+
+        // One-click account authorization runs without QuickPick on WSL/Remote and forces re-auth if listActive detects token_rejected.
+        await registered.get("agent-maestro.authorizePrivateDevTunnel")!();
+        assert.deepStrictEqual(ensureCalls, [
+          undefined,
+          { forceNewSession: true },
+        ]);
+        assert.strictEqual(resetCalls, 1);
+        assert.ok(
+          infoMessages.some((m) =>
+            m.includes("GitHub Dev Tunnels sign-in is ready"),
+          ),
+        );
+
+        // Cancelling the progress dialog during verification must skip resetPrivateAuthentication and ready toast.
+        const origWithProgress = vscode.window.withProgress;
+        try {
+          vscode.window.withProgress = (async (
+            _options: vscode.ProgressOptions,
+            task: (
+              progress: vscode.Progress<{
+                message?: string;
+                increment?: number;
+              }>,
+              token: vscode.CancellationToken,
+            ) => Thenable<unknown>,
+          ) => {
+            const cts = new vscode.CancellationTokenSource();
+            try {
+              cts.cancel();
+              return await task({ report: () => undefined }, cts.token);
+            } finally {
+              cts.dispose();
+            }
+          }) as typeof origWithProgress;
+          const infoCountBeforeCancel = infoMessages.length;
+          await registered.get("agent-maestro.authorizePrivateDevTunnel")!();
+          assert.strictEqual(resetCalls, 1);
+          assert.strictEqual(infoMessages.length, infoCountBeforeCancel);
+        } finally {
+          vscode.window.withProgress = origWithProgress;
+        }
+
+        // Fleet export on WSL defaults to host file:// URI and rejects client-side vscode-local:// URI ("Show Local").
+        await registered.get("agent-maestro.exportFleetBundle")!();
+        assert.strictEqual(saveOptions[0]?.defaultUri?.scheme, "file");
+        assert.ok(
+          errorMessages.some((m) => m.includes("remote host (wsl) filesystem")),
+        );
+
+        // Fleet import on WSL also rejects client-side vscode-local:// URI before reading host fs.
+        errorMessages.length = 0;
+        await registered.get("agent-maestro.importFleetBundle")!();
+        assert.ok(
+          errorMessages.some((m) => m.includes("remote host (wsl) filesystem")),
+        );
+
+        // Fleet export on WSL succeeds when given a host-side file:// URI (what VS Code's URI transformer passes for remote picks).
+        errorMessages.length = 0;
+        saveDialogReturn = vscode.Uri.file(bundleFile);
+        await registered.get("agent-maestro.exportFleetBundle")!();
+        assert.deepStrictEqual(errorMessages, []);
+        assert.strictEqual(copiedPassphrases.length, 1);
+        assert.ok(copiedPassphrases[0]!.length >= 12);
+        const savedStat = await fs.lstat(bundleFile);
+        assert.ok(savedStat.isFile() && savedStat.size > 0);
+      } finally {
+        if (envDescriptor) {
+          Object.defineProperty(vscode.env, "remoteName", envDescriptor);
+        }
+        for (const d of fakeContext.subscriptions) {
+          d.dispose();
+        }
+        vscode.commands.registerCommand = origRegister;
+        vscode.window.showInformationMessage = origInfo;
+        vscode.window.showErrorMessage = origError;
+        vscode.window.showQuickPick = origQuickPick;
+        vscode.window.showSaveDialog = origSaveDialog;
+        vscode.window.showOpenDialog = origOpenDialog;
+        await fs.rm(tmpDir, { recursive: true, force: true });
       }
     });
   });
@@ -5799,7 +6497,8 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           assert.strictEqual(patched.replacedEndpointId, undefined);
 
           // 5) Explicit Disconnect is NOT silently undone by ordinary Test,
-          //    and IS restored by reconnectPrivateTunnel: true.
+          //    dryRun reconnect probes without persisting privateTunnel,
+          //    and reconnectPrivateTunnel: true (without dryRun) restores it.
           await oboProxy.getEndpointManager().setPrivateTunnel(origin2);
           const ordinaryTest = await fetch(
             `${base}/api/v1/endpoints/${ep.id}/test`,
@@ -5811,6 +6510,29 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           };
           assert.strictEqual(ordinaryBody.ok, false);
           assert.strictEqual(ordinaryBody.code, "tunnel_auth_required");
+
+          const dryRunReconnectTest = await fetch(
+            `${base}/api/v1/endpoints/${ep.id}/test`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                reconnectPrivateTunnel: true,
+                dryRun: true,
+              }),
+            },
+          );
+          assert.strictEqual(dryRunReconnectTest.status, 200);
+          assert.strictEqual(
+            ((await dryRunReconnectTest.json()) as { ok: boolean }).ok,
+            true,
+          );
+          assert.strictEqual(
+            oboProxy.getEndpointManager().listPublicEndpoints()[0]
+              .privateTunnel,
+            undefined,
+            "dryRun reconnect probe must not persist privateTunnel before Save",
+          );
 
           const reconnectTest = await fetch(
             `${base}/api/v1/endpoints/${ep.id}/test`,
