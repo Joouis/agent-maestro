@@ -450,6 +450,9 @@ interface IndexedFile {
   mtimeMs: number;
   size: number;
   lastTurnSignal?: "running" | "idle";
+  hasExplicitSource: boolean;
+  observedQuestionFingerprint?: string;
+  resolvedQuestions?: Map<string, string>;
   forkedFrom?: string;
   forkSafeMode?: string;
   forkExplicitMode?: string;
@@ -1533,7 +1536,9 @@ function parseAskUserQuestions(raw: unknown): {
   return { questions, questionTextById };
 }
 
-function claudeQuestionId(content: unknown): string | undefined {
+function claudeQuestionCall(
+  content: unknown,
+): { callId: string; inputFingerprint: string } | undefined {
   if (!Array.isArray(content)) {
     return;
   }
@@ -1542,7 +1547,13 @@ function claudeQuestionId(content: unknown): string | undefined {
       block?.type === "tool_use" &&
       readQuestions("claude", block.name, block.input)
     ) {
-      return asString(block.id);
+      const callId = asString(block.id);
+      if (callId) {
+        return {
+          callId,
+          inputFingerprint: fingerprintToolInput(block.input),
+        };
+      }
     }
   }
   return;
@@ -1610,6 +1621,8 @@ export class ClaudeTranscriptNormalizer {
   private currentTurnId?: string;
   private readonly acceptSidechain: boolean;
   private readonly questionIds = new Set<string>();
+  private readonly questionFingerprints = new Map<string, string>();
+  private readonly resolvedQuestionsInTurn = new Map<string, string>();
   private readonly emittedToolCalls = new Set<string>();
   private readonly pendingToolCallInfo = new Map<
     string,
@@ -1796,6 +1809,32 @@ export class ClaudeTranscriptNormalizer {
     return this.lastTurnSignal;
   }
 
+  get hasExplicitSource(): boolean {
+    return this.gotSource;
+  }
+
+  get questionTracking(): {
+    observedQuestionFingerprint?: string;
+    resolvedQuestions: Map<string, string>;
+  } {
+    const latestId = this.questionIds.size
+      ? Array.from(this.questionIds).at(-1)
+      : undefined;
+    const observedQuestionFingerprint = latestId
+      ? this.questionFingerprints.get(latestId)
+      : undefined;
+    return {
+      ...(observedQuestionFingerprint ? { observedQuestionFingerprint } : {}),
+      resolvedQuestions: new Map(this.resolvedQuestionsInTurn),
+    };
+  }
+
+  private resetTurnQuestionTracking(): void {
+    this.questionIds.clear();
+    this.questionFingerprints.clear();
+    this.resolvedQuestionsInTurn.clear();
+  }
+
   feedLine(line: string): UnifiedEvent[] {
     const trimmed = line.trim();
     if (!trimmed) {
@@ -1892,7 +1931,7 @@ export class ClaudeTranscriptNormalizer {
     if (type === "system") {
       const subtype = asString(rec.subtype);
       if (subtype === "turn_duration") {
-        this.questionIds.clear();
+        this.resetTurnQuestionTracking();
         this.lastTurnSignal = "idle";
         return [
           {
@@ -1922,9 +1961,13 @@ export class ClaudeTranscriptNormalizer {
     }
 
     if (type === "assistant") {
-      const questionId = claudeQuestionId(asRecord(rec.message)?.content);
-      if (questionId) {
-        this.questionIds.add(questionId);
+      const question = claudeQuestionCall(asRecord(rec.message)?.content);
+      if (question) {
+        this.questionIds.add(question.callId);
+        this.questionFingerprints.set(
+          question.callId,
+          question.inputFingerprint,
+        );
       }
       return this.handleAssistantRecord(rec, ts);
     }
@@ -2078,6 +2121,13 @@ export class ClaudeTranscriptNormalizer {
         }
         const output = extractToolResultOutput(b.content);
         const isQuestion = this.questionIds.delete(callId);
+        if (isQuestion) {
+          const fp = this.questionFingerprints.get(callId);
+          if (fp) {
+            this.resolvedQuestionsInTurn.set(callId, fp);
+          }
+          this.questionFingerprints.delete(callId);
+        }
         // The human-readable result varies across Claude versions. The answer map is stable.
         const toolUseResultRec =
           content.length === 1 ? getClaudeToolUseResultRecord(rec) : undefined;
@@ -2310,7 +2360,7 @@ export class ClaudeTranscriptNormalizer {
       const noticeTaskId = resolvedNotice?.canonicalTaskId ?? parsed.taskId;
       const opensTurn = this.lastTurnSignal !== "running";
       if (opensTurn) {
-        this.questionIds.clear();
+        this.resetTurnQuestionTracking();
         this.currentTurnId = noticeId;
         this.lastTurnSignal = "running";
       }
@@ -2330,7 +2380,7 @@ export class ClaudeTranscriptNormalizer {
         },
       ];
     }
-    this.questionIds.clear();
+    this.resetTurnQuestionTracking();
     if (isInterruptedUserText(text)) {
       this.lastTurnSignal = "idle";
       return [
@@ -2509,10 +2559,13 @@ export class ClaudeTranscriptNormalizer {
 interface ScannedClaudeMetadata {
   lastMessageId?: string;
   observedRequestId?: string;
+  observedQuestionFingerprint?: string;
+  resolvedQuestions?: Map<string, string>;
   nativeId: string;
   title: string;
   cwd: string;
   source: string;
+  hasExplicitSource: boolean;
   createdAt: string;
   lastTurnSignal?: "running" | "idle";
   config?: SessionConfig;
@@ -2546,6 +2599,7 @@ async function scanClaudeSessionMetadata(
     title: "",
     cwd: "",
     source: "cli",
+    hasExplicitSource: false,
     createdAt: fallbackIso,
     lastTurnSignal: undefined,
     hasPostForkTurn: false,
@@ -2614,6 +2668,7 @@ async function scanClaudeSessionMetadata(
           const entrypoint = asString(rec.entrypoint)?.trim();
           if (entrypoint) {
             meta.source = normalizeSource(entrypoint);
+            meta.hasExplicitSource = true;
             gotSource = true;
           }
         }
@@ -2804,10 +2859,17 @@ async function scanClaudeSessionMetadata(
               lookForQuestion = false;
             }
           } else if (rec.type === "assistant") {
-            const question = claudeQuestionId(content);
-            if (question && !resolved.has(question)) {
-              meta.observedRequestId = question;
-              lookForQuestion = false;
+            const question = claudeQuestionCall(content);
+            if (question) {
+              if (resolved.has(question.callId)) {
+                (meta.resolvedQuestions ??= new Map()).set(
+                  question.callId,
+                  question.inputFingerprint,
+                );
+              } else if (!meta.observedRequestId) {
+                meta.observedRequestId = question.callId;
+                meta.observedQuestionFingerprint = question.inputFingerprint;
+              }
             }
           }
         }
@@ -3309,6 +3371,7 @@ export class ClaudeDriver implements AgentDriver {
     string,
     {
       title: string;
+      source: string;
       status: SessionStatus;
       lockState?: SessionLockState;
       controlMode: SessionControlMode;
@@ -3317,12 +3380,19 @@ export class ClaudeDriver implements AgentDriver {
       activityKey: string;
     }
   >();
+  /** Programmatic sources (`sdk`/`exec`) learned from live owner-registry records for sessions whose transcripts lack an explicit `entrypoint`, retained after the owner process exits. */
+  private readonly ownerSourceBySession = new Map<string, string>();
   /** Timestamp (ms) when a Podium-held external hook settled via an explicit Podium decision, keeping recency alive if the transcript was idle >2m during the wait. */
   private readonly hookSettledAtBySession = new Map<string, number>();
   /** Suppressed transcript `AskUserQuestion` call IDs already answered via an external Podium hook, cleared once JSONL resolves or recency expires. */
   private readonly answeredHookQuestionBySession = new Map<
     string,
-    { callId?: string; settledAt: number }
+    {
+      callId?: string;
+      inputFingerprint: string;
+      baselineResolvedIds: Set<string>;
+      settledAt: number;
+    }
   >();
   private readonly crashedSessions = new Map<string, string>();
   private readonly configChains = new Map<string, Promise<unknown>>();
@@ -3558,6 +3628,7 @@ export class ClaudeDriver implements AgentDriver {
   private recordEmittedState(nativeId: string, session: UnifiedSession): void {
     this.lastEmittedState.set(nativeId, {
       title: session.title,
+      source: session.source,
       status: session.status,
       lockState: session.lockState,
       controlMode: session.controlMode,
@@ -3592,6 +3663,7 @@ export class ClaudeDriver implements AgentDriver {
     }
     return (
       prev.title !== session.title ||
+      prev.source !== session.source ||
       prev.status !== session.status ||
       prev.lockState !== session.lockState ||
       prev.controlMode !== session.controlMode ||
@@ -5336,6 +5408,12 @@ export class ClaudeDriver implements AgentDriver {
 
       const status = asString(rec?.status);
       const entrypoint = asString(rec?.entrypoint)?.trim() || undefined;
+      if (entrypoint) {
+        const normalizedOwnerSource = normalizeSource(entrypoint);
+        if (isNotificationExcludedSession({ source: normalizedOwnerSource })) {
+          this.ownerSourceBySession.set(sessionId, normalizedOwnerSource);
+        }
+      }
       const existing = owners.get(sessionId);
       if (!existing || status === "busy") {
         owners.set(sessionId, { pid, status, entrypoint, crossOs });
@@ -5535,6 +5613,65 @@ export class ClaudeDriver implements AgentDriver {
     }
   }
 
+  private getSessionTranscriptMeta(nativeId: string): {
+    hasExplicitSource: boolean;
+    observedQuestionFingerprint?: string;
+    resolvedQuestions?: Map<string, string>;
+  } {
+    const active = this.activeTails.get(nativeId);
+    if (active?.initialized) {
+      const tracking = active.normalizer.questionTracking;
+      return {
+        hasExplicitSource: active.normalizer.hasExplicitSource,
+        observedQuestionFingerprint: tracking.observedQuestionFingerprint,
+        resolvedQuestions: tracking.resolvedQuestions,
+      };
+    }
+    const filePath = this.idToPath.get(nativeId);
+    const cached = filePath ? this.metaCache.get(filePath) : undefined;
+    if (cached) {
+      return {
+        hasExplicitSource: cached.hasExplicitSource,
+        observedQuestionFingerprint: cached.observedQuestionFingerprint,
+        resolvedQuestions: cached.resolvedQuestions,
+      };
+    }
+    return { hasExplicitSource: false };
+  }
+
+  private releaseExcludedHookEntries(nativeId: string): boolean {
+    const hookEntries = this.getPendingEntriesForSession(nativeId).filter(
+      (entry): entry is PendingHookInteractionEntry => entry.source === "hook",
+    );
+    if (hookEntries.length === 0) {
+      return false;
+    }
+    for (const entry of hookEntries) {
+      entry.settle(null, "expired");
+    }
+    this.hookSettledAtBySession.delete(nativeId);
+    this.answeredHookQuestionBySession.delete(nativeId);
+    return true;
+  }
+
+  private isExcludedByOwnerRegistry(
+    nativeId: string,
+    owner?: ExternalOwnerInfo,
+  ): boolean {
+    if (owner?.entrypoint) {
+      const normalized = normalizeSource(owner.entrypoint);
+      if (isNotificationExcludedSession({ source: normalized })) {
+        this.ownerSourceBySession.set(nativeId, normalized);
+        return true;
+      }
+      return false;
+    }
+    if (this.getSessionTranscriptMeta(nativeId).hasExplicitSource) {
+      return false;
+    }
+    return this.ownerSourceBySession.has(nativeId);
+  }
+
   private decorateSession(
     base: UnifiedSession,
     lastTurnSignal: "running" | "idle" | undefined,
@@ -5583,6 +5720,7 @@ export class ClaudeDriver implements AgentDriver {
             this.now(),
           );
 
+    const transcriptMeta = this.getSessionTranscriptMeta(base.nativeId);
     let answeredQuestion = this.answeredHookQuestionBySession.get(
       base.nativeId,
     );
@@ -5601,12 +5739,42 @@ export class ClaudeDriver implements AgentDriver {
           this.answeredHookQuestionBySession.delete(base.nativeId);
           answeredQuestion = undefined;
         }
-      } else if (base.observedRequestId) {
-        // Bind an unbound answered AskUserQuestion to the first late-flushing
-        // transcript `observedRequestId` so subsequent passive writes stay
-        // suppressed until that call resolves, while a later second question
-        // with a different callId still surfaces immediately.
-        answeredQuestion.callId = base.observedRequestId;
+      } else {
+        // Retire an unbound answered-hook suppression as soon as a new
+        // `AskUserQuestion` `tool_result` with a matching input fingerprint
+        // appears in the current turn (covers `tool_use` + `tool_result`
+        // flushing together before any intermediate poll).
+        let sawNewResolvedMatch = false;
+        if (transcriptMeta.resolvedQuestions) {
+          for (const [resolvedId, fp] of transcriptMeta.resolvedQuestions) {
+            if (
+              fp === answeredQuestion.inputFingerprint &&
+              !answeredQuestion.baselineResolvedIds.has(resolvedId)
+            ) {
+              sawNewResolvedMatch = true;
+              break;
+            }
+          }
+        }
+        if (sawNewResolvedMatch) {
+          this.answeredHookQuestionBySession.delete(base.nativeId);
+          answeredQuestion = undefined;
+        } else if (base.observedRequestId) {
+          if (
+            transcriptMeta.observedQuestionFingerprint ===
+            answeredQuestion.inputFingerprint
+          ) {
+            // Bind to the matching late-flushed `AskUserQuestion` call ID so
+            // subsequent passive writes stay suppressed until that call
+            // resolves, while a later second question surfaces immediately.
+            answeredQuestion.callId = base.observedRequestId;
+          } else {
+            // A distinct unanswered question appeared without our answered call
+            // remaining unresolved — retire the stale suppression record.
+            this.answeredHookQuestionBySession.delete(base.nativeId);
+            answeredQuestion = undefined;
+          }
+        }
       }
     }
     const suppressObservedQuestion =
@@ -5746,9 +5914,28 @@ export class ClaudeDriver implements AgentDriver {
       queued,
     );
     const activity = this.computeSessionActivitySummary(base.nativeId);
+    const liveOwnerSource =
+      externalOwner?.entrypoint &&
+      isNotificationExcludedSession({
+        source: normalizeSource(externalOwner.entrypoint),
+      })
+        ? normalizeSource(externalOwner.entrypoint)
+        : undefined;
+    if (liveOwnerSource) {
+      this.ownerSourceBySession.set(base.nativeId, liveOwnerSource);
+    }
+    const ownerSource =
+      liveOwnerSource ?? this.ownerSourceBySession.get(base.nativeId);
+    const effectiveSource =
+      !transcriptMeta.hasExplicitSource &&
+      cleanBase.source === "cli" &&
+      ownerSource
+        ? ownerSource
+        : cleanBase.source;
 
     return {
       ...cleanBase,
+      source: effectiveSource,
       ...(observedRequestId ? { observedRequestId } : {}),
       title: fallbackTitle || "Untitled Claude Session",
       cwd: effectiveCwd,
@@ -9005,9 +9192,10 @@ export class ClaudeDriver implements AgentDriver {
           const cachedMeta = this.metaCache.get(filePath)?.session;
           if (isNotificationExcludedSession(cachedMeta)) {
             excludedByDiscovery = true;
-          } else if (!readOk && !cachedMeta && !admission.cancelled) {
+          } else if (!readOk && !admission.cancelled) {
             // Bounded head/tail metadata scan recovers `entrypoint` / `isSidechain`
-            // even when full tailing fails (e.g. `JsonlTailLimitError`) on a cold cache.
+            // even when full tailing fails (e.g. `JsonlTailLimitError`) after an
+            // earlier unclassified cache entry grew past the tail limit.
             const indexed = await this.indexFileMetadata(filePath);
             if (isNotificationExcludedSession(indexed?.session)) {
               excludedByDiscovery = true;
@@ -9017,13 +9205,7 @@ export class ClaudeDriver implements AgentDriver {
       }
       if (!excludedByDiscovery && !admission.cancelled) {
         const owners = await this.scanExternalSessionOwners();
-        const ownerEntrypoint = owners.get(sessionId)?.entrypoint;
-        if (
-          ownerEntrypoint &&
-          isNotificationExcludedSession({
-            source: normalizeSource(ownerEntrypoint),
-          })
-        ) {
+        if (this.isExcludedByOwnerRegistry(sessionId, owners.get(sessionId))) {
           excludedByDiscovery = true;
         }
       }
@@ -9214,8 +9396,13 @@ export class ClaudeDriver implements AgentDriver {
             const settledNow = this.now();
             this.hookSettledAtBySession.set(sessionId, settledNow);
             if (entry.toolName === "AskUserQuestion") {
+              const transcriptMeta = this.getSessionTranscriptMeta(sessionId);
               this.answeredHookQuestionBySession.set(sessionId, {
                 callId: entry.matchedCallId,
+                inputFingerprint: entry.inputFingerprint,
+                baselineResolvedIds: new Set(
+                  transcriptMeta.resolvedQuestions?.keys() ?? [],
+                ),
                 settledAt: settledNow,
               });
             } else {
@@ -9311,6 +9498,17 @@ export class ClaudeDriver implements AgentDriver {
   }
 
   private async pollHookSessionNow(nativeId: string): Promise<void> {
+    if (this.disposed || !this.hasPendingHookInteraction(nativeId)) {
+      return;
+    }
+    const owners = await this.scanExternalSessionOwners();
+    if (
+      !this.disposed &&
+      this.isExcludedByOwnerRegistry(nativeId, owners.get(nativeId))
+    ) {
+      this.releaseExcludedHookEntries(nativeId);
+      return;
+    }
     if (this.disposed || !this.hasPendingHookInteraction(nativeId)) {
       return;
     }
@@ -10266,6 +10464,7 @@ export class ClaudeDriver implements AgentDriver {
     this.transientSessions.delete(nativeId);
     this.hookSettledAtBySession.delete(nativeId);
     this.answeredHookQuestionBySession.delete(nativeId);
+    this.ownerSourceBySession.delete(nativeId);
     this.lastEmittedState.delete(nativeId);
     this.crashedSessions.delete(nativeId);
     this.pendingConfigOverrides.delete(nativeId);
@@ -10404,6 +10603,7 @@ export class ClaudeDriver implements AgentDriver {
     this.transientSessions.clear();
     this.hookSettledAtBySession.clear();
     this.answeredHookQuestionBySession.clear();
+    this.ownerSourceBySession.clear();
     this.createdSessions.clear();
     this.activeTails.clear();
     this.pendingActiveTails.clear();
@@ -12476,6 +12676,13 @@ export class ClaudeDriver implements AgentDriver {
         mtimeMs: stat.mtimeMs,
         size: stat.size,
         lastTurnSignal: meta.lastTurnSignal,
+        hasExplicitSource: meta.hasExplicitSource,
+        ...(meta.observedQuestionFingerprint
+          ? { observedQuestionFingerprint: meta.observedQuestionFingerprint }
+          : {}),
+        ...(meta.resolvedQuestions?.size
+          ? { resolvedQuestions: meta.resolvedQuestions }
+          : {}),
         ...(meta.forkedFrom ? { forkedFrom: meta.forkedFrom } : {}),
         ...(meta.forkSafeMode ? { forkSafeMode: meta.forkSafeMode } : {}),
         ...(meta.forkExplicitMode
@@ -12662,11 +12869,7 @@ export class ClaudeDriver implements AgentDriver {
     // or confirmed subagent session, pass all held hooks through immediately so
     // non-interactive callers are never stalled for the full hold timeout.
     if (isNotificationExcludedSession(state.session)) {
-      for (const entry of hookEntries) {
-        entry.settle(null, "expired");
-      }
-      this.hookSettledAtBySession.delete(state.nativeId);
-      this.answeredHookQuestionBySession.delete(state.nativeId);
+      this.releaseExcludedHookEntries(state.nativeId);
       return;
     }
 
@@ -13187,6 +13390,7 @@ export class ClaudeDriver implements AgentDriver {
         state.session = nextSession;
 
         const forkMeta = state.normalizer.forkMetadata;
+        const questionTracking = state.normalizer.questionTracking;
         this.metaCache.set(state.filePath, {
           filePath: state.filePath,
           lastMessageId: state.normalizer.lastMessageId,
@@ -13194,6 +13398,16 @@ export class ClaudeDriver implements AgentDriver {
           mtimeMs: state.lastMtimeMs,
           size: state.lastSize,
           lastTurnSignal: state.lastTurnSignal,
+          hasExplicitSource: state.normalizer.hasExplicitSource,
+          ...(questionTracking.observedQuestionFingerprint
+            ? {
+                observedQuestionFingerprint:
+                  questionTracking.observedQuestionFingerprint,
+              }
+            : {}),
+          ...(questionTracking.resolvedQuestions.size
+            ? { resolvedQuestions: questionTracking.resolvedQuestions }
+            : {}),
           ...(forkMeta.forkedFrom ? { forkedFrom: forkMeta.forkedFrom } : {}),
           ...(forkMeta.forkSafeMode
             ? { forkSafeMode: forkMeta.forkSafeMode }
@@ -13500,6 +13714,11 @@ export class ClaudeDriver implements AgentDriver {
 
       // 2. Refresh recent project files & external owner status transitions.
       const owners = await this.scanExternalSessionOwners();
+      for (const nativeId of this.getHookPendingNativeIds()) {
+        if (this.isExcludedByOwnerRegistry(nativeId, owners.get(nativeId))) {
+          this.releaseExcludedHookEntries(nativeId);
+        }
+      }
       const recentFiles = await this.collectRecentSessionFiles(12);
       for (const filePath of recentFiles) {
         const prev = this.metaCache.get(filePath);

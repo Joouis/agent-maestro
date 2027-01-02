@@ -1875,7 +1875,7 @@ suite("ClaudeDriver external PermissionRequest hooks", () => {
       getHookSecretGeneration: () => 5,
       hookFollowUpPollDelayMs: 40,
       tailerOptions: { maxUnreadBytes: 512 },
-      isPidAlive: (pid) => pid >= process.pid && pid <= process.pid + 1,
+      isPidAlive: (pid) => pid >= process.pid && pid <= process.pid + 2,
     });
 
     for (const sid of [
@@ -1897,6 +1897,58 @@ suite("ClaudeDriver external PermissionRequest hooks", () => {
       ).activeTails;
       assert.strictEqual(activeTails.has(sid), false);
     }
+
+    // Owner-registry `entrypoint: "sdk-cli"` on an unclassified transcript must
+    // propagate into public session rows and stay retained after the owner exits.
+    const emptyJsonlRow = await driver.getSession(sidEmptyJsonlRegistry);
+    assert.strictEqual(emptyJsonlRow?.source, "sdk");
+    await fs.unlink(
+      path.join(claudeHome, "sessions", `${process.pid + 1}.json`),
+    );
+    const emptyJsonlAfterExit = await driver.getSession(sidEmptyJsonlRegistry);
+    assert.strictEqual(emptyJsonlAfterExit?.source, "sdk");
+
+    // Pre-cached unclassified transcript (`cli`) that later flushes `entrypoint: "sdk-cli"`
+    // and grows past `maxUnreadBytes` must still re-index via `indexFileMetadata()` and pass through.
+    const sidCachedThenOversized = "99999999-9999-4999-8999-999999999993";
+    const cachedOversizedPath = await writeSessionJsonl(
+      claudeHome,
+      sidCachedThenOversized,
+      workspaceDir,
+      [
+        {
+          type: "user",
+          uuid: "u0",
+          timestamp: "2026-12-10T00:00:00.000Z",
+          message: { role: "user", content: "initial unclassified line" },
+        },
+      ],
+    );
+    const cachedInitial = await driver.getSession(sidCachedThenOversized);
+    assert.strictEqual(cachedInitial?.source, "cli");
+    await appendJsonlLines(cachedOversizedPath, [
+      {
+        type: "user",
+        uuid: "u1",
+        timestamp: "2026-12-10T00:00:01.000Z",
+        entrypoint: "sdk-cli",
+        message: { role: "user", content: "y".repeat(2048) },
+      },
+    ]);
+    const cachedOversizedDecision = await driver.handleExternalPermissionHook(
+      makeBashHookPayload(
+        sidCachedThenOversized,
+        workspaceDir,
+        "echo cached-oversized",
+      ),
+      5,
+      new AbortController().signal,
+    );
+    assert.strictEqual(cachedOversizedDecision, null);
+    assert.strictEqual(
+      driver.getPendingInteractions(sidCachedThenOversized).length,
+      0,
+    );
 
     // Late-file discovery: hook arrives before JSONL or registry exists, then
     // transcript flushes with `entrypoint: "sdk-cli"`; follow-up poll must
@@ -1925,6 +1977,37 @@ suite("ClaudeDriver external PermissionRequest hooks", () => {
     ).pollHookSessionNow(sidLateFile);
     assert.strictEqual(await latePromise, null);
     assert.strictEqual(driver.getPendingInteractions(sidLateFile).length, 0);
+
+    // Late owner-registry discovery (transcript still absent): follow-up poll
+    // must recheck `<claudeHome>/sessions/*.json` and release the held hook.
+    const sidLateRegistry = "99999999-9999-4999-8999-999999999992";
+    const lateRegistryPromise = driver.handleExternalPermissionHook(
+      makeBashHookPayload(sidLateRegistry, workspaceDir, "echo late-registry"),
+      5,
+      new AbortController().signal,
+    );
+    await waitFor(
+      () => driver.getPendingInteractions(sidLateRegistry).length === 1,
+    );
+    await fs.writeFile(
+      path.join(claudeHome, "sessions", `${process.pid + 2}.json`),
+      JSON.stringify({
+        pid: process.pid + 2,
+        sessionId: sidLateRegistry,
+        cwd: workspaceDir,
+        startedAt: Date.now(),
+        entrypoint: "sdk-cli",
+      }),
+      "utf8",
+    );
+    await (
+      driver as unknown as { pollHookSessionNow: (id: string) => Promise<void> }
+    ).pollHookSessionNow(sidLateRegistry);
+    assert.strictEqual(await lateRegistryPromise, null);
+    assert.strictEqual(
+      driver.getPendingInteractions(sidLateRegistry).length,
+      0,
+    );
     driver.dispose();
   });
 
@@ -2391,6 +2474,150 @@ suite("ClaudeDriver external PermissionRequest hooks", () => {
     assert.strictEqual(afterSecondQ?.status, "waiting_question");
     assert.strictEqual(afterSecondQ?.observedRequestId, "toolu_late_2");
 
+    // Combined-flush case: unbound AskUserQuestion is answered before JSONL
+    // flushes, then its `tool_use` + `tool_result` flush together (leaving
+    // `observedRequestId` undefined while `lastTurnSignal` stays `running`).
+    // The suppression record must retire so the next genuinely unanswered
+    // question (even with identical wording) surfaces immediately.
+    const sidCombinedQ = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaad";
+    const combinedQFilePath = await writeSessionJsonl(
+      claudeHome,
+      sidCombinedQ,
+      workspaceDir,
+      [
+        {
+          type: "user",
+          uuid: "u1",
+          timestamp: "2026-12-10T00:00:00.000Z",
+          message: { role: "user", content: "combined flush question" },
+        },
+      ],
+    );
+    await fs.utimes(combinedQFilePath, oldMs / 1000, oldMs / 1000);
+    await fs.writeFile(
+      path.join(claudeHome, "sessions", `${process.pid + 3}.json`),
+      JSON.stringify({
+        pid: process.pid + 3,
+        sessionId: sidCombinedQ,
+        cwd: workspaceDir,
+        startedAt: oldMs,
+      }),
+      "utf8",
+    );
+    const driverCombinedQ = new ClaudeDriver({
+      getClaudeHome: () => claudeHome,
+      checkCliAvailable: async () => true,
+      isAwayModeActive: () => true,
+      getHookSecretGeneration: () => 5,
+      hookFollowUpPollDelayMs: 0,
+      isPidAlive: (pid) => pid === process.pid + 3,
+    });
+    const combinedInput = {
+      questions: [
+        {
+          question: "Continue?",
+          header: "Confirm",
+          options: [
+            { label: "Yes", description: "Proceed" },
+            { label: "No", description: "Stop" },
+          ],
+        },
+      ],
+    };
+    const combinedHookPromise = driverCombinedQ.handleExternalPermissionHook(
+      {
+        session_id: sidCombinedQ,
+        cwd: workspaceDir,
+        hook_event_name: "PermissionRequest",
+        tool_name: "AskUserQuestion",
+        tool_input: combinedInput,
+      },
+      5,
+      new AbortController().signal,
+    );
+    const combinedPending = await waitFor(
+      () => driverCombinedQ.getPendingInteractions(sidCombinedQ)[0],
+    );
+    await driverCombinedQ.respondInteraction(
+      sidCombinedQ,
+      combinedPending.requestId,
+      {
+        kind: "user_input",
+        answers: { [combinedPending.questions![0].id]: ["Yes"] },
+      },
+    );
+    assert.ok((await combinedHookPromise) !== null);
+
+    // Flush both `tool_use` and `tool_result` for the answered question together.
+    await appendJsonlLines(combinedQFilePath, [
+      {
+        cwd: workspaceDir,
+        sessionId: sidCombinedQ,
+        type: "assistant",
+        uuid: "ca1",
+        timestamp: new Date().toISOString(),
+        message: {
+          role: "assistant",
+          stop_reason: "tool_use",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_comb_1",
+              name: "AskUserQuestion",
+              input: combinedInput,
+            },
+          ],
+        },
+      },
+      {
+        cwd: workspaceDir,
+        sessionId: sidCombinedQ,
+        type: "user",
+        uuid: "cu1",
+        timestamp: new Date().toISOString(),
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_comb_1",
+              content: "Yes",
+            },
+          ],
+        },
+      },
+    ]);
+    const afterCombinedFlush = await driverCombinedQ.getSession(sidCombinedQ);
+    assert.strictEqual(afterCombinedFlush?.status, "running");
+    assert.strictEqual(afterCombinedFlush?.observedRequestId, undefined);
+
+    // A follow-up genuinely unanswered question (even with identical input) must surface.
+    await appendJsonlLines(combinedQFilePath, [
+      {
+        cwd: workspaceDir,
+        sessionId: sidCombinedQ,
+        type: "assistant",
+        uuid: "ca2",
+        timestamp: new Date().toISOString(),
+        message: {
+          role: "assistant",
+          stop_reason: "tool_use",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_comb_2",
+              name: "AskUserQuestion",
+              input: combinedInput,
+            },
+          ],
+        },
+      },
+    ]);
+    const afterNextCombinedQ = await driverCombinedQ.getSession(sidCombinedQ);
+    assert.strictEqual(afterNextCombinedQ?.status, "waiting_question");
+    assert.strictEqual(afterNextCombinedQ?.observedRequestId, "toolu_comb_2");
+
+    driverCombinedQ.dispose();
     driverLateQ.dispose();
     driverQ.dispose();
     driver.dispose();
