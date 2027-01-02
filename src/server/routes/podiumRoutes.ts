@@ -4117,6 +4117,9 @@ export function registerPodiumRoutes(
           keepAliveMs,
           keepAliveChunk: isPeer ? PEER_SSE_HEARTBEAT : ": keep-alive\n\n",
         });
+        if (writer.closed) {
+          return;
+        }
 
         if (!peerScoped) {
           unsubscribePins = preferences.onPinsChanged(() =>
@@ -4509,6 +4512,9 @@ export function registerPodiumRoutes(
             keepAliveChunk: ": keep-alive\n\n",
             keepAliveOnlyWhenIdle: true,
           });
+          if (writer.closed) {
+            return;
+          }
 
           enqueue(": connected\n\n");
 
@@ -4942,7 +4948,7 @@ export function registerPodiumRoutes(
           keepAliveOnlyWhenIdle: true,
         });
 
-        if (c.req.raw.signal.aborted || sseStream.aborted) {
+        if (writer.closed || c.req.raw.signal.aborted || sseStream.aborted) {
           done();
           await writer.finishPromise;
           await writer.drainPendingWrites();
