@@ -3397,6 +3397,7 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         cwd: workspaceDir,
         transport: replacementTransport,
       });
+      await replacementClient.connect();
       const replacementRuntime = {
         ...oldRuntime,
         client: replacementClient,
@@ -3439,9 +3440,14 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
           "stale runtime client must still be closed when requested",
         );
         assert.strictEqual(
+          replacementClient.isOpen,
+          true,
+          "replacement runtime client must remain open",
+        );
+        assert.strictEqual(
           replacementTransport.closed,
           false,
-          "replacement runtime client must remain open",
+          "replacement runtime transport must remain open",
         );
       } finally {
         clearTimeout(timer);
