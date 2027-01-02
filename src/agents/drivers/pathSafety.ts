@@ -326,6 +326,17 @@ export async function readFirstLineBounded(
 }
 
 /**
+ * Converts a `BigIntStats` nanosecond timestamp to milliseconds using exact
+ * quotient/remainder arithmetic matching Node's `Stats.mtimeMs` (`sec * 1e3 + ns / 1e6`).
+ */
+export function bigintNsToMs(ns: bigint): number {
+  return (
+    Number(ns / 1_000_000_000n) * 1_000 +
+    Number(ns % 1_000_000_000n) / 1_000_000
+  );
+}
+
+/**
  * Opens an existing regular non-symlink file with `O_RDONLY | O_NOFOLLOW` and
  * verifies `fstat()` `(dev, ino)` matches `lstat()` `(dev, ino)` to defend
  * against symlink swap races.
@@ -379,7 +390,7 @@ export async function openSafeRegularFile(
     return {
       fh,
       size,
-      mtimeMs: Number(fst.mtimeNs) / 1_000_000,
+      mtimeMs: bigintNsToMs(fst.mtimeNs),
       dev: fst.dev,
       ino: fst.ino,
     };
