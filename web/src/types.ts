@@ -85,6 +85,7 @@ export interface AgentInfo {
   cliVersion?: string;
   storagePath?: string;
   storageReadable: boolean;
+  storageMissing?: boolean;
   sessionCount: number;
   sessionCountCapped?: boolean;
   capabilities: AgentCapabilities;

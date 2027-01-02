@@ -4,7 +4,9 @@ import * as os from "os";
 import * as path from "path";
 
 import {
+  buildCliSpawnSpec,
   createCliVersionCache,
+  findExecutableOnWindowsPath,
   parseCliVersionOutput,
   probeCliVersion,
 } from "../../utils/cliSpawn";
@@ -184,5 +186,50 @@ suite("cliSpawn version probing", () => {
     releaseThird("1.0.0");
     assert.strictEqual(await staleInFlight, "1.0.0");
     assert.strictEqual(await racingCache(false), "2.0.0");
+  });
+
+  test("findExecutableOnWindowsPath handles quoted, padded, empty, and mixed-case PATH entries", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "am-win-path-"));
+    const quotedDir = path.join(tmpDir, "Program Files", "My CLI");
+    await fs.mkdir(quotedDir, { recursive: true });
+    const binPath = path.join(quotedDir, "agy.cmd");
+    await fs.writeFile(binPath, "@echo off\r\n", "utf8");
+
+    try {
+      // Mixed-case `pAtH` key, empty quotes `""`, whitespace padding, and quoted dir.
+      const found = findExecutableOnWindowsPath("agy", {
+        pAtH: ` "" ; ; "${quotedDir}" ;  `,
+      });
+      assert.strictEqual(found, binPath);
+
+      // Duplicate `PATH` (empty/partial) + `Path` (Windows native) must merge both keys
+      // both during discovery AND in the spawned child environment.
+      const mergedFound = findExecutableOnWindowsPath("agy", {
+        PATH: "",
+        Path: `"${quotedDir}"`,
+      });
+      assert.strictEqual(mergedFound, binPath);
+
+      const spec = buildCliSpawnSpec("agy", ["--version"], {
+        platform: "win32",
+        baseEnv: {
+          PATH: "C:\\first",
+          Path: `"${quotedDir}";C:\\first`,
+        },
+      });
+      const spawnedPathKeys = Object.keys(spec.env).filter(
+        (k) => k.toLowerCase() === "path",
+      );
+      assert.deepStrictEqual(spawnedPathKeys, ["PATH"]);
+      assert.strictEqual(spec.env.PATH, `C:\\first;${quotedDir}`);
+
+      // Empty quoted entries must not resolve relative binaries from cwd.
+      const cwdMiss = findExecutableOnWindowsPath("definitely-not-a-bin", {
+        Path: '"" ; "  " ; ;',
+      });
+      assert.strictEqual(cwdMiss, undefined);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

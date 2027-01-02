@@ -766,4 +766,258 @@ suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       driver.dispose();
     }
   });
+
+  test("isolates an unreadable oversized session across probe(), listSessions(), and live rescan while keeping healthy sessions visible", async () => {
+    const goodId = "11111111-1111-4111-8111-111111111111";
+    const badId = "22222222-2222-4222-8222-222222222222";
+    const goodDir = path.join(tmpDir, "session-state", goodId);
+    const badDir = path.join(tmpDir, "session-state", badId);
+    await fs.mkdir(goodDir, { recursive: true });
+    await fs.mkdir(badDir, { recursive: true });
+
+    await fs.writeFile(
+      path.join(goodDir, "workspace.yaml"),
+      `cwd: /repo/good\nname: Healthy Copilot\n`,
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(goodDir, "events.jsonl"),
+      `${JSON.stringify({
+        type: "user.message",
+        id: "u-good",
+        timestamp: "2026-12-10T04:00:00.000Z",
+        data: { content: "Hello healthy session" },
+      })}\n`,
+      "utf8",
+    );
+
+    await fs.writeFile(
+      path.join(badDir, "workspace.yaml"),
+      `cwd: /repo/bad\nname: Huge Copilot\n`,
+      "utf8",
+    );
+    // Exceed injected `maxUnreadBytes: 512` to simulate a multi-gigabyte file.
+    await fs.writeFile(
+      path.join(badDir, "events.jsonl"),
+      `${JSON.stringify({
+        type: "user.message",
+        id: "u-bad",
+        timestamp: "2026-12-10T04:00:05.000Z",
+        data: { content: "X".repeat(1024) },
+      })}\n`,
+      "utf8",
+    );
+
+    // Ensure badDir has a newer mtime so it is scanned FIRST in probe, listSessions, and rescan.
+    const nowSec = Date.now() / 1000;
+    await fs.utimes(
+      path.join(goodDir, "events.jsonl"),
+      nowSec - 10,
+      nowSec - 10,
+    );
+    await fs.utimes(path.join(badDir, "events.jsonl"), nowSec, nowSec);
+
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      pollIntervalMs: 30,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      tailerOptions: { maxUnreadBytes: 512 },
+    });
+
+    try {
+      const probe = await driver.probe();
+      assert.strictEqual(probe.installed, true);
+      assert.strictEqual(probe.storageReadable, true);
+      assert.strictEqual(probe.sessionCount, 1);
+      assert.ok(
+        probe.warnings.some((w) =>
+          w.includes("1 Copilot session could not be read"),
+        ),
+        `expected per-session warning, got: ${JSON.stringify(probe.warnings)}`,
+      );
+      assert.ok(
+        !probe.warnings.some((w) =>
+          w.includes("Unable to read Copilot session storage"),
+        ),
+      );
+
+      const sessions = await driver.listSessions(10);
+      assert.strictEqual(sessions.length, 1);
+      assert.strictEqual(sessions[0]?.nativeId, goodId);
+
+      // Rescan (WITHOUT calling watchSession on goodId, so only triggerRescan drives updates)
+      // must continue past `badId` (which sorts FIRST because it has the newer mtime)
+      // and emit a session_upsert delta for `goodId`.
+      const rescanDeltas: SessionDelta[] = [];
+      driver.startWatching(
+        (delta) => rescanDeltas.push(delta),
+        () => undefined,
+      );
+      await new Promise((r) => setTimeout(r, 120));
+      assert.ok(
+        rescanDeltas.some(
+          (d) => d.type === "session_upsert" && d.session?.nativeId === goodId,
+        ),
+        "expected initial triggerRescan to continue past newest failing session and emit healthy session",
+      );
+      rescanDeltas.length = 0;
+
+      await fs.appendFile(
+        path.join(goodDir, "events.jsonl"),
+        `${JSON.stringify({
+          type: "assistant.message",
+          id: "a-good",
+          timestamp: "2026-12-10T04:00:10.000Z",
+          data: {
+            messageId: "m-good",
+            content: "Still alive",
+            toolRequests: [],
+          },
+        })}\n`,
+        "utf8",
+      );
+      // Keep `badDir` strictly newer so `badId` remains ordered ahead of `goodId` in the rescan loop.
+      const afterAppendSec = Date.now() / 1000;
+      await fs.utimes(
+        path.join(badDir, "events.jsonl"),
+        afterAppendSec + 5,
+        afterAppendSec + 5,
+      );
+      await new Promise((r) => setTimeout(r, 150));
+      assert.ok(
+        rescanDeltas.some(
+          (d) => d.type === "session_upsert" && d.session?.nativeId === goodId,
+        ),
+        "expected subsequent triggerRescan to continue past failing session and emit update for healthy session",
+      );
+    } finally {
+      driver.dispose();
+    }
+
+    // D-02 driver-level check: a historical oversized line skipped BEFORE the managed
+    // runtime baseline keeps cursor verification & post-baseline task tracking working,
+    // while an oversized line skipped AFTER baseline flags `postBaselineSkippedLines`.
+    const skipHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "am-copilot-skip-"),
+    );
+    try {
+      const skipId = "33333333-3333-4333-8333-333333333333";
+      const skipDir = path.join(skipHome, "session-state", skipId);
+      await fs.mkdir(skipDir, { recursive: true });
+      await fs.writeFile(
+        path.join(skipDir, "workspace.yaml"),
+        `cwd: /repo/skip\nname: Skip Test\n`,
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(skipDir, "events.jsonl"),
+        `${JSON.stringify({
+          type: "user.message",
+          id: "u1",
+          timestamp: "2026-12-10T04:00:00.000Z",
+          data: { content: "Hi" },
+        })}\n${JSON.stringify({
+          type: "tool.execution_complete",
+          id: "huge-old",
+          timestamp: "2026-12-10T04:00:01.000Z",
+          data: {
+            toolCallId: "old",
+            success: true,
+            result: { content: "A".repeat(400) },
+          },
+        })}\n`,
+        "utf8",
+      );
+      const skipDriver = new CopilotDriver({
+        getCopilotHome: () => skipHome,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => false,
+        tailerOptions: { maxLineBytes: 256 },
+      });
+      try {
+        // Initialize runtime tracker over a file with a historical skipped line.
+        await (
+          skipDriver as unknown as {
+            initBackgroundRuntimeTracker(
+              id: string,
+              isNew: boolean,
+            ): Promise<void>;
+          }
+        ).initBackgroundRuntimeTracker(skipId, false);
+        const bgState = (
+          skipDriver as unknown as {
+            backgroundTrackers: Map<
+              string,
+              {
+                lastObservedLineCount: number;
+                baselineUnverified: boolean;
+                baselineSkippedLines?: number;
+                postBaselineSkippedLines: boolean;
+              }
+            >;
+          }
+        ).backgroundTrackers.get(skipId)!;
+        assert.strictEqual(bgState.baselineUnverified, false);
+        assert.strictEqual(bgState.lastObservedLineCount, 2);
+        assert.strictEqual(bgState.baselineSkippedLines, 1);
+        assert.strictEqual(bgState.postBaselineSkippedLines, false);
+
+        // Append a post-baseline oversized line and re-poll -> flags postBaselineSkippedLines.
+        await fs.appendFile(
+          path.join(skipDir, "events.jsonl"),
+          `${JSON.stringify({
+            type: "tool.execution_complete",
+            id: "huge-new",
+            timestamp: "2026-12-10T04:00:05.000Z",
+            data: {
+              toolCallId: "new",
+              success: true,
+              result: { content: "B".repeat(400) },
+            },
+          })}\n`,
+          "utf8",
+        );
+        const tail = (
+          skipDriver as unknown as {
+            activeTails: Map<string, unknown>;
+          }
+        ).activeTails.get(skipId)!;
+        // Simulate active runtime presence so pollTailInternal updates bgState.
+        (
+          skipDriver as unknown as {
+            managed: { hasRuntime: (id: string) => boolean };
+          }
+        ).managed.hasRuntime = () => true;
+        const polled = await (
+          skipDriver as unknown as {
+            pollTail(t: unknown, emit: boolean): Promise<boolean>;
+          }
+        ).pollTail(tail, false);
+        assert.strictEqual(polled, true);
+        assert.strictEqual(bgState.lastObservedLineCount, 3);
+        assert.strictEqual(bgState.postBaselineSkippedLines, true);
+      } finally {
+        skipDriver.dispose();
+      }
+    } finally {
+      await fs.rm(skipHome, { recursive: true, force: true });
+    }
+
+    // Fresh CLI install with missing session-state dir reports storageMissing: true and zero warnings.
+    const freshHome = path.join(tmpDir, "fresh-copilot-home");
+    const freshDriver = new CopilotDriver({
+      getCopilotHome: () => freshHome,
+      checkCliAvailable: async () => true,
+    });
+    try {
+      const freshProbe = await freshDriver.probe();
+      assert.strictEqual(freshProbe.installed, true);
+      assert.strictEqual(freshProbe.storageReadable, false);
+      assert.strictEqual(freshProbe.storageMissing, true);
+      assert.deepStrictEqual(freshProbe.warnings, []);
+    } finally {
+      freshDriver.dispose();
+    }
+  });
 });

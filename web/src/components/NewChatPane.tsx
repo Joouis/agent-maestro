@@ -4,8 +4,10 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowUp,
+  ChevronDown,
   Cpu,
   Gauge,
+  Info,
   Loader2,
   Shield,
 } from "lucide-react";
@@ -238,6 +240,34 @@ function pickInitialCwd(
   return "";
 }
 
+function formatUnavailableAgentReason(
+  id: AgentId,
+  info: AgentInfo | undefined,
+  isRemote: boolean,
+): string {
+  const { label, cliCommand } = AGENT_DISPLAY[id];
+  if (!info) {
+    return isRemote
+      ? "Not reported by that machine"
+      : "Not reported by this machine";
+  }
+  if (info.cliAvailable === false) {
+    const where = isRemote ? " on that machine" : "";
+    return `${label} CLI not found on PATH${where}. Install "${cliCommand}" to start new chats.`;
+  }
+  const nonStorageWarning = info.warnings.find(
+    (w) => !/session|storage|projects|directory/i.test(w),
+  );
+  if (nonStorageWarning) {
+    return nonStorageWarning;
+  }
+  if (info.warnings[0]) {
+    return info.warnings[0];
+  }
+  const where = isRemote ? " on that machine" : "";
+  return `${label} CLI ("${cliCommand}") is unavailable${where}.`;
+}
+
 export function NewChatPane({
   agents,
   endpoints = [],
@@ -445,6 +475,19 @@ export function NewChatPane({
   const eligibleAgentsCount = useMemo(
     () => agents.filter((a) => a.capabilities.createSession).length,
     [agents],
+  );
+  const isRemoteTarget = targetEndpointId !== "local";
+  const unavailableAgents = useMemo(() => {
+    if (agents.length === 0) {
+      return [];
+    }
+    return AGENT_ORDER.map((id) => ({
+      id,
+      info: agents.find((a) => a.id === id),
+    })).filter(({ info }) => info?.capabilities.createSession !== true);
+  }, [agents]);
+  const hasInstalledUnavailableAgent = unavailableAgents.some(
+    ({ info }) => info?.installed === true,
   );
   const activeAgentInfo = agents.find((a) => a.id === agentId);
   const agentCanCreate = Boolean(activeAgentInfo?.capabilities.createSession);
@@ -727,8 +770,19 @@ export function NewChatPane({
                   : "No agents on this machine are currently available for creating new chats."}
               </p>
               <p className="mt-1 text-[11px] opacity-90">
-                Check CLI installation paths and storage warnings in Environment
-                Doctor.
+                Podium starts new chats through each agent&apos;s CLI (
+                <code className="font-mono">codex</code>,{" "}
+                <code className="font-mono">claude</code>,{" "}
+                <code className="font-mono">copilot</code>, or{" "}
+                <code className="font-mono">agy</code>) on{" "}
+                <code className="font-mono">PATH</code>
+                {isRemoteTarget ? " on that machine" : ""}. Desktop apps alone
+                can be watched in the sidebar, but cannot start a new chat here.
+              </p>
+              <p className="mt-1 text-[11px] opacity-90">
+                Just installed a CLI? Quit VS Code completely and reopen it
+                {isRemoteTarget ? " on that machine" : ""} (Reload Window is not
+                enough), or check CLI paths and storage warnings in Doctor.
               </p>
               <button
                 type="button"
@@ -736,7 +790,7 @@ export function NewChatPane({
                 className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-amber-500"
               >
                 <Activity className="h-3.5 w-3.5" />
-                Open Environment Doctor
+                Open Doctor
               </button>
             </div>
           ) : (
@@ -744,20 +798,26 @@ export function NewChatPane({
               className={`${showMachinePicker ? "mt-3" : "mt-5"} w-full space-y-3 rounded-2xl border border-slate-200/90 bg-white/95 p-3.5 shadow-xs dark:border-slate-800 dark:bg-slate-900/90`}
             >
               <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
-                <span className="w-20 shrink-0 text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Agent
+                <span
+                  id="new-chat-agent-cli-label"
+                  className="w-20 shrink-0 text-xs font-medium text-slate-500 dark:text-slate-400"
+                >
+                  Agent CLI
                 </span>
                 <div
                   role="radiogroup"
-                  aria-label="Select agent"
+                  aria-labelledby="new-chat-agent-cli-label"
                   className="flex flex-wrap items-center gap-1.5"
                 >
                   {AGENT_ORDER.map((id) => {
                     const info = agents.find((a) => a.id === id);
                     const supported = info?.capabilities.createSession === true;
                     const active = agentId === id;
-                    const disabledReason =
-                      info?.warnings[0] ?? "CLI unavailable";
+                    const disabledReason = formatUnavailableAgentReason(
+                      id,
+                      info,
+                      isRemoteTarget,
+                    );
                     return (
                       <button
                         key={id}
@@ -788,8 +848,89 @@ export function NewChatPane({
 
               {!agentCanCreate && activeAgentInfo && (
                 <p className="text-[11px] text-amber-700 dark:text-amber-400">
-                  {activeAgentInfo.warnings[0] ?? "CLI unavailable"}
+                  {formatUnavailableAgentReason(
+                    agentId,
+                    activeAgentInfo,
+                    isRemoteTarget,
+                  )}
                 </p>
+              )}
+
+              {unavailableAgents.length > 0 && !targetUnavailable && (
+                <details
+                  data-testid="new-chat-unavailable-hint"
+                  className="group/hint rounded-xl border border-slate-200/80 bg-slate-50/70 px-2.5 py-1 text-[11px] text-slate-600 md:py-1.5 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-300"
+                >
+                  <summary className="flex min-h-11 cursor-pointer list-none items-center gap-1.5 py-1 font-medium text-slate-600 hover:text-slate-900 md:min-h-0 md:py-0.5 dark:text-slate-300 dark:hover:text-slate-100 [&::-webkit-details-marker]:hidden">
+                    <Info
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 text-slate-400 dark:text-slate-500"
+                    />
+                    <span className="min-w-0 flex-1">
+                      {unavailableAgents
+                        .map(({ id }) => AGENT_DISPLAY[id].label)
+                        .join(", ")}{" "}
+                      unavailable. Why?
+                    </span>
+                    <ChevronDown
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 text-slate-400 transition group-open/hint:rotate-180 dark:text-slate-500"
+                    />
+                  </summary>
+                  <div className="mt-1.5 space-y-2 border-t border-slate-200/70 pt-2 leading-relaxed md:mt-2 dark:border-slate-800">
+                    <p>
+                      Podium starts new chats through each agent&apos;s CLI
+                      {isRemoteTarget ? " on that machine" : ""}. You can view
+                      Desktop sessions without it, but the Desktop app alone
+                      can&apos;t start a chat here.
+                    </p>
+                    <ul className="space-y-1">
+                      {unavailableAgents.map(({ id, info }) => (
+                        <li key={id} className="break-words">
+                          <span className="font-medium text-slate-800 dark:text-slate-200">
+                            {AGENT_DISPLAY[id].label}:
+                          </span>{" "}
+                          {info?.cliAvailable === false ? (
+                            <>
+                              {AGENT_DISPLAY[id].label} CLI not found on{" "}
+                              <code className="font-mono">PATH</code>
+                              {isRemoteTarget ? " on that machine" : ""}.{" "}
+                              Install{" "}
+                              <code className="font-mono">
+                                {AGENT_DISPLAY[id].cliCommand}
+                              </code>{" "}
+                              to start new chats.
+                            </>
+                          ) : (
+                            formatUnavailableAgentReason(
+                              id,
+                              info,
+                              isRemoteTarget,
+                            )
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="text-slate-500 dark:text-slate-400">
+                      Just installed a CLI? Quit VS Code completely and reopen
+                      it{isRemoteTarget ? " on that machine" : ""} — Reload
+                      Window isn&apos;t enough.
+                    </p>
+                    {hasInstalledUnavailableAgent && (
+                      <button
+                        type="button"
+                        onClick={onOpenDoctorModal}
+                        className="inline-flex min-h-11 items-center gap-1.5 py-1 font-medium text-indigo-600 transition hover:text-indigo-500 md:min-h-0 md:py-0 dark:text-indigo-400 dark:hover:text-indigo-300"
+                      >
+                        <Activity
+                          aria-hidden="true"
+                          className="size-3.5 md:size-3"
+                        />
+                        Open Doctor
+                      </button>
+                    )}
+                  </div>
+                </details>
               )}
 
               <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">

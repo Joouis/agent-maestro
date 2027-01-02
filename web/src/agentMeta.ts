@@ -8,6 +8,7 @@ import type {
 
 export interface AgentDisplayMeta {
   label: string;
+  cliCommand: string;
   searchAliases: readonly string[];
 }
 
@@ -21,18 +22,22 @@ export const AGENT_ORDER: readonly AgentId[] = [
 export const AGENT_DISPLAY: Record<AgentId, AgentDisplayMeta> = {
   codex: {
     label: "Codex",
+    cliCommand: "codex",
     searchAliases: ["codex", "openai"],
   },
   claude: {
     label: "Claude",
+    cliCommand: "claude",
     searchAliases: ["claude", "claude code"],
   },
   copilot: {
     label: "Copilot",
+    cliCommand: "copilot",
     searchAliases: ["copilot", "github copilot"],
   },
   antigravity: {
     label: "Agy",
+    cliCommand: "agy",
     searchAliases: ["antigravity", "agy"],
   },
 };

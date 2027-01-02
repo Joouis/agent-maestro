@@ -131,9 +131,7 @@ describe("SessionSidebar", () => {
       onStartNewChat: vi.fn(),
       onOpenDoctorModal,
     });
-    fireEvent.click(
-      screen.getByRole("button", { name: "Open Environment Doctor" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Open Doctor" }));
     expect(onOpenDoctorModal).toHaveBeenCalledTimes(1);
   });
 
@@ -1015,25 +1013,81 @@ describe("SessionSidebar", () => {
     });
 
     // Uninstalled agent warnings must NOT trigger the Doctor warning indicator.
-    const cleanBtn = screen.getByRole("button", { name: "Environment Doctor" });
+    const cleanBtn = screen.getByRole("button", { name: "Doctor" });
     fireEvent.click(cleanBtn);
     expect(props.onOpenDoctorModal).toHaveBeenCalledTimes(1);
 
-    // Installed agent with warning switches accessible label & title to warnings detected.
+    // Installed agent with warning switches accessible label, amber color, and warning dot.
     rerenderWith({
       agents: [uninstalledWithWarn, installedWithWarn],
       podiumSettings: makeSettings("not_installed"),
     });
-    expect(
-      screen.getByRole("button", {
-        name: "Environment Doctor (warnings detected)",
-      }),
-    ).toBeTruthy();
+    const warnedBtn = screen.getByRole("button", {
+      name: "Doctor (warnings detected)",
+    });
+    expect(warnedBtn.className).toContain("text-amber-700");
+    expect(screen.getByTestId("doctor-warning-dot")).toBeTruthy();
+
+    // Update badge takes precedence over the corner dot while amber styling remains.
     rerenderWith({ agents: [installedWithWarn], updateAvailable: true });
     const flagged = screen.getByRole("button", {
-      name: "Environment Doctor (warnings detected, update available)",
+      name: "Doctor (warnings detected, update available)",
     });
-    expect(flagged.textContent).toContain("Warnings");
+    expect(flagged.className).toContain("text-amber-700");
+    expect(flagged.textContent).not.toContain("Warnings");
+    expect(screen.queryByTestId("doctor-warning-dot")).toBeNull();
+  });
+
+  it("renders a compact sidebar warning banner without raw filesystem paths and avoids duplicate Doctor CTAs", () => {
+    const codexWarn = makeAgent({
+      id: "codex",
+      installed: true,
+      cliAvailable: false,
+      capabilities: makeCapabilities({ createSession: false }),
+      warnings: [
+        "Codex sessions directory not readable at C:\\Users\\dev\\.codex\\sessions (EACCES)",
+        "Codex CLI not found on PATH — live watch only",
+      ],
+    });
+    const copilotWarn = makeAgent({
+      id: "copilot",
+      installed: true,
+      cliAvailable: true,
+      capabilities: makeCapabilities({ createSession: true }),
+      warnings: [
+        "2 Copilot sessions could not be read. See the Agent Maestro log.",
+      ],
+    });
+
+    // When zero agents can start a chat, the empty state already renders "Open Doctor",
+    // so the compact banner omits its inline Doctor button to avoid duplicate CTAs.
+    const { props, rerenderWith } = renderSidebar({
+      sessions: [],
+      agents: [codexWarn],
+      podiumSettings: makeSettings("not_installed"),
+    });
+    const singleBanner = screen.getByTestId("agent-warnings-banner");
+    expect(singleBanner.textContent).toContain("Codex needs attention");
+    expect(singleBanner.textContent).not.toContain("C:\\Users\\dev");
+    expect(singleBanner.querySelector("button")).toBeNull();
+    expect(screen.getByRole("button", { name: "Open Doctor" })).toBeTruthy();
+
+    // When at least one agent can start a chat, the empty state hides the large Doctor CTA
+    // and the banner exposes its compact "Doctor" button instead.
+    rerenderWith({
+      sessions: [],
+      agents: [codexWarn, copilotWarn],
+      podiumSettings: makeSettings("not_installed"),
+    });
+    const multiBanner = screen.getByTestId("agent-warnings-banner");
+    expect(multiBanner.textContent).toContain("2 agents need attention");
+    expect(multiBanner.textContent).toContain("Codex, Copilot");
+    expect(multiBanner.textContent).not.toContain("C:\\Users\\dev");
+    expect(screen.queryByRole("button", { name: "Open Doctor" })).toBeNull();
+    const bannerBtn = multiBanner.querySelector("button");
+    expect(bannerBtn?.textContent).toBe("Doctor");
+    fireEvent.click(bannerBtn!);
+    expect(props.onOpenDoctorModal).toHaveBeenCalledTimes(1);
   });
 
   const openRowMenuFor = (title: string) => {

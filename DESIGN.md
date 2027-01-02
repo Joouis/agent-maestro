@@ -226,7 +226,7 @@ The guide caps content at 672px. Five lines connect a computer and phone beside 
 
 ## Elevation & Depth
 
-Podium separates panes with thin borders. Pale indigo user bubbles use a subtle outline. The conversation uses a white or deep slate background. The composer has an opaque background, a fine outline and a soft shadow. Popovers sit above controls. [Environment Doctor](web/src/components/DoctorModal.tsx) uses a dimmed backdrop, a rounded dialog and a scrolling middle section. The setup guide connects steps with a vertical line. The website uses a blurred fixed header, flat navy sections and a subtle light behind the Podium capture.
+Podium separates panes with thin borders. Pale indigo user bubbles use a subtle outline. The conversation uses a white or deep slate background. The composer has an opaque background, a fine outline and a soft shadow. Popovers sit above controls. [Doctor](web/src/components/DoctorModal.tsx) uses a dimmed backdrop, a rounded dialog and a scrolling middle section. The setup guide connects steps with a vertical line. The website uses a blurred fixed header, flat navy sections and a subtle light behind the Podium capture.
 
 Motion also differs by surface. The pending reply border softens over three seconds when motion is allowed. During execution a 1.8s linear gradient sweeps across the current activity text. Keep icons, counts and the answer still. Reduced motion and forced colors use static text. Activity opens and closes without a height animation. Podium popovers enter over 110ms. The guide's checking spinner runs only when motion is allowed. The website keeps the [hero](website/src/components/landing/Hero.tsx) static. Visitors advance the screenshot walkthrough at their own pace.
 

@@ -255,6 +255,81 @@ describe("DoctorModal", () => {
     expect(screen.getByText("No local agents detected")).toBeTruthy();
   });
 
+  it("displays 'No sessions yet' with a healthy green dot when storageMissing is true", () => {
+    const freshCodex = makeAgent({
+      id: "codex",
+      displayName: "Codex",
+      installed: true,
+      cliAvailable: true,
+      cliVersion: "0.175.0",
+      storageReadable: false,
+      storageMissing: true,
+      sessionCount: 0,
+      warnings: [],
+    });
+
+    render(
+      <DoctorModal
+        open={true}
+        agents={[freshCodex]}
+        podiumSettings={null}
+        onClose={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    const summary = screen
+      .getByRole("region", { name: "Codex" })
+      .querySelector("summary")!;
+    expect(summary.textContent).toContain("No sessions yet");
+    expect(summary.textContent).not.toContain("Storage unreadable");
+    expect(summary.innerHTML).toContain("bg-emerald-500");
+    expect(summary.innerHTML).not.toContain("bg-amber-500");
+  });
+
+  it("opens directly on initialEndpointId when launched from a remote New Chat target", () => {
+    const remoteEp = {
+      id: "ep-win",
+      name: "Win Box",
+      baseUrl: "https://win.devtunnels.ms",
+      enabled: true,
+      hasApiKey: true,
+      status: "connected" as const,
+      createdAt: "2026-12-11T00:00:00.000Z",
+      updatedAt: "2026-12-11T00:00:00.000Z",
+    };
+    render(
+      <DoctorModal
+        open={true}
+        initialEndpointId="ep-win"
+        agents={[]}
+        endpoints={[remoteEp]}
+        agentsByEndpoint={{
+          "ep-win": [
+            makeAgent({
+              id: "copilot",
+              displayName: "GitHub Copilot",
+              installed: true,
+              cliAvailable: true,
+              storageReadable: true,
+              sessionCount: 3,
+              warnings: [],
+            }),
+          ],
+        }}
+        podiumSettings={null}
+        onClose={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    const winTab = screen.getByRole("tab", { name: /Win Box/i });
+    expect(winTab.getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("region", { name: "GitHub Copilot" })).toBeTruthy();
+  });
+
   it("handles Re-check loading, deduplicates clicks while in flight, recovers on success, and ignores stale rejection after close", async () => {
     let resolveFirst!: () => void;
     let rejectSecond!: (err: Error) => void;

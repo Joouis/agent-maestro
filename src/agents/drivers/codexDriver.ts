@@ -27,7 +27,11 @@ import {
 } from "../codexQuestionReply";
 import type { AgentDriver, ExternalReplyState, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
-import { JsonlTailer } from "../jsonlTailer";
+import {
+  JsonlTailLimitError,
+  JsonlTailer,
+  type JsonlTailerOptions,
+} from "../jsonlTailer";
 import { type TurnJournal, createJournalFactory } from "../turnJournal";
 import {
   type AgentCapabilities,
@@ -572,6 +576,8 @@ export interface CodexDriverOptions {
   createAppServerClient?: (
     options: CodexAppServerClientOptions,
   ) => CodexAppServerClient;
+  /** Optional `JsonlTailer` limits (for unit tests exercising oversized transcripts). */
+  tailerOptions?: JsonlTailerOptions;
 }
 
 interface CodexChildThreadState {
@@ -3798,6 +3804,8 @@ export class CodexDriver implements AgentDriver {
   private onSessionCb?: (delta: SessionDelta) => void;
   private onEventCb?: (nativeId: string, event: SessionStreamEvent) => void;
   private readonly dirWatchers = new Map<string, fs.FSWatcher>();
+  private readonly tailerOptions?: JsonlTailerOptions;
+  private readonly loggedTailErrors = new Set<string>();
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>();
   private fallbackPollTimer?: NodeJS.Timeout;
   private watchedDayKey = "";
@@ -3852,6 +3860,7 @@ export class CodexDriver implements AgentDriver {
     this.createClientFn =
       options.createAppServerClient ??
       ((opts) => new CodexAppServerClient(opts));
+    this.tailerOptions = options.tailerOptions;
     this.taskProjection.setOnChanged((nativeId, snapshot) => {
       this.onTaskStateChangedCb?.(nativeId, snapshot);
       this.notifyChildTaskSubscribers(nativeId, {
@@ -4869,7 +4878,7 @@ export class CodexDriver implements AgentDriver {
 
   private hasRolloutTurnContext(nativeId: string): boolean {
     const active = this.activeTails.get(nativeId);
-    if (active) {
+    if (active?.initialized) {
       return active.normalizer.meta.hasTurnContext;
     }
     const fp = this.idToPath.get(nativeId);
@@ -4884,7 +4893,7 @@ export class CodexDriver implements AgentDriver {
 
   private getRolloutDiskSize(nativeId: string): number {
     const active = this.activeTails.get(nativeId);
-    if (active) {
+    if (active?.initialized) {
       return active.lastSize;
     }
     const fp = this.idToPath.get(nativeId);
@@ -5274,7 +5283,7 @@ export class CodexDriver implements AgentDriver {
     }
     const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const active = this.activeTails.get(nativeId);
-    let base = active?.session;
+    let base = active?.initialized ? active.session : undefined;
     if (!base) {
       const filePath = this.idToPath.get(nativeId);
       if (filePath) {
@@ -5298,7 +5307,6 @@ export class CodexDriver implements AgentDriver {
   }
 
   async probe(options?: ProbeOptions): Promise<AgentInfo> {
-    const codexHome = this.getCodexHome();
     const sessionsRoot = this.getSessionsRoot();
     const warnings: string[] = [];
 
@@ -5307,20 +5315,15 @@ export class CodexDriver implements AgentDriver {
       ? this.getCliVersionCached(Boolean(options?.refresh))
       : Promise.resolve(undefined);
 
-    let homeExists = false;
-    try {
-      await fsPromises.access(codexHome, fs.constants.R_OK);
-      homeExists = true;
-    } catch {
-      homeExists = false;
-    }
-
     let storageReadable = false;
+    let storageMissing = false;
+    let storageReadError = false;
     let sessionCount = 0;
     let sessionCountCapped = false;
     try {
       const st = await fsPromises.stat(sessionsRoot);
       if (!st.isDirectory()) {
+        storageReadError = true;
         warnings.push(
           `Codex sessions path is not a directory at ${sessionsRoot}`,
         );
@@ -5333,28 +5336,42 @@ export class CodexDriver implements AgentDriver {
         );
         await fsPromises.readdir(sessionsRoot);
         storageReadable = true;
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        storageMissing = true;
+      } else {
+        storageReadError = true;
+        const reason = code
+          ? `${code}`
+          : err instanceof Error
+            ? err.message
+            : String(err);
+        warnings.push(
+          `Codex sessions directory not readable at ${sessionsRoot} (${reason})`,
+        );
+      }
+    }
+
+    if (storageReadable) {
+      try {
         const recent = await this.collectMainSessions(
           sessionsRoot,
           DEFAULT_LIST_LIMIT + 1,
         );
         sessionCount = Math.min(recent.size, DEFAULT_LIST_LIMIT);
         sessionCountCapped = recent.size > DEFAULT_LIST_LIMIT;
-      }
-    } catch {
-      storageReadable = false;
-      if (homeExists) {
-        warnings.push(
-          `Codex sessions directory not readable at ${sessionsRoot}`,
-        );
-      } else if (this.cliAvailable) {
-        warnings.push(`Codex directory not found at ${codexHome}`);
+      } catch (err) {
+        logger.debug("CodexDriver probe session count failed:", err);
       }
     }
 
+    const installed = this.cliAvailable || storageReadable || storageReadError;
     const crossOs = await this.isCrossOsHomeCanonical();
-    if (crossOs) {
+    if (crossOs && installed) {
       warnings.push(CROSS_OS_REASON);
-    } else if (!this.cliAvailable && (homeExists || storageReadable)) {
+    } else if (!this.cliAvailable && (storageReadable || storageReadError)) {
       warnings.push(CLI_MISSING_REASON);
     }
 
@@ -5362,11 +5379,12 @@ export class CodexDriver implements AgentDriver {
     return {
       id: "codex",
       displayName: "Codex",
-      installed: this.cliAvailable || homeExists || storageReadable,
+      installed,
       cliAvailable: this.cliAvailable,
       ...(cliVersion ? { cliVersion } : {}),
       storagePath: sessionsRoot,
       storageReadable,
+      ...(storageMissing ? { storageMissing: true } : {}),
       sessionCount,
       ...(sessionCountCapped ? { sessionCountCapped: true } : {}),
       capabilities:
@@ -5406,7 +5424,9 @@ export class CodexDriver implements AgentDriver {
       }
       const active = this.activeTails.get(nativeId);
       results.push(
-        this.decorateSession(active ? active.session : created.session),
+        this.decorateSession(
+          active?.initialized ? active.session : created.session,
+        ),
       );
     }
 
@@ -5476,8 +5496,9 @@ export class CodexDriver implements AgentDriver {
       if (runtime.mode !== "managed" || !parentNativeIds.has(parentId)) {
         continue;
       }
+      const activeParent = this.activeTails.get(parentId);
       const parentSession =
-        this.activeTails.get(parentId)?.session ??
+        (activeParent?.initialized ? activeParent.session : undefined) ??
         (this.idToPath.get(parentId)
           ? this.metaCache.get(this.idToPath.get(parentId)!)?.session
           : undefined);
@@ -6869,7 +6890,7 @@ export class CodexDriver implements AgentDriver {
 
     const indexedSource = await this.indexFileMetadata(sourcePath);
     const activeSource = this.activeTails.get(nativeId);
-    const sourceSession = activeSource
+    const sourceSession = activeSource?.initialized
       ? this.decorateSession(activeSource.session)
       : indexedSource
         ? this.decorateSession(indexedSource.session)
@@ -7419,7 +7440,7 @@ export class CodexDriver implements AgentDriver {
       if (isUnsupportedMethodError(error)) {
         return {
           blockedReason:
-            "This Codex CLI lacks reply support. Check the CLI in Environment Doctor.",
+            "This Codex CLI lacks reply support. Check the CLI in Doctor.",
         };
       }
       return unconfirmed;
@@ -9817,7 +9838,7 @@ export class CodexDriver implements AgentDriver {
     // hide them from connected live SSE viewers during a mid-turn rename).
     const active = this.activeTails.get(nativeId);
     let updated: UnifiedSession | undefined;
-    if (active) {
+    if (active?.initialized) {
       updated = this.decorateSession(active.session);
     } else {
       const indexed = await this.indexFileMetadata(filePath);
@@ -10443,6 +10464,7 @@ export class CodexDriver implements AgentDriver {
     this.queueChains.clear();
     this.queueRevisions.clear();
     this.interruptedQueueThreads.clear();
+    this.loggedTailErrors.clear();
 
     this.inFlightQueueStarts.clear();
     this.pendingInteractions.clear();
@@ -10785,7 +10807,7 @@ export class CodexDriver implements AgentDriver {
     );
     const activeBefore = this.activeTails.get(nativeId);
     let currentSnap: UnifiedSession | undefined;
-    if (activeBefore) {
+    if (activeBefore?.initialized) {
       currentSnap = this.decorateSession(activeBefore.session);
     } else if (filePath) {
       const indexedBefore = await this.indexFileMetadata(filePath);
@@ -11199,7 +11221,7 @@ export class CodexDriver implements AgentDriver {
 
     const active = this.activeTails.get(nativeId);
     let updated: UnifiedSession | undefined;
-    if (active) {
+    if (active?.initialized) {
       updated = this.decorateSession(active.session);
     } else if (filePath) {
       const indexed = await this.indexFileMetadata(filePath);
@@ -12902,7 +12924,13 @@ export class CodexDriver implements AgentDriver {
     if (!runtime.unpersistedSettings) {
       return;
     }
-    const diskConfig = this.activeTails.get(runtime.nativeId)?.session.config;
+    const activeForConfig = this.activeTails.get(runtime.nativeId);
+    const diskConfig = activeForConfig?.initialized
+      ? activeForConfig.session.config
+      : this.idToPath.get(runtime.nativeId)
+        ? this.metaCache.get(this.idToPath.get(runtime.nativeId)!)?.session
+            .config
+        : undefined;
     const carry: SessionConfig = {};
     if (
       runtime.unpersistedSettings.model &&
@@ -13543,7 +13571,7 @@ export class CodexDriver implements AgentDriver {
 
       const nowIso = new Date(this.now()).toISOString();
       const normalizer = new CodexRolloutNormalizer(nativeId, nowIso);
-      const tailer = new JsonlTailer(filePath);
+      const tailer = new JsonlTailer(filePath, this.tailerOptions);
       const state: ActiveTailState = {
         filePath,
         nativeId,
@@ -13652,16 +13680,31 @@ export class CodexDriver implements AgentDriver {
         const restored =
           retry && (await this.restoreHistory(state, filePath, retry.header));
         const tailer =
-          switched || restored ? new JsonlTailer(filePath) : state.tailer;
+          switched || restored
+            ? new JsonlTailer(filePath, this.tailerOptions)
+            : state.tailer;
         let result;
         try {
           result = await tailer.readNewLines();
+          this.loggedTailErrors.delete(state.nativeId);
         } catch (error) {
           if (retry && restored) {
             retry.at = this.now() + retry.delay;
           }
           state.pendingEmit = false;
-          logger.debug("Failed to tail Codex rollout " + filePath, error);
+          if (error instanceof JsonlTailLimitError) {
+            if (!this.loggedTailErrors.has(state.nativeId)) {
+              this.loggedTailErrors.add(state.nativeId);
+              logger.warn(
+                `CodexDriver skipped oversized rollout ${filePath}:`,
+                error,
+              );
+            } else {
+              logger.debug("Failed to tail Codex rollout " + filePath, error);
+            }
+          } else {
+            logger.debug("Failed to tail Codex rollout " + filePath, error);
+          }
           return;
         }
         const header = result.lines[0];

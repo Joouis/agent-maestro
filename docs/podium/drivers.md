@@ -13,7 +13,7 @@ An idle conversation can still have a live writer. Reading its history requires 
 | [GitHub Copilot](#github-copilot)   | Send, approve, answer and cancel via ACP                      | An authorized CLI or Desktop connector can accept an idle reply in the original session.                                    | [Has this client reported idle and kept a poll open?](#copilot-external-replies) |
 | [Antigravity CLI](#antigravity-cli) | Send, approve, answer single questions and cancel through ACP | Watch the external session. Wait for release to resume, or fork eligible history.                                           | [Is there an active owner and a usable working directory?](#antigravity-cli)     |
 
-All four support discovery, live history, New Chat, Fork and native Delete when the required native storage, client and workspace are available (Claude Code and Copilot CLI also allow local deletion when their CLI is absent; Antigravity CLI requires the default home directory). Codex, Claude Code and Copilot CLI support rename. Available models, effort levels and permission modes depend on the runtime. [Environment Doctor](../../web/src/components/DoctorModal.tsx) reports host capabilities. A selected session can expose fewer actions.
+All four support discovery, live history, New Chat, Fork and native Delete when the required native storage, client and workspace are available (Claude Code and Copilot CLI also allow local deletion when their CLI is absent; Antigravity CLI requires the default home directory). Codex, Claude Code and Copilot CLI support rename. Available models, effort levels and permission modes depend on the runtime. [Doctor](../../web/src/components/DoctorModal.tsx) reports host capabilities. A selected session can expose fewer actions.
 
 ## Recorded interactions
 
@@ -67,7 +67,7 @@ A goal update can precede `task_started` and the only user-facing copy can be an
 
 ### Codex external replies
 
-Check **Environment Doctor → Codex** on the owning machine first. Even for Codex Desktop, AM needs a discoverable `codex` CLI to run the queue checks. If Doctor reports **CLI not on PATH**, make the CLI available to VS Code and use the refresh icon in Doctor. Readable history alone cannot enable sending.
+Check **Doctor → Codex** on the owning machine first. Even for Codex Desktop, AM needs a discoverable `codex` CLI to run the queue checks. If Doctor reports **CLI not on PATH**, make the CLI available to VS Code and use the refresh icon in Doctor. Readable history alone cannot enable sending.
 
 The [macOS path](../../src/agents/drivers/codexExternalReply.ts) distinguishes an interactive terminal writer or supported Desktop process from a generic app-server or automated run. It checks the selected thread without resuming it. For an ordinary message, the latest identifiable start in the rollout tail must have matching completion evidence. A delayed completion for an older turn cannot qualify the current one.
 
@@ -133,7 +133,7 @@ The 1.0.124 ACP server held `inuse.<pid>.lock` during ACP load. A second load co
 
 The optional [user extension](../../assets/copilot/extension.mjs) and [AM connector](../../src/agents/copilotConnector.ts) operate independently of managed ACP. Desktop can receive replies without a CLI executable. Installation alone says nothing about a particular session's readiness.
 
-- CLI and Desktop can share one installation under the same Copilot home. Each original client must authorize and load it. [Environment Doctor](../../README.md#copilot-external-replies) installs or repairs AM-owned files locally. Repair rotates the separate connector credential. Removal revokes access and preserves unrelated files and user preferences.
+- CLI and Desktop can share one installation under the same Copilot home. Each original client must authorize and load it. [Doctor](../../README.md#copilot-external-replies) installs or repairs AM-owned files locally. Repair rotates the separate connector credential. Removal revokes access and preserves unrelated files and user preferences.
 - The extension calls `joinSession()`. A `session.idle` event establishes a fresh observation. Input, new work, permission requests, aborts or shutdown invalidate it. A live poll binds the observation to the home, session, owner process and connection. A late poll from the previous connection cannot displace a replacement.
 - On receipt of a matching command the extension calls `session.send` with `mode: "enqueue"` once. The [SDK receipt](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/steering-and-queueing) returns through the local connector. A disconnected connector gives no evidence that the native writer released the session.
 

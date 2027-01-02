@@ -862,8 +862,8 @@ export function SessionSidebar({
     }
   }, [filtered, editingSessionId, renameSaving, renameError]);
 
-  const warnings = useMemo(
-    () => agents.filter((a) => a.installed).flatMap((a) => a.warnings),
+  const warningAgents = useMemo(
+    () => agents.filter((a) => a.installed && a.warnings.length > 0),
     [agents],
   );
   const doctorHasWarnings = useMemo(
@@ -880,6 +880,13 @@ export function SessionSidebar({
     () => agents.filter((a) => a.installed).length,
     [agents],
   );
+  const showEmptyDoctorCta =
+    !loading &&
+    sessions.length === 0 &&
+    !query.trim() &&
+    selectedAgent === "all" &&
+    selectedEndpointFilter === "all" &&
+    !canStartChat;
 
   const handleToggleAway = async (nextAwayMode: boolean) => {
     const startEpoch = awaySettingsEpochRef.current;
@@ -2217,11 +2224,39 @@ export function SessionSidebar({
           </div>
         )}
 
-        {warnings.length > 0 && sessions.length === 0 && (
-          <div className="mb-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
-            {warnings.map((w, idx) => (
-              <p key={`${idx}-${w}`}>{w}</p>
-            ))}
+        {warningAgents.length > 0 && sessions.length === 0 && (
+          <div
+            role="status"
+            data-testid="agent-warnings-banner"
+            className="mb-2 flex items-start justify-between gap-2 rounded-xl border border-amber-200/90 bg-amber-50/90 px-2.5 py-2 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200"
+          >
+            <div className="flex min-w-0 items-start gap-1.5">
+              <AlertTriangle
+                aria-hidden="true"
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+              />
+              <div className="min-w-0">
+                <p className="font-medium leading-snug">
+                  {warningAgents.length === 1
+                    ? `${AGENT_DISPLAY[warningAgents[0].id].label} needs attention`
+                    : `${warningAgents.length} agents need attention`}
+                </p>
+                <p className="mt-0.5 text-[10.5px] opacity-90">
+                  {warningAgents.length === 1
+                    ? "Check CLI and storage details in Doctor."
+                    : `${warningAgents.map((a) => AGENT_DISPLAY[a.id].label).join(", ")} · details in Doctor.`}
+                </p>
+              </div>
+            </div>
+            {!showEmptyDoctorCta && (
+              <button
+                type="button"
+                onClick={onOpenDoctorModal}
+                className="inline-flex min-h-11 shrink-0 items-center rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 transition hover:bg-amber-100 md:min-h-0 md:px-2 md:py-0.5 md:text-[10.5px] dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:hover:bg-amber-900/60"
+              >
+                Doctor
+              </button>
+            )}
           </div>
         )}
 
@@ -2311,14 +2346,14 @@ export function SessionSidebar({
                       New chat
                     </button>
                   ) : (
-                    !canStartChat && (
+                    showEmptyDoctorCta && (
                       <button
                         type="button"
                         onClick={onOpenDoctorModal}
                         className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl border border-slate-300 px-4 text-sm font-medium dark:border-slate-600"
                       >
                         <Activity className="size-4" />
-                        Open Environment Doctor
+                        Open Doctor
                       </button>
                     )
                   )}
@@ -2412,46 +2447,39 @@ export function SessionSidebar({
           onClick={onOpenDoctorModal}
           title={
             doctorLabel
-              ? `Environment Doctor — ${doctorLabel}`
-              : "Environment Doctor"
+              ? `Doctor — ${doctorLabel}`
+              : "Doctor: check agent CLIs, storage, and connections"
           }
-          aria-label={
-            doctorLabel
-              ? `Environment Doctor (${doctorLabel})`
-              : "Environment Doctor"
-          }
-          className="inline-flex min-h-11 min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+          aria-label={doctorLabel ? `Doctor (${doctorLabel})` : "Doctor"}
+          className={`inline-flex min-h-11 min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition ${
+            doctorHasWarnings
+              ? "text-amber-700 hover:bg-amber-50 hover:text-amber-900 dark:text-amber-400 dark:hover:bg-amber-950/50 dark:hover:text-amber-200"
+              : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+          }`}
         >
           <span className="flex min-w-0 items-center gap-1.5">
             <span className="relative shrink-0" aria-hidden="true">
               <Activity className="size-3.5" />
-              {updateAvailable && (
+              {updateAvailable ? (
                 <ArrowUp
                   strokeWidth={3}
                   className="absolute -top-1.5 -right-1 size-3 rounded-full bg-indigo-600 p-px text-white ring-1 ring-white dark:ring-slate-900"
                 />
-              )}
-            </span>
-            <span className="truncate">Environment Doctor</span>
-          </span>
-          <span className="flex shrink-0 items-center gap-1 text-xs">
-            {doctorHasWarnings ? (
-              <>
+              ) : doctorHasWarnings ? (
                 <span
-                  aria-hidden="true"
-                  className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                  data-testid="doctor-warning-dot"
+                  className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-amber-500 ring-1 ring-white dark:ring-slate-900"
                 />
-                <span className="text-amber-700 dark:text-amber-400">
-                  Warnings
-                </span>
-              </>
-            ) : installedAgentCount > 0 ? (
-              <span className="text-slate-400 dark:text-slate-500">
-                {installedAgentCount}{" "}
-                {installedAgentCount === 1 ? "agent" : "agents"}
-              </span>
-            ) : null}
+              ) : null}
+            </span>
+            <span className="truncate">Doctor</span>
           </span>
+          {!doctorHasWarnings && installedAgentCount > 0 && (
+            <span className="shrink-0 text-xs text-slate-400 dark:text-slate-500">
+              {installedAgentCount}{" "}
+              {installedAgentCount === 1 ? "agent" : "agents"}
+            </span>
+          )}
         </button>
 
         {onOpenEndpointsModal && (
@@ -2461,19 +2489,22 @@ export function SessionSidebar({
             onClick={onOpenEndpointsModal}
             title={
               enabledEndpoints.length > 0
-                ? `Manage remote Agent Maestro endpoints (${onlineEndpointCount}/${enabledEndpoints.length} online)`
-                : "Manage remote Agent Maestro endpoints"
+                ? `Endpoints — manage remote Agent Maestro hosts (${onlineEndpointCount}/${enabledEndpoints.length} online)`
+                : "Endpoints — manage remote Agent Maestro hosts"
             }
             aria-label="Manage remote Agent Maestro endpoints"
-            className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+            className={`relative inline-flex min-h-11 shrink-0 items-center justify-center rounded-lg text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 ${
+              enabledEndpoints.length > 0
+                ? "gap-1.5 px-2 py-1"
+                : "size-11 p-1.5"
+            }`}
           >
             <Server className="size-4 shrink-0" />
-            <span>Endpoints</span>
             {actionRequiredEndpoints.length > 0 && (
               <span
                 data-testid="endpoints-attention-dot"
                 aria-hidden="true"
-                className="h-1.5 w-1.5 rounded-full bg-red-500"
+                className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-red-500 ring-1 ring-white dark:ring-slate-900"
               />
             )}
             {enabledEndpoints.length > 0 && (

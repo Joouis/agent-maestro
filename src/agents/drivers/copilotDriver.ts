@@ -29,7 +29,7 @@ import type { CopilotConnector } from "../copilotConnector";
 import { copilotQuestionAnswers, readCopilotForm } from "../copilotQuestions";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
-import { JsonlTailer } from "../jsonlTailer";
+import { JsonlTailer, type JsonlTailerOptions } from "../jsonlTailer";
 import {
   TurnJournal,
   createJournalFactory,
@@ -365,6 +365,8 @@ export interface CopilotDriverOptions {
   permissionCorrelationDelayMs?: number;
   /** Override bounded subagent permission correlation retry attempts (default 3; for unit tests). */
   permissionCorrelationRetries?: number;
+  /** Optional `JsonlTailer` limits (for unit tests exercising oversized transcripts). */
+  tailerOptions?: JsonlTailerOptions;
 }
 
 interface CopilotSharedCatalog {
@@ -488,6 +490,10 @@ interface CopilotBackgroundRuntimeState {
   lastObservedFileId?: { dev: number; ino: number };
   /** True when the initial disk baseline poll failed on a non-empty `events.jsonl` or a replacement could not verify its boundary. */
   baselineUnverified: boolean;
+  /** Number of oversized lines skipped by the tailer when this runtime's baseline was established (undefined if baseline was never cleanly established). */
+  baselineSkippedLines?: number;
+  /** True if any oversized line was skipped AFTER this runtime's baseline (requires explicit confirmation before Delete without breaking cursor/floor tracking). */
+  postBaselineSkippedLines: boolean;
   /** Maps Copilot `task` toolCallId -> tracker key (`sub-<agentId>` once reconciled, or `sub-call-<toolCallId>`). */
   subagentKeyByToolCallId: Map<string, string>;
   /** Maps Copilot `agentId` -> latest `toolCallId` when learned from `subagent.started`. */
@@ -2445,6 +2451,8 @@ export class CopilotDriver implements AgentDriver {
   ) => AcpTransport;
   private readonly permissionCorrelationDelayMs: number;
   private readonly permissionCorrelationRetries: number;
+  private readonly tailerOptions?: JsonlTailerOptions;
+  private readonly loggedSnapshotErrors = new Set<string>();
   private readonly managed: AcpManagedSessionController;
 
   private readonly activeTails = new Map<string, CopilotSessionTail>();
@@ -2563,6 +2571,7 @@ export class CopilotDriver implements AgentDriver {
     this.permissionCorrelationRetries =
       options.permissionCorrelationRetries ??
       COPILOT_PERMISSION_CORRELATION_RETRIES;
+    this.tailerOptions = options.tailerOptions;
 
     this.managed = new AcpManagedSessionController({
       agentId: "copilot",
@@ -2579,7 +2588,7 @@ export class CopilotDriver implements AgentDriver {
         const lock = await this.inspectExternalLock(nativeId);
         if (lock.busy) {
           this.clearElevatedPendingOnExternalLock(nativeId);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("externalLock", nativeId);
           throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
         }
       },
@@ -2688,7 +2697,7 @@ export class CopilotDriver implements AgentDriver {
         const postLoadLock = await this.inspectExternalLock(nativeId);
         if (postLoadLock.busy) {
           this.clearElevatedPendingOnExternalLock(nativeId);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("afterLoad", nativeId);
           throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
         }
 
@@ -2751,7 +2760,7 @@ export class CopilotDriver implements AgentDriver {
             }
             await this.pollSessionTail(nativeId, true).catch(() => undefined);
             this.lastEmittedState.delete(nativeId);
-            void this.emitSessionUpdate(nativeId);
+            this.emitSessionUpdateSafely("afterLoad", nativeId);
             if (error instanceof AgentControlError) {
               throw error;
             }
@@ -2801,7 +2810,7 @@ export class CopilotDriver implements AgentDriver {
           const preCommitLock = await this.inspectExternalLock(nativeId);
           if (preCommitLock.busy) {
             this.clearElevatedPendingOnExternalLock(nativeId);
-            void this.emitSessionUpdate(nativeId);
+            this.emitSessionUpdateSafely("afterLoad", nativeId);
             throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
           }
           try {
@@ -2818,7 +2827,7 @@ export class CopilotDriver implements AgentDriver {
             this.acpConfigBySession.delete(nativeId);
             await this.pollSessionTail(nativeId, true).catch(() => undefined);
             this.lastEmittedState.delete(nativeId);
-            void this.emitSessionUpdate(nativeId);
+            this.emitSessionUpdateSafely("afterLoad", nativeId);
             if (persistErr instanceof AgentControlError) {
               throw persistErr;
             }
@@ -3252,7 +3261,7 @@ export class CopilotDriver implements AgentDriver {
             await this.pollSessionTail(nativeId, true).catch(() => undefined);
           }
           this.lastEmittedState.delete(nativeId);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("beforePrompt", nativeId);
           if (error instanceof AgentControlError) {
             throw error;
           }
@@ -3811,6 +3820,35 @@ export class CopilotDriver implements AgentDriver {
     return this.managed.hasForegroundTurn(nativeId);
   }
 
+  private logSessionReadError(
+    context: string,
+    nativeId: string,
+    err: unknown,
+  ): void {
+    const key = `${context}:${nativeId}`;
+    const msg = `CopilotDriver ${context} failed for session ${nativeId}:`;
+    if (!this.loggedSnapshotErrors.has(key)) {
+      this.loggedSnapshotErrors.add(key);
+      logger.warn(msg, err);
+    } else {
+      logger.debug(msg, err);
+    }
+  }
+
+  private async safeBuildSessionSnapshot(
+    nativeId: string,
+    context: string,
+  ): Promise<{ session?: UnifiedSession; failed: boolean }> {
+    try {
+      const session = await this.buildSessionSnapshot(nativeId);
+      this.loggedSnapshotErrors.delete(`${context}:${nativeId}`);
+      return { session, failed: false };
+    } catch (err) {
+      this.logSessionReadError(context, nativeId, err);
+      return { failed: true };
+    }
+  }
+
   async probe(options?: ProbeOptions): Promise<AgentInfo> {
     const copilotHome = this.getCopilotHome();
     const sessionStateDir = path.join(copilotHome, "session-state");
@@ -3822,8 +3860,12 @@ export class CopilotDriver implements AgentDriver {
 
     const warnings: string[] = [];
     let storageReadable = false;
+    let storageMissing = false;
     let storageReadError = false;
     let sessionCount = 0;
+    let sessionCountCapped = false;
+    let dirs: Array<{ nativeId: string; eventsPath: string; mtimeMs: number }> =
+      [];
 
     try {
       const st = await fsPromises.stat(sessionStateDir);
@@ -3837,27 +3879,43 @@ export class CopilotDriver implements AgentDriver {
           sessionStateDir,
           fs.constants.R_OK | fs.constants.X_OK,
         );
-        const dirs = await this.discoverSessionDirs(true);
+        dirs = await this.discoverSessionDirs(true);
         storageReadable = true;
-        let validCount = 0;
-        for (const dir of dirs) {
-          if (await this.buildSessionSnapshot(dir.nativeId)) {
-            validCount++;
-          }
-        }
-        sessionCount = validCount;
       }
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        storageMissing = true;
+      } else {
         storageReadError = true;
         warnings.push(
           `Unable to read Copilot session storage (${sessionStateDir}): ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
-      } else if (cliAvailable) {
+      }
+    }
+
+    if (storageReadable) {
+      const PROBE_SCAN_CAP = 50;
+      let validCount = 0;
+      let failedCount = 0;
+      for (const dir of dirs) {
+        const res = await this.safeBuildSessionSnapshot(dir.nativeId, "probe");
+        if (res.failed) {
+          failedCount++;
+        } else if (res.session) {
+          validCount++;
+          if (validCount > PROBE_SCAN_CAP) {
+            sessionCountCapped = true;
+            break;
+          }
+        }
+      }
+      sessionCount = Math.min(validCount, PROBE_SCAN_CAP);
+      if (failedCount > 0) {
         warnings.push(
-          `Copilot session storage directory not found at ${sessionStateDir}`,
+          `${failedCount} Copilot ${failedCount === 1 ? "session" : "sessions"} could not be read. See the Agent Maestro log.`,
         );
       }
     }
@@ -3880,7 +3938,9 @@ export class CopilotDriver implements AgentDriver {
       ...(cliVersion ? { cliVersion } : {}),
       storagePath: sessionStateDir,
       storageReadable,
+      ...(storageMissing ? { storageMissing: true } : {}),
       sessionCount,
+      ...(sessionCountCapped ? { sessionCountCapped: true } : {}),
       capabilities: canControl
         ? {
             ...DISCOVERED_COPILOT_CAPABILITIES,
@@ -3905,7 +3965,10 @@ export class CopilotDriver implements AgentDriver {
       if (sessions.length >= boundedLimit) {
         break;
       }
-      const session = await this.buildSessionSnapshot(dir.nativeId);
+      const { session } = await this.safeBuildSessionSnapshot(
+        dir.nativeId,
+        "listSessions",
+      );
       if (session) {
         sessions.push(session);
         seenIds.add(dir.nativeId);
@@ -3916,7 +3979,10 @@ export class CopilotDriver implements AgentDriver {
       if (seenIds.has(nativeId)) {
         continue;
       }
-      const session = await this.buildSessionSnapshot(nativeId);
+      const { session } = await this.safeBuildSessionSnapshot(
+        nativeId,
+        "listSessions",
+      );
       if (session) {
         sessions.push(session);
         seenIds.add(nativeId);
@@ -4081,7 +4147,7 @@ export class CopilotDriver implements AgentDriver {
       taskId,
       target: { ...target },
       eventsPath,
-      tailer: new JsonlTailer(eventsPath),
+      tailer: new JsonlTailer(eventsPath, this.tailerOptions),
       normalizer: createCopilotNormalizerState(),
       journal: new TurnJournal((outcome) => {
         for (const listener of Array.from(tail.listeners)) {
@@ -5663,7 +5729,7 @@ export class CopilotDriver implements AgentDriver {
         this.sendAdmissions.delete(nativeId);
         if (!this.disposed) {
           this.managed.rescheduleIdleRelease(nativeId, false);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("sendMessage", nativeId);
         }
       } else {
         this.sendAdmissions.set(nativeId, remaining);
@@ -6271,7 +6337,9 @@ export class CopilotDriver implements AgentDriver {
         );
       }
       const baselineUnverified =
-        this.backgroundTrackers.get(nativeId)?.baselineUnverified === true;
+        this.backgroundTrackers.get(nativeId)?.baselineUnverified === true ||
+        this.backgroundTrackers.get(nativeId)?.postBaselineSkippedLines ===
+          true;
       if (
         ((hasDiskEvents && !polled) || baselineUnverified) &&
         !options?.confirmBackgroundStop
@@ -6745,7 +6813,7 @@ export class CopilotDriver implements AgentDriver {
       }
       const externalLock = await this.inspectExternalLock(nativeId);
       if (externalLock.busy) {
-        void this.emitSessionUpdate(nativeId);
+        this.emitSessionUpdateSafely("renameSession", nativeId);
         throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
       }
     };
@@ -6927,11 +6995,15 @@ export class CopilotDriver implements AgentDriver {
     }
     this.viewedNativeIds.add(nativeId);
     if (this.watching) {
-      void this.ensureTail(nativeId).then((tail) => {
-        if (tail) {
-          void this.pollTail(tail, true);
-        }
-      });
+      void this.ensureTail(nativeId)
+        .then((tail) => {
+          if (tail) {
+            return this.pollTail(tail, true);
+          }
+        })
+        .catch((err) => {
+          this.logSessionReadError("watchSession", nativeId, err);
+        });
     }
   }
 
@@ -6953,9 +7025,13 @@ export class CopilotDriver implements AgentDriver {
     this.watchingSince = Date.now();
     this.ensureSessionStateWatcher();
 
-    void this.triggerRescan();
+    void this.triggerRescan().catch((err) => {
+      logger.debug("CopilotDriver rescan error:", err);
+    });
     this.pollTimer = setInterval(() => {
-      void this.triggerRescan();
+      void this.triggerRescan().catch((err) => {
+        logger.debug("CopilotDriver rescan error:", err);
+      });
     }, this.pollIntervalMs);
     this.pollTimer.unref();
   }
@@ -6968,7 +7044,9 @@ export class CopilotDriver implements AgentDriver {
     try {
       if (fs.existsSync(sessionStateDir)) {
         this.dirWatcher = fs.watch(sessionStateDir, () => {
-          void this.triggerRescan();
+          void this.triggerRescan().catch((err) => {
+            logger.debug("CopilotDriver rescan error:", err);
+          });
         });
         this.dirWatcher.on("error", (err) => {
           logger.debug("CopilotDriver directory watcher error:", err);
@@ -7033,6 +7111,7 @@ export class CopilotDriver implements AgentDriver {
     }
     this.taskProjection.clear();
     this.latestAcpCatalog = undefined;
+    this.loggedSnapshotErrors.clear();
     this.stopWatching();
   }
 
@@ -7086,7 +7165,7 @@ export class CopilotDriver implements AgentDriver {
       });
       if (this.applyParsedCopilotConfigState(nativeId, parsed, false)) {
         if (emitUpdate) {
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("configUpdate", nativeId);
         }
       }
     }
@@ -7629,7 +7708,7 @@ export class CopilotDriver implements AgentDriver {
     if (externalLock.busy) {
       this.managed.retireIdleForExternalLock(nativeId);
       this.clearElevatedPendingOnExternalLock(nativeId);
-      void this.emitSessionUpdate(nativeId);
+      this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
       throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
     }
 
@@ -7734,7 +7813,7 @@ export class CopilotDriver implements AgentDriver {
           });
           await this.pollSessionTail(nativeId, true).catch(() => undefined);
           this.lastEmittedState.delete(nativeId);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
         }
         if (ambiguousPermTimeout && preRequestPerm === "off") {
           const revision = this.getCopilotIdleRevision(nativeId);
@@ -7742,7 +7821,7 @@ export class CopilotDriver implements AgentDriver {
             permissionMode: "off",
           });
           this.lastEmittedState.delete(nativeId);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
         }
         if (error instanceof AgentControlError) {
           throw error;
@@ -7781,7 +7860,7 @@ export class CopilotDriver implements AgentDriver {
           this.managed.retireIdleForExternalLock(nativeId);
           this.clearElevatedPendingOnExternalLock(nativeId);
           this.lastEmittedState.delete(nativeId);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
           throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
         }
         const expectedLivePerm = appliedLive.permissionMode;
@@ -7805,7 +7884,7 @@ export class CopilotDriver implements AgentDriver {
               this.pendingConfigOverrides.set(nativeId, nextPending);
             }
             this.lastEmittedState.delete(nativeId);
-            void this.emitSessionUpdate(nativeId);
+            this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
             throw new AgentControlError(
               "unsupported",
               `Copilot permission mode reverted to "${finalPerm ?? "unknown"}" (expected "${expectedLivePerm}")`,
@@ -7861,7 +7940,7 @@ export class CopilotDriver implements AgentDriver {
           this.managed.retireIdleForExternalLock(nativeId);
           this.clearElevatedPendingOnExternalLock(nativeId);
           this.lastEmittedState.delete(nativeId);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
           throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
         }
         await this.persistPreTurnForkModeIfNeeded(
@@ -8106,7 +8185,7 @@ export class CopilotDriver implements AgentDriver {
         nativeId,
         sessionDir,
         eventsPath,
-        tailer: new JsonlTailer(eventsPath),
+        tailer: new JsonlTailer(eventsPath, this.tailerOptions),
         normalizer: createCopilotNormalizerState(),
         journal: this.attachJournal(nativeId),
         events: [],
@@ -8247,6 +8326,7 @@ export class CopilotDriver implements AgentDriver {
         // emitted by it; fail closed on unconfirmed Delete while still
         // reconciling terminal notices and newly launched records from line 1.
         bgState.baselineUnverified = true;
+        bgState.baselineSkippedLines = undefined;
         bgState.lastObservedLineCount = 0;
       }
       const isRepopulatedAfterEmptyTruncate = Boolean(
@@ -8317,7 +8397,23 @@ export class CopilotDriver implements AgentDriver {
           // verified baseline, keep `baselineUnverified` set so Delete stays
           // fail-closed instead of classifying turn-1 tasks as historical.
           bgState.lastObservedLineCount = tail.lineCount;
+          bgState.baselineSkippedLines = tail.tailer.skippedLineTotal;
           bgState.baselineUnverified = false;
+        } else if (
+          bgState.baselineSkippedLines !== undefined &&
+          tail.tailer.skippedLineTotal > bgState.baselineSkippedLines
+        ) {
+          // Any oversized line skipped after the runtime's baseline may have
+          // hidden a task record: fail closed on unconfirmed Delete while
+          // keeping line-count tracking active for subsequent valid lines.
+          // (Truncations/replacements already clear `baselineSkippedLines` via
+          // `fileReplaced` above, so later skips hit the `undefined` branch.)
+          bgState.postBaselineSkippedLines = true;
+        } else if (
+          (result.skippedLines ?? 0) > 0 &&
+          bgState.baselineSkippedLines === undefined
+        ) {
+          bgState.postBaselineSkippedLines = true;
         }
         if (bgActivityChanged) {
           this.scheduleActivityUpdate(tail.nativeId);
@@ -8628,6 +8724,12 @@ export class CopilotDriver implements AgentDriver {
     ]);
   }
 
+  private emitSessionUpdateSafely(context: string, nativeId: string): void {
+    void this.emitSessionUpdate(nativeId).catch((err) => {
+      this.logSessionReadError(context, nativeId, err);
+    });
+  }
+
   private async emitSessionUpdate(nativeId: string): Promise<void> {
     if (!this.watching || !this.onSessionCb) {
       return;
@@ -8709,11 +8811,16 @@ export class CopilotDriver implements AgentDriver {
         if (!this.watching) {
           break;
         }
-        const tail = await this.ensureTail(nativeId);
-        if (tail) {
-          await this.pollTail(tail, true);
+        try {
+          const tail = await this.ensureTail(nativeId);
+          if (tail) {
+            await this.pollTail(tail, true);
+          }
+          await this.emitSessionUpdate(nativeId);
+          this.loggedSnapshotErrors.delete(`rescan:${nativeId}`);
+        } catch (err) {
+          this.logSessionReadError("rescan", nativeId, err);
         }
-        await this.emitSessionUpdate(nativeId);
       }
       this.pruneInactiveTails(hotIds);
     };
@@ -8765,6 +8872,7 @@ export class CopilotDriver implements AgentDriver {
     let lastObservedSize = 0;
     let lastObservedFileId: { dev: number; ino: number } | undefined;
     let baselineUnverified = false;
+    let baselineSkippedLines: number | undefined = isNewSession ? 0 : undefined;
     if (!isNewSession) {
       const polled = await this.pollSessionTail(nativeId, false);
       const tail = this.activeTails.get(nativeId);
@@ -8772,6 +8880,7 @@ export class CopilotDriver implements AgentDriver {
         lastObservedLineCount = tail.lineCount;
         lastObservedSize = tail.lastSize;
         lastObservedFileId = tail.fileId;
+        baselineSkippedLines = tail.tailer.skippedLineTotal;
       } else {
         const eventsPath = path.join(
           this.getSessionDir(nativeId),
@@ -8798,6 +8907,8 @@ export class CopilotDriver implements AgentDriver {
       lastObservedSize,
       ...(lastObservedFileId ? { lastObservedFileId } : {}),
       baselineUnverified,
+      ...(baselineSkippedLines !== undefined ? { baselineSkippedLines } : {}),
+      postBaselineSkippedLines: false,
       subagentKeyByToolCallId: new Map(),
       toolCallIdByAgentId: new Map(),
       activeCallIdByAgentId: new Map(),
@@ -9170,7 +9281,7 @@ export class CopilotDriver implements AgentDriver {
       state.lastEmittedActivity = next ? { ...next } : undefined;
     }
     if (this.watching && this.onSessionCb) {
-      void this.emitSessionUpdate(nativeId);
+      this.emitSessionUpdateSafely("activityUpdate", nativeId);
     }
   }
 

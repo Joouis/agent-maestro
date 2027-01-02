@@ -739,6 +739,8 @@ export function App() {
   const [remoteModalReturnFocusSelector, setRemoteModalReturnFocusSelector] =
     useState<string | undefined>(undefined);
   const [doctorModalOpen, setDoctorModalOpen] = useState(false);
+  const [doctorInitialEndpointId, setDoctorInitialEndpointId] =
+    useState<string>("local");
   const [notificationsModalOpen, setNotificationsModalOpen] = useState(false);
   const [currentPushSub, setCurrentPushSub] =
     useState<PushSubscriptionPublicView | null>(null);
@@ -6197,7 +6199,10 @@ export function App() {
               setRemoteModalReturnFocusSelector(undefined);
               setRemoteModalOpen(true);
             }}
-            onOpenDoctorModal={() => setDoctorModalOpen(true)}
+            onOpenDoctorModal={() => {
+              setDoctorInitialEndpointId("local");
+              setDoctorModalOpen(true);
+            }}
             updateAvailable={updateAvailable}
             onOpenEndpointsModal={
               showEndpoints ? () => setEndpointsModalOpen(true) : undefined
@@ -6250,7 +6255,10 @@ export function App() {
                 onRequestAgentConfig={requestAgentConfigOptions}
                 onCreateSession={handleCreateSession}
                 onBackMobile={handleBackMobile}
-                onOpenDoctorModal={() => setDoctorModalOpen(true)}
+                onOpenDoctorModal={() => {
+                  setDoctorInitialEndpointId(newChatEndpointId);
+                  setDoctorModalOpen(true);
+                }}
                 onAuthError={(err) => {
                   if (isAuthOrOriginError(err)) {
                     void checkAuth();
@@ -6565,6 +6573,7 @@ export function App() {
       {doctorModalOpen && (
         <DoctorModal
           open={doctorModalOpen}
+          initialEndpointId={doctorInitialEndpointId}
           updateAvailable={updateAvailable}
           confirmReload={
             drafts.hasUnsavedWork() ||

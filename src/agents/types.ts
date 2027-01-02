@@ -75,6 +75,8 @@ export interface AgentInfo {
   cliVersion?: string;
   storagePath?: string;
   storageReadable: boolean;
+  /** True when the agent's session storage directory does not exist yet (`ENOENT`). */
+  storageMissing?: boolean;
   sessionCount: number;
   /** True when `sessionCount` hit the driver's probe scan cap (display as `N+`). */
   sessionCountCapped?: boolean;

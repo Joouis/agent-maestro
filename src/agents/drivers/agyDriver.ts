@@ -28,7 +28,11 @@ import {
 } from "../backgroundTasks";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
-import { JsonlTailer } from "../jsonlTailer";
+import {
+  JsonlTailLimitError,
+  JsonlTailer,
+  type JsonlTailerOptions,
+} from "../jsonlTailer";
 import {
   TurnJournal,
   createJournalFactory,
@@ -450,6 +454,8 @@ export interface AgyDriverOptions {
   now?: () => number;
   /** Optional stat probe override for task log growth checks in tests. */
   probeTaskLogActivity?: ManagedBackgroundTaskTrackerOptions["probeLogActivity"];
+  /** Optional `JsonlTailer` limits (for unit tests exercising oversized transcripts). */
+  tailerOptions?: JsonlTailerOptions;
 }
 
 interface AgyBackgroundRuntimeState {
@@ -458,6 +464,15 @@ interface AgyBackgroundRuntimeState {
   floorStepIndex: number;
   /** True when the initial disk baseline poll failed on an existing non-empty transcript. */
   baselineUnverified: boolean;
+  /** File path + inode identity + skipped-line count observed when this runtime's baseline was established. */
+  baselineSkipped?: {
+    filePath: string;
+    dev: number;
+    ino: number;
+    count: number;
+  };
+  /** True if an oversized line was skipped after this runtime's baseline (fail closed on unconfirmed Delete/restart without disabling future step tracking). */
+  postBaselineSkippedLines: boolean;
   /** Step keys (`step_index:type:status`) already observed by this tracker (prevents duplicates on full<->compact switches without dropping out-of-order steps). */
   observedStepKeys: Set<string>;
   /** Subagent conversation IDs spawned during this runtime (used to re-track `send_message` wake-ups). */
@@ -591,11 +606,14 @@ interface AgySessionTail {
   nativeId: string;
   tailer: JsonlTailer;
   fileStat: fs.Stats;
-  rejected: Partial<Record<AgyTranscript["kind"], fs.Stats>>;
+  rejected: Partial<
+    Record<AgyTranscript["kind"], { stat: fs.Stats; hadSkippedLines?: boolean }>
+  >;
   normalizer: AgyNormalizerState;
   journal: TurnJournal;
   events: UnifiedEvent[];
   lastMtimeMs: number;
+  lastReadError?: unknown;
   polling?: Promise<void>;
   pendingEmitEvents: boolean;
 }
@@ -605,7 +623,9 @@ interface AgyChildTaskTail {
   ownerParentIds: Set<string>;
   tailer: JsonlTailer;
   fileStat: fs.Stats;
-  rejected: Partial<Record<AgyTranscript["kind"], fs.Stats>>;
+  rejected: Partial<
+    Record<AgyTranscript["kind"], { stat: fs.Stats; hadSkippedLines?: boolean }>
+  >;
   normalizer: AgyNormalizerState;
   journal: TurnJournal;
   events: UnifiedEvent[];
@@ -1851,6 +1871,8 @@ export class AgyDriver implements AgentDriver {
   private readonly backgroundIdleMaxMs: number;
   private readonly now: () => number;
   private readonly probeTaskLogActivityOverride?: ManagedBackgroundTaskTrackerOptions["probeLogActivity"];
+  private readonly tailerOptions?: JsonlTailerOptions;
+  private readonly loggedSnapshotErrors = new Set<string>();
   private readonly deleteGeneration = new Map<string, number>();
   private readonly closingDeleteHelpers = new Map<string, Set<Promise<void>>>();
   private readonly fetchAcpSessionListOverride?: () => Promise<
@@ -2022,6 +2044,7 @@ export class AgyDriver implements AgentDriver {
       options.backgroundIdleMaxMs ?? DEFAULT_BACKGROUND_IDLE_MAX_MS;
     this.now = options.now ?? (() => Date.now());
     this.probeTaskLogActivityOverride = options.probeTaskLogActivity;
+    this.tailerOptions = options.tailerOptions;
     if (options.flockAvailable !== undefined) {
       this.flockAvailableCache = options.flockAvailable;
     }
@@ -2050,7 +2073,7 @@ export class AgyDriver implements AgentDriver {
         const locked = await this.checkPresenceLocked(nativeId, true);
         if (locked) {
           this.clearElevatedPendingOnExternalLock(nativeId);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("externalLock", nativeId);
           throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
         }
       },
@@ -2137,7 +2160,7 @@ export class AgyDriver implements AgentDriver {
         // `session/load` never mutates fork metadata or drops queued selections.
         if (await this.checkPresenceLocked(nativeId, true)) {
           this.clearElevatedPendingOnExternalLock(nativeId);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("afterLoad", nativeId);
           throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
         }
 
@@ -2233,7 +2256,7 @@ export class AgyDriver implements AgentDriver {
               }
             }
             this.lastEmittedState.delete(nativeId);
-            void this.emitSessionUpdate(nativeId);
+            this.emitSessionUpdateSafely("afterLoad", nativeId);
             if (error instanceof AgentControlError) {
               throw error;
             }
@@ -2285,7 +2308,7 @@ export class AgyDriver implements AgentDriver {
           if (!hasDisk && forkMarker) {
             if (await this.checkPresenceLocked(nativeId, true)) {
               this.clearElevatedPendingOnExternalLock(nativeId);
-              void this.emitSessionUpdate(nativeId);
+              this.emitSessionUpdateSafely("afterLoad", nativeId);
               throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
             }
             await this.persistPreTurnForkModeIfNeeded(
@@ -2739,7 +2762,7 @@ export class AgyDriver implements AgentDriver {
             }
           }
           this.lastEmittedState.delete(nativeId);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("beforePrompt", nativeId);
           if (error instanceof AgentControlError) {
             throw error;
           }
@@ -3527,6 +3550,47 @@ export class AgyDriver implements AgentDriver {
     );
   }
 
+  private logSessionReadError(
+    context: string,
+    nativeId: string,
+    err: unknown,
+  ): void {
+    const key = `${context}:${nativeId}`;
+    const msg = `AgyDriver ${context} failed for session ${nativeId}:`;
+    if (!this.loggedSnapshotErrors.has(key)) {
+      this.loggedSnapshotErrors.add(key);
+      logger.warn(msg, err);
+    } else {
+      logger.debug(msg, err);
+    }
+  }
+
+  private async safeBuildSessionSnapshot(
+    nativeId: string,
+    context: string,
+    summaryIndex?: Map<string, ConversationSummaryMeta>,
+    descriptorChildIds?: Set<string>,
+  ): Promise<{ session?: UnifiedSession; failed: boolean }> {
+    try {
+      const session = await this.buildSessionSnapshot(
+        nativeId,
+        false,
+        summaryIndex,
+        descriptorChildIds,
+      );
+      const tailError = this.activeTails.get(nativeId)?.lastReadError;
+      if (tailError !== undefined) {
+        this.logSessionReadError(context, nativeId, tailError);
+        return { session, failed: true };
+      }
+      this.loggedSnapshotErrors.delete(`${context}:${nativeId}`);
+      return { session, failed: false };
+    } catch (err) {
+      this.logSessionReadError(context, nativeId, err);
+      return { failed: true };
+    }
+  }
+
   async probe(options?: ProbeOptions): Promise<AgentInfo> {
     const agyHome = this.getAgyHome();
     const brainDir = path.join(agyHome, "brain");
@@ -3539,8 +3603,11 @@ export class AgyDriver implements AgentDriver {
 
     const warnings: string[] = [];
     let storageReadable = false;
+    let storageMissing = false;
     let storageReadError = false;
     let sessionCount = 0;
+    let sessionCountCapped = false;
+    let dirs: Array<{ nativeId: string; mtimeMs: number }> = [];
 
     try {
       const st = await fsPromises.stat(brainDir);
@@ -3554,37 +3621,53 @@ export class AgyDriver implements AgentDriver {
           brainDir,
           fs.constants.R_OK | fs.constants.X_OK,
         );
-        const dirs = await this.discoverBrainSessions(true);
+        dirs = await this.discoverBrainSessions(true);
         storageReadable = true;
-        const [summaryIndex, descriptorChildIds] = await Promise.all([
-          this.readConversationSummaries(),
-          this.collectAllSubagentDescriptorIds(),
-        ]);
-        let validCount = 0;
-        for (const dir of dirs) {
-          if (
-            await this.buildSessionSnapshot(
-              dir.nativeId,
-              false,
-              summaryIndex,
-              descriptorChildIds,
-            )
-          ) {
-            validCount++;
-          }
-        }
-        sessionCount = validCount;
       }
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        storageMissing = true;
+      } else {
         storageReadError = true;
         warnings.push(
           `Unable to read Antigravity storage (${brainDir}): ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
-      } else if (cliAvailable) {
-        warnings.push(`Antigravity storage directory not found at ${brainDir}`);
+      }
+    }
+
+    if (storageReadable) {
+      const PROBE_SCAN_CAP = 50;
+      const [summaryIndex, descriptorChildIds] = await Promise.all([
+        this.readConversationSummaries(),
+        this.collectAllSubagentDescriptorIds(),
+      ]);
+      let validCount = 0;
+      let failedCount = 0;
+      for (const dir of dirs) {
+        const res = await this.safeBuildSessionSnapshot(
+          dir.nativeId,
+          "probe",
+          summaryIndex,
+          descriptorChildIds,
+        );
+        if (res.failed) {
+          failedCount++;
+        } else if (res.session) {
+          validCount++;
+          if (validCount > PROBE_SCAN_CAP) {
+            sessionCountCapped = true;
+            break;
+          }
+        }
+      }
+      sessionCount = Math.min(validCount, PROBE_SCAN_CAP);
+      if (failedCount > 0) {
+        warnings.push(
+          `${failedCount} Antigravity ${failedCount === 1 ? "session" : "sessions"} could not be read. See the Agent Maestro log.`,
+        );
       }
     }
 
@@ -3611,7 +3694,9 @@ export class AgyDriver implements AgentDriver {
       ...(cliVersion ? { cliVersion } : {}),
       storagePath: brainDir,
       storageReadable,
+      ...(storageMissing ? { storageMissing: true } : {}),
       sessionCount,
+      ...(sessionCountCapped ? { sessionCountCapped: true } : {}),
       capabilities: canControl
         ? {
             ...DISCOVERED_AGY_CAPABILITIES,
@@ -3657,9 +3742,9 @@ export class AgyDriver implements AgentDriver {
       if (sessions.length >= boundedLimit) {
         break;
       }
-      const session = await this.buildSessionSnapshot(
+      const { session } = await this.safeBuildSessionSnapshot(
         item.nativeId,
-        false,
+        "listSessions",
         summaryIndex,
         descriptorChildIds,
       );
@@ -3673,9 +3758,9 @@ export class AgyDriver implements AgentDriver {
       if (seenIds.has(nativeId)) {
         continue;
       }
-      const session = await this.buildSessionSnapshot(
+      const { session } = await this.safeBuildSessionSnapshot(
         nativeId,
-        false,
+        "listSessions",
         summaryIndex,
         descriptorChildIds,
       );
@@ -4020,7 +4105,7 @@ export class AgyDriver implements AgentDriver {
     const tail: AgyChildTaskTail = {
       childId,
       ownerParentIds: ownerParentId ? new Set([ownerParentId]) : new Set(),
-      tailer: new JsonlTailer(filePath),
+      tailer: new JsonlTailer(filePath, this.tailerOptions),
       fileStat,
       rejected: {},
       normalizer: createAgyNormalizerState({ isChildTranscript: true }),
@@ -4133,9 +4218,17 @@ export class AgyDriver implements AgentDriver {
         lastMtimeMs: tail.lastMtimeMs,
         pendingEmitEvents: false,
       };
-      let update = await this.readTranscriptUpdate(pseudoTail, transcript, {
-        isChildTranscript: true,
-      });
+      const primaryChildRead = await this.readTranscriptUpdate(
+        pseudoTail,
+        transcript,
+        {
+          isChildTranscript: true,
+        },
+      );
+      let update =
+        primaryChildRead && !primaryChildRead.rejected
+          ? primaryChildRead
+          : undefined;
       if (transcript.kind === "full" && (!update || update.incomplete)) {
         const compact = await this.inspectTranscript(
           tail.childId,
@@ -4148,16 +4241,24 @@ export class AgyDriver implements AgentDriver {
             (compact.stat.size || compact.filePath === tail.tailer.filePath))
         ) {
           if (update?.incomplete) {
+            const hadSkips = update.reader.hasSkippedLines;
             update.reader.reset();
             if (update.stable) {
-              tail.rejected.full = transcript.stat;
+              tail.rejected.full = {
+                stat: transcript.stat,
+                hadSkippedLines: hadSkips,
+              };
             }
           }
-          update = compact
+          const compactChildRead = compact
             ? await this.readTranscriptUpdate(pseudoTail, compact, {
                 isChildTranscript: true,
               })
             : undefined;
+          update =
+            compactChildRead && !compactChildRead.rejected
+              ? compactChildRead
+              : undefined;
         } else if (
           !update &&
           tail.events.length &&
@@ -5111,7 +5212,7 @@ export class AgyDriver implements AgentDriver {
         this.sendAdmissions.delete(nativeId);
         if (!this.disposed) {
           this.managed.rescheduleIdleRelease(nativeId, false);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("sendMessage", nativeId);
         }
       } else {
         this.sendAdmissions.set(nativeId, remaining);
@@ -5786,7 +5887,9 @@ export class AgyDriver implements AgentDriver {
         );
       }
       const baselineUnverified =
-        this.backgroundTrackers.get(nativeId)?.baselineUnverified === true;
+        this.backgroundTrackers.get(nativeId)?.baselineUnverified === true ||
+        this.backgroundTrackers.get(nativeId)?.postBaselineSkippedLines ===
+          true;
       if (
         ((hasDisk && !polled) || baselineUnverified) &&
         !options?.confirmBackgroundStop
@@ -6022,11 +6125,15 @@ export class AgyDriver implements AgentDriver {
     }
     this.viewedNativeIds.add(nativeId);
     if (this.watching) {
-      void this.ensureTail(nativeId).then((tail) => {
-        if (tail) {
-          void this.pollTail(tail, true);
-        }
-      });
+      void this.ensureTail(nativeId)
+        .then((tail) => {
+          if (tail) {
+            return this.pollTail(tail, true);
+          }
+        })
+        .catch((err) => {
+          this.logSessionReadError("watchSession", nativeId, err);
+        });
     }
   }
 
@@ -6048,9 +6155,13 @@ export class AgyDriver implements AgentDriver {
     this.watchingSince = Date.now();
     this.ensureBrainWatcher();
 
-    void this.triggerRescan();
+    void this.triggerRescan().catch((err) => {
+      logger.debug("AgyDriver rescan error:", err);
+    });
     this.pollTimer = setInterval(() => {
-      void this.triggerRescan();
+      void this.triggerRescan().catch((err) => {
+        logger.debug("AgyDriver rescan error:", err);
+      });
     }, this.pollIntervalMs);
     this.pollTimer.unref();
   }
@@ -6063,7 +6174,9 @@ export class AgyDriver implements AgentDriver {
     try {
       if (fs.existsSync(brainDir)) {
         this.dirWatcher = fs.watch(brainDir, () => {
-          void this.triggerRescan();
+          void this.triggerRescan().catch((err) => {
+            logger.debug("AgyDriver rescan error:", err);
+          });
         });
         this.dirWatcher.on("error", (err) => {
           logger.debug("AgyDriver directory watcher error:", err);
@@ -6133,6 +6246,7 @@ export class AgyDriver implements AgentDriver {
     this.cliModelsInFlight = undefined;
     this.summaryDbCache = undefined;
     this.summaryDbFailed = undefined;
+    this.loggedSnapshotErrors.clear();
     this.stopWatching();
   }
 
@@ -6198,7 +6312,7 @@ export class AgyDriver implements AgentDriver {
       });
       if (this.applyParsedAgyConfigState(nativeId, parsed)) {
         if (emitUpdate) {
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("configUpdate", nativeId);
         }
       }
       return;
@@ -6224,7 +6338,7 @@ export class AgyDriver implements AgentDriver {
           };
       this.acpConfigBySession.set(nativeId, nextState);
       if (emitUpdate) {
-        void this.emitSessionUpdate(nativeId);
+        this.emitSessionUpdateSafely("configUpdate", nativeId);
       }
     }
   }
@@ -6839,7 +6953,7 @@ export class AgyDriver implements AgentDriver {
     ) {
       this.managed.retireIdleForExternalLock(nativeId);
       this.clearElevatedPendingOnExternalLock(nativeId);
-      void this.emitSessionUpdate(nativeId);
+      this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
       throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
     }
 
@@ -6930,7 +7044,7 @@ export class AgyDriver implements AgentDriver {
       if (await this.checkPresenceLocked(nativeId, true)) {
         this.clearElevatedPendingOnExternalLock(nativeId);
         this.lastEmittedState.delete(nativeId);
-        void this.emitSessionUpdate(nativeId);
+        this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
         throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
       }
       if (permChange !== undefined) {
@@ -7035,7 +7149,7 @@ export class AgyDriver implements AgentDriver {
               normalizedPatch.effort === undefined,
           });
           this.lastEmittedState.delete(nativeId);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
         }
         if (ambiguousPermTimeout && preRequestPerm === "plan") {
           const revision = this.getPersistedTailRevision(nativeId);
@@ -7045,7 +7159,7 @@ export class AgyDriver implements AgentDriver {
           );
           this.idleConfigs.remember(nativeId, revision, restoredIdle);
           this.lastEmittedState.delete(nativeId);
-          void this.emitSessionUpdate(nativeId);
+          this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
         }
         if (error instanceof AgentControlError) {
           throw error;
@@ -7093,7 +7207,7 @@ export class AgyDriver implements AgentDriver {
             this.managed.retireIdleForExternalLock(nativeId);
             this.clearElevatedPendingOnExternalLock(nativeId);
             this.lastEmittedState.delete(nativeId);
-            void this.emitSessionUpdate(nativeId);
+            this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
             throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
           }
           const expectedLivePerm = appliedLive.permissionMode;
@@ -7127,7 +7241,7 @@ export class AgyDriver implements AgentDriver {
                 this.pendingConfigOverrides.set(nativeId, nextPending);
               }
               this.lastEmittedState.delete(nativeId);
-              void this.emitSessionUpdate(nativeId);
+              this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
               throw new AgentControlError(
                 "unsupported",
                 `Antigravity permission mode reverted to "${finalPerm ?? "unknown"}" (expected "${expectedLivePerm}")`,
@@ -7187,7 +7301,7 @@ export class AgyDriver implements AgentDriver {
             this.managed.retireIdleForExternalLock(nativeId);
             this.clearElevatedPendingOnExternalLock(nativeId);
             this.lastEmittedState.delete(nativeId);
-            void this.emitSessionUpdate(nativeId);
+            this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
             throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
           }
           await this.persistPreTurnForkModeIfNeeded(nativeId, permChange);
@@ -7920,7 +8034,7 @@ export class AgyDriver implements AgentDriver {
 
       const tail: AgySessionTail = {
         nativeId,
-        tailer: new JsonlTailer(transcript.filePath),
+        tailer: new JsonlTailer(transcript.filePath, this.tailerOptions),
         fileStat: transcript.stat,
         rejected: {},
         normalizer: createAgyNormalizerState(),
@@ -7967,8 +8081,8 @@ export class AgyDriver implements AgentDriver {
     return false;
   }
 
-  // Null marks a known incomplete copy. An unavailable read (undefined)
-  // can still display the fallback, but cannot establish a send cursor.
+  // `{ rejected: true }` marks a known incomplete copy. An unavailable read
+  // (`undefined`) can still display the fallback, but cannot establish a send cursor.
   private async readTranscriptUpdate(
     tail: AgySessionTail,
     transcript: AgyTranscript,
@@ -7990,17 +8104,20 @@ export class AgyDriver implements AgentDriver {
     const rejected = tail.rejected[transcript.kind];
     if (
       (switched || initialFull || (restarting && transcript.stat.size > 0)) &&
-      rejected?.dev === transcript.stat.dev &&
-      rejected.ino === transcript.stat.ino &&
-      rejected.size === transcript.stat.size &&
-      rejected.mtimeMs === transcript.stat.mtimeMs &&
-      rejected.ctimeMs === transcript.stat.ctimeMs
+      rejected?.stat.dev === transcript.stat.dev &&
+      rejected.stat.ino === transcript.stat.ino &&
+      rejected.stat.size === transcript.stat.size &&
+      rejected.stat.mtimeMs === transcript.stat.mtimeMs &&
+      rejected.stat.ctimeMs === transcript.stat.ctimeMs
     ) {
-      return null;
+      return {
+        rejected: true as const,
+        hadSkippedLines: Boolean(rejected.hadSkippedLines),
+      };
     }
     const reader =
       switched || initialFull
-        ? new JsonlTailer(transcript.filePath)
+        ? new JsonlTailer(transcript.filePath, this.tailerOptions)
         : tail.tailer;
     const start = reader.offset;
     let result;
@@ -8027,7 +8144,12 @@ export class AgyDriver implements AgentDriver {
       ) {
         reader.reset();
       }
-      logger.debug("AgyDriver failed to read transcript", error);
+      if (error instanceof JsonlTailLimitError) {
+        tail.lastReadError = error;
+        this.logSessionReadError("readTranscript", tail.nativeId, error);
+      } else {
+        logger.debug("AgyDriver failed to read transcript", error);
+      }
       return;
     }
     if (!result.mtimeMs && !result.size) {
@@ -8058,16 +8180,24 @@ export class AgyDriver implements AgentDriver {
       result.mtimeMs === transcript.stat.mtimeMs;
     if ((switched && incomplete) || (initialFull && !events.length)) {
       if (stable) {
-        tail.rejected[transcript.kind] = transcript.stat;
-        return null;
+        tail.rejected[transcript.kind] = {
+          stat: transcript.stat,
+          hadSkippedLines: reader.hasSkippedLines,
+        };
+        return {
+          rejected: true as const,
+          hadSkippedLines: reader.hasSkippedLines,
+        };
       }
       return;
     }
     return {
+      rejected: false as const,
       reader,
       fileStat: transcript.stat,
       normalizer,
       lines: result.lines,
+      skippedLines: result.skippedLines ?? 0,
       events,
       reset,
       incomplete,
@@ -8101,11 +8231,19 @@ export class AgyDriver implements AgentDriver {
         tail.tailer,
       );
       if (!transcript) {
+        tail.lastReadError = undefined;
         tail.pendingEmitEvents = false;
         return;
       }
-      let update = await this.readTranscriptUpdate(tail, transcript);
-      const sourceChecked = update === null || update?.stable === true;
+      const primaryRead = await this.readTranscriptUpdate(tail, transcript);
+      let update =
+        primaryRead && !primaryRead.rejected ? primaryRead : undefined;
+      const primarySkippedLoss =
+        primaryRead?.rejected === true && primaryRead.hadSkippedLines;
+      const sourceChecked =
+        (primaryRead?.rejected === true && !primaryRead.hadSkippedLines) ||
+        update?.stable === true;
+      let fullRejectedWithSkips = primarySkippedLoss;
       if (transcript.kind === "full" && (!update || update.incomplete)) {
         const compact = await this.inspectTranscript(
           tail.nativeId,
@@ -8120,14 +8258,23 @@ export class AgyDriver implements AgentDriver {
           // A read can observe a shrink after selection. If neither copy has
           // caught up, keep the displayed history and retry from byte zero.
           if (update?.incomplete) {
+            const hadSkips = update.reader.hasSkippedLines;
+            if (hadSkips) {
+              fullRejectedWithSkips = true;
+            }
             update.reader.reset();
             if (update.stable) {
-              tail.rejected.full = transcript.stat;
+              tail.rejected.full = {
+                stat: transcript.stat,
+                hadSkippedLines: hadSkips,
+              };
             }
           }
-          update = compact
+          const compactRead = compact
             ? await this.readTranscriptUpdate(tail, compact)
             : undefined;
+          update =
+            compactRead && !compactRead.rejected ? compactRead : undefined;
         } else if (
           !update &&
           tail.events.length &&
@@ -8146,6 +8293,7 @@ export class AgyDriver implements AgentDriver {
       if (!update || this.activeTails.get(tail.nativeId) !== tail) {
         return;
       }
+      tail.lastReadError = undefined;
       tail.tailer = update.reader;
       tail.fileStat = update.fileStat;
       tail.normalizer = update.normalizer;
@@ -8214,43 +8362,83 @@ export class AgyDriver implements AgentDriver {
       }
       verified =
         sourceChecked &&
+        !fullRejectedWithSkips &&
         update.stable &&
         !update.incomplete &&
         !update.reader.hasPartialLine &&
         update.reader.offset === update.fileStat.size;
-      if (verified) {
-        const bgState = this.backgroundTrackers.get(tail.nativeId);
-        if (bgState) {
-          if (tail.normalizer.knownSubagentIds) {
-            for (const childId of tail.normalizer.knownSubagentIds) {
-              bgState.knownSubagentIds.add(childId);
-            }
+      const bgState = this.backgroundTrackers.get(tail.nativeId);
+      let recoveredBaseline = false;
+      if (verified && bgState) {
+        if (tail.normalizer.knownSubagentIds) {
+          for (const childId of tail.normalizer.knownSubagentIds) {
+            bgState.knownSubagentIds.add(childId);
           }
-          if (
-            bgState.baselineUnverified &&
-            this.managed.getRuntimeTurnSeq(tail.nativeId) === 0 &&
-            !this.managed.hasForegroundTurn(tail.nativeId)
-          ) {
-            // Recover an initially unverified baseline ONLY before the
-            // runtime's first turn dispatches (`turnSeq === 0`). Once a turn
-            // has started without a verified baseline, keep `baselineUnverified`
-            // set so Delete/restart/idle-release stay fail-closed instead of
-            // swallowing tasks launched by that turn.
-            bgState.floorStepIndex = tail.normalizer.maxStepIndex ?? -1;
-            bgState.baselineUnverified = false;
-          }
-          if (
-            bgState.pendingShellCancelReconcile &&
-            !this.managed.hasForegroundTurn(tail.nativeId)
-          ) {
-            // Finalize shell-task reconciliation after an interrupted turn or
-            // idle `session/cancel` whose initial post-cancel poll was unverified.
-            bgState.pendingShellCancelReconcile = false;
-            const res = this.reconcileKilledAgyShells(tail.nativeId, bgState);
-            if (res.changed) {
-              bgChanged = true;
-              this.scheduleActivityUpdate(tail.nativeId);
+        }
+        if (
+          bgState.baselineUnverified &&
+          this.managed.getRuntimeTurnSeq(tail.nativeId) === 0 &&
+          !this.managed.hasForegroundTurn(tail.nativeId)
+        ) {
+          // Recover an initially unverified baseline ONLY before the
+          // runtime's first turn dispatches (`turnSeq === 0`). Once a turn
+          // has started without a verified baseline, keep `baselineUnverified`
+          // set so Delete/restart/idle-release stay fail-closed instead of
+          // swallowing tasks launched by that turn.
+          bgState.floorStepIndex = tail.normalizer.maxStepIndex ?? -1;
+          bgState.baselineSkipped = {
+            filePath: update.reader.filePath,
+            dev: update.fileStat.dev,
+            ino: update.fileStat.ino,
+            count: update.reader.skippedLineTotal,
+          };
+          bgState.baselineUnverified = false;
+          bgState.postBaselineSkippedLines = false;
+          recoveredBaseline = true;
+        }
+      }
+      if (bgState && !recoveredBaseline) {
+        if (fullRejectedWithSkips) {
+          bgState.postBaselineSkippedLines = true;
+        } else if (bgState.baselineSkipped) {
+          const sameFile =
+            bgState.baselineSkipped.filePath === update.reader.filePath &&
+            bgState.baselineSkipped.dev === update.fileStat.dev &&
+            bgState.baselineSkipped.ino === update.fileStat.ino;
+          if (!sameFile || update.reset) {
+            if (update.reader.hasSkippedLines) {
+              bgState.postBaselineSkippedLines = true;
             }
+            // Rebase the skip baseline after a clean replacement/reset so a
+            // subsequent oversized line is detected instead of masked by an
+            // older higher baseline count.
+            bgState.baselineSkipped = {
+              filePath: update.reader.filePath,
+              dev: update.fileStat.dev,
+              ino: update.fileStat.ino,
+              count: update.reader.skippedLineTotal,
+            };
+          } else if (
+            update.reader.skippedLineTotal > bgState.baselineSkipped.count
+          ) {
+            bgState.postBaselineSkippedLines = true;
+          }
+        } else if (update.skippedLines > 0) {
+          bgState.postBaselineSkippedLines = true;
+        }
+      }
+      if (verified && bgState) {
+        if (
+          bgState.pendingShellCancelReconcile &&
+          !this.managed.hasForegroundTurn(tail.nativeId)
+        ) {
+          // Finalize shell-task reconciliation after an interrupted turn or
+          // idle `session/cancel` whose initial post-cancel poll was unverified.
+          bgState.pendingShellCancelReconcile = false;
+          const res = this.reconcileKilledAgyShells(tail.nativeId, bgState);
+          if (res.changed) {
+            bgChanged = true;
+            this.scheduleActivityUpdate(tail.nativeId);
           }
         }
       }
@@ -8808,6 +8996,12 @@ export class AgyDriver implements AgentDriver {
     };
   }
 
+  private emitSessionUpdateSafely(context: string, nativeId: string): void {
+    void this.emitSessionUpdate(nativeId).catch((err) => {
+      this.logSessionReadError(context, nativeId, err);
+    });
+  }
+
   private async emitSessionUpdate(
     nativeId: string,
     preloadedSummaryIndex?: Map<string, ConversationSummaryMeta>,
@@ -8960,27 +9154,32 @@ export class AgyDriver implements AgentDriver {
         if (!this.watching) {
           break;
         }
-        // Skip transcript tailing and live event emission for confirmed nested
-        // subagents (unless Podium owns the session via create/fork/runtime);
-        // `emitSessionUpdate` still runs to clean up any prior tail and emit a
-        // one-time `session_removed` retraction if previously visible.
-        const skipTail = await this.isIsolatedSubagentConversation(
-          nativeId,
-          summaryIndex,
-          undefined,
-          descriptorChildIds,
-        );
-        if (!skipTail) {
-          const tail = await this.ensureTail(nativeId);
-          if (tail) {
-            await this.pollTail(tail, true);
+        try {
+          // Skip transcript tailing and live event emission for confirmed nested
+          // subagents (unless Podium owns the session via create/fork/runtime);
+          // `emitSessionUpdate` still runs to clean up any prior tail and emit a
+          // one-time `session_removed` retraction if previously visible.
+          const skipTail = await this.isIsolatedSubagentConversation(
+            nativeId,
+            summaryIndex,
+            undefined,
+            descriptorChildIds,
+          );
+          if (!skipTail) {
+            const tail = await this.ensureTail(nativeId);
+            if (tail) {
+              await this.pollTail(tail, true);
+            }
           }
+          await this.emitSessionUpdate(
+            nativeId,
+            summaryIndex,
+            descriptorChildIds,
+          );
+          this.loggedSnapshotErrors.delete(`rescan:${nativeId}`);
+        } catch (err) {
+          this.logSessionReadError("rescan", nativeId, err);
         }
-        await this.emitSessionUpdate(
-          nativeId,
-          summaryIndex,
-          descriptorChildIds,
-        );
       }
       // Also retract previously emitted sessions that aged past `MAX_HOT_TAILS`
       // before DB, descriptor, runtime, or transcript evidence confirmed them.
@@ -8991,21 +9190,26 @@ export class AgyDriver implements AgentDriver {
         if (hotIds.has(emittedId)) {
           continue;
         }
-        if (
-          !(await this.isIsolatedSubagentConversation(
+        try {
+          if (
+            !(await this.isIsolatedSubagentConversation(
+              emittedId,
+              summaryIndex,
+              undefined,
+              descriptorChildIds,
+            ))
+          ) {
+            continue;
+          }
+          await this.emitSessionUpdate(
             emittedId,
             summaryIndex,
-            undefined,
             descriptorChildIds,
-          ))
-        ) {
-          continue;
+          );
+          this.loggedSnapshotErrors.delete(`rescan:${emittedId}`);
+        } catch (err) {
+          this.logSessionReadError("rescan", emittedId, err);
         }
-        await this.emitSessionUpdate(
-          emittedId,
-          summaryIndex,
-          descriptorChildIds,
-        );
       }
       this.pruneInactiveTails(hotIds);
     };
@@ -9164,6 +9368,8 @@ export class AgyDriver implements AgentDriver {
     this.clearBackgroundRuntimeTracker(nativeId);
     let floorStepIndex = -1;
     let baselineUnverified = false;
+    let baselineSkipped:
+      { filePath: string; dev: number; ino: number; count: number } | undefined;
     if (!isNewSession) {
       const transcriptState = await this.inspectDiskTranscriptState(nativeId);
       const polled =
@@ -9173,6 +9379,12 @@ export class AgyDriver implements AgentDriver {
       const tail = this.activeTails.get(nativeId);
       if (polled && tail) {
         floorStepIndex = tail.normalizer.maxStepIndex ?? -1;
+        baselineSkipped = {
+          filePath: tail.tailer.filePath,
+          dev: tail.fileStat.dev,
+          ino: tail.fileStat.ino,
+          count: tail.tailer.skippedLineTotal,
+        };
       } else if (transcriptState !== "absent") {
         // Keep floor at infinity so historical lines cannot be imported as live
         // on a subsequent read, while failing closed on unconfirmed Delete and
@@ -9193,6 +9405,8 @@ export class AgyDriver implements AgentDriver {
       }),
       floorStepIndex,
       baselineUnverified,
+      ...(baselineSkipped ? { baselineSkipped } : {}),
+      postBaselineSkippedLines: false,
       observedStepKeys: new Set(),
       knownSubagentIds,
       postNoticeFollowUpPending: false,
@@ -9215,7 +9429,8 @@ export class AgyDriver implements AgentDriver {
       polled = await this.pollSessionTail(nativeId, false).catch(() => false);
     }
     const baselineUnverified =
-      this.backgroundTrackers.get(nativeId)?.baselineUnverified === true;
+      this.backgroundTrackers.get(nativeId)?.baselineUnverified === true ||
+      this.backgroundTrackers.get(nativeId)?.postBaselineSkippedLines === true;
     if (
       this.hasActiveManagedBackgroundWork(nativeId) ||
       (hasDisk && !polled) ||
@@ -9389,7 +9604,7 @@ export class AgyDriver implements AgentDriver {
       state.lastEmittedActivity = next ? { ...next } : undefined;
     }
     if (this.watching && this.onSessionCb) {
-      void this.emitSessionUpdate(nativeId);
+      this.emitSessionUpdateSafely("activityUpdate", nativeId);
     }
   }
 

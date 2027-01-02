@@ -223,6 +223,7 @@ export const AgentInfoSchema = z
     cliVersion: z.string().optional(),
     storagePath: z.string().optional(),
     storageReadable: z.boolean(),
+    storageMissing: z.boolean().optional(),
     sessionCount: z.number().int().nonnegative(),
     sessionCountCapped: z.boolean().optional(),
     capabilities: AgentCapabilitiesSchema,

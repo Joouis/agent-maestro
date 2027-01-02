@@ -22,7 +22,11 @@ import {
 } from "../backgroundTasks";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
-import { JsonlTailer } from "../jsonlTailer";
+import {
+  JsonlTailLimitError,
+  JsonlTailer,
+  type JsonlTailerOptions,
+} from "../jsonlTailer";
 import {
   TurnJournal,
   createJournalFactory,
@@ -434,6 +438,8 @@ export interface ClaudeDriverOptions {
   backgroundIdleMaxMs?: number;
   /** Override task log file stat probe (for unit tests). */
   probeTaskLogActivity?: ManagedBackgroundTaskTrackerOptions["probeLogActivity"];
+  /** Optional `JsonlTailer` limits (for unit tests exercising oversized transcripts). */
+  tailerOptions?: JsonlTailerOptions;
 }
 
 interface IndexedFile {
@@ -468,6 +474,8 @@ interface ActiveTailState {
   lastTurnSignal?: "running" | "idle";
   lastMtimeMs: number;
   lastSize: number;
+  /** True after at least one `readNewLines()` succeeded (guards against overwriting indexed metadata with an empty placeholder). */
+  initialized: boolean;
   reading: Promise<boolean> | null;
   pendingRead: boolean;
   pendingEmit: boolean;
@@ -3369,6 +3377,8 @@ export class ClaudeDriver implements AgentDriver {
   >();
   /** Isolated on-demand child subagent transcript tails (`<proj>/<sid>/subagents/agent-<agentId>.jsonl`), strictly outside `metaCache`, `idToPath`, `projectDirCache`, and `activeTails`. */
   private readonly childTaskTails = new Map<string, ClaudeChildTaskTail>();
+  private readonly tailerOptions?: JsonlTailerOptions;
+  private readonly loggedTailErrors = new Set<string>();
   private readonly dirWatchers = new Map<string, fs.FSWatcher>();
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>();
   private fallbackPollTimer?: NodeJS.Timeout;
@@ -3419,6 +3429,7 @@ export class ClaudeDriver implements AgentDriver {
     this.probeTaskLogActivityFn =
       options.probeTaskLogActivity ??
       (this.platform === "linux" ? defaultProbeClaudeTaskLog : undefined);
+    this.tailerOptions = options.tailerOptions;
   }
 
   private createManagedBackgroundTracker(): ManagedBackgroundTaskTracker {
@@ -5705,9 +5716,11 @@ export class ClaudeDriver implements AgentDriver {
     }
     const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const active = this.activeTails.get(nativeId);
-    let base = active?.session;
-    let lastTurnSignal = active?.lastTurnSignal;
-    let mtimeMs = active?.lastMtimeMs ?? 0;
+    let base = active?.initialized ? active.session : undefined;
+    let lastTurnSignal = active?.initialized
+      ? active.lastTurnSignal
+      : undefined;
+    let mtimeMs = active?.initialized ? active.lastMtimeMs : 0;
 
     if (!base) {
       const filePath = this.idToPath.get(nativeId);
@@ -5780,7 +5793,6 @@ export class ClaudeDriver implements AgentDriver {
   }
 
   async probe(options?: ProbeOptions): Promise<AgentInfo> {
-    const claudeHome = this.getClaudeHome();
     const projectsRoot = this.getProjectsRoot();
     const warnings: string[] = [];
 
@@ -5791,20 +5803,15 @@ export class ClaudeDriver implements AgentDriver {
 
     const crossOsMount = await this.isCrossOsMountCanonical();
 
-    let homeExists = false;
-    try {
-      await fsPromises.access(claudeHome, fs.constants.R_OK);
-      homeExists = true;
-    } catch {
-      homeExists = false;
-    }
-
     let storageReadable = false;
+    let storageMissing = false;
+    let storageReadError = false;
     let sessionCount = 0;
     let sessionCountCapped = false;
     try {
       const st = await fsPromises.stat(projectsRoot);
       if (!st.isDirectory()) {
+        storageReadError = true;
         warnings.push(
           `Claude projects path is not a directory at ${projectsRoot}`,
         );
@@ -5817,26 +5824,38 @@ export class ClaudeDriver implements AgentDriver {
         );
         await fsPromises.readdir(projectsRoot);
         storageReadable = true;
-        const counted = await this.countRecentSessions(DEFAULT_LIST_LIMIT);
-        sessionCount = counted.count;
-        sessionCountCapped = counted.capped;
       }
-    } catch {
-      storageReadable = false;
-      if (homeExists) {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        storageMissing = true;
+      } else {
+        storageReadError = true;
+        const reason = code
+          ? `${code}`
+          : err instanceof Error
+            ? err.message
+            : String(err);
         warnings.push(
-          `Claude projects directory not readable at ${projectsRoot}`,
+          `Claude projects directory not readable at ${projectsRoot} (${reason})`,
         );
-      } else if (this.cliAvailable) {
-        warnings.push(`Claude directory not found at ${claudeHome}`);
       }
     }
 
-    const installed = this.cliAvailable || homeExists || storageReadable;
+    if (storageReadable) {
+      try {
+        const counted = await this.countRecentSessions(DEFAULT_LIST_LIMIT);
+        sessionCount = counted.count;
+        sessionCountCapped = counted.capped;
+      } catch (err) {
+        logger.debug("ClaudeDriver probe session count failed:", err);
+      }
+    }
+
+    const installed = this.cliAvailable || storageReadable || storageReadError;
     if (crossOsMount && installed) {
       warnings.push(CROSS_OS_MOUNT_WARNING);
-    }
-    if (!this.cliAvailable && installed) {
+    } else if (!this.cliAvailable && (storageReadable || storageReadError)) {
       warnings.push(CLI_MISSING_REASON);
     }
 
@@ -5850,6 +5869,7 @@ export class ClaudeDriver implements AgentDriver {
       ...(cliVersion ? { cliVersion } : {}),
       storagePath: projectsRoot,
       storageReadable,
+      ...(storageMissing ? { storageMissing: true } : {}),
       sessionCount,
       ...(sessionCountCapped ? { sessionCountCapped: true } : {}),
       capabilities: canControl
@@ -5886,11 +5906,12 @@ export class ClaudeDriver implements AgentDriver {
       }
       seenNativeIds.add(indexed.nativeId);
       const active = this.activeTails.get(indexed.nativeId);
-      const base = active ? active.session : indexed.session;
-      const turnSignal = active
-        ? active.lastTurnSignal
+      const useActive = Boolean(active?.initialized);
+      const base = useActive ? active!.session : indexed.session;
+      const turnSignal = useActive
+        ? active!.lastTurnSignal
         : indexed.lastTurnSignal;
-      const mtimeMs = active ? active.lastMtimeMs : indexed.mtimeMs;
+      const mtimeMs = useActive ? active!.lastMtimeMs : indexed.mtimeMs;
       results.push(
         this.decorateSession(
           base,
@@ -5949,12 +5970,14 @@ export class ClaudeDriver implements AgentDriver {
     const active = this.activeTails.get(nativeId);
     if (active) {
       await this.pollActiveTail(active, this.viewedNativeIds.has(nativeId));
-      return this.decorateSession(
-        active.session,
-        active.lastTurnSignal,
-        active.lastMtimeMs,
-        owners.get(nativeId),
-      );
+      if (active.initialized) {
+        return this.decorateSession(
+          active.session,
+          active.lastTurnSignal,
+          active.lastMtimeMs,
+          owners.get(nativeId),
+        );
+      }
     }
 
     const filePath = await this.resolveFilePath(nativeId);
@@ -6210,7 +6233,7 @@ export class ClaudeDriver implements AgentDriver {
       ...(filePath
         ? {
             filePath,
-            tailer: new JsonlTailer(filePath),
+            tailer: new JsonlTailer(filePath, this.tailerOptions),
           }
         : {}),
       normalizer: new ClaudeTranscriptNormalizer(
@@ -6285,7 +6308,7 @@ export class ClaudeDriver implements AgentDriver {
         const hadEvents = tail.events.length > 0;
         tail.filePath = resolvedPath;
         tail.fileId = undefined;
-        tail.tailer = new JsonlTailer(resolvedPath);
+        tail.tailer = new JsonlTailer(resolvedPath, this.tailerOptions);
         tail.lastMtimeMs = 0;
         tail.lastSize = 0;
         switchedPath = hadEvents;
@@ -6311,12 +6334,29 @@ export class ClaudeDriver implements AgentDriver {
           expectedFileId: tail.fileId,
         });
       } catch (error) {
-        logger.debug(
-          `Failed to tail Claude child transcript ${resolvedPath}:`,
-          error,
-        );
+        if (error instanceof JsonlTailLimitError) {
+          const warnKey = `child:${resolvedPath}`;
+          if (!this.loggedTailErrors.has(warnKey)) {
+            this.loggedTailErrors.add(warnKey);
+            logger.warn(
+              `ClaudeDriver skipped oversized child transcript ${resolvedPath}:`,
+              error,
+            );
+          } else {
+            logger.debug(
+              `Failed to tail Claude child transcript ${resolvedPath}:`,
+              error,
+            );
+          }
+        } else {
+          logger.debug(
+            `Failed to tail Claude child transcript ${resolvedPath}:`,
+            error,
+          );
+        }
         return;
       }
+      this.loggedTailErrors.delete(`child:${resolvedPath}`);
       const currentFileId =
         result.devBigInt !== undefined && result.inoBigInt !== undefined
           ? { dev: result.devBigInt, ino: result.inoBigInt }
@@ -10225,6 +10265,7 @@ export class ClaudeDriver implements AgentDriver {
       client.close();
     }
     this.connectingClients.clear();
+    this.loggedTailErrors.clear();
 
     for (const clients of this.closingClientsBySession.values()) {
       for (const client of clients) {
@@ -10919,7 +10960,7 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     const active = this.activeTails.get(nativeId);
-    const updated = active
+    const updated = active?.initialized
       ? this.decorateSession(
           active.session,
           active.lastTurnSignal,
@@ -12457,7 +12498,7 @@ export class ClaudeDriver implements AgentDriver {
 
       const nowIso = new Date(this.now()).toISOString();
       const normalizer = new ClaudeTranscriptNormalizer(nativeId, nowIso);
-      const tailer = new JsonlTailer(filePath);
+      const tailer = new JsonlTailer(filePath, this.tailerOptions);
       const state: ActiveTailState = {
         filePath,
         nativeId,
@@ -12468,6 +12509,7 @@ export class ClaudeDriver implements AgentDriver {
         session: normalizer.buildSession(0, this.now()),
         lastMtimeMs: 0,
         lastSize: 0,
+        initialized: false,
         reading: null,
         pendingRead: false,
         pendingEmit: false,
@@ -12689,11 +12731,27 @@ export class ClaudeDriver implements AgentDriver {
         let result;
         try {
           result = await state.tailer.readNewLines();
+          this.loggedTailErrors.delete(state.nativeId);
         } catch (error) {
-          logger.debug(
-            `Failed to tail Claude session ${state.filePath}:`,
-            error,
-          );
+          if (error instanceof JsonlTailLimitError) {
+            if (!this.loggedTailErrors.has(state.nativeId)) {
+              this.loggedTailErrors.add(state.nativeId);
+              logger.warn(
+                `ClaudeDriver skipped oversized transcript ${state.filePath}:`,
+                error,
+              );
+            } else {
+              logger.debug(
+                `Failed to tail Claude session ${state.filePath}:`,
+                error,
+              );
+            }
+          } else {
+            logger.debug(
+              `Failed to tail Claude session ${state.filePath}:`,
+              error,
+            );
+          }
           state.pendingRead = false;
           state.pendingEmit = false;
           return false;
@@ -12730,15 +12788,17 @@ export class ClaudeDriver implements AgentDriver {
           Boolean(liveRuntime) &&
           !result.truncated &&
           state.tailer.offset > floor;
-        // Track approximate byte position across `result.lines` when a tail was
+        // Track exact byte position across `result.lines` when a tail was
         // rebuilt from byte 0 (e.g. after `stopWatching()`) so only lines past
         // `liveRuntime.diskReadFloorOffset` contribute live `pendingBackgroundAgentCount`.
         let approxBytePos = result.truncated ? 0 : prevOffset;
         const diskEvidence: ClaudeRuntimeDiskEvidence = { shellLogPaths: [] };
-        for (const line of result.lines) {
+        for (let i = 0; i < result.lines.length; i++) {
+          const line = result.lines[i];
           const produced = state.normalizer.feedLine(line);
-          const lineBytes = Buffer.byteLength(line, "utf8") + 1;
-          const lineEndPos = approxBytePos + lineBytes;
+          const lineEndPos =
+            result.lineEndOffsets?.[i] ??
+            approxBytePos + Buffer.byteLength(line, "utf8") + 1;
           for (const ev of produced) {
             state.events.push(ev);
             newEvents.push(ev);
@@ -12991,6 +13051,7 @@ export class ClaudeDriver implements AgentDriver {
         const nextSession = state.normalizer.buildSession(mtimeMs, this.now());
         state.lastMtimeMs = mtimeMs;
         state.lastSize = result.size;
+        state.initialized = true;
         verified = result.mtimeMs > 0 && state.tailer.offset === result.size;
         state.lastTurnSignal = state.normalizer.turnSignal;
         state.session = nextSession;

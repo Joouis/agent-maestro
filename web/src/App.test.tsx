@@ -389,22 +389,26 @@ function hostHtml(build?: string) {
 it("checks the serving host on first connection and manual list refresh", async () => {
   const hostPage = vi.fn(() => hostHtml("other"));
   await renderLiveConversation({ hostPage });
-  const doctor = screen.getByRole("button", { name: /Environment Doctor/ });
+  const doctor = document.querySelector<HTMLButtonElement>(
+    "[data-doctor-trigger]",
+  )!;
+  expect(doctor).toBeTruthy();
   expect(hostPage).toHaveBeenCalledOnce();
   expect(doctor.getAttribute("aria-label")).toMatch(/update available/i);
 
   hostPage.mockImplementation(() => hostHtml("ab123456"));
   fireEvent.click(screen.getByRole("button", { name: "Refresh sessions" }));
-  await waitFor(() =>
-    expect(doctor.getAttribute("aria-label")).toBe("Environment Doctor"),
-  );
+  await waitFor(() => expect(doctor.getAttribute("aria-label")).toBe("Doctor"));
   expect(hostPage).toHaveBeenCalledTimes(2);
 });
 
 it("retries a failed build check after five seconds and stops after one retry", async () => {
   const hostPage = vi.fn(() => hostHtml("ab123456"));
   const { global } = await renderLiveConversation({ hostPage });
-  const doctor = screen.getByRole("button", { name: /Environment Doctor/ });
+  const doctor = document.querySelector<HTMLButtonElement>(
+    "[data-doctor-trigger]",
+  )!;
+  expect(doctor).toBeTruthy();
   vi.useFakeTimers();
   hostPage
     .mockClear()
@@ -463,21 +467,19 @@ it("checks the serving host on Doctor open, resume and global reconnect without 
   const reload = vi
     .spyOn(window.location, "reload")
     .mockImplementation(() => {});
-  const trigger = screen.getByRole("button", { name: "Environment Doctor" });
+  const trigger = screen.getByRole("button", { name: "Doctor" });
   hostPage.mockClear();
   fireEvent.click(trigger);
   await waitFor(() => expect(hostPage).toHaveBeenCalledOnce());
   expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Close environment doctor" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Close Doctor" }));
   hostPage.mockImplementation(() => hostHtml("cd123456"));
   await act(async () => {
     document.dispatchEvent(new Event("visibilitychange"));
   });
   expect(
     await screen.findByRole("button", {
-      name: /Environment Doctor.*update available/i,
+      name: /^Doctor \(.*update available.*\)$/i,
     }),
   ).toBe(trigger);
   fireEvent.click(trigger);
@@ -487,7 +489,7 @@ it("checks the serving host on Doctor open, resume and global reconnect without 
   await waitFor(() =>
     expect(screen.queryByRole("button", { name: "Update" })).toBeNull(),
   );
-  expect(trigger.getAttribute("aria-label")).toBe("Environment Doctor");
+  expect(trigger.getAttribute("aria-label")).toBe("Doctor");
   expect(reload).not.toHaveBeenCalled();
 });
 
@@ -500,7 +502,7 @@ it("keeps a verified update through a failed recheck until the host matches", as
     .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))
     .mockResolvedValueOnce(hostHtml("ab123456"));
   const { global } = await renderLiveConversation({ hostPage });
-  fireEvent.click(screen.getByRole("button", { name: /Environment Doctor/ }));
+  fireEvent.click(document.querySelector("[data-doctor-trigger]")!);
   const update = await screen.findByRole("button", { name: "Update" });
   for (let i = 0; i < 2; i++) {
     await act(async () => global.onopen?.());
@@ -515,7 +517,7 @@ it("offers Update for a rollback to a host without a build marker", async () => 
     hostVersion: "2.0.0",
     hostPage: () => hostHtml(),
   });
-  fireEvent.click(screen.getByRole("button", { name: /Environment Doctor/ }));
+  fireEvent.click(document.querySelector("[data-doctor-trigger]")!);
   expect(await screen.findByRole("button", { name: "Update" })).toBeTruthy();
 });
 
@@ -527,7 +529,7 @@ it("detects a same-version rollback to a different entry before build IDs", asyn
         { headers: { "Content-Type": "text/html" } },
       ),
   });
-  fireEvent.click(screen.getByRole("button", { name: /Environment Doctor/ }));
+  fireEvent.click(document.querySelector("[data-doctor-trigger]")!);
   expect(await screen.findByRole("button", { name: "Update" })).toBeTruthy();
 });
 
@@ -552,7 +554,7 @@ it("ignores an offline host, login HTML and superseded checks", async () => {
     hostPage,
   });
   hostPage.mockClear();
-  fireEvent.click(screen.getByRole("button", { name: /Environment Doctor/ }));
+  fireEvent.click(document.querySelector("[data-doctor-trigger]")!);
   await waitFor(() => expect(hostPage).toHaveBeenCalledOnce());
   await act(async () => global.onopen?.());
   await act(async () => finish(hostHtml("00000000")));
@@ -581,7 +583,7 @@ it("keeps an unsent reply when the user cancels Update", async () => {
   vi.stubGlobal("confirm", confirm);
   const input = await screen.findByPlaceholderText("Work with Codex");
   fireEvent.change(input, { target: { value: "draft" } });
-  fireEvent.click(screen.getByRole("button", { name: /Environment Doctor/ }));
+  fireEvent.click(document.querySelector("[data-doctor-trigger]")!);
   const action = await screen.findByRole("button", { name: "Update" });
   fireEvent.click(action);
   expect(confirm).toHaveBeenCalledOnce();
