@@ -113,6 +113,7 @@ import {
   reverifyDirIdentity,
   unlinkOwnedStagingFile,
 } from "./pathSafety";
+import { SessionConfigGate } from "./sessionConfigGate";
 
 const READ_ONLY_COPILOT_CAPABILITIES: AgentCapabilities = {
   discoverSessions: true,
@@ -2484,11 +2485,7 @@ export class CopilotDriver implements AgentDriver {
   /** Extra AM-owned PIDs discovered via Windows `.cmd` wrapper lock window. */
   private readonly extraOwnedPidsBySession = new Map<string, Set<number>>();
   private readonly renameChains = new Map<string, Promise<unknown>>();
-  private readonly configChains = new Map<string, Promise<unknown>>();
-  private readonly activeConfigUpdates = new Map<
-    string,
-    Set<Promise<unknown>>
-  >();
+  private readonly configGate = new SessionConfigGate();
   private readonly sendAdmissions = new Map<string, number>();
   /** Short-lived ACP clients created for read-only config-options probing, tracked for `dispose()`. */
   private readonly probeClients = new Set<AcpClient>();
@@ -5692,8 +5689,7 @@ export class CopilotDriver implements AgentDriver {
       !this.stagedCreatedSessions.has(id) &&
       !this.sendAdmissions.has(id) &&
       !this.pendingConfigOverrides.has(id) &&
-      !this.activeConfigUpdates.has(id) &&
-      !this.configChains.has(id) &&
+      !this.configGate.hasPending(id) &&
       !this.renameChains.has(id) &&
       !this.getPendingInteractions(id).length
     );
@@ -5781,9 +5777,7 @@ export class CopilotDriver implements AgentDriver {
     // Capture all config updates ALREADY pending upon entry (before any awaits)
     // so a failing downgrade cannot vanish from the map during earlier awaits,
     // nor be masked by a subsequent queued update.
-    const pendingConfigsOnEntry = Array.from(
-      this.activeConfigUpdates.get(nativeId) ?? [],
-    );
+    const pendingConfigsOnEntry = this.configGate.capture(nativeId);
     if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
@@ -5800,50 +5794,9 @@ export class CopilotDriver implements AgentDriver {
     // Wait for any in-flight rename or config updates on this session. If ANY
     // concurrent config update fails (e.g. disabling Allow All), abort
     // `sendMessage` rather than starting a prompt under stale permissions.
-    const awaitedConfigs = new Set<Promise<unknown>>();
-    const awaitConfigSet = async (list: Promise<unknown>[]) => {
-      for (const p of list) {
-        if (awaitedConfigs.has(p)) {
-          continue;
-        }
-        awaitedConfigs.add(p);
-        try {
-          await p;
-        } catch (err) {
-          if (err instanceof AgentControlError) {
-            throw err;
-          }
-          throw new AgentControlError(
-            "unsupported",
-            err instanceof Error
-              ? `Aborted send because pending configuration update failed: ${err.message}`
-              : "Aborted send because pending configuration update failed",
-          );
-        }
-      }
-    };
-    await awaitConfigSet(pendingConfigsOnEntry);
-    while (
-      this.renameChains.has(nativeId) ||
-      this.configChains.has(nativeId) ||
-      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
-    ) {
-      const pendingRename = this.renameChains.get(nativeId);
-      if (pendingRename) {
-        await pendingRename.catch(() => undefined);
-      }
-      const activeSet = Array.from(
-        this.activeConfigUpdates.get(nativeId) ?? [],
-      );
-      if (activeSet.length > 0) {
-        await awaitConfigSet(activeSet);
-      } else {
-        const tail = this.configChains.get(nativeId);
-        if (tail) {
-          await awaitConfigSet([tail]);
-        }
-      }
-    }
+    await this.configGate.awaitPending(nativeId, pendingConfigsOnEntry, {
+      getSideBarrier: (id) => this.renameChains.get(id),
+    });
 
     this.sendAdmissions.set(
       nativeId,
@@ -6303,8 +6256,7 @@ export class CopilotDriver implements AgentDriver {
     }
     if (
       this.renameChains.has(nativeId) ||
-      this.configChains.has(nativeId) ||
-      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+      this.configGate.hasPending(nativeId)
     ) {
       throw new AgentControlError(
         "session_busy",
@@ -7812,31 +7764,12 @@ export class CopilotDriver implements AgentDriver {
         ? { permissionMode: patch.permissionMode }
         : {}),
     };
-    // Register into `configChains` / `activeConfigUpdates` synchronously BEFORE
-    // any await so a concurrent `sendMessage` / queue auto-drain cannot slip
-    // ahead of an in-flight mid-turn permission downgrade.
-    const prev = this.configChains.get(nativeId) ?? Promise.resolve();
-    const run = prev
-      .catch(() => undefined)
-      .then(() => this.performUpdateSessionConfig(nativeId, normalizedPatch));
-    this.configChains.set(nativeId, run);
-    let activeSet = this.activeConfigUpdates.get(nativeId);
-    if (!activeSet) {
-      activeSet = new Set();
-      this.activeConfigUpdates.set(nativeId, activeSet);
-    }
-    activeSet.add(run);
-    try {
-      return await run;
-    } finally {
-      activeSet.delete(run);
-      if (activeSet.size === 0) {
-        this.activeConfigUpdates.delete(nativeId);
-      }
-      if (this.configChains.get(nativeId) === run) {
-        this.configChains.delete(nativeId);
-      }
-    }
+    // Register into `configGate` synchronously BEFORE any await so a concurrent
+    // `sendMessage` / queue auto-drain cannot slip ahead of an in-flight
+    // mid-turn permission downgrade.
+    return this.configGate.run(nativeId, () =>
+      this.performUpdateSessionConfig(nativeId, normalizedPatch),
+    );
   }
 
   private async performUpdateSessionConfig(

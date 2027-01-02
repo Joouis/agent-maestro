@@ -125,6 +125,7 @@ import {
   serializeCwdIdentity,
   unlinkOwnedStagingFile,
 } from "./pathSafety";
+import { SessionConfigGate } from "./sessionConfigGate";
 
 export { defaultIsPidAlive, isCrossOsClaudeMount, SAFE_NATIVE_ID_PATTERN };
 
@@ -3331,11 +3332,7 @@ export class ClaudeDriver implements AgentDriver {
     }
   >();
   private readonly crashedSessions = new Map<string, string>();
-  private readonly configChains = new Map<string, Promise<unknown>>();
-  private readonly activeConfigUpdates = new Map<
-    string,
-    Set<Promise<unknown>>
-  >();
+  private readonly configGate = new SessionConfigGate();
   private readonly renameChains = new Map<string, Promise<unknown>>();
   private readonly sendAdmissions = new Map<string, number>();
   /** Per-session config overrides applied immediately on live runtimes or passed on next spawn. */
@@ -7839,9 +7836,7 @@ export class ClaudeDriver implements AgentDriver {
     // Capture in-flight config updates synchronously BEFORE any await so a
     // concurrent permission downgrade that rejects during the home check
     // cannot be missed.
-    const pendingConfigsOnEntry = Array.from(
-      this.activeConfigUpdates.get(nativeId) ?? [],
-    );
+    const pendingConfigsOnEntry = this.configGate.capture(nativeId);
 
     if (await this.isCrossOsMountCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
@@ -7860,50 +7855,9 @@ export class ClaudeDriver implements AgentDriver {
     // Wait for any in-flight native rename or config updates to finish. If ANY
     // concurrent config update fails (e.g. turning off bypassPermissions), abort
     // `sendMessage` rather than sending the prompt under stale permissions.
-    const awaitedConfigs = new Set<Promise<unknown>>();
-    const awaitConfigSet = async (list: Promise<unknown>[]) => {
-      for (const p of list) {
-        if (awaitedConfigs.has(p)) {
-          continue;
-        }
-        awaitedConfigs.add(p);
-        try {
-          await p;
-        } catch (err) {
-          if (err instanceof AgentControlError) {
-            throw err;
-          }
-          throw new AgentControlError(
-            "unsupported",
-            err instanceof Error
-              ? `Aborted send because pending configuration update failed: ${err.message}`
-              : "Aborted send because pending configuration update failed",
-          );
-        }
-      }
-    };
-    await awaitConfigSet(pendingConfigsOnEntry);
-    while (
-      this.renameChains.has(nativeId) ||
-      this.configChains.has(nativeId) ||
-      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
-    ) {
-      const pendingRename = this.renameChains.get(nativeId);
-      if (pendingRename) {
-        await pendingRename.catch(() => undefined);
-      }
-      const activeSet = Array.from(
-        this.activeConfigUpdates.get(nativeId) ?? [],
-      );
-      if (activeSet.length > 0) {
-        await awaitConfigSet(activeSet);
-      } else {
-        const tail = this.configChains.get(nativeId);
-        if (tail) {
-          await awaitConfigSet([tail]);
-        }
-      }
-    }
+    await this.configGate.awaitPending(nativeId, pendingConfigsOnEntry, {
+      getSideBarrier: (id) => this.renameChains.get(id),
+    });
 
     this.sendAdmissions.set(
       nativeId,
@@ -9635,8 +9589,7 @@ export class ClaudeDriver implements AgentDriver {
     }
     if (
       this.renameChains.has(nativeId) ||
-      this.configChains.has(nativeId) ||
-      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+      this.configGate.hasPending(nativeId)
     ) {
       throw new AgentControlError(
         "session_busy",
@@ -10595,31 +10548,12 @@ export class ClaudeDriver implements AgentDriver {
         : {}),
     };
 
-    // Register into `configChains` / `activeConfigUpdates` synchronously BEFORE
-    // any await so a concurrent `sendMessage` / queue auto-drain cannot slip
-    // ahead of an in-flight mid-turn permission downgrade.
-    const prev = this.configChains.get(nativeId) ?? Promise.resolve();
-    const run = prev
-      .catch(() => undefined)
-      .then(() => this.performUpdateSessionConfig(nativeId, normalizedPatch));
-    this.configChains.set(nativeId, run);
-    let activeSet = this.activeConfigUpdates.get(nativeId);
-    if (!activeSet) {
-      activeSet = new Set();
-      this.activeConfigUpdates.set(nativeId, activeSet);
-    }
-    activeSet.add(run);
-    try {
-      return await run;
-    } finally {
-      activeSet.delete(run);
-      if (activeSet.size === 0) {
-        this.activeConfigUpdates.delete(nativeId);
-      }
-      if (this.configChains.get(nativeId) === run) {
-        this.configChains.delete(nativeId);
-      }
-    }
+    // Register into `configGate` synchronously BEFORE any await so a concurrent
+    // `sendMessage` / queue auto-drain cannot slip ahead of an in-flight
+    // mid-turn permission downgrade.
+    return this.configGate.run(nativeId, () =>
+      this.performUpdateSessionConfig(nativeId, normalizedPatch),
+    );
   }
 
   private async persistPreTurnForkModeIfNeeded(
