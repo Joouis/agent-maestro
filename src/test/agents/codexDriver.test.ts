@@ -2037,8 +2037,88 @@ suite("CodexDriver Test Suite", () => {
       assert.strictEqual(uninstalledInfo.installed, false);
       assert.strictEqual(uninstalledInfo.cliAvailable, false);
       assert.strictEqual(uninstalledInfo.cliVersion, undefined);
+      assert.strictEqual(uninstalledInfo.storageMissing, true);
       assert.deepStrictEqual(uninstalledInfo.warnings, []);
       uninstalled.dispose();
+
+      // Parent ~/.codex exists without sessions/ and CLI missing -> uninstalled, zero noisy warnings.
+      const configOnlyHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-codex-cfgonly-"),
+      );
+      try {
+        await fs.writeFile(path.join(configOnlyHome, "config.toml"), "# cfg\n");
+        const cfgOnly = new CodexDriver({
+          getCodexHome: () => configOnlyHome,
+          checkCliAvailable: async () => false,
+        });
+        const cfgOnlyInfo = await cfgOnly.probe();
+        assert.strictEqual(cfgOnlyInfo.installed, false);
+        assert.strictEqual(cfgOnlyInfo.storageReadable, false);
+        assert.strictEqual(cfgOnlyInfo.storageMissing, true);
+        assert.deepStrictEqual(cfgOnlyInfo.warnings, []);
+        cfgOnly.dispose();
+
+        // Fresh CLI install before first session (sessions/ ENOENT) -> installed, healthy (no warning).
+        const freshCli = new CodexDriver({
+          getCodexHome: () => configOnlyHome,
+          checkCliAvailable: async () => true,
+          getCliVersion: async () => "0.175.0",
+        });
+        const freshCliInfo = await freshCli.probe();
+        assert.strictEqual(freshCliInfo.installed, true);
+        assert.strictEqual(freshCliInfo.storageReadable, false);
+        assert.strictEqual(freshCliInfo.storageMissing, true);
+        assert.deepStrictEqual(freshCliInfo.warnings, []);
+        freshCli.dispose();
+      } finally {
+        await fs.rm(configOnlyHome, { recursive: true, force: true });
+      }
+
+      // Non-ENOENT permission error on sessions/ emits real warning with error code (POSIX non-root).
+      if (process.platform !== "win32" && process.getuid?.() !== 0) {
+        const restrictedHome = await fs.mkdtemp(
+          path.join(os.tmpdir(), "am-codex-perm-"),
+        );
+        const restrictedSessions = path.join(restrictedHome, "sessions");
+        await fs.mkdir(restrictedSessions, { recursive: true });
+        await fs.chmod(restrictedSessions, 0o400);
+        try {
+          const permDriver = new CodexDriver({
+            getCodexHome: () => restrictedHome,
+            checkCliAvailable: async () => false,
+          });
+          try {
+            const permInfo = await permDriver.probe();
+            assert.strictEqual(permInfo.installed, true);
+            assert.strictEqual(permInfo.storageReadable, false);
+            assert.strictEqual(permInfo.storageMissing, undefined);
+            assert.ok(
+              permInfo.warnings.some((w) =>
+                w.includes("Codex sessions directory not readable"),
+              ),
+            );
+            assert.ok(
+              permInfo.warnings.some((w) => w.includes("Codex CLI not found")),
+            );
+          } finally {
+            permDriver.dispose();
+          }
+        } finally {
+          await fs.chmod(restrictedSessions, 0o755);
+          await fs.rm(restrictedHome, { recursive: true, force: true });
+        }
+      }
+
+      // Uninstalled cross-OS path must NOT emit cross-OS warning.
+      const uninstalledCrossOs = new CodexDriver({
+        getCodexHome: () => "/mnt/c/Users/dev/.codex-nonexistent",
+        platform: "linux",
+        checkCliAvailable: async () => false,
+      });
+      const uninstalledCrossOsInfo = await uninstalledCrossOs.probe();
+      assert.strictEqual(uninstalledCrossOsInfo.installed, false);
+      assert.deepStrictEqual(uninstalledCrossOsInfo.warnings, []);
+      uninstalledCrossOs.dispose();
 
       // Home exists with readable sessions dir, but CLI missing -> installed watch-only with CLI warning.
       await fs.mkdir(path.join(tmpDir, "sessions"), { recursive: true });
@@ -2156,6 +2236,107 @@ suite("CodexDriver Test Suite", () => {
       assert.strictEqual(refreshedInfo.cliVersion, "0.175.2");
       assert.strictEqual(versionCalls, 2);
       installed.dispose();
+
+      // Oversized Codex rollout hitting maxUnreadBytes keeps indexed metadata
+      // across getSession()/listSessions()/updateSessionConfig()/live upserts.
+      const limitHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-codex-limit-"),
+      );
+      try {
+        const limitDayDir = path.join(
+          limitHome,
+          "sessions",
+          "2026",
+          "12",
+          "10",
+        );
+        await fs.mkdir(limitDayDir, { recursive: true });
+        const limitId = "00000000-0000-4000-8000-000000000099";
+        await writeJsonl(
+          path.join(
+            limitDayDir,
+            `rollout-2026-12-10T03-00-00-${limitId}.jsonl`,
+          ),
+          [
+            {
+              timestamp: "2026-12-10T03:00:00.000Z",
+              type: "session_meta",
+              payload: { id: limitId, cwd: "/repo/codex-limit", source: "cli" },
+            },
+            {
+              timestamp: "2026-12-10T03:00:01.000Z",
+              type: "event_msg",
+              payload: {
+                type: "item_completed",
+                item: {
+                  type: "UserMessage",
+                  content: [{ type: "text", text: "Oversized Codex prompt" }],
+                },
+              },
+            },
+            {
+              timestamp: "2026-12-10T03:00:02.000Z",
+              type: "event_msg",
+              payload: { type: "task_complete", turn_id: "t1" },
+            },
+          ],
+        );
+        const limitedCodex = new CodexDriver({
+          getCodexHome: () => limitHome,
+          checkCliAvailable: async () => true,
+          tailerOptions: { maxUnreadBytes: 64 },
+        });
+        const codexUpserts: Array<{ cwd: string; title: string }> = [];
+        limitedCodex.startWatching(
+          (update) => {
+            if (update.type === "session_upsert" && update.session) {
+              codexUpserts.push(update.session);
+            }
+          },
+          () => undefined,
+        );
+        try {
+          const events = await limitedCodex.getEvents(limitId, 0);
+          assert.deepStrictEqual(events, []);
+          const detail = await limitedCodex.getSession(limitId);
+          assert.ok(detail);
+          assert.strictEqual(detail.cwd, "/repo/codex-limit");
+          assert.strictEqual(detail.title, "Oversized Codex prompt");
+
+          const listed = await limitedCodex.listSessions(10);
+          const listedRow = listed.find((s) => s.nativeId === limitId);
+          assert.ok(listedRow);
+          assert.strictEqual(listedRow.cwd, "/repo/codex-limit");
+          assert.strictEqual(listedRow.title, "Oversized Codex prompt");
+
+          const configured = await limitedCodex.updateSessionConfig(limitId, {
+            effort: "high",
+          });
+          assert.strictEqual(configured.cwd, "/repo/codex-limit");
+          assert.strictEqual(configured.title, "Oversized Codex prompt");
+          assert.strictEqual(configured.config?.effort, "high");
+
+          const countBeforeLiveEmit = codexUpserts.length;
+          await (
+            limitedCodex as unknown as {
+              emitSessionUpdateForThread(id: string): Promise<void>;
+            }
+          ).emitSessionUpdateForThread(limitId);
+          assert.strictEqual(
+            codexUpserts.length,
+            countBeforeLiveEmit + 1,
+            "expected emitSessionUpdateForThread to publish a fresh upsert",
+          );
+          const latest = codexUpserts.at(-1);
+          assert.ok(latest);
+          assert.strictEqual(latest.cwd, "/repo/codex-limit");
+          assert.strictEqual(latest.title, "Oversized Codex prompt");
+        } finally {
+          limitedCodex.dispose();
+        }
+      } finally {
+        await fs.rm(limitHome, { recursive: true, force: true });
+      }
     });
   });
 });

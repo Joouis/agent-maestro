@@ -43,6 +43,33 @@ function quoteCmdArg(arg: string): string {
   return `"${escaped}"`;
 }
 
+function collectWindowsPathDirs(env: NodeJS.ProcessEnv): string[] {
+  // Collect all case-insensitive `PATH`/`Path` keys in deterministic order so
+  // merged env objects (e.g. `{ ...process.env, PATH: ... }` where Windows
+  // natively holds `Path`) never drop directories behind an empty/partial sibling.
+  const pathValues = Object.keys(env)
+    .filter((k) => k.toLowerCase() === "path")
+    .sort()
+    .map((k) => env[k])
+    .filter((v): v is string => typeof v === "string" && v.length > 0);
+  const seenDirs = new Set<string>();
+  const dirs: string[] = [];
+  for (const val of pathValues) {
+    for (const rawDir of val.split(";")) {
+      const cleaned = rawDir.replace(/"/g, "").trim();
+      if (!cleaned) {
+        continue;
+      }
+      const dedupeKey = cleaned.toLowerCase();
+      if (!seenDirs.has(dedupeKey)) {
+        seenDirs.add(dedupeKey);
+        dirs.push(cleaned);
+      }
+    }
+  }
+  return dirs;
+}
+
 /**
  * Resolves a bare command name on Windows `PATH`, preferring native `.exe`
  * executables over npm `.cmd` wrappers when both exist.
@@ -58,8 +85,7 @@ export function findExecutableOnWindowsPath(
   ) {
     return command;
   }
-  const pathEnv = env.PATH ?? env.Path ?? "";
-  const dirs = pathEnv.split(";").filter(Boolean);
+  const dirs = collectWindowsPathDirs(env);
   const exts = [".exe", ".cmd", ".bat"];
 
   for (const ext of exts) {
@@ -128,6 +154,18 @@ export function buildCliSpawnSpec(
 
   if (platform !== "win32") {
     return { command, args, env, ...cwdField };
+  }
+
+  // Collapse duplicate case-variant `PATH`/`Path` keys into one normalized entry
+  // so Windows child processes (e.g. npm `.cmd` shims invoking `node`) see the
+  // exact merged PATH that `findExecutableOnWindowsPath` resolved against.
+  const pathKeys = Object.keys(env).filter((k) => k.toLowerCase() === "path");
+  if (pathKeys.length > 1) {
+    const mergedDirs = collectWindowsPathDirs(env);
+    for (const key of pathKeys) {
+      delete env[key];
+    }
+    env.PATH = mergedDirs.join(";");
   }
 
   const resolved = isWindowsBatchFile(command)

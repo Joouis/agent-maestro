@@ -20,7 +20,7 @@ const clients = [
     name: "GitHub Copilot",
     setup: null,
     podium:
-      "Watch CLI and Desktop sessions. Install the connector from Environment Doctor on the host, then allow it in Copilot to reply when a session is idle.",
+      "Watch CLI and Desktop sessions. Install the connector from Doctor on the host, then allow it in Copilot to reply when a session is idle.",
   },
   {
     name: "Antigravity CLI",

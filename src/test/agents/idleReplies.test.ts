@@ -952,10 +952,7 @@ suite("External reply transports", () => {
       fail = false;
       unsupported = true;
       const legacy = await hub.getSessionDetail(key);
-      assert.match(
-        legacy?.externalReplyBlockedReason ?? "",
-        /Environment Doctor/,
-      );
+      assert.match(legacy?.externalReplyBlockedReason ?? "", /\bDoctor\b/);
       assert.strictEqual(legacy?.capabilities.sendMessage, false);
       unsupported = false;
       const next = (await hub.getSessionDetail(key))?.externalReplyToken;

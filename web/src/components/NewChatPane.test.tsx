@@ -383,7 +383,7 @@ describe("NewChatPane", () => {
     expect(call?.config?.effort).toBeUndefined();
   });
 
-  it("shows Environment Doctor CTA when zero agents support createSession", () => {
+  it("shows Doctor CTA when zero agents support createSession", () => {
     const onOpenDoctorModal = vi.fn();
     renderNewChatPane({
       agents: [AGENTS[1]],
@@ -392,7 +392,7 @@ describe("NewChatPane", () => {
     });
 
     const doctorBtn = screen.getByRole("button", {
-      name: /Open Environment Doctor/i,
+      name: "Open Doctor",
     });
     fireEvent.click(doctorBtn);
     expect(onOpenDoctorModal).toHaveBeenCalledTimes(1);
@@ -905,5 +905,95 @@ describe("NewChatPane", () => {
         text: "Run on Windows remote",
       }),
     );
+  });
+
+  it("explains why unavailable agents cannot start new chats, hides hint when all agents are available, and gates Doctor link on installed agents", () => {
+    const onOpenDoctorModal = vi.fn();
+    const crossOsCopilot = makeTestAgent({
+      id: "copilot",
+      displayName: "GitHub Copilot",
+      installed: true,
+      cliAvailable: true,
+      storageReadable: true,
+      capabilities: makeReadOnlyCapabilities(),
+      warnings: [
+        "1 Copilot session could not be read. See the Agent Maestro log.",
+        "Copilot home is on a cross-OS mount — interactive control disabled (live watch only)",
+      ],
+    });
+    const uninstalledAgy = makeTestAgent({
+      id: "antigravity",
+      displayName: "Antigravity",
+      installed: false,
+      cliAvailable: false,
+      storageReadable: false,
+      storageMissing: true,
+      sessionCount: 0,
+      capabilities: makeReadOnlyCapabilities(),
+      warnings: [],
+    });
+
+    // 1. Mixed reasons: Claude (installed watch-only, missing CLI), Copilot (cross-OS mount beats storage warning),
+    // Agy (uninstalled, missing CLI), Codex (ready).
+    const { rerender } = renderNewChatPane({
+      agents: [AGENTS[0], AGENTS[1], crossOsCopilot, uninstalledAgy],
+      onOpenDoctorModal,
+    });
+
+    const hint = screen.getByTestId("new-chat-unavailable-hint");
+    expect(hint.textContent).toContain(
+      "Claude, Copilot, Agy unavailable. Why?",
+    );
+    expect(hint.textContent).toContain(
+      "Desktop app alone can't start a chat here",
+    );
+    expect(hint.textContent).toContain(
+      "PATH. Install claude to start new chats",
+    );
+    expect(hint.textContent).not.toContain("`claude`");
+    expect(hint.textContent).toContain("cross-OS mount");
+    expect(hint.textContent).toContain("Quit VS Code completely and reopen it");
+
+    // Disabled Copilot pill title must pick the cross-OS reason rather than warnings[0] storage warning.
+    const copilotBtn = screen.getByRole("radio", { name: "Copilot" });
+    expect(copilotBtn.getAttribute("title")).toContain("cross-OS mount");
+
+    // Disabled Claude pill title must not contain literal backticks.
+    const claudeBtn = screen.getByRole("radio", { name: "Claude" });
+    expect(claudeBtn.getAttribute("title")).toContain('Install "claude"');
+    expect(claudeBtn.getAttribute("title")).not.toContain("`");
+
+    // Agent selector uses "Agent CLI" accessible label so CLI requirement is explicit.
+    expect(screen.getByRole("radiogroup", { name: "Agent CLI" })).toBeTruthy();
+
+    // Installed unavailable agent -> Doctor link appears inside hint.
+    fireEvent.click(screen.getByRole("button", { name: "Open Doctor" }));
+    expect(onOpenDoctorModal).toHaveBeenCalledTimes(1);
+
+    // 2. Only uninstalled / unreported unavailable agents -> Doctor link is hidden (Doctor hides uninstalled agents).
+    rerender(
+      newChatPane({
+        agents: [AGENTS[0], uninstalledAgy],
+        onOpenDoctorModal,
+      }),
+    );
+    const uninstalledHint = screen.getByTestId("new-chat-unavailable-hint");
+    expect(uninstalledHint.textContent).toContain(
+      "Not reported by this machine",
+    );
+    expect(screen.queryByRole("button", { name: "Open Doctor" })).toBeNull();
+
+    // 3. All four agents eligible -> hint disappears completely.
+    const allReady = (
+      ["codex", "claude", "copilot", "antigravity"] as const
+    ).map((id) =>
+      makeTestAgent({
+        id,
+        cliAvailable: true,
+        capabilities: makeCapabilities(),
+      }),
+    );
+    rerender(newChatPane({ agents: allReady, onOpenDoctorModal }));
+    expect(screen.queryByTestId("new-chat-unavailable-hint")).toBeNull();
   });
 });

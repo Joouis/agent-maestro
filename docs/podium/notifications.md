@@ -90,7 +90,7 @@ The SVG favicon keeps a dark wand in both browser color schemes. The in-page log
 
 [Static routes](../../src/server/routes/staticRoutes.ts) use revalidation for the entry page, manifest, worker and other stable filenames. Content-hashed assets can be cached immutably. [Vite](../../web/vite.config.ts) supplies a build identifier so two builds with the same extension version can be distinguished.
 
-[Environment Doctor](../../web/src/components/DoctorModal.tsx) is available in the initial bundle. It shows the loaded web build. The refresh icon reruns diagnostics for the selected machine. Switching machines never changes which host serves the page.
+[Doctor](../../web/src/components/DoctorModal.tsx) is available in the initial bundle. It shows the loaded web build. The refresh icon reruns diagnostics for the selected machine. Switching machines never changes which host serves the page.
 
 Podium checks the primary host's entry page without using the browser cache when the global stream opens or reconnects, the page returns to the foreground, the user refreshes the session list (including pull-to-refresh), or Doctor opens. Compare build IDs for equality so a rebuild at the same version or a rollback can trigger an update. A marked page can recognize an older production shell by its Podium entry script and missing build ID. Otherwise fall back to the primary AM version.
 

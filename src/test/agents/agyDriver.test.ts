@@ -464,13 +464,31 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       };
       await fs.unlink(compact);
       assert.strictEqual(await read(), "Complete");
+      // Persistent EIO failure without a readable fallback must be surfaced by probe().
+      const ioProbe = await driver.probe();
+      assert.ok(
+        ioProbe.warnings.some((w) =>
+          w.includes("1 Antigravity session could not be read"),
+        ),
+        `expected probe warning on EIO read error, got: ${JSON.stringify(ioProbe.warnings)}`,
+      );
       await fs.writeFile(compact, short);
       assert.strictEqual(await read(), "Short");
       assert.strictEqual(
         driver["activeTails"].get(id)?.tailer.filePath,
         compact,
       );
+      assert.strictEqual(
+        driver["activeTails"].get(id)?.lastReadError,
+        undefined,
+        "falling back to a readable compact copy must clear lastReadError",
+      );
       assert.strictEqual(await read(), "Complete");
+      const recoveredProbe = await driver.probe();
+      assert.ok(
+        !recoveredProbe.warnings.some((w) => w.includes("could not be read")),
+        `expected recovered probe without read error warning, got: ${JSON.stringify(recoveredProbe.warnings)}`,
+      );
       await fs.writeFile(full, "{");
       assert.strictEqual(await read(), "Short");
     });
@@ -945,6 +963,352 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
     assert.strictEqual(probeWin.capabilities.sendMessage, false);
     assert.ok(probeWin.warnings.some((w) => w.includes("cross-OS")));
     crossOsWin.dispose();
+
+    // Fresh CLI install with missing brain/ reports storageMissing: true and zero warnings.
+    const freshAgyHome = path.join(tmpDir, "fresh-agy-home");
+    const freshAgyDriver = new AgyDriver({
+      getAgyHome: () => freshAgyHome,
+      getHomeDir: () => tmpDir,
+      checkCliAvailable: async () => true,
+      createTransport: () => {
+        throw new Error("not used in probe");
+      },
+    });
+    try {
+      const freshProbe = await freshAgyDriver.probe();
+      assert.strictEqual(freshProbe.installed, true);
+      assert.strictEqual(freshProbe.storageReadable, false);
+      assert.strictEqual(freshProbe.storageMissing, true);
+      assert.deepStrictEqual(freshProbe.warnings, []);
+    } finally {
+      freshAgyDriver.dispose();
+    }
+
+    // Oversized Agy transcript hitting maxUnreadBytes is isolated and reported in probe() warnings
+    // while healthy sessions still list and probe cleanly.
+    const agyLimitHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "am-agy-limit-"),
+    );
+    try {
+      const goodAgyId = "55555555-5555-4555-8555-555555555551";
+      const badAgyId = "55555555-5555-4555-8555-555555555552";
+      await seedAgySession(agyLimitHome, goodAgyId, {
+        createConversationPb: true,
+        transcript: [
+          {
+            step_index: 0,
+            type: "USER_INPUT",
+            source: "USER_EXPLICIT",
+            status: "DONE",
+            created_at: "2026-12-10T06:00:00.000Z",
+            content: "<USER_REQUEST>\nHealthy Agy\n</USER_REQUEST>",
+          },
+        ],
+      });
+      await seedAgySession(agyLimitHome, badAgyId, {
+        createConversationPb: true,
+        transcript: [
+          {
+            step_index: 0,
+            type: "USER_INPUT",
+            source: "USER_EXPLICIT",
+            status: "DONE",
+            created_at: "2026-12-10T06:01:00.000Z",
+            content: `<USER_REQUEST>\n${"Y".repeat(1024)}\n</USER_REQUEST>`,
+          },
+        ],
+      });
+      const limitAgyDriver = new AgyDriver({
+        getAgyHome: () => agyLimitHome,
+        getHomeDir: () => tmpDir,
+        checkCliAvailable: async () => true,
+        createTransport: () => {
+          throw new Error("not used in probe");
+        },
+        tailerOptions: { maxUnreadBytes: 512 },
+      });
+      try {
+        const limitProbe = await limitAgyDriver.probe();
+        assert.strictEqual(limitProbe.installed, true);
+        assert.strictEqual(limitProbe.storageReadable, true);
+        assert.strictEqual(limitProbe.sessionCount, 1);
+        assert.ok(
+          limitProbe.warnings.some((w) =>
+            w.includes("1 Antigravity session could not be read"),
+          ),
+          `expected Agy oversized warning, got: ${JSON.stringify(limitProbe.warnings)}`,
+        );
+        const sessions = await limitAgyDriver.listSessions(10);
+        assert.strictEqual(sessions.length, 1);
+        assert.strictEqual(sessions[0]?.nativeId, goodAgyId);
+      } finally {
+        limitAgyDriver.dispose();
+      }
+
+      // D-02 driver-level check for Agy: historical oversized line before runtime
+      // baseline preserves step-index floor tracking, while a post-baseline skipped
+      // line flags postBaselineSkippedLines (fail-closed for Delete/restart).
+      const skipAgyId = "55555555-5555-4555-8555-555555555553";
+      const skipTranscriptPath = await seedAgySession(agyLimitHome, skipAgyId, {
+        createConversationPb: true,
+        transcript: [
+          {
+            step_index: 0,
+            type: "USER_INPUT",
+            source: "USER_EXPLICIT",
+            status: "DONE",
+            created_at: "2026-12-10T06:00:00.000Z",
+            content: "<USER_REQUEST>\nStart\n</USER_REQUEST>",
+          },
+          {
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            created_at: "2026-12-10T06:00:01.000Z",
+            content: "H".repeat(400),
+          },
+          {
+            step_index: 2,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            created_at: "2026-12-10T06:00:02.000Z",
+            content: "Short reply",
+          },
+        ],
+      });
+      const skipAgyDriver = new AgyDriver({
+        getAgyHome: () => agyLimitHome,
+        getHomeDir: () => tmpDir,
+        checkCliAvailable: async () => true,
+        createTransport: () => {
+          throw new Error("not used");
+        },
+        tailerOptions: { maxLineBytes: 256 },
+      });
+      try {
+        await (
+          skipAgyDriver as unknown as {
+            initBackgroundRuntimeTracker(
+              id: string,
+              isNew: boolean,
+            ): Promise<void>;
+          }
+        ).initBackgroundRuntimeTracker(skipAgyId, false);
+        const bgState = (
+          skipAgyDriver as unknown as {
+            backgroundTrackers: Map<
+              string,
+              {
+                floorStepIndex: number;
+                baselineUnverified: boolean;
+                postBaselineSkippedLines: boolean;
+              }
+            >;
+          }
+        ).backgroundTrackers.get(skipAgyId)!;
+        assert.strictEqual(bgState.baselineUnverified, false);
+        assert.strictEqual(bgState.floorStepIndex, 2);
+        assert.strictEqual(bgState.postBaselineSkippedLines, false);
+
+        // Clean replacement transcript (0 oversized lines) after stopWatching()
+        // cleared activeTails (rebuilding the tail without prior fileStat/events)
+        // must STILL detect a same-path inode replacement via baselineSkipped's
+        // saved dev/ino, rebase the count to 0, and flag a single later skip.
+        skipAgyDriver.stopWatching();
+        const replacementPath = `${skipTranscriptPath}.replacement`;
+        await fs.writeFile(
+          replacementPath,
+          [
+            JSON.stringify({
+              step_index: 0,
+              type: "USER_INPUT",
+              source: "USER_EXPLICIT",
+              status: "DONE",
+              created_at: "2026-12-10T06:00:00.000Z",
+              content: "<USER_REQUEST>\nStart\n</USER_REQUEST>",
+            }),
+            JSON.stringify({
+              step_index: 1,
+              type: "PLANNER_RESPONSE",
+              status: "DONE",
+              created_at: "2026-12-10T06:00:01.000Z",
+              content: "Compact replacement",
+            }),
+            JSON.stringify({
+              step_index: 2,
+              type: "PLANNER_RESPONSE",
+              status: "DONE",
+              created_at: "2026-12-10T06:00:02.000Z",
+              content: "Short reply",
+            }),
+          ].join("\n") + "\n",
+          "utf8",
+        );
+        await fs.rename(replacementPath, skipTranscriptPath);
+        const polledCleanReset = await (
+          skipAgyDriver as unknown as {
+            pollSessionTail(id: string, emit: boolean): Promise<boolean>;
+          }
+        ).pollSessionTail(skipAgyId, false);
+        assert.strictEqual(polledCleanReset, true);
+        assert.strictEqual(bgState.postBaselineSkippedLines, false);
+
+        const tail = (
+          skipAgyDriver as unknown as { activeTails: Map<string, unknown> }
+        ).activeTails.get(skipAgyId)!;
+        // Append ONE post-baseline oversized line to the clean replacement ->
+        // total skipped lines is now 1 (equal to old historical count 1),
+        // which must still flip postBaselineSkippedLines true.
+        await fs.appendFile(
+          skipTranscriptPath,
+          `${JSON.stringify({
+            step_index: 3,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            created_at: "2026-12-10T06:00:05.000Z",
+            content: "Z".repeat(400),
+          })}\n`,
+          "utf8",
+        );
+        const polled = await (
+          skipAgyDriver as unknown as {
+            pollTail(t: unknown, emit: boolean): Promise<boolean>;
+          }
+        ).pollTail(tail, false);
+        assert.strictEqual(polled, true);
+        assert.strictEqual(bgState.postBaselineSkippedLines, true);
+
+        // Idle release must ALSO defer while postBaselineSkippedLines is true
+        // (within the inactivity ceiling) so untracked background tasks are not
+        // killed by automatic idle shutdown.
+        const idleDecision = await (
+          skipAgyDriver as unknown as {
+            evaluateIdleRelease(id: string): Promise<"defer" | "release">;
+          }
+        ).evaluateIdleRelease(skipAgyId);
+        assert.strictEqual(idleDecision, "defer");
+
+        // Also verify rejected full-log fallback due to skipped lines does NOT
+        // falsely mark a lagging compact fallback as verified.
+        const fullLogPath = path.join(
+          path.dirname(skipTranscriptPath),
+          "transcript_full.jsonl",
+        );
+        await fs.writeFile(
+          fullLogPath,
+          `${JSON.stringify({
+            step_index: 0,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            created_at: "2026-12-10T06:00:10.000Z",
+            content: "W".repeat(400),
+          })}\n`,
+          "utf8",
+        );
+        const polledFallback = await (
+          skipAgyDriver as unknown as {
+            pollTail(t: unknown, emit: boolean): Promise<boolean>;
+          }
+        ).pollTail(tail, false);
+        assert.strictEqual(polledFallback, false);
+        // Cached rejection on a subsequent poll must ALSO preserve unverified status.
+        const polledFallbackCached = await (
+          skipAgyDriver as unknown as {
+            pollTail(t: unknown, emit: boolean): Promise<boolean>;
+          }
+        ).pollTail(tail, false);
+        assert.strictEqual(polledFallbackCached, false);
+
+        // When a rejected full log skipped oversized lines AND no usable compact
+        // fallback exists (early no-update return), postBaselineSkippedLines must
+        // still be recorded so idle release stays fail-closed even after 3 failed polls.
+        bgState.postBaselineSkippedLines = false;
+        await fs.unlink(skipTranscriptPath);
+        const polledNoCompact = await (
+          skipAgyDriver as unknown as {
+            pollTail(t: unknown, emit: boolean): Promise<boolean>;
+          }
+        ).pollTail(tail, false);
+        assert.strictEqual(polledNoCompact, false);
+        assert.strictEqual(bgState.postBaselineSkippedLines, true);
+        for (let i = 0; i < 4; i++) {
+          const decisionAfterNoCompact = await (
+            skipAgyDriver as unknown as {
+              evaluateIdleRelease(id: string): Promise<"defer" | "release">;
+            }
+          ).evaluateIdleRelease(skipAgyId);
+          assert.strictEqual(decisionAfterNoCompact, "defer");
+        }
+      } finally {
+        skipAgyDriver.dispose();
+      }
+
+      // Permission failures during inspectTranscript() (before readNewLines() runs)
+      // must be preserved and reported by probe() instead of cleared as absent.
+      if (process.platform !== "win32" && process.getuid?.() !== 0) {
+        const permAgyHome = await fs.mkdtemp(
+          path.join(os.tmpdir(), "am-agy-perm-"),
+        );
+        const permId = "55555555-5555-4555-8555-555555555554";
+        const permTranscriptPath = await seedAgySession(permAgyHome, permId, {
+          createConversationPb: true,
+          transcript: [
+            {
+              step_index: 0,
+              type: "USER_INPUT",
+              source: "USER_EXPLICIT",
+              status: "DONE",
+              created_at: "2026-12-10T06:00:00.000Z",
+              content: "<USER_REQUEST>\nPermission test\n</USER_REQUEST>",
+            },
+          ],
+        });
+        const permDriver = new AgyDriver({
+          getAgyHome: () => permAgyHome,
+          getHomeDir: () => tmpDir,
+          checkCliAvailable: async () => true,
+          createTransport: () => {
+            throw new Error("not used");
+          },
+        });
+        try {
+          // 1) Cold probe when transcript is unreadable before any tail exists.
+          await fs.chmod(permTranscriptPath, 0o000);
+          const coldPermProbe = await permDriver.probe();
+          assert.ok(
+            coldPermProbe.warnings.some((w) =>
+              w.includes("1 Antigravity session could not be read"),
+            ),
+            `expected cold inspect permission warning, got: ${JSON.stringify(coldPermProbe.warnings)}`,
+          );
+
+          // 2) Restore permissions -> healthy probe clears the error.
+          await fs.chmod(permTranscriptPath, 0o644);
+          const healthyProbe = await permDriver.probe();
+          assert.strictEqual(healthyProbe.sessionCount, 1);
+          assert.ok(
+            !healthyProbe.warnings.some((w) => w.includes("could not be read")),
+            `expected cleared permission warning, got: ${JSON.stringify(healthyProbe.warnings)}`,
+          );
+
+          // 3) Revoke permissions after an active tail exists -> pollTail must NOT clear lastReadError.
+          await fs.chmod(permTranscriptPath, 0o000);
+          const hotPermProbe = await permDriver.probe();
+          assert.ok(
+            hotPermProbe.warnings.some((w) =>
+              w.includes("1 Antigravity session could not be read"),
+            ),
+            `expected hot inspect permission warning, got: ${JSON.stringify(hotPermProbe.warnings)}`,
+          );
+        } finally {
+          await fs.chmod(permTranscriptPath, 0o644).catch(() => undefined);
+          permDriver.dispose();
+          await fs.rm(permAgyHome, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      await fs.rm(agyLimitHome, { recursive: true, force: true });
+    }
 
     // Verify latest `display` in history.jsonl wins over earlier entries when no annotation/ACP title exists.
     const sessId = "44444444-4444-4444-8444-444444444444";

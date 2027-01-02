@@ -38,6 +38,7 @@ const EMPTY_ENDPOINTS: EndpointPublicView[] = [];
 
 interface DoctorModalProps {
   open: boolean;
+  initialEndpointId?: string;
   updateAvailable?: boolean;
   confirmReload?: boolean;
   agents: AgentInfo[];
@@ -140,6 +141,7 @@ function formatSessionCount(count: number, capped?: boolean): string {
 
 export function DoctorModal({
   open,
+  initialEndpointId = "local",
   updateAvailable = false,
   confirmReload = false,
   agents,
@@ -151,7 +153,7 @@ export function DoctorModal({
   onRefresh,
   onOpenRemoteApprovalModal,
 }: DoctorModalProps) {
-  const [selectedTab, setSelectedTab] = useState<string>("local");
+  const [selectedTab, setSelectedTab] = useState<string>(initialEndpointId);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [remoteSettingsById, setRemoteSettingsById] = useState<
@@ -191,6 +193,12 @@ export function DoctorModal({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (open) {
+      setSelectedTab(initialEndpointId);
+    }
+  }, [open, initialEndpointId]);
 
   useEffect(() => {
     tabRefreshEpochRef.current += 1;
@@ -470,7 +478,7 @@ export function DoctorModal({
               id="doctor-modal-title"
               className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100"
             >
-              Environment Doctor
+              Doctor
             </h2>
             {installedAgents.length > 0 && (
               <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs font-medium leading-4 text-slate-500 dark:text-slate-400">
@@ -507,7 +515,7 @@ export function DoctorModal({
             ref={closeButtonRef}
             type="button"
             onClick={onClose}
-            aria-label="Close environment doctor"
+            aria-label="Close Doctor"
             className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <X className="size-4" />
@@ -632,7 +640,7 @@ export function DoctorModal({
                           <span className="flex items-center gap-2.5">
                             <span
                               aria-hidden="true"
-                              className={`size-2 shrink-0 rounded-full ${agent.warnings.length || !agent.storageReadable || agent.cliAvailable === false ? "bg-amber-500" : "bg-emerald-500"}`}
+                              className={`size-2 shrink-0 rounded-full ${agent.warnings.length || (!agent.storageReadable && !agent.storageMissing) || agent.cliAvailable === false ? "bg-amber-500" : "bg-emerald-500"}`}
                             />
                             <span className="text-[15px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">
                               {agent.displayName}
@@ -650,7 +658,9 @@ export function DoctorModal({
                                     agent.sessionCount,
                                     agent.sessionCountCapped,
                                   )
-                                : "Storage unreadable"}
+                                : agent.storageMissing
+                                  ? "No sessions yet"
+                                  : "Storage unreadable"}
                             </span>
                           </span>
                         </span>

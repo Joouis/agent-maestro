@@ -1466,7 +1466,7 @@ export class AcpManagedSessionController {
     }
 
     this.opts.onPromptDispatched?.(nativeId);
-    void this.opts.onSessionChanged(nativeId);
+    void this.opts.onSessionChanged(nativeId).catch(() => undefined);
     this.attachPromptCompletion(runtime, promptPromise, turnFinish);
 
     return { action: "started" };
@@ -2535,7 +2535,7 @@ export class AcpManagedSessionController {
     });
     this.onPendingChangedCb?.();
     this.opts.onInteractionChanged?.(runtime.nativeId);
-    void this.opts.onSessionChanged(runtime.nativeId);
+    void this.opts.onSessionChanged(runtime.nativeId).catch(() => undefined);
   }
 
   private handleSessionUpdate(

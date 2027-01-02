@@ -60,7 +60,7 @@ Start a fresh session in the configured project. Try asking “What could cause 
 
 Open **Activity** to find a session from **Claude Code, Codex, GitHub Copilot or Antigravity CLI**. Approvals and questions appear under **Needs you**. To start a conversation from Podium, choose **New chat**, then select an agent and workspace.
 
-Expand an agent in **Environment Doctor** to see its session directory and available controls. Open **Podium options** (`…`) to change the theme or sign out (and toggle Claude Away Mode on narrow screens).
+Expand an agent in **Doctor** to see its session directory and available controls. Open **Podium options** (`…`) to change the theme or sign out (and toggle Claude Away Mode on narrow screens).
 
 Approval choices depend on the agent. **Allow once** applies to one request. Review the scope shown for **Allow for session** or **Allow and remember** before choosing it. **Decline** denies just the request. **Stop turn** ends the current turn.
 
@@ -113,7 +113,7 @@ On the host, open a busy Claude session in Podium and choose **Enable remote app
 
 ### Copilot external replies
 
-In **Environment Doctor → GitHub Copilot**, choose **Install** on the local machine or on a paired machine (when signed in to an Admin-protected Primary). Allow the extension in Copilot and reopen the session if needed. Wait for a local turn to finish. [Connector setup, repair and removal](docs/user-guide.md#copilot-external-replies)
+In **Doctor → GitHub Copilot**, choose **Install** on the local machine or on a paired machine (when signed in to an Admin-protected Primary). Allow the extension in Copilot and reopen the session if needed. Wait for a local turn to finish. [Connector setup, repair and removal](docs/user-guide.md#copilot-external-replies)
 
 ### Install Podium and enable notifications
 
@@ -149,7 +149,8 @@ Version 3 removes the Roo and Cline task APIs and the MCP task server. The model
 
 - **Server unreachable?** The server starts automatically on port `23333` unless you change the port. Run **Agent Maestro: Get API Server Status** to check the port. If the server is stopped, run **Agent Maestro: Start API Server**.
 - **No models in the picker?** Check Copilot sign-in and model availability in the serving VS Code window.
-- **Missing a session?** Check **Environment Doctor** for the client and its history directory. Use **Automated runs** in the filters for CLI exec, print-mode, and SDK sessions.
+- **Missing a session?** Check **Doctor** for the client and its history directory. Use **Automated runs** in the filters for CLI exec, print-mode, and SDK sessions.
+- **Can't start a New Chat with an agent?** Podium starts new chats through each agent's CLI (`codex`, `claude`, `copilot`, or `agy`) on `PATH` — Desktop apps alone can be watched in the sidebar when local history exists, but cannot start a new chat. After installing a CLI, quit VS Code completely and reopen it (**Reload Window** keeps the old process environment).
 - **Sharing a log?** Review it first. Diagnostics can include prompts, responses and file contents. [Logging details](docs/llm-compatibility.md#diagnostic-logs)
 
 [User guide](docs/user-guide.md) · [Documentation index](docs/README.md) · [Testing](docs/testing.md) · [Contributing](AGENTS.md) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/Joouis/agent-maestro/issues)

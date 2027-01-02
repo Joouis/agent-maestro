@@ -982,8 +982,80 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     assert.strictEqual(uninstalledInfo.installed, false);
     assert.strictEqual(uninstalledInfo.cliAvailable, false);
     assert.strictEqual(uninstalledInfo.cliVersion, undefined);
+    assert.strictEqual(uninstalledInfo.storageMissing, true);
     assert.deepStrictEqual(uninstalledInfo.warnings, []);
     uninstalledClaude.dispose();
+
+    // Parent ~/.claude exists without projects/ and CLI missing -> uninstalled, zero warnings.
+    const configOnlyClaudeHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "am-claude-cfgonly-"),
+    );
+    try {
+      await fs.writeFile(
+        path.join(configOnlyClaudeHome, "settings.json"),
+        "{}",
+      );
+      const { driver: cfgOnlyClaude } = makeClaudeDriver(configOnlyClaudeHome, {
+        platform: "linux",
+        checkCliAvailable: async () => false,
+      });
+      const cfgOnlyInfo = await cfgOnlyClaude.probe();
+      assert.strictEqual(cfgOnlyInfo.installed, false);
+      assert.strictEqual(cfgOnlyInfo.storageReadable, false);
+      assert.strictEqual(cfgOnlyInfo.storageMissing, true);
+      assert.deepStrictEqual(cfgOnlyInfo.warnings, []);
+      cfgOnlyClaude.dispose();
+
+      // Fresh CLI install before first session (projects/ ENOENT) -> installed, healthy, zero warnings.
+      const { driver: freshClaude } = makeClaudeDriver(configOnlyClaudeHome, {
+        platform: "linux",
+        checkCliAvailable: async () => true,
+        getCliVersion: async () => "2.1.333",
+      });
+      const freshInfo = await freshClaude.probe();
+      assert.strictEqual(freshInfo.installed, true);
+      assert.strictEqual(freshInfo.storageReadable, false);
+      assert.strictEqual(freshInfo.storageMissing, true);
+      assert.deepStrictEqual(freshInfo.warnings, []);
+      freshClaude.dispose();
+    } finally {
+      await fs.rm(configOnlyClaudeHome, { recursive: true, force: true });
+    }
+
+    // Non-ENOENT permission error on projects/ emits real warning (POSIX non-root).
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const restrictedClaudeHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-claude-perm-"),
+      );
+      const restrictedProjects = path.join(restrictedClaudeHome, "projects");
+      await fs.mkdir(restrictedProjects, { recursive: true });
+      await fs.chmod(restrictedProjects, 0o400);
+      try {
+        const { driver: permClaude } = makeClaudeDriver(restrictedClaudeHome, {
+          platform: "linux",
+          checkCliAvailable: async () => false,
+        });
+        try {
+          const permInfo = await permClaude.probe();
+          assert.strictEqual(permInfo.installed, true);
+          assert.strictEqual(permInfo.storageReadable, false);
+          assert.strictEqual(permInfo.storageMissing, undefined);
+          assert.ok(
+            permInfo.warnings.some((w) =>
+              w.includes("Claude projects directory not readable"),
+            ),
+          );
+          assert.ok(
+            permInfo.warnings.some((w) => w.includes("Claude CLI not found")),
+          );
+        } finally {
+          permClaude.dispose();
+        }
+      } finally {
+        await fs.chmod(restrictedProjects, 0o755);
+        await fs.rm(restrictedClaudeHome, { recursive: true, force: true });
+      }
+    }
 
     // Regular file at projectsRoot must report storageReadable: false with warning.
     const fileClaudeHome = await fs.mkdtemp(
@@ -1076,6 +1148,66 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       !watchOnlyInfo.warnings.some((w) => w.includes("directory not found")),
     );
     watchOnlyClaude.dispose();
+
+    // Oversized Claude transcript hitting maxUnreadBytes preserves indexed session metadata
+    // instead of clobbering getSession()/listSessions()/updateSessionConfig()/live upserts
+    // with an empty uninitialized tail placeholder.
+    const { driver: limitedClaude } = makeClaudeDriver(tmpDir, {
+      platform: "linux",
+      tailerOptions: { maxUnreadBytes: 64 },
+    });
+    const emittedUpserts: Array<{ cwd: string; title: string }> = [];
+    limitedClaude.startWatching(
+      (update) => {
+        if (update.type === "session_upsert" && update.session) {
+          emittedUpserts.push(update.session);
+        }
+      },
+      () => undefined,
+    );
+    try {
+      const events = await limitedClaude.getEvents(sessId, 0);
+      assert.deepStrictEqual(events, []);
+      const detail = await limitedClaude.getSession(sessId);
+      assert.ok(
+        detail,
+        "expected indexed metadata to survive failed tail read",
+      );
+      assert.strictEqual(detail.cwd, workspaceDir);
+      assert.notStrictEqual(detail.title, "");
+      assert.notStrictEqual(detail.title, "Untitled Claude Session");
+      const listed = await limitedClaude.listSessions(10);
+      const row = listed.find((s) => s.nativeId === sessId);
+      assert.ok(row);
+      assert.strictEqual(row.cwd, workspaceDir);
+
+      // Config update and live emit must also fall back to indexed metadata
+      // while the active tail remains uninitialized.
+      const configured = await limitedClaude.updateSessionConfig(sessId, {
+        effort: "high",
+      });
+      assert.strictEqual(configured.cwd, workspaceDir);
+      assert.strictEqual(configured.title, detail.title);
+      assert.strictEqual(configured.config?.effort, "high");
+
+      const countBeforeLiveEmit = emittedUpserts.length;
+      await (
+        limitedClaude as unknown as {
+          emitSessionUpdateForThread(id: string): Promise<void>;
+        }
+      ).emitSessionUpdateForThread(sessId);
+      assert.strictEqual(
+        emittedUpserts.length,
+        countBeforeLiveEmit + 1,
+        "expected emitSessionUpdateForThread to publish a fresh upsert",
+      );
+      const latestEmitted = emittedUpserts.at(-1);
+      assert.ok(latestEmitted);
+      assert.strictEqual(latestEmitted.cwd, workspaceDir);
+      assert.strictEqual(latestEmitted.title, detail.title);
+    } finally {
+      limitedClaude.dispose();
+    }
 
     // 2. Foreign pidDomain in sessions/*.json marks session busy even if isPidAlive returns false
     await writeClaudePidFile(tmpDir, 7777, {
