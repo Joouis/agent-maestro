@@ -1338,6 +1338,41 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         await manager.setPrivateTunnel(origin, tunnelId);
         assert.strictEqual(readyEvents.length, 3);
 
+        // 5b) Already-authorized origin with a rejected GitHub token prompts & sets awaitingSignIn
+        //     on Admin-authenticated browser tests (allowSilentTunnelObo: true), while non-interactive
+        //     tests (allowSilentTunnelObo: false) stay silent without prompting.
+        tokenState = "rejected";
+        now += 20_000;
+        const promptCountBeforeExistingGrant = promptReasons.length;
+        const silentExistingGrant = await manager.testCandidateEndpoint(
+          { baseUrl: origin, apiKey: PEER_B_KEY },
+          { allowSilentTunnelObo: false },
+        );
+        assert.strictEqual(silentExistingGrant.ok, false);
+        assert.strictEqual(silentExistingGrant.code, "tunnel_sign_in_required");
+        assert.strictEqual(silentExistingGrant.awaitingSignIn, undefined);
+        assert.strictEqual(
+          promptReasons.length,
+          promptCountBeforeExistingGrant,
+        );
+
+        const adminExistingGrant = await manager.testCandidateEndpoint(
+          { baseUrl: origin, apiKey: PEER_B_KEY },
+          { allowSilentTunnelObo: true },
+        );
+        assert.strictEqual(adminExistingGrant.ok, false);
+        assert.strictEqual(adminExistingGrant.code, "tunnel_sign_in_required");
+        assert.strictEqual(adminExistingGrant.awaitingSignIn, true);
+        assert.match(adminExistingGrant.message, /Re-authenticate GitHub/);
+        assert.strictEqual(
+          promptReasons.length,
+          promptCountBeforeExistingGrant + 1,
+        );
+        assert.strictEqual(
+          promptReasons[promptReasons.length - 1],
+          "token_rejected",
+        );
+
         // 6) Concurrent ensureSignedIn() while notification onAllow is in flight awaits the
         //    shared interactive sign-in promise instead of resolving prematurely on failure.
         let finishInteractive!: (
@@ -1449,7 +1484,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       );
       const ensureCalls: Array<{ forceNewSession?: boolean } | undefined> = [];
       let resetCalls = 0;
-      let tokenRejectedOnce = true;
+      let tokenRejectRemaining = 1;
       const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "am-wsl-fleet-"));
       const bundleFile = path.join(tmpDir, "exported.am-fleet.json");
       const fakeProxy = {
@@ -1474,8 +1509,8 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           ensureCalls.push(opts);
         },
         listActive: async () => {
-          if (tokenRejectedOnce) {
-            tokenRejectedOnce = false;
+          if (tokenRejectRemaining > 0) {
+            tokenRejectRemaining--;
             throw new TunnelAccessError(
               "tunnel_sign_in_required",
               "rejected",
@@ -1548,6 +1583,24 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
             m.includes("GitHub Dev Tunnels sign-in is ready"),
           ),
         );
+
+        // If Dev Tunnels STILL rejects the replacement token after forced re-auth,
+        // the command must report an error instead of falsely announcing sign-in is ready.
+        tokenRejectRemaining = 2;
+        const infoCountBeforeRepeatReject = infoMessages.length;
+        const errorCountBeforeRepeatReject = errorMessages.length;
+        await registered.get("agent-maestro.authorizePrivateDevTunnel")!();
+        assert.strictEqual(resetCalls, 1);
+        assert.strictEqual(infoMessages.length, infoCountBeforeRepeatReject);
+        assert.strictEqual(
+          errorMessages.length,
+          errorCountBeforeRepeatReject + 1,
+        );
+        assert.match(
+          errorMessages[errorMessages.length - 1]!,
+          /still rejected your GitHub token/i,
+        );
+        errorMessages.length = 0;
 
         // Cancelling the progress dialog during verification must skip resetPrivateAuthentication and ready toast.
         const origWithProgress = vscode.window.withProgress;

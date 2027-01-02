@@ -1610,6 +1610,7 @@ export class EndpointManager {
     origin: string,
     rejected?: TunnelTicket,
     savedPrivateTunnel = false,
+    allowInteractiveSignInPrompt = false,
   ) {
     try {
       return await this.tunnels.ticket(origin, rejected);
@@ -1627,6 +1628,24 @@ export class EndpointManager {
             502,
             "tunnel_address_mismatch",
             err.message,
+          );
+        }
+        if (
+          err.code === "tunnel_sign_in_required" &&
+          allowInteractiveSignInPrompt
+        ) {
+          const reason = err.signInReason ?? "missing_session";
+          this.signInWanted = true;
+          this.tunnels.requestSignInPrompt({
+            reason,
+            canApply: () => !this.stopped,
+            onSignedIn: () => this.resetPrivateAuthentication("github"),
+          });
+          throw new EndpointOperationError(
+            502,
+            "tunnel_sign_in_required",
+            signInRequiredMessage(true, reason),
+            { awaitingSignIn: true },
           );
         }
         throw new EndpointOperationError(502, err.code, err.message);
@@ -1819,6 +1838,7 @@ export class EndpointManager {
     options?: {
       signal?: AbortSignal;
       allowSilentTunnelObo?: boolean;
+      allowTunnelSignInPrompt?: boolean;
       forceSilentObo?: boolean;
       requireHealthNodeId?: string;
       missingNodeHashErrorCode?:
@@ -1838,6 +1858,10 @@ export class EndpointManager {
   }> {
     const isTunnel = Boolean(devTunnelAddress(normalized.baseUrl));
     const canObo = Boolean(options?.allowSilentTunnelObo && isTunnel);
+    const allowSignInPrompt = Boolean(
+      (options?.allowTunnelSignInPrompt ?? options?.allowSilentTunnelObo) &&
+      isTunnel,
+    );
 
     if (canObo && options?.forceSilentObo) {
       const ephemeral = await this.resolveEphemeralTunnelSilent(
@@ -1848,6 +1872,7 @@ export class EndpointManager {
       const res = await this.runHandshake(normalized, apiKey, {
         signal: options.signal,
         ...(ephemeral ? { ephemeralTicket: ephemeral.ticket } : {}),
+        ...(allowSignInPrompt ? { allowTunnelSignInPrompt: true } : {}),
         ...(options.requireHealthNodeId
           ? { requireHealthNodeId: options.requireHealthNodeId }
           : {}),
@@ -1861,6 +1886,7 @@ export class EndpointManager {
     try {
       return await this.runHandshake(normalized, apiKey, {
         signal: options?.signal,
+        ...(allowSignInPrompt ? { allowTunnelSignInPrompt: true } : {}),
         ...(options?.requireHealthNodeId
           ? { requireHealthNodeId: options.requireHealthNodeId }
           : {}),
@@ -1936,6 +1962,14 @@ export class EndpointManager {
        * `tunnel_offline` instead of terminal `auth_error`.
        */
       savedPrivateTunnel?: boolean;
+      /**
+       * When true (Admin-authenticated browser Test/Save), `tunnelTicket()`
+       * triggers the host-side GitHub sign-in notification and returns
+       * `awaitingSignIn: true` if an existing grant's token is missing or
+       * rejected. Background verification/renewal leaves this false so it
+       * stays silent.
+       */
+      allowTunnelSignInPrompt?: boolean;
     },
   ): Promise<{
     node: PodiumNodeInfo;
@@ -1974,6 +2008,7 @@ export class EndpointManager {
             origin,
             options?.rejected,
             Boolean(options?.savedPrivateTunnel),
+            Boolean(options?.allowTunnelSignInPrompt),
           )
         : undefined;
     const renew = () =>
@@ -2736,6 +2771,7 @@ export class EndpointManager {
           {
             signal: this.discovery.signal,
             allowSilentTunnelObo: allowObo,
+            allowTunnelSignInPrompt: Boolean(options?.allowSilentTunnelObo),
             forceSilentObo: forceObo,
             ...((reusingSavedKeyOnUrlChange || needsPendingHashGate) &&
             snapshotRecord.nodeId
@@ -2842,6 +2878,7 @@ export class EndpointManager {
         await this.runHandshakeWithSilentObo(normalized, apiKey, {
           signal: this.discovery.signal,
           allowSilentTunnelObo: forceReconnect,
+          allowTunnelSignInPrompt: Boolean(options?.allowSilentTunnelObo),
           forceSilentObo: forceReconnect,
           savedPrivateTunnel:
             Boolean(snapshotRecord.privateTunnelId) && !forceReconnect,
@@ -3373,6 +3410,7 @@ export class EndpointManager {
           effectiveApiKey,
           {
             allowSilentTunnelObo: allowObo,
+            allowTunnelSignInPrompt: Boolean(options?.allowSilentTunnelObo),
             forceSilentObo: forceObo,
             ...((reusingSavedKeyOnUrlChange || needsPendingHashGate) &&
             oldRecord.nodeId

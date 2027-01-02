@@ -84,66 +84,84 @@ export function registerPrivateTunnelCommands(
       return;
     }
     if (selectedMode === "account") {
-      await provider.ensureSignedIn?.();
-      let tokenRejected = false;
-      let missingSession = false;
-      let cancelled = false;
-      await vscode.window.withProgress(
-        {
-          location: vscode.ProgressLocation.Notification,
-          title: "Verifying GitHub Dev Tunnels access",
-          cancellable: true,
-        },
-        async (_, cancel) => {
-          if (cancel.isCancellationRequested) {
-            cancelled = true;
-            return;
-          }
-          const ctrl = new AbortController();
-          const listener = cancel.onCancellationRequested(() => {
-            cancelled = true;
-            ctrl.abort();
-          });
-          try {
-            await provider.listActive?.(ctrl.signal);
-          } catch (err) {
-            if (cancel.isCancellationRequested || ctrl.signal.aborted) {
-              cancelled = true;
-            } else if (
-              err instanceof TunnelAccessError &&
-              err.code === "tunnel_sign_in_required"
-            ) {
-              if (err.signInReason === "token_rejected") {
-                tokenRejected = true;
-              } else {
-                missingSession = true;
-              }
-            } else {
-              logger.debug(
-                "Skipping post-sign-in Dev Tunnels verification due to transient error:",
-                err,
-              );
-            }
-          } finally {
+      const verifyDevTunnelAccess = async (): Promise<
+        "ok" | "cancelled" | "missing_session" | "token_rejected"
+      > => {
+        let status: "ok" | "cancelled" | "missing_session" | "token_rejected" =
+          "ok";
+        await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: "Verifying GitHub Dev Tunnels access",
+            cancellable: true,
+          },
+          async (_, cancel) => {
             if (cancel.isCancellationRequested) {
-              cancelled = true;
+              status = "cancelled";
+              return;
             }
-            listener.dispose();
-          }
-        },
-      );
-      if (cancelled) {
+            const ctrl = new AbortController();
+            const listener = cancel.onCancellationRequested(() => {
+              status = "cancelled";
+              ctrl.abort();
+            });
+            try {
+              await provider.listActive?.(ctrl.signal);
+            } catch (err) {
+              if (cancel.isCancellationRequested || ctrl.signal.aborted) {
+                status = "cancelled";
+              } else if (
+                err instanceof TunnelAccessError &&
+                err.code === "tunnel_sign_in_required"
+              ) {
+                status =
+                  err.signInReason === "token_rejected"
+                    ? "token_rejected"
+                    : "missing_session";
+              } else {
+                logger.debug(
+                  "Skipping post-sign-in Dev Tunnels verification due to transient error:",
+                  err,
+                );
+              }
+            } finally {
+              if (cancel.isCancellationRequested) {
+                status = "cancelled";
+              }
+              listener.dispose();
+            }
+          },
+        );
+        return status;
+      };
+
+      await provider.ensureSignedIn?.();
+      let verification = await verifyDevTunnelAccess();
+      if (verification === "cancelled") {
         return;
       }
-      if (missingSession) {
+      if (verification === "missing_session") {
         throw new TunnelAccessError(
           "tunnel_sign_in_required",
           "GitHub sign-in did not complete. Please try again.",
           "missing_session",
         );
       }
-      if (tokenRejected) {
+      if (verification === "token_rejected") {
         await provider.ensureSignedIn?.({ forceNewSession: true });
+        verification = await verifyDevTunnelAccess();
+        if (verification === "cancelled") {
+          return;
+        }
+        if (verification !== "ok") {
+          throw new TunnelAccessError(
+            "tunnel_sign_in_required",
+            verification === "token_rejected"
+              ? "Dev Tunnels still rejected your GitHub token after re-authentication. Please try again with the GitHub account that owns your Dev Tunnels."
+              : "GitHub sign-in did not complete. Please try again.",
+            verification,
+          );
+        }
       }
       manager.resetPrivateAuthentication("github");
       void vscode.window.showInformationMessage(
