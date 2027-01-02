@@ -2338,8 +2338,19 @@ export class AgyDriver implements AgentDriver {
             ) {
               savedToDrop.permissionMode = true;
             }
+            const restorePlanBaseline =
+              savedToDrop.permissionMode === true &&
+              restored?.permissionMode === "plan";
+            if (restorePlanBaseline) {
+              delete savedToDrop.permissionMode;
+            }
             if (Object.keys(savedToDrop).length > 0) {
               void this.clearSavedSessionConfig(nativeId, savedToDrop);
+            }
+            if (restorePlanBaseline) {
+              void this.saveSessionConfig(nativeId, {
+                permissionMode: "plan",
+              });
             }
             if (
               queued &&
@@ -6451,6 +6462,16 @@ export class AgyDriver implements AgentDriver {
   }
 
   async waitForIdlePersistence(): Promise<void> {
+    while (this.activeConfigUpdates.size > 0) {
+      const pending: Promise<unknown>[] = [];
+      for (const updates of this.activeConfigUpdates.values()) {
+        pending.push(...updates);
+      }
+      if (pending.length === 0) {
+        break;
+      }
+      await Promise.allSettled(pending);
+    }
     await this.sessionConfigStore?.waitForIdle();
   }
 

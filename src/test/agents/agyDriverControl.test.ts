@@ -4021,5 +4021,116 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       fd2.driver.dispose();
       await fd2.driver.waitForIdlePersistence();
     }
+
+    // 5f. Failed bypass upgrade after idle Plan release persists the restored
+    //     Plan baseline so restarting does not fall back to CLI default mode.
+    const planRollbackId = "12121212-1212-4121-8121-121212121226";
+    await seedAgyManagedSession(tmpDir, planRollbackId);
+    let prLoadCount = 0;
+    const pr1 = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 25,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      fetchAcpSessionList: async () => [
+        {
+          sessionId: planRollbackId,
+          cwd: workspaceDir,
+          title: "Plan Rollback",
+        },
+      ],
+      createTransport: () => {
+        prLoadCount += 1;
+        if (prLoadCount !== 2) {
+          return makeTransport("default");
+        }
+        return new ScriptedAcpTransport({
+          pid: 9160,
+          config: {
+            state: {
+              model: "gemini-4-neon",
+              thought_level: "high",
+              mode: "default",
+            },
+            build: (s) =>
+              agyConfigOptions(s, {
+                includeNames: true,
+                efforts: [
+                  { value: "low", name: "Low" },
+                  { value: "high", name: "High" },
+                  { value: "xhigh", name: "XHigh" },
+                ],
+              }),
+          },
+          onSend: (msg, t) => {
+            if (msg.method !== "session/set_config_option") {
+              return false;
+            }
+            const { configId, value } = msg.params as {
+              configId?: string;
+              value?: string;
+            };
+            if (configId === "thought_level" && value === "xhigh") {
+              t.replyError(msg.id, -32602, "unsupported effort");
+              return true;
+            }
+            return false;
+          },
+        });
+      },
+    });
+    try {
+      await pr1.driver.updateSessionConfig(planRollbackId, {
+        permissionMode: "plan",
+      });
+      await pr1.driver.sendMessage(planRollbackId, { text: "Confirmed Plan" });
+      const done1 = new Promise<void>((r) =>
+        pr1.driver.setOnTurnFinished(() => r()),
+      );
+      pr1.transports[0].resolvePrompt("end_turn");
+      await done1;
+      // Wait for idle release so `idleConfigs` records the confirmed Plan baseline.
+      await new Promise((r) => setTimeout(r, 80));
+      await pr1.driver.updateSessionConfig(planRollbackId, {
+        effort: "xhigh",
+        permissionMode: "bypassPermissions",
+      });
+      await assert.rejects(
+        pr1.driver.sendMessage(planRollbackId, {
+          text: "Upgrade fails on effort",
+        }),
+        isControlError("unsupported"),
+      );
+    } finally {
+      pr1.driver.dispose();
+      await pr1.driver.waitForIdlePersistence();
+    }
+    const pr2 = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      fetchAcpSessionList: async () => [
+        {
+          sessionId: planRollbackId,
+          cwd: workspaceDir,
+          title: "Plan Rollback",
+        },
+      ],
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      const snap = await pr2.driver.getSession(planRollbackId);
+      assert.strictEqual(snap?.config?.permissionMode, "plan");
+      await pr2.driver.sendMessage(planRollbackId, {
+        text: "After restart Plan stays intact",
+      });
+      assert.strictEqual(pr2.spawned[0].bypassPermissions, false);
+      assert.ok(hasConfigRpc(pr2.transports[0], "mode", "plan"));
+      const done = new Promise<void>((r) =>
+        pr2.driver.setOnTurnFinished(() => r()),
+      );
+      pr2.transports[0].resolvePrompt("end_turn");
+      await done;
+    } finally {
+      pr2.driver.dispose();
+      await pr2.driver.waitForIdlePersistence();
+    }
   });
 });
