@@ -5586,17 +5586,28 @@ export class ClaudeDriver implements AgentDriver {
     let answeredQuestion = this.answeredHookQuestionBySession.get(
       base.nativeId,
     );
-    if (
-      answeredQuestion &&
-      (lastTurnSignal === "idle" ||
-        !base.observedRequestId ||
-        (answeredQuestion.callId
-          ? base.observedRequestId !== answeredQuestion.callId
-          : mtimeMs > answeredQuestion.settledAt) ||
-        this.now() - answeredQuestion.settledAt >= RUNNING_RECENCY_MS)
-    ) {
-      this.answeredHookQuestionBySession.delete(base.nativeId);
-      answeredQuestion = undefined;
+    if (answeredQuestion) {
+      if (
+        lastTurnSignal === "idle" ||
+        this.now() - answeredQuestion.settledAt >= RUNNING_RECENCY_MS
+      ) {
+        this.answeredHookQuestionBySession.delete(base.nativeId);
+        answeredQuestion = undefined;
+      } else if (answeredQuestion.callId) {
+        if (
+          !base.observedRequestId ||
+          base.observedRequestId !== answeredQuestion.callId
+        ) {
+          this.answeredHookQuestionBySession.delete(base.nativeId);
+          answeredQuestion = undefined;
+        }
+      } else if (base.observedRequestId) {
+        // Bind an unbound answered AskUserQuestion to the first late-flushing
+        // transcript `observedRequestId` so subsequent passive writes stay
+        // suppressed until that call resolves, while a later second question
+        // with a different callId still surfaces immediately.
+        answeredQuestion.callId = base.observedRequestId;
+      }
     }
     const suppressObservedQuestion =
       answeredQuestion !== undefined &&
@@ -9207,6 +9218,8 @@ export class ClaudeDriver implements AgentDriver {
                 callId: entry.matchedCallId,
                 settledAt: settledNow,
               });
+            } else {
+              this.answeredHookQuestionBySession.delete(sessionId);
             }
           } else {
             this.hookSettledAtBySession.delete(sessionId);

@@ -7596,6 +7596,10 @@ export class EndpointManager {
         return;
       }
 
+      const preSyncById = new Map<string, UnifiedSession>();
+      for (const session of state.sessionsCache) {
+        preSyncById.set(session.id, session);
+      }
       const merged = new Map<string, UnifiedSession>();
       for (const session of snapshot) {
         merged.set(session.id, session);
@@ -7616,7 +7620,9 @@ export class EndpointManager {
       }
       for (const item of state.syncBuffer) {
         if (item.delta.type === "session_removed") {
-          const removedRow = merged.get(item.delta.sessionId);
+          const removedRow =
+            merged.get(item.delta.sessionId) ??
+            preSyncById.get(item.delta.sessionId);
           merged.delete(item.delta.sessionId);
           if (item.delta.deleted === true) {
             bufferedDeletedIdSet.add(item.delta.sessionId);

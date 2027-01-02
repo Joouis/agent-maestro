@@ -2221,6 +2221,177 @@ suite("ClaudeDriver external PermissionRequest hooks", () => {
     assert.strictEqual(nextQuestion.status, "waiting_question");
     assert.strictEqual(nextQuestion.observedRequestId, "toolu_ask_2");
 
+    // Unbound AskUserQuestion answered BEFORE its `tool_use` flushes to JSONL:
+    // the suppression record must survive the initial post-settle upsert (where
+    // `observedRequestId` is still undefined), bind to the late-flushed callId,
+    // keep it suppressed, and still surface a subsequent new question callId.
+    const sidLateQ = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const lateQFilePath = await writeSessionJsonl(
+      claudeHome,
+      sidLateQ,
+      workspaceDir,
+      [
+        {
+          type: "user",
+          uuid: "u1",
+          timestamp: "2026-12-10T00:00:00.000Z",
+          message: { role: "user", content: "late ask question" },
+        },
+      ],
+    );
+    await fs.utimes(lateQFilePath, oldMs / 1000, oldMs / 1000);
+    await fs.writeFile(
+      path.join(claudeHome, "sessions", `${process.pid + 2}.json`),
+      JSON.stringify({
+        pid: process.pid + 2,
+        sessionId: sidLateQ,
+        cwd: workspaceDir,
+        startedAt: oldMs,
+      }),
+      "utf8",
+    );
+    const driverLateQ = new ClaudeDriver({
+      getClaudeHome: () => claudeHome,
+      checkCliAvailable: async () => true,
+      isAwayModeActive: () => true,
+      getHookSecretGeneration: () => 5,
+      hookFollowUpPollDelayMs: 0,
+      isPidAlive: (pid) => pid === process.pid + 2,
+    });
+    const emittedLateQ: SessionDelta[] = [];
+    driverLateQ.startWatching(
+      (delta) => emittedLateQ.push(delta),
+      () => undefined,
+    );
+    const lateQHookPromise = driverLateQ.handleExternalPermissionHook(
+      {
+        session_id: sidLateQ,
+        cwd: workspaceDir,
+        hook_event_name: "PermissionRequest",
+        tool_name: "AskUserQuestion",
+        tool_input: {
+          questions: [
+            {
+              question: "Pick env?",
+              header: "Env",
+              options: [
+                { label: "Dev", description: "Dev env" },
+                { label: "Prod", description: "Prod env" },
+              ],
+            },
+          ],
+        },
+      },
+      5,
+      new AbortController().signal,
+    );
+    const lateQPending = await waitFor(
+      () => driverLateQ.getPendingInteractions(sidLateQ)[0],
+    );
+    await waitFor(() =>
+      emittedLateQ.some(
+        (d) =>
+          d.type === "session_upsert" &&
+          d.sessionId === `claude:${sidLateQ}` &&
+          d.session?.status === "waiting_question",
+      ),
+    );
+    emittedLateQ.length = 0;
+
+    // Answer BEFORE the `AskUserQuestion` `tool_use` flushes to disk (`matchedCallId` is undefined).
+    await driverLateQ.respondInteraction(sidLateQ, lateQPending.requestId, {
+      kind: "user_input",
+      answers: { [lateQPending.questions![0].id]: ["Dev"] },
+    });
+    assert.ok((await lateQHookPromise) !== null);
+    const afterUnboundAnswer = await waitFor(() => {
+      const upserts = emittedLateQ.filter(
+        (d) =>
+          d.type === "session_upsert" &&
+          d.sessionId === `claude:${sidLateQ}` &&
+          d.session !== undefined &&
+          (d.session.pendingInteractions?.length ?? 0) === 0,
+      );
+      return upserts.at(-1)?.session;
+    });
+    assert.strictEqual(afterUnboundAnswer.status, "running");
+
+    // Now the answered `AskUserQuestion` `tool_use` flushes late to JSONL:
+    // suppression must bind to `toolu_late_1` and keep status `running` (no duplicate question).
+    await appendJsonlLines(lateQFilePath, [
+      {
+        cwd: workspaceDir,
+        sessionId: sidLateQ,
+        type: "assistant",
+        uuid: "a1",
+        timestamp: new Date().toISOString(),
+        message: {
+          role: "assistant",
+          stop_reason: "tool_use",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_late_1",
+              name: "AskUserQuestion",
+              input: {
+                questions: [
+                  {
+                    question: "Pick env?",
+                    header: "Env",
+                    options: [
+                      { label: "Dev", description: "Dev env" },
+                      { label: "Prod", description: "Prod env" },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    ]);
+    const afterLateFlush = await driverLateQ.getSession(sidLateQ);
+    assert.strictEqual(afterLateFlush?.status, "running");
+    assert.strictEqual(afterLateFlush?.observedRequestId, undefined);
+
+    // A genuinely new second question (`toolu_late_2`) must still surface immediately.
+    await appendJsonlLines(lateQFilePath, [
+      {
+        cwd: workspaceDir,
+        sessionId: sidLateQ,
+        type: "assistant",
+        uuid: "a2",
+        timestamp: new Date().toISOString(),
+        message: {
+          role: "assistant",
+          stop_reason: "tool_use",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_late_2",
+              name: "AskUserQuestion",
+              input: {
+                questions: [
+                  {
+                    question: "Proceed?",
+                    header: "Proceed",
+                    options: [
+                      { label: "Yes", description: "Yes" },
+                      { label: "No", description: "No" },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    ]);
+    const afterSecondQ = await driverLateQ.getSession(sidLateQ);
+    assert.strictEqual(afterSecondQ?.status, "waiting_question");
+    assert.strictEqual(afterSecondQ?.observedRequestId, "toolu_late_2");
+
+    driverLateQ.dispose();
     driverQ.dispose();
     driver.dispose();
   });
