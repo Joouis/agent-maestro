@@ -846,6 +846,36 @@ suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       assert.strictEqual(sessions.length, 1);
       assert.strictEqual(sessions[0]?.nativeId, goodId);
 
+      // Direct getEvents on an oversized transcript must not throw uncaught JsonlTailLimitError;
+      // background runtime baseline initialization must degrade cleanly to baselineUnverified = true.
+      const badEvents = await driver.getEvents(badId, 0);
+      assert.deepStrictEqual(badEvents, []);
+      await (
+        driver as unknown as {
+          initBackgroundRuntimeTracker(
+            id: string,
+            isNew: boolean,
+          ): Promise<void>;
+        }
+      ).initBackgroundRuntimeTracker(badId, false);
+      const badBgState = (
+        driver as unknown as {
+          backgroundTrackers: Map<
+            string,
+            { baselineUnverified: boolean; lastObservedLineCount: number }
+          >;
+        }
+      ).backgroundTrackers.get(badId);
+      assert.ok(
+        badBgState,
+        "expected background tracker for oversized session",
+      );
+      assert.strictEqual(badBgState.baselineUnverified, true);
+      assert.strictEqual(
+        badBgState.lastObservedLineCount,
+        Number.MAX_SAFE_INTEGER,
+      );
+
       // Rescan (WITHOUT calling watchSession on goodId, so only triggerRescan drives updates)
       // must continue past `badId` (which sorts FIRST because it has the newer mtime)
       // and emit a session_upsert delta for `goodId`.
@@ -860,6 +890,13 @@ suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
           (d) => d.type === "session_upsert" && d.session?.nativeId === goodId,
         ),
         "expected initial triggerRescan to continue past newest failing session and emit healthy session",
+      );
+      assert.strictEqual(
+        rescanDeltas.some(
+          (d) => d.type === "session_upsert" && d.session?.nativeId === badId,
+        ),
+        false,
+        "unreadable oversized session must not be resurrected by triggerRescan upserts",
       );
       rescanDeltas.length = 0;
 
@@ -891,6 +928,227 @@ suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
         ),
         "expected subsequent triggerRescan to continue past failing session and emit update for healthy session",
       );
+
+      // Healthy session that later appends > maxUnreadBytes stays visible in listSessions()
+      // (consistent with live updates), reports a probe() warning, clears stale history on
+      // oversized inode replacement, and recovers after truncation below the limit.
+      await fs.appendFile(
+        path.join(goodDir, "events.jsonl"),
+        `${JSON.stringify({
+          type: "assistant.message",
+          id: "a-huge-append",
+          timestamp: "2026-12-10T04:00:15.000Z",
+          data: {
+            messageId: "m-huge-append",
+            content: "Y".repeat(1024),
+            toolRequests: [],
+          },
+        })}\n`,
+        "utf8",
+      );
+      const afterOversizedAppendList = await driver.listSessions(10);
+      assert.strictEqual(
+        afterOversizedAppendList.some((s) => s.nativeId === goodId),
+        true,
+        "previously readable session must stay listed after an oversized incremental append",
+      );
+      const afterOversizedAppendProbe = await driver.probe();
+      assert.ok(
+        afterOversizedAppendProbe.warnings.some((w) =>
+          w.includes("2 Copilot sessions could not be read"),
+        ),
+        `expected probe warning for both badId and oversized goodId append, got: ${JSON.stringify(afterOversizedAppendProbe.warnings)}`,
+      );
+
+      // Atomic inode replacement whose full reread exceeds maxUnreadBytes must invalidate
+      // obsolete events from the replaced file and emit a reset rather than serving stale history.
+      // Attach onEventCb via startWatching (without calling stopWatching, which clears activeTails)
+      // and watch goodId so the active tail holds the pre-replacement inode & cached events.
+      const streamResets: string[] = [];
+      driver.startWatching(
+        (delta) => rescanDeltas.push(delta),
+        (nativeId, ev) => {
+          if (ev.kind === "reset") {
+            streamResets.push(nativeId);
+          }
+        },
+      );
+      driver.watchSession(goodId);
+      const replacementPath = path.join(goodDir, "events.jsonl.replacement");
+      await fs.writeFile(
+        replacementPath,
+        `${JSON.stringify({
+          type: "user.message",
+          id: "u-replaced-oversized",
+          timestamp: "2026-12-10T04:00:20.000Z",
+          data: { content: "R".repeat(1024) },
+        })}\n`,
+        "utf8",
+      );
+      await fs.rename(replacementPath, path.join(goodDir, "events.jsonl"));
+      // Poll until the active replacement is observed (avoiding contention with
+      // the 30ms rescan loop that may have sampled pre-rename state).
+      let eventsAfterOversizedReplace = await driver.getEvents(goodId, 0);
+      const replaceDeadline = Date.now() + 1_000;
+      while (
+        (eventsAfterOversizedReplace.length > 0 ||
+          !streamResets.includes(goodId) ||
+          !rescanDeltas.some(
+            (d) =>
+              d.type === "session_removed" &&
+              d.sessionId === `copilot:${goodId}`,
+          )) &&
+        Date.now() < replaceDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 15));
+        eventsAfterOversizedReplace = await driver.getEvents(goodId, 0);
+      }
+      assert.deepStrictEqual(
+        eventsAfterOversizedReplace,
+        [],
+        "failed oversized inode replacement must clear obsolete events from the old file",
+      );
+      assert.ok(
+        streamResets.includes(goodId),
+        "failed oversized inode replacement must emit a stream reset to watchers",
+      );
+      assert.ok(
+        rescanDeltas.some(
+          (d) =>
+            d.type === "session_removed" && d.sessionId === `copilot:${goodId}`,
+        ),
+        "transitioning a previously visible session to hidden unreadable must emit session_removed",
+      );
+
+      // Once truncated/rewritten back under maxUnreadBytes, reading recovers cleanly.
+      await fs.writeFile(
+        path.join(goodDir, "events.jsonl"),
+        `${JSON.stringify({
+          type: "user.message",
+          id: "u-recovered",
+          timestamp: "2026-12-10T04:00:25.000Z",
+          data: { content: "Recovered cleanly" },
+        })}\n`,
+        "utf8",
+      );
+      let recoveredEvents = await driver.getEvents(goodId, 0);
+      const recoverDeadline = Date.now() + 1_000;
+      while (recoveredEvents.length !== 1 && Date.now() < recoverDeadline) {
+        await new Promise((r) => setTimeout(r, 15));
+        recoveredEvents = await driver.getEvents(goodId, 0);
+      }
+      assert.strictEqual(recoveredEvents.length, 1);
+      assert.strictEqual(recoveredEvents[0]?.type, "user_message");
+      assert.strictEqual(recoveredEvents[0]?.text, "Recovered cleanly");
+      const recoveredList = await driver.listSessions(10);
+      assert.strictEqual(
+        recoveredList.some((s) => s.nativeId === goodId),
+        true,
+      );
+
+      // A session whose initial live upsert was suppressed by the stale
+      // observed-request guard must still be tracked as visible so a subsequent
+      // transition to hidden unreadable emits `session_removed`.
+      const staleReqId = "44444444-4444-4444-8444-444444444444";
+      const staleReqDir = path.join(tmpDir, "session-state", staleReqId);
+      await fs.mkdir(staleReqDir, { recursive: true });
+      await fs.writeFile(
+        path.join(staleReqDir, "workspace.yaml"),
+        `cwd: /repo/stale-req\nname: Stale Request Session\n`,
+        "utf8",
+      );
+      const staleReqEventsPath = path.join(staleReqDir, "events.jsonl");
+      await fs.writeFile(
+        staleReqEventsPath,
+        `${JSON.stringify({
+          type: "assistant.turn_start",
+          id: "turn-stale-req",
+          timestamp: "2026-12-10T03:00:00.000Z",
+          data: { turnId: "t-stale" },
+        })}\n${JSON.stringify({
+          type: "tool.execution_start",
+          id: "t-stale-ask",
+          timestamp: "2026-12-10T03:00:01.000Z",
+          data: {
+            toolCallId: "ask-stale-1",
+            toolName: "ask_user",
+            arguments: { question: "Continue?" },
+          },
+        })}\n`,
+        "utf8",
+      );
+      // Set mtime strictly before startWatching's `watchingSince` so the initial
+      // emitSessionUpdate suppresses the stale observedRequestId alert.
+      const beforeWatch = new Date(Date.now() - 60_000);
+      await fs.utimes(staleReqEventsPath, beforeWatch, beforeWatch);
+      await fs.writeFile(
+        path.join(staleReqDir, `inuse.${process.pid}.lock`),
+        "",
+        "utf8",
+      );
+      const staleDeltas: SessionDelta[] = [];
+      const staleDriver = new CopilotDriver({
+        getCopilotHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => true,
+        pollIntervalMs: 30,
+        tailerOptions: { maxUnreadBytes: 512 },
+      });
+      try {
+        const listedStale = await staleDriver.listSessions(10);
+        const staleSession = listedStale.find((s) => s.nativeId === staleReqId);
+        assert.strictEqual(staleSession?.observedRequestId, "ask-stale-1");
+        staleDriver.startWatching(
+          (delta) => staleDeltas.push(delta),
+          () => undefined,
+        );
+        await (
+          staleDriver as unknown as { triggerRescan(): Promise<void> }
+        ).triggerRescan();
+        assert.strictEqual(
+          staleDeltas.some(
+            (d) =>
+              d.type === "session_upsert" &&
+              d.sessionId === `copilot:${staleReqId}`,
+          ),
+          false,
+          "initial stale observedRequestId alert should remain suppressed",
+        );
+        // Replace with an oversized transcript -> must emit session_removed.
+        const staleTmp = path.join(staleReqDir, "events.jsonl.tmp");
+        await fs.writeFile(
+          staleTmp,
+          `${JSON.stringify({
+            type: "user.message",
+            id: "u-stale-huge",
+            timestamp: "2026-12-10T04:30:00.000Z",
+            data: { content: "X".repeat(1024) },
+          })}\n`,
+          "utf8",
+        );
+        await fs.rename(staleTmp, staleReqEventsPath);
+        const staleRemoveDeadline = Date.now() + 1_000;
+        while (
+          !staleDeltas.some(
+            (d) =>
+              d.type === "session_removed" &&
+              d.sessionId === `copilot:${staleReqId}`,
+          ) &&
+          Date.now() < staleRemoveDeadline
+        ) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        assert.ok(
+          staleDeltas.some(
+            (d) =>
+              d.type === "session_removed" &&
+              d.sessionId === `copilot:${staleReqId}`,
+          ),
+          "session with suppressed initial stale-request alert must still emit session_removed when hidden",
+        );
+      } finally {
+        staleDriver.dispose();
+      }
     } finally {
       driver.dispose();
     }

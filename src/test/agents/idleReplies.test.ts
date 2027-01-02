@@ -1164,6 +1164,22 @@ suite("External reply transports", () => {
       const poll = service.exchange({ ...data, kind: "poll" }, abort.signal);
       const state = await driver.externalReplyState(id);
       assert.ok(state);
+      // If a previously readable transcript disappears (`ENOENT`), externalReplyState
+      // must fail closed rather than dispatching over stale cached events.
+      const eventsPath = path.join(dir, "events.jsonl");
+      const savedEvents = await fs.readFile(eventsPath, "utf8");
+      await fs.unlink(eventsPath);
+      try {
+        assert.equal(
+          await driver.externalReplyState(id),
+          undefined,
+          "externalReplyState must reject missing transcript even when tail was cached",
+        );
+      } finally {
+        await fs.writeFile(eventsPath, savedEvents, "utf8");
+      }
+      const restoredState = await driver.externalReplyState(id);
+      assert.equal(restoredState, state);
       const sent = driver.sendExternalReply(id, state, "text");
       const cmd = await poll;
       assert.equal(cmd.text, "text");

@@ -4107,6 +4107,7 @@ export function registerPodiumRoutes(
       let unsubscribeEndpoints: (() => void) | undefined;
       let unregisterClientCloser: (() => void) | undefined;
       let keepAliveTimer: NodeJS.Timeout | undefined;
+      let stallTimer: NodeJS.Timeout | undefined;
       let offDispose: (() => void) | undefined;
       let resolveFinish: (() => void) | undefined;
 
@@ -4123,12 +4124,40 @@ export function registerPodiumRoutes(
         },
       };
 
+      const clearStallTimer = () => {
+        if (stallTimer) {
+          clearTimeout(stallTimer);
+          stallTimer = undefined;
+        }
+      };
+
+      const armStallTimer = () => {
+        clearStallTimer();
+        if (closed || queuedBytes <= 0 || sseStallTimeoutMs <= 0) {
+          return;
+        }
+        stallTimer = setTimeout(() => {
+          if (closed || queuedBytes <= 0) {
+            return;
+          }
+          logger.warn(
+            "Closing stalled global SSE client after write drain timeout",
+          );
+          evicted = true;
+          done("write_stall");
+          outgoing?.destroy?.();
+          void sseStream.close().catch(() => undefined);
+        }, sseStallTimeoutMs);
+        stallTimer.unref?.();
+      };
+
       const done = (reason = "unknown") => {
         if (closed) {
           return;
         }
         closed = true;
         queuedBytes = 0;
+        clearStallTimer();
         activeSseTrackers.delete(tracker);
         logger.debug(
           `Global SSE stream closed (${isPeer ? "peer" : "browser"}, reason=${reason}, age=${Date.now() - openedAt}ms, evicted=${evicted})`,
@@ -4181,10 +4210,14 @@ export function registerPodiumRoutes(
           void sseStream.close().catch(() => undefined);
           return;
         }
+        const wasIdle = queuedBytes === 0;
         queuedBytes += chunkBytes;
         enforceGlobalSseMemoryBudget();
         if (closed) {
           return;
+        }
+        if (wasIdle) {
+          armStallTimer();
         }
         writeChain = writeChain
           .then(async () => {
@@ -4193,7 +4226,15 @@ export function registerPodiumRoutes(
               return;
             }
             await sseStream.write(chunk);
+            if (closed) {
+              return;
+            }
             queuedBytes = Math.max(0, queuedBytes - chunkBytes);
+            if (queuedBytes === 0) {
+              clearStallTimer();
+            } else {
+              armStallTimer();
+            }
             if (sseStream.aborted) {
               done("stream_aborted");
             }

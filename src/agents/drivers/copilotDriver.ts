@@ -29,7 +29,11 @@ import type { CopilotConnector } from "../copilotConnector";
 import { copilotQuestionAnswers, readCopilotForm } from "../copilotQuestions";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
-import { JsonlTailer, type JsonlTailerOptions } from "../jsonlTailer";
+import {
+  JsonlTailLimitError,
+  JsonlTailer,
+  type JsonlTailerOptions,
+} from "../jsonlTailer";
 import {
   TurnJournal,
   createJournalFactory,
@@ -596,6 +600,7 @@ interface CopilotSessionTail {
   fileId?: { dev: number; ino: number };
   polling?: Promise<void>;
   pendingEmitEvents: boolean;
+  lastReadError?: unknown;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -2462,6 +2467,8 @@ export class CopilotDriver implements AgentDriver {
   >();
   private readonly viewedNativeIds = new Set<string>();
   private readonly lastEmittedState = new Map<string, string>();
+  /** Tracks sessions currently emitted as visible to `onSessionCb`, independent of `lastEmittedState` forced-reemit clears. */
+  private readonly emittedVisibleSessions = new Set<string>();
   /** Newly-created fileless session metadata retained until canonical disk records land. */
   private readonly createdSessions = new Map<
     string,
@@ -2594,9 +2601,14 @@ export class CopilotDriver implements AgentDriver {
       },
       beforeSpawn: async (nativeId, launchCwd) => {
         const workspaceMeta = await this.readWorkspaceMeta(nativeId);
-        const tail = await this.ensureTail(nativeId);
-        if (tail) {
-          await this.pollTail(tail, false);
+        let tail: CopilotSessionTail | undefined;
+        if (workspaceMeta.forkedFrom || workspaceMeta.forkSafeMode) {
+          tail = await this.requireVerifiedForkTail(nativeId);
+        } else {
+          tail = await this.ensureTail(nativeId);
+          if (tail) {
+            await this.pollTail(tail, false);
+          }
         }
         const isPreTurnFork = this.isPreTurnForkWorkspace(workspaceMeta, tail);
         let verifiedCwd: string | undefined;
@@ -3068,7 +3080,10 @@ export class CopilotDriver implements AgentDriver {
           this.getCopilotIdleRevision(nativeId),
         )?.permissionMode;
         const workspaceMeta = await this.readWorkspaceMeta(nativeId);
-        const tail = this.activeTails.get(nativeId);
+        let tail = this.activeTails.get(nativeId);
+        if (workspaceMeta.forkedFrom || workspaceMeta.forkSafeMode) {
+          tail = await this.requireVerifiedForkTail(nativeId);
+        }
         const isPreTurnFork = this.isPreTurnForkWorkspace(workspaceMeta, tail);
         const forkRequiredPerm = isPreTurnFork
           ? (workspaceMeta.forkExplicitMode ??
@@ -3364,6 +3379,7 @@ export class CopilotDriver implements AgentDriver {
           nativeId,
           terminalError,
           Boolean(closeOpts?.silent),
+          Boolean(closeOpts?.preserveFileless),
         );
       },
       isSendAdmitted: (nativeId) =>
@@ -3835,12 +3851,33 @@ export class CopilotDriver implements AgentDriver {
     }
   }
 
+  private shouldHideUnreadableSession(
+    nativeId: string,
+    tail: CopilotSessionTail | undefined,
+  ): boolean {
+    return (
+      tail?.lastReadError !== undefined &&
+      tail.events.length === 0 &&
+      !this.managed.hasRuntime(nativeId) &&
+      !this.createdSessions.has(nativeId)
+    );
+  }
+
   private async safeBuildSessionSnapshot(
     nativeId: string,
     context: string,
   ): Promise<{ session?: UnifiedSession; failed: boolean }> {
     try {
-      const session = await this.buildSessionSnapshot(nativeId);
+      const { session, tail } =
+        await this.buildSessionSnapshotWithTail(nativeId);
+      const tailError = tail?.lastReadError;
+      if (tailError !== undefined) {
+        this.logSessionReadError(context, nativeId, tailError);
+        if (this.shouldHideUnreadableSession(nativeId, tail)) {
+          return { failed: true };
+        }
+        return { session, failed: true };
+      }
       this.loggedSnapshotErrors.delete(`${context}:${nativeId}`);
       return { session, failed: false };
     } catch (err) {
@@ -4177,22 +4214,93 @@ export class CopilotDriver implements AgentDriver {
       return;
     }
     const run = async () => {
+      let currentStat: fs.Stats;
       try {
-        const st = await fsPromises.lstat(tail.eventsPath);
-        if (!st.isFile() || st.isSymbolicLink()) {
+        currentStat = await fsPromises.lstat(tail.eventsPath);
+        if (!currentStat.isFile() || currentStat.isSymbolicLink()) {
           return;
         }
       } catch {
         return;
       }
+      const invalidateReplacedChildTail = () => {
+        if (this.childTaskTails.get(tail.key) !== tail) {
+          return;
+        }
+        const shouldEmitReset = emitToListeners || tail.listeners.size > 0;
+        tail.tailer.reset();
+        tail.fileId = { dev: currentStat.dev, ino: currentStat.ino };
+        tail.lastSize = currentStat.size;
+        if (currentStat.mtimeMs > 0) {
+          tail.lastMtimeMs = currentStat.mtimeMs;
+        }
+        tail.events = [];
+        tail.normalizer = createCopilotNormalizerState();
+        tail.target.activeCallId = undefined;
+        tail.target.completedCallIds?.clear();
+        tail.journal = new TurnJournal((outcome) => {
+          for (const listener of Array.from(tail.listeners)) {
+            try {
+              listener({ kind: "turn_outcome", outcome });
+            } catch {
+              // Ignore listener errors.
+            }
+          }
+        });
+        let resetSnapshot: SessionTaskSnapshot | undefined;
+        if (tail.taskProjection.getCached(tail.key) !== undefined) {
+          const { snapshot, changed } = tail.taskProjection.publish(tail.key, {
+            sessionId: makeSessionId(
+              "copilot",
+              `${tail.parentNativeId}:${tail.taskId}`,
+            ),
+            tasks: [],
+            rotateGeneration: true,
+            emit: false,
+          });
+          if (changed) {
+            resetSnapshot = snapshot;
+          }
+        }
+        if (shouldEmitReset) {
+          for (const listener of Array.from(tail.listeners)) {
+            try {
+              listener({ kind: "reset" });
+            } catch {
+              // Ignore listener errors.
+            }
+          }
+          if (resetSnapshot) {
+            for (const listener of Array.from(tail.listeners)) {
+              try {
+                listener({ kind: "task_state", snapshot: resetSnapshot });
+              } catch {
+                // Ignore listener errors.
+              }
+            }
+          }
+        }
+      };
+      const statReplaced =
+        tail.fileId !== undefined &&
+        (currentStat.dev !== tail.fileId.dev ||
+          currentStat.ino !== tail.fileId.ino ||
+          currentStat.size < tail.tailer.offset);
       let result;
       try {
         result = await tail.tailer.readNewLines();
       } catch (error) {
-        logger.debug(
-          `Failed to tail Copilot child transcript ${tail.eventsPath}:`,
-          error,
-        );
+        if (error instanceof JsonlTailLimitError) {
+          this.logSessionReadError("pollChildTaskTail", tail.key, error);
+          if (statReplaced) {
+            invalidateReplacedChildTail();
+          }
+        } else {
+          logger.debug(
+            `Failed to tail Copilot child transcript ${tail.eventsPath}:`,
+            error,
+          );
+        }
         return;
       }
       let currentFileId =
@@ -4208,7 +4316,23 @@ export class CopilotDriver implements AgentDriver {
         tail.tailer.reset();
         try {
           result = await tail.tailer.readNewLines();
-        } catch {
+        } catch (error) {
+          if (error instanceof JsonlTailLimitError) {
+            this.logSessionReadError("pollChildTaskTail", tail.key, error);
+            if (currentFileId) {
+              currentStat = {
+                ...currentStat,
+                dev: currentFileId.dev,
+                ino: currentFileId.ino,
+              } as fs.Stats;
+            }
+            invalidateReplacedChildTail();
+          } else {
+            logger.debug(
+              `Failed to tail Copilot child transcript ${tail.eventsPath}:`,
+              error,
+            );
+          }
           return;
         }
         currentFileId =
@@ -4216,6 +4340,7 @@ export class CopilotDriver implements AgentDriver {
             ? { dev: result.dev, ino: result.ino }
             : currentFileId;
       }
+      this.loggedSnapshotErrors.delete(`pollChildTaskTail:${tail.key}`);
       const shouldEmit = emitToListeners || tail.listeners.size > 0;
       const didReset = result.truncated || inodeReplaced;
       if (didReset) {
@@ -5460,6 +5585,7 @@ export class CopilotDriver implements AgentDriver {
       forkedNativeId,
       this.computeSessionFingerprint(snapshot),
     );
+    this.emittedVisibleSessions.add(forkedNativeId);
     this.onSessionCb?.({
       type: "session_upsert",
       sessionId: snapshot.id,
@@ -5586,6 +5712,9 @@ export class CopilotDriver implements AgentDriver {
     const tail = this.activeTails.get(id);
     if (
       !tail ||
+      tail.lastReadError !== undefined ||
+      tail.lastMtimeMs === 0 ||
+      tail.tailer.hasSkippedLines ||
       !s ||
       s.status !== "idle" ||
       !meta.cwd ||
@@ -6651,6 +6780,7 @@ export class CopilotDriver implements AgentDriver {
     this.clearChildTaskTails(nativeId);
     this.viewedNativeIds.delete(nativeId);
     this.lastEmittedState.delete(nativeId);
+    this.emittedVisibleSessions.delete(nativeId);
     this.createdSessions.delete(nativeId);
     this.stagedCreatedSessions.delete(nativeId);
     this.lastErrorBySession.delete(nativeId);
@@ -6961,31 +7091,35 @@ export class CopilotDriver implements AgentDriver {
       );
     }
 
-    const updated = await this.buildSessionSnapshot(nativeId);
+    const { session: updated, tail: updatedTail } =
+      await this.buildSessionSnapshotWithTail(nativeId);
     if (!updated) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
-    const fingerprint = this.computeSessionFingerprint(updated);
-    this.lastEmittedState.set(nativeId, fingerprint);
-    this.lastEmittedActivityBySession.set(
-      nativeId,
-      updated.activity ? { ...updated.activity } : undefined,
-    );
-    const currentActivity = this.computeSessionActivitySummary(nativeId);
-    if (activitySummariesEqual(updated.activity, currentActivity)) {
-      this.clearSessionActivityEmitTimer(nativeId);
-      const bgState = this.backgroundTrackers.get(nativeId);
-      if (bgState) {
-        bgState.lastEmittedActivity = updated.activity
-          ? { ...updated.activity }
-          : undefined;
+    if (!this.shouldHideUnreadableSession(nativeId, updatedTail)) {
+      const fingerprint = this.computeSessionFingerprint(updated);
+      this.lastEmittedState.set(nativeId, fingerprint);
+      this.emittedVisibleSessions.add(nativeId);
+      this.lastEmittedActivityBySession.set(
+        nativeId,
+        updated.activity ? { ...updated.activity } : undefined,
+      );
+      const currentActivity = this.computeSessionActivitySummary(nativeId);
+      if (activitySummariesEqual(updated.activity, currentActivity)) {
+        this.clearSessionActivityEmitTimer(nativeId);
+        const bgState = this.backgroundTrackers.get(nativeId);
+        if (bgState) {
+          bgState.lastEmittedActivity = updated.activity
+            ? { ...updated.activity }
+            : undefined;
+        }
       }
+      this.onSessionCb?.({
+        type: "session_upsert",
+        sessionId: updated.id,
+        session: updated,
+      });
     }
-    this.onSessionCb?.({
-      type: "session_upsert",
-      sessionId: updated.id,
-      session: updated,
-    });
     return updated;
   }
 
@@ -7081,6 +7215,7 @@ export class CopilotDriver implements AgentDriver {
     this.clearChildTaskTails();
     this.activeTails.clear();
     this.lastEmittedState.clear();
+    this.emittedVisibleSessions.clear();
   }
 
   dispose(): void {
@@ -7193,8 +7328,18 @@ export class CopilotDriver implements AgentDriver {
     nativeId: string,
     terminalError?: string,
     silent = false,
+    preserveFileless = false,
   ): Promise<void> {
     if (this.disposed) {
+      return;
+    }
+    if (preserveFileless) {
+      // Preserve fileless metadata while still re-emitting when the closing
+      // guard finishes so `capabilities.configureSession` recovers from false.
+      if (!this.managed.hasRuntime(nativeId)) {
+        this.lastEmittedState.delete(nativeId);
+        await this.emitSessionUpdate(nativeId);
+      }
       return;
     }
     const hasDisk = await this.hasDisplayableDiskSession(nativeId);
@@ -7207,7 +7352,9 @@ export class CopilotDriver implements AgentDriver {
       this.activeTails.delete(nativeId);
       this.lastErrorBySession.delete(nativeId);
       this.lastEmittedState.delete(nativeId);
-      if (wasCreated && !silent) {
+      const wasVisible = this.emittedVisibleSessions.delete(nativeId);
+      if ((wasCreated || wasVisible) && !silent) {
+        this.lastEmittedActivityBySession.delete(nativeId);
         this.onSessionCb?.({
           type: "session_removed",
           sessionId: makeSessionId(this.id, nativeId),
@@ -7280,10 +7427,10 @@ export class CopilotDriver implements AgentDriver {
     options?: { downgradesOnly?: boolean },
   ): Promise<void> {
     const wsMeta = await this.readWorkspaceMeta(nativeId);
-    const tail = await this.ensureTail(nativeId);
-    if (tail) {
-      await this.pollTail(tail, false);
+    if (!wsMeta.forkedFrom && !wsMeta.forkSafeMode) {
+      return;
     }
+    const tail = await this.requireVerifiedForkTail(nativeId);
     if (!this.isPreTurnForkWorkspace(wsMeta, tail)) {
       return;
     }
@@ -7749,6 +7896,15 @@ export class CopilotDriver implements AgentDriver {
     if (!isRunningTurn) {
       const existingPending = this.pendingConfigOverrides.get(nativeId);
       const livePatch = applySessionSelection(existingPending, patch) ?? patch;
+      if (
+        livePatch.permissionMode !== undefined &&
+        this.managed.hasRuntime(nativeId)
+      ) {
+        const wsMeta = await this.readWorkspaceMeta(nativeId);
+        if (wsMeta.forkedFrom || wsMeta.forkSafeMode) {
+          await this.requireVerifiedForkTail(nativeId);
+        }
+      }
       const preRequestPerm =
         this.confirmedLivePermission.get(nativeId) ??
         this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
@@ -7784,7 +7940,7 @@ export class CopilotDriver implements AgentDriver {
               .releaseIdleRuntime(
                 nativeId,
                 "closing runtime after timed-out permission update",
-                { silent: true },
+                { silent: true, preserveFileless: true },
               )
               .catch(() => undefined);
           }
@@ -7966,16 +8122,26 @@ export class CopilotDriver implements AgentDriver {
       }
     }
 
-    const updated = await this.buildSessionSnapshot(nativeId);
+    const { session: updated, tail: updatedTail } =
+      await this.buildSessionSnapshotWithTail(nativeId);
     if (!updated) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
     this.lastEmittedState.delete(nativeId);
-    this.onSessionCb?.({
-      type: "session_upsert",
-      sessionId: updated.id,
-      session: updated,
-    });
+    if (!this.shouldHideUnreadableSession(nativeId, updatedTail)) {
+      this.emittedVisibleSessions.add(nativeId);
+      this.onSessionCb?.({
+        type: "session_upsert",
+        sessionId: updated.id,
+        session: updated,
+      });
+    } else if (this.emittedVisibleSessions.delete(nativeId)) {
+      this.lastEmittedActivityBySession.delete(nativeId);
+      this.onSessionCb?.({
+        type: "session_removed",
+        sessionId: updated.id,
+      });
+    }
     return updated;
   }
 
@@ -8232,6 +8398,45 @@ export class CopilotDriver implements AgentDriver {
     return false;
   }
 
+  /**
+   * Ensures a fork session's `events.jsonl` tail is current and completely
+   * verified (`outcome === "verified"`, no read/limit error, no skipped lines,
+   * no trailing partial line, and no retired-tail contention) before evaluating
+   * `isPreTurnForkWorkspace` or applying permission changes.
+   */
+  private async requireVerifiedForkTail(
+    nativeId: string,
+  ): Promise<CopilotSessionTail> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const tail = await this.ensureTail(nativeId);
+      if (!tail) {
+        break;
+      }
+      if (tail.polling) {
+        await tail.polling;
+      }
+      if (this.activeTails.get(nativeId) !== tail) {
+        continue;
+      }
+      const outcome = await this.pollTailInternal(tail, false);
+      if (outcome === "contended" || this.activeTails.get(nativeId) !== tail) {
+        continue;
+      }
+      if (
+        outcome === "verified" &&
+        tail.lastReadError === undefined &&
+        !tail.tailer.hasSkippedLines
+      ) {
+        return tail;
+      }
+      break;
+    }
+    throw new AgentControlError(
+      "runtime_unavailable",
+      "Unable to verify Copilot fork transcript turn count because the transcript could not be read",
+    );
+  }
+
   private async pollTail(
     tail: CopilotSessionTail,
     emitEvents: boolean,
@@ -8253,7 +8458,118 @@ export class CopilotDriver implements AgentDriver {
     let verified = false;
     const run = async () => {
       const prevLineCount = tail.lineCount;
-      let result = await tail.tailer.readNewLines();
+      const invalidateReplacedTail = (
+        error: JsonlTailLimitError,
+        replacedFile?: {
+          dev: number;
+          ino: number;
+          size?: number;
+          mtimeMs?: number;
+        },
+      ) => {
+        if (this.activeTails.get(tail.nativeId) !== tail) {
+          return;
+        }
+        const shouldEmitReset =
+          emitEvents ||
+          tail.pendingEmitEvents ||
+          this.viewedNativeIds.has(tail.nativeId);
+        tail.pendingEmitEvents = false;
+        tail.lastReadError = error;
+        // The old inode has been replaced; invalidate obsolete transcript state
+        // so readers never observe history from the replaced file, and record
+        // the new inode so repeated failed polls do not re-emit `reset`.
+        tail.tailer.reset();
+        if (replacedFile) {
+          tail.fileId = { dev: replacedFile.dev, ino: replacedFile.ino };
+          if (replacedFile.size !== undefined) {
+            tail.lastSize = replacedFile.size;
+          }
+          if (replacedFile.mtimeMs !== undefined && replacedFile.mtimeMs > 0) {
+            tail.lastMtimeMs = replacedFile.mtimeMs;
+          }
+        }
+        tail.events = [];
+        tail.lineCount = 0;
+        tail.journal = this.attachJournal(tail.nativeId);
+        tail.normalizer = createCopilotNormalizerState();
+        const bgState = this.managed.hasRuntime(tail.nativeId)
+          ? this.backgroundTrackers.get(tail.nativeId)
+          : undefined;
+        if (bgState) {
+          bgState.asyncShellCalls.clear();
+          bgState.pendingPartialReplayLine = false;
+          bgState.pendingEmptyReplay = true;
+          bgState.baselineUnverified = true;
+          bgState.baselineSkippedLines = undefined;
+          bgState.lastObservedLineCount = 0;
+          if (replacedFile) {
+            bgState.lastObservedFileId = {
+              dev: replacedFile.dev,
+              ino: replacedFile.ino,
+            };
+            if (replacedFile.size !== undefined) {
+              bgState.lastObservedSize = replacedFile.size;
+            }
+          }
+        }
+        if (shouldEmitReset) {
+          this.onEventCb?.(tail.nativeId, { kind: "reset" });
+        }
+        this.publishTaskSnapshot(tail.nativeId, {
+          rotateGeneration: true,
+          emit: shouldEmitReset,
+        });
+        this.logSessionReadError("pollTail", tail.nativeId, error);
+      };
+
+      let result;
+      try {
+        result = await tail.tailer.readNewLines();
+      } catch (error) {
+        if (error instanceof JsonlTailLimitError) {
+          if (this.activeTails.get(tail.nativeId) !== tail) {
+            return;
+          }
+          // When `events.jsonl` was atomically replaced with a larger oversized
+          // file (or truncated and rewritten larger than `maxUnreadBytes`), the
+          // first `readNewLines()` throws before returning `dev`/`ino`. Check
+          // `lstat` so obsolete events from the replaced/rewritten file are invalidated.
+          if (tail.fileId !== undefined) {
+            try {
+              const st = await fsPromises.lstat(tail.eventsPath);
+              if (this.activeTails.get(tail.nativeId) !== tail) {
+                return;
+              }
+              if (
+                st.isFile() &&
+                !st.isSymbolicLink() &&
+                (st.dev !== tail.fileId.dev ||
+                  st.ino !== tail.fileId.ino ||
+                  st.size < tail.tailer.offset)
+              ) {
+                invalidateReplacedTail(error, {
+                  dev: st.dev,
+                  ino: st.ino,
+                  size: st.size,
+                  mtimeMs: st.mtimeMs,
+                });
+                return;
+              }
+            } catch {
+              // Ignore stat races; fall through to standard limit error handling.
+            }
+          }
+          if (this.activeTails.get(tail.nativeId) !== tail) {
+            return;
+          }
+          tail.lastReadError = error;
+          tail.pendingEmitEvents = false;
+          this.logSessionReadError("pollTail", tail.nativeId, error);
+          return;
+        }
+        throw error;
+      }
       // A read can outlive its watcher. A late reset must not rebind the new reader.
       if (this.activeTails.get(tail.nativeId) !== tail) {
         return;
@@ -8271,7 +8587,25 @@ export class CopilotDriver implements AgentDriver {
         // Atomic same-or-larger file replacement changed inode while our tailer
         // still held the old offset; restart cleanly from byte 0.
         tail.tailer.reset();
-        result = await tail.tailer.readNewLines();
+        try {
+          result = await tail.tailer.readNewLines();
+        } catch (error) {
+          if (error instanceof JsonlTailLimitError) {
+            invalidateReplacedTail(
+              error,
+              currentFileId
+                ? {
+                    dev: currentFileId.dev,
+                    ino: currentFileId.ino,
+                    size: result.size,
+                    mtimeMs: result.mtimeMs,
+                  }
+                : undefined,
+            );
+            return;
+          }
+          throw error;
+        }
         if (this.activeTails.get(tail.nativeId) !== tail) {
           return;
         }
@@ -8280,6 +8614,15 @@ export class CopilotDriver implements AgentDriver {
             ? { dev: result.dev, ino: result.ino }
             : currentFileId;
       }
+      if (result.mtimeMs === 0 && result.size === 0) {
+        // File vanished (`ENOENT`): do not clear `lastReadError` or claim a
+        // verified read over stale cached transcript state.
+        tail.lastMtimeMs = 0;
+        tail.pendingEmitEvents = false;
+        return;
+      }
+      tail.lastReadError = undefined;
+      this.loggedSnapshotErrors.delete(`pollTail:${tail.nativeId}`);
       const shouldEmit =
         emitEvents ||
         tail.pendingEmitEvents ||
@@ -8440,12 +8783,18 @@ export class CopilotDriver implements AgentDriver {
   private async buildSessionSnapshot(
     nativeId: string,
   ): Promise<UnifiedSession | undefined> {
+    return (await this.buildSessionSnapshotWithTail(nativeId)).session;
+  }
+
+  private async buildSessionSnapshotWithTail(
+    nativeId: string,
+  ): Promise<{ session?: UnifiedSession; tail?: CopilotSessionTail }> {
     const tail = await this.ensureTail(nativeId);
     const created = this.createdSessions.get(nativeId);
     if (tail) {
       await this.pollTail(tail, false);
     } else if (!created) {
-      return undefined;
+      return { session: undefined, tail: undefined };
     }
 
     const workspaceMeta = await this.readWorkspaceMeta(nativeId);
@@ -8464,7 +8813,7 @@ export class CopilotDriver implements AgentDriver {
       !this.managed.hasRuntime(nativeId) &&
       !created
     ) {
-      return undefined;
+      return { session: undefined, tail };
     }
 
     const crossOs = await this.isCrossOsHomeCanonical();
@@ -8675,28 +9024,31 @@ export class CopilotDriver implements AgentDriver {
     const activity = this.computeSessionActivitySummary(nativeId);
 
     return {
-      id: makeSessionId(this.id, nativeId),
-      agentId: this.id,
-      nativeId,
-      title,
-      cwd,
-      source,
-      controlMode,
-      status,
-      capabilities,
-      ...(sessionConfig ? { config: sessionConfig } : {}),
-      ...(workspaceMeta.forkedFrom
-        ? { forkedFrom: workspaceMeta.forkedFrom }
-        : {}),
-      ...(lockState ? { lockState } : {}),
-      ...(lockReason ? { lockReason } : {}),
-      ...(observedRequestId ? { observedRequestId } : {}),
-      ...(additionalApprovalIds.length ? { additionalApprovalIds } : {}),
-      ...(lastError && status === "error" ? { lastError } : {}),
-      ...(pendingInteractions.length > 0 ? { pendingInteractions } : {}),
-      ...(activity ? { activity } : {}),
-      createdAt,
-      updatedAt,
+      tail,
+      session: {
+        id: makeSessionId(this.id, nativeId),
+        agentId: this.id,
+        nativeId,
+        title,
+        cwd,
+        source,
+        controlMode,
+        status,
+        capabilities,
+        ...(sessionConfig ? { config: sessionConfig } : {}),
+        ...(workspaceMeta.forkedFrom
+          ? { forkedFrom: workspaceMeta.forkedFrom }
+          : {}),
+        ...(lockState ? { lockState } : {}),
+        ...(lockReason ? { lockReason } : {}),
+        ...(observedRequestId ? { observedRequestId } : {}),
+        ...(additionalApprovalIds.length ? { additionalApprovalIds } : {}),
+        ...(lastError && status === "error" ? { lastError } : {}),
+        ...(pendingInteractions.length > 0 ? { pendingInteractions } : {}),
+        ...(activity ? { activity } : {}),
+        createdAt,
+        updatedAt,
+      },
     };
   }
 
@@ -8736,19 +9088,31 @@ export class CopilotDriver implements AgentDriver {
     }
     const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const wasCreatedBefore = this.createdSessions.has(nativeId);
-    const session = await this.buildSessionSnapshot(nativeId);
-    if (!session || (this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
+    const { session, tail } = await this.buildSessionSnapshotWithTail(nativeId);
+    if ((this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
       return;
     }
     // Guard against an in-flight snapshot racing with fileless close cleanup:
     // if `createdSessions` was deleted mid-read and there is still no disk tail
-    // and no active runtime, discard the stale snapshot rather than resurrecting.
+    // and no active runtime, discard the stale snapshot rather than resurrecting
+    // or emitting a duplicate `session_removed`.
     if (
       wasCreatedBefore &&
       !this.createdSessions.has(nativeId) &&
       !this.managed.hasRuntime(nativeId) &&
       !this.activeTails.has(nativeId)
     ) {
+      return;
+    }
+    if (!session || this.shouldHideUnreadableSession(nativeId, tail)) {
+      this.lastEmittedState.delete(nativeId);
+      this.lastEmittedActivityBySession.delete(nativeId);
+      if (this.emittedVisibleSessions.delete(nativeId)) {
+        this.onSessionCb({
+          type: "session_removed",
+          sessionId: makeSessionId(this.id, nativeId),
+        });
+      }
       return;
     }
     const fingerprint = this.computeSessionFingerprint(session);
@@ -8771,6 +9135,10 @@ export class CopilotDriver implements AgentDriver {
           : undefined;
       }
     }
+    // Record visibility before suppressing stale initial observed-request alerts
+    // because the session is already visible in `listSessions()` and must emit
+    // `session_removed` if it later transitions to hidden.
+    this.emittedVisibleSessions.add(nativeId);
     // The initial list already includes this request. Only later writes are live alerts.
     if (
       !previous &&

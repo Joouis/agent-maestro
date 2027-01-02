@@ -2008,6 +2008,247 @@ suite("Phase 3 Subagent Child Drill-Down & Show Subagents", () => {
         }
       });
     });
+
+    test("Copilot child tail handles JsonlTailLimitError on oversized inode replacement, clears cached state with single reset, and recovers below limit", async () => {
+      await withTempDir("copilot-child-limit-", async (tmpDir) => {
+        const parentId = "33333333-3333-4333-8333-333333333334";
+        const sessionDir = path.join(tmpDir, "session-state", parentId);
+        await fs.mkdir(sessionDir, { recursive: true });
+        await fs.writeFile(
+          path.join(sessionDir, "workspace.yaml"),
+          `cwd: /repo/child-limit\nname: Child Limit Test\n`,
+          "utf8",
+        );
+        const eventsPath = path.join(sessionDir, "events.jsonl");
+        await fs.writeFile(
+          eventsPath,
+          jsonl(
+            {
+              type: "subagent.started",
+              id: "sa-limit-1",
+              timestamp: "2026-12-31T12:10:00.000Z",
+              agentId: "agent-limit",
+              data: {
+                toolCallId: "call-limit-1",
+                agentDisplayName: "Limit Agent",
+              },
+            },
+            {
+              type: "assistant.message",
+              id: "a-limit-1",
+              timestamp: "2026-12-31T12:10:01.000Z",
+              agentId: "agent-limit",
+              data: {
+                messageId: "m-limit-1",
+                content: "Initial child note",
+                toolRequests: [],
+              },
+            },
+            {
+              type: "tool.execution_start",
+              id: "child-limit-sh-start",
+              timestamp: "2026-12-31T12:10:02.000Z",
+              agentId: "agent-limit",
+              data: {
+                toolCallId: "call-limit-sh-1",
+                toolName: "bash",
+                arguments: {
+                  command: "npm run dev",
+                  description: "Child dev server",
+                  mode: "async",
+                },
+              },
+            },
+            {
+              type: "tool.execution_complete",
+              id: "child-limit-sh-done",
+              timestamp: "2026-12-31T12:10:03.000Z",
+              agentId: "agent-limit",
+              data: {
+                toolCallId: "call-limit-sh-1",
+                success: true,
+                result: {
+                  content: "Started async shell (shellId: limit-sh-1)",
+                  shellId: "limit-sh-1",
+                },
+              },
+            },
+          ),
+          "utf8",
+        );
+
+        const driver = new CopilotDriver({
+          getCopilotHome: () => tmpDir,
+          checkCliAvailable: async () => true,
+          isPidAlive: () => false,
+          pollIntervalMs: 30,
+          tailerOptions: { maxUnreadBytes: 1200 },
+        });
+        try {
+          await driver.refreshTaskSnapshot(parentId);
+          const streamed: SessionStreamEvent[] = [];
+          const unsub = await driver.subscribeTaskEvents(
+            parentId,
+            "sub-agent-limit",
+            (ev) => streamed.push(ev),
+          );
+          assert.ok(unsub);
+          try {
+            const initialEvents = await driver.getTaskEvents(
+              parentId,
+              "sub-agent-limit",
+            );
+            assert.ok(
+              initialEvents?.some(
+                (e) =>
+                  e.type === "assistant_text" &&
+                  e.text === "Initial child note",
+              ),
+              "expected initial child transcript event",
+            );
+            const initialSnap = driver.getCachedTaskChildSnapshot(
+              parentId,
+              "sub-agent-limit",
+            );
+            assert.ok(
+              initialSnap?.tasks.some((t) => t.id === "shell-limit-sh-1"),
+              "expected initial cached child background task",
+            );
+            const initialGen = initialSnap!.generation;
+
+            // Atomically replace events.jsonl with an oversized inode (> maxUnreadBytes).
+            const tmpReplace = path.join(sessionDir, "events.jsonl.tmp");
+            await fs.writeFile(
+              tmpReplace,
+              jsonl({
+                type: "assistant.message",
+                id: "a-limit-huge",
+                timestamp: "2026-12-31T12:11:00.000Z",
+                agentId: "agent-limit",
+                data: {
+                  messageId: "m-limit-huge",
+                  content: "H".repeat(1600),
+                  toolRequests: [],
+                },
+              }),
+              "utf8",
+            );
+            await fs.rename(tmpReplace, eventsPath);
+
+            // Wait for invalidation reset + empty task_state with rotated generation.
+            await waitFor(
+              () =>
+                streamed.some((e) => e.kind === "reset") &&
+                streamed.some(
+                  (e) =>
+                    e.kind === "task_state" &&
+                    e.snapshot.tasks.length === 0 &&
+                    e.snapshot.generation !== initialGen,
+                ),
+            );
+            const resetIdx = streamed.findIndex((e) => e.kind === "reset");
+            const emptyStateIdx = streamed.findIndex(
+              (e) =>
+                e.kind === "task_state" &&
+                e.snapshot.tasks.length === 0 &&
+                e.snapshot.generation !== initialGen,
+            );
+            assert.ok(
+              resetIdx !== -1 && emptyStateIdx > resetIdx,
+              "expected reset before cleared child task_state",
+            );
+            const activeChildTail = (
+              driver as unknown as {
+                childTaskTails: Map<string, { events: UnifiedEvent[] }>;
+              }
+            ).childTaskTails.get(`${parentId}:sub-agent-limit`);
+            assert.ok(activeChildTail);
+            assert.deepEqual(
+              activeChildTail.events,
+              [],
+              "oversized inode replacement must clear cached child events",
+            );
+            assert.deepEqual(
+              driver.getCachedTaskChildSnapshot(parentId, "sub-agent-limit")
+                ?.tasks,
+              [],
+              "oversized inode replacement must clear cached child tasks",
+            );
+            // Parent task projection also cleared on replacement so getTaskEvents returns undefined until recovery.
+            assert.equal(
+              await driver.getTaskEvents(parentId, "sub-agent-limit"),
+              undefined,
+            );
+
+            // Repeated failed polls over the same oversized inode must NOT emit duplicate resets.
+            const resetsAfterInvalidate = streamed.filter(
+              (e) => e.kind === "reset",
+            ).length;
+            assert.equal(resetsAfterInvalidate, 1);
+            await new Promise((r) => setTimeout(r, 120));
+            assert.deepEqual(activeChildTail.events, []);
+            assert.equal(
+              streamed.filter((e) => e.kind === "reset").length,
+              1,
+              "repeated failed polls over same oversized inode must emit only a single reset",
+            );
+
+            // Rewrite back below maxUnreadBytes -> child stream and parent task lookup recover cleanly.
+            await fs.writeFile(
+              eventsPath,
+              jsonl(
+                {
+                  type: "subagent.started",
+                  id: "sa-limit-recovered",
+                  timestamp: "2026-12-31T12:12:00.000Z",
+                  agentId: "agent-limit",
+                  data: {
+                    toolCallId: "call-limit-2",
+                    agentDisplayName: "Limit Agent",
+                  },
+                },
+                {
+                  type: "assistant.message",
+                  id: "a-limit-recovered",
+                  timestamp: "2026-12-31T12:12:01.000Z",
+                  agentId: "agent-limit",
+                  data: {
+                    messageId: "m-limit-recovered",
+                    content: "Child recovered cleanly",
+                    toolRequests: [],
+                  },
+                },
+              ),
+              "utf8",
+            );
+            await waitFor(() =>
+              streamed.some(
+                (e) =>
+                  e.kind === "event" &&
+                  e.event.type === "assistant_text" &&
+                  e.event.text === "Child recovered cleanly",
+              ),
+            );
+            const recovered = await driver.getTaskEvents(
+              parentId,
+              "sub-agent-limit",
+            );
+            assert.ok(
+              recovered?.some(
+                (e) =>
+                  e.type === "assistant_text" &&
+                  e.text === "Child recovered cleanly",
+              ),
+              "child events must recover once file returns below maxUnreadBytes",
+            );
+          } finally {
+            unsub();
+          }
+        } finally {
+          driver.dispose();
+        }
+      });
+    });
   });
 
   suite(
