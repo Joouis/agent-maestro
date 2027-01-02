@@ -618,6 +618,57 @@ describe("EndpointsModal", () => {
       );
     });
     expect(onCreateEndpoint).toHaveBeenCalledTimes(1);
+
+    // 4) Key-only Edit Save on an existing private-tunnel endpoint hitting tunnel_sign_in_required
+    //    hands off to non-mutating Test waiting card and auto-continues Test without auto-saving.
+    const savedPrivate: EndpointPublicView = {
+      ...REMOTE_ENDPOINT,
+      privateTunnel: true,
+    };
+    const onUpdateEndpoint = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiError(
+          502,
+          "Dev Tunnels rejected your VS Code GitHub token.",
+          "tunnel_sign_in_required",
+        ),
+      );
+    const onTestSaved = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      node: { ...LOCAL_NODE, hostname: "macbook-pro", version: "3.3.0" },
+      latencyMs: 17,
+    });
+    const makeEditProps = (tunnelAuthVersion: number) => ({
+      ...makeProps(tunnelAuthVersion),
+      endpoints: [savedPrivate],
+      onUpdateEndpoint,
+      onTestSaved,
+    });
+    rerender(<EndpointsModal {...makeEditProps(4)} />);
+    fireEvent.click(screen.getByText("Cancel"));
+    fireEvent.click(
+      screen.getByRole("button", { name: `Edit ${savedPrivate.name}` }),
+    );
+    fireEvent.change(screen.getByLabelText(/Remote Admin API Key/), {
+      target: { value: "rotated-admin-key" },
+    });
+    fireEvent.click(screen.getByTestId("save-endpoint-button"));
+    await screen.findByTestId("endpoint-tunnel-auth-waiting");
+    expect(screen.queryByTestId("endpoint-form-error")).toBeNull();
+    expect(onUpdateEndpoint).toHaveBeenCalledTimes(1);
+
+    rerender(<EndpointsModal {...makeEditProps(5)} />);
+    await waitFor(() => {
+      expect(onTestSaved).toHaveBeenCalledTimes(1);
+      expect(onTestSaved).toHaveBeenCalledWith(savedPrivate.id, {
+        apiKey: "rotated-admin-key",
+      });
+      expect(screen.getByTestId("endpoint-test-result").textContent).toMatch(
+        /Connected to macbook-pro/i,
+      );
+    });
+    expect(onUpdateEndpoint).toHaveBeenCalledTimes(1);
   });
 
   it("shows waiting card on list Reconnect awaitingSignIn, auto-continues on tunnelAuthVersion bump, and supports Cancel", async () => {

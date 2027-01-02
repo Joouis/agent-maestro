@@ -399,6 +399,33 @@ export class VSCodeTunnelProvider implements TunnelProvider {
           }
           this.interactiveSignInEpoch += 1;
           this.clearCache("github");
+          if (reason === "token_rejected") {
+            let rejectedAgain = false;
+            try {
+              await this.listActive();
+            } catch (err) {
+              if (
+                err instanceof TunnelAccessError &&
+                err.code === "tunnel_sign_in_required"
+              ) {
+                rejectedAgain = true;
+              } else {
+                logger.debug(
+                  "Skipping post-reauth Dev Tunnels verification due to transient error:",
+                  err,
+                );
+              }
+            }
+            if (options?.canApply && !options.canApply()) {
+              return false;
+            }
+            if (rejectedAgain) {
+              void vscode.window.showWarningMessage(
+                "Dev Tunnels still rejected your GitHub token after re-authentication. Run Agent Maestro: Connect Private Dev Tunnel with the GitHub account that owns your Dev Tunnels.",
+              );
+              return false;
+            }
+          }
           options?.onSignedIn?.();
           void vscode.window.showInformationMessage(
             "GitHub Dev Tunnels sign-in is ready. Return to Podium to continue.",

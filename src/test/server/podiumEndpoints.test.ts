@@ -983,15 +983,16 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       try {
         vscode.window.showInformationMessage = (async () =>
           undefined) as typeof origInfo;
+        const callsBeforeReauth = sessionCalls.length;
         const staleReauthClick = allowHandler!;
         await allowHandler?.();
         finishPrompt?.();
         await new Promise<void>((resolve) => setImmediate(resolve));
         assert.strictEqual(onSignedInCount, 1);
-        assert.deepStrictEqual(sessionCalls.at(-1), {
-          interactive: true,
-          forceNewSession: true,
-        });
+        assert.deepStrictEqual(sessionCalls.slice(callsBeforeReauth), [
+          { interactive: true, forceNewSession: true },
+          { interactive: false, forceNewSession: undefined },
+        ]);
         assert.deepStrictEqual(await provider.listActive(), []);
 
         // Clicking an older stale Re-authenticate toast after sign-in already succeeded
@@ -1027,6 +1028,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         assert.strictEqual(port403SignedIn, 1);
         assert.deepStrictEqual(sessionCalls.slice(callsBeforePort403Click), [
           { interactive: true, forceNewSession: true },
+          { interactive: false, forceNewSession: undefined },
         ]);
 
         // Synchronous notifySignIn throw returns false and does not leave cooldown stuck.
@@ -1158,6 +1160,34 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         );
         await waitForCondition(() => warnShown.length === 1);
         assert.match(warnShown[0]!, /Connect Private Dev Tunnel/);
+
+        // 3b) token_rejected re-auth whose replacement token is STILL rejected warns instead of announcing readiness.
+        interactiveError = undefined;
+        let rejectedSignedInCalls = 0;
+        const rejectingProvider = new VSCodeTunnelProvider(
+          undefined,
+          async () => new Response("unauthorized", { status: 401 }),
+          () => now,
+        );
+        const infoBeforeRepeat401 = infoShown.length;
+        const warnBeforeRepeat401 = warnShown.length;
+        now += 20_000;
+        assert.strictEqual(
+          rejectingProvider.requestSignInPrompt({
+            reason: "token_rejected",
+            onSignedIn: () => {
+              rejectedSignedInCalls++;
+            },
+          }),
+          true,
+        );
+        await waitForCondition(() => warnShown.length > warnBeforeRepeat401);
+        assert.strictEqual(rejectedSignedInCalls, 0);
+        assert.strictEqual(infoShown.length, infoBeforeRepeat401);
+        assert.match(
+          warnShown[warnShown.length - 1]!,
+          /still rejected your GitHub token/i,
+        );
 
         // 4) Stopped host (canApply() === false) actually invokes canApply and skips interactive auth + ready toast.
         interactiveError = undefined;

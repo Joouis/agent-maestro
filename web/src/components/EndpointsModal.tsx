@@ -1043,11 +1043,18 @@ export function EndpointsModal({
       if (submitSeqRef.current !== seq) {
         return;
       }
+      const editHasPrivateTunnelHandshake =
+        mode === "edit" &&
+        Boolean(editingEndpoint?.privateTunnel) &&
+        (Boolean(apiKey.trim()) || clearApiKey || allowUnauthenticatedRemote);
       if (
         err instanceof ApiError &&
         err.code === "tunnel_sign_in_required" &&
         localNode?.authRequired &&
-        (mode === "add" || urlChangedInEdit || reconnectTunnelInEdit)
+        (mode === "add" ||
+          urlChangedInEdit ||
+          reconnectTunnelInEdit ||
+          editHasPrivateTunnelHandshake)
       ) {
         if (testSeqRef.current === startTestSeq) {
           // Never auto-submit a mutating Save later: hand off to the non-mutating
