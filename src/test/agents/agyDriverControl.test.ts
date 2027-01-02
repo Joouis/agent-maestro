@@ -14,6 +14,7 @@ import {
   type SessionDelta,
   type SessionStreamEvent,
 } from "../../agents/types";
+import { PodiumSessionConfigStore } from "../../server/utils/podiumSessionConfigStore";
 import {
   type AcpConfigOptionEntry,
   ScriptedAcpTransport,
@@ -3447,6 +3448,553 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(afterIdleRelease?.source, "cli");
     } finally {
       driver.dispose();
+    }
+  });
+
+  test("persists Antigravity per-session effort and permissionMode (including bypassPermissions) in Podium metadata across restarts without touching Antigravity files", async () => {
+    const sessId = "12121212-1212-4121-8121-121212121212";
+    const otherId = "12121212-1212-4121-8121-121212121213";
+    await seedAgyManagedSession(tmpDir, sessId);
+    await seedAgyManagedSession(tmpDir, otherId);
+    const metaHome = path.join(tmpDir, "podium-meta-home");
+
+    const makeTransport = (
+      initialMode = "default",
+      opts?: { includeEffort?: boolean },
+    ) =>
+      new ScriptedAcpTransport({
+        pid: 9100,
+        config: {
+          state: {
+            model: "gemini-4-neon",
+            ...(opts?.includeEffort === false ? {} : { thought_level: "high" }),
+            mode: initialMode,
+          },
+          build: (s) =>
+            agyConfigOptions(s, {
+              includeNames: true,
+              ...(opts?.includeEffort === false
+                ? { includeEffort: false }
+                : {
+                    efforts: [
+                      { value: "low", name: "Low" },
+                      { value: "high", name: "High" },
+                      { value: "xhigh", name: "XHigh" },
+                    ],
+                  }),
+            }),
+        },
+      });
+
+    // 1. User selects `effort: "xhigh"` + `permissionMode: "accept-edits"` and restarts.
+    const first = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(metaHome),
+      fetchAcpSessionList: async () => [
+        { sessionId: sessId, cwd: workspaceDir, title: "Persist Config" },
+        { sessionId: otherId, cwd: workspaceDir, title: "Other Session" },
+      ],
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      await first.driver.updateSessionConfig(sessId, {
+        effort: "xhigh",
+        permissionMode: "accept-edits",
+      });
+      await first.driver.sendMessage(sessId, { text: "Turn 1" });
+      assert.ok(hasConfigRpc(first.transports[0], "thought_level", "xhigh"));
+      assert.ok(hasConfigRpc(first.transports[0], "mode", "accept-edits"));
+      const done1 = new Promise<void>((resolve) =>
+        first.driver.setOnTurnFinished(() => resolve()),
+      );
+      first.transports[0].resolvePrompt("end_turn");
+      await done1;
+    } finally {
+      first.driver.dispose();
+      await first.driver.waitForIdlePersistence();
+    }
+
+    // Antigravity's own `brain/<id>/` must stay completely untouched (no sidecars).
+    const brainFiles = await fs.readdir(path.join(tmpDir, "brain", sessId));
+    assert.strictEqual(
+      brainFiles.some((f) => f.startsWith(".podium-")),
+      false,
+    );
+
+    // 2. Fresh driver after restart reads saved config on `getSession` / `getConfigOptions`
+    //    and replays it on `sendMessage` without leaking into `otherId`.
+    const second = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(metaHome),
+      fetchAcpSessionList: async () => [
+        { sessionId: sessId, cwd: workspaceDir, title: "Persist Config" },
+        { sessionId: otherId, cwd: workspaceDir, title: "Other Session" },
+      ],
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      const snapAfterRestart = await second.driver.getSession(sessId);
+      assert.strictEqual(snapAfterRestart?.config?.effort, "xhigh");
+      assert.strictEqual(
+        snapAfterRestart?.config?.permissionMode,
+        "accept-edits",
+      );
+      const otherSnap = await second.driver.getSession(otherId);
+      assert.strictEqual(otherSnap?.config?.permissionMode, undefined);
+      assert.strictEqual(otherSnap?.config?.effort, undefined);
+
+      await second.driver.sendMessage(sessId, { text: "Turn 2 after restart" });
+      assert.strictEqual(second.spawned.length, 1);
+      assert.strictEqual(second.spawned[0].bypassPermissions, false);
+      assert.ok(hasConfigRpc(second.transports[0], "thought_level", "xhigh"));
+      assert.ok(hasConfigRpc(second.transports[0], "mode", "accept-edits"));
+      const done2 = new Promise<void>((resolve) =>
+        second.driver.setOnTurnFinished(() => resolve()),
+      );
+      second.transports[0].resolvePrompt("end_turn");
+      await done2;
+
+      // Switch to `bypassPermissions` (treated equally) and restart again.
+      await second.driver.updateSessionConfig(sessId, {
+        permissionMode: "bypassPermissions",
+      });
+    } finally {
+      second.driver.dispose();
+      await second.driver.waitForIdlePersistence();
+    }
+
+    // 3. Fresh driver after restart restores and spawns with `bypassPermissions`.
+    const third = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(metaHome),
+      fetchAcpSessionList: async () => [
+        { sessionId: sessId, cwd: workspaceDir, title: "Persist Config" },
+      ],
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      const bypassSnap = await third.driver.getSession(sessId);
+      assert.strictEqual(
+        bypassSnap?.config?.permissionMode,
+        "bypassPermissions",
+      );
+      await third.driver.sendMessage(sessId, { text: "Turn 3 bypass" });
+      assert.strictEqual(third.spawned.length, 1);
+      assert.strictEqual(third.spawned[0].bypassPermissions, true);
+      const done3 = new Promise<void>((resolve) =>
+        third.driver.setOnTurnFinished(() => resolve()),
+      );
+      third.transports[0].resolvePrompt("end_turn");
+      await done3;
+
+      // Downgrade mid-turn from `bypassPermissions` -> `plan` and restart:
+      // must restore `plan` rather than `bypassPermissions`.
+      await third.driver.sendMessage(sessId, { text: "Turn 4 mid-turn edit" });
+      await third.driver.updateSessionConfig(sessId, {
+        permissionMode: "plan",
+      });
+      const done4 = new Promise<void>((resolve) =>
+        third.driver.setOnTurnFinished(() => resolve()),
+      );
+      third.transports[0].resolvePrompt("end_turn");
+      await done4;
+    } finally {
+      third.driver.dispose();
+      await third.driver.waitForIdlePersistence();
+    }
+
+    const fourth = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(metaHome),
+      fetchAcpSessionList: async () => [
+        { sessionId: sessId, cwd: workspaceDir, title: "Persist Config" },
+      ],
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      const downgradedSnap = await fourth.driver.getSession(sessId);
+      assert.strictEqual(downgradedSnap?.config?.permissionMode, "plan");
+      await fourth.driver.sendMessage(sessId, { text: "Turn 5 plan" });
+      assert.strictEqual(fourth.spawned[0].bypassPermissions, false);
+      assert.ok(hasConfigRpc(fourth.transports[0], "mode", "plan"));
+      const done5 = new Promise<void>((resolve) =>
+        fourth.driver.setOnTurnFinished(() => resolve()),
+      );
+      fourth.transports[0].resolvePrompt("end_turn");
+      await done5;
+    } finally {
+      fourth.driver.dispose();
+      await fourth.driver.waitForIdlePersistence();
+    }
+
+    // 4. `deleteSession` cleans up the session's entry in Podium's metadata store.
+    const defaultAgyHome = path.join(tmpDir, ".gemini", "antigravity-cli");
+    await fs.mkdir(path.join(defaultAgyHome, "brain"), { recursive: true });
+    await fs.mkdir(path.join(defaultAgyHome, "conversations"), {
+      recursive: true,
+    });
+    await fs.cp(
+      path.join(tmpDir, "brain", sessId),
+      path.join(defaultAgyHome, "brain", sessId),
+      { recursive: true },
+    );
+    await fs.writeFile(
+      path.join(defaultAgyHome, "conversations", `${sessId}.db`),
+      "db",
+    );
+    const deleteStore = new PodiumSessionConfigStore(metaHome);
+    const deleter = new AgyDriver({
+      getHomeDir: () => tmpDir,
+      getAgyHome: () => defaultAgyHome,
+      sessionConfigStore: deleteStore,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      probePresenceLockForDelete: async () => "unlocked",
+      runDeleteCommand: async (targetId) => {
+        await fs.rm(
+          path.join(defaultAgyHome, "conversations", `${targetId}.db`),
+          { force: true },
+        );
+        return { code: 0, timedOut: false, stderr: "" };
+      },
+    });
+    try {
+      await deleter.deleteSession(sessId);
+      await deleter.waitForIdlePersistence();
+      assert.strictEqual(
+        await new PodiumSessionConfigStore(metaHome).get(
+          `antigravity:${sessId}`,
+        ),
+        undefined,
+      );
+    } finally {
+      deleter.dispose();
+    }
+
+    // 5. Edge cases: explicit switch back to `"default"`, external lock revoking
+    //    saved `bypassPermissions` (while keeping `plan`), non-effort model
+    //    transcript not inheriting stale saved `effort`, New Chat without
+    //    explicit effort not polluting the store, and pre-turn fork consistency.
+    const edgeHome = path.join(tmpDir, "podium-edge-home");
+
+    // 5a. Explicit `"default"` persists across restart and overrides prior mode.
+    const defId = "12121212-1212-4121-8121-121212121220";
+    await seedAgyManagedSession(tmpDir, defId);
+    const d1 = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      fetchAcpSessionList: async () => [
+        { sessionId: defId, cwd: workspaceDir, title: "Default Switch" },
+      ],
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      await d1.driver.updateSessionConfig(defId, {
+        permissionMode: "bypassPermissions",
+      });
+      await d1.driver.updateSessionConfig(defId, {
+        permissionMode: "default",
+      });
+    } finally {
+      d1.driver.dispose();
+      await d1.driver.waitForIdlePersistence();
+    }
+    const d2 = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      fetchAcpSessionList: async () => [
+        { sessionId: defId, cwd: workspaceDir, title: "Default Switch" },
+      ],
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      assert.strictEqual(
+        (await d2.driver.getSession(defId))?.config?.permissionMode,
+        "default",
+      );
+      await d2.driver.sendMessage(defId, { text: "Default turn" });
+      assert.strictEqual(d2.spawned[0].bypassPermissions, false);
+      const done = new Promise<void>((r) =>
+        d2.driver.setOnTurnFinished(() => r()),
+      );
+      d2.transports[0].resolvePrompt("end_turn");
+      await done;
+    } finally {
+      d2.driver.dispose();
+      await d2.driver.waitForIdlePersistence();
+    }
+
+    // 5b. Write-boundary external lock revokes saved `bypassPermissions`,
+    //     while keeping saved `"plan"` intact.
+    const lockId = "12121212-1212-4121-8121-121212121221";
+    await seedAgyManagedSession(tmpDir, lockId);
+    let locked = false;
+    const lockRun = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      isPresenceLocked: async () => locked,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      fetchAcpSessionList: async () => [
+        { sessionId: lockId, cwd: workspaceDir, title: "Lock Revoke" },
+      ],
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      await lockRun.driver.updateSessionConfig(lockId, {
+        permissionMode: "bypassPermissions",
+      });
+      locked = true;
+      await assert.rejects(
+        lockRun.driver.sendMessage(lockId, { text: "Blocked by TUI" }),
+        isControlError("session_busy"),
+      );
+      locked = false;
+      await lockRun.driver.sendMessage(lockId, { text: "After unlock" });
+      assert.strictEqual(lockRun.spawned[0].bypassPermissions, false);
+      const done = new Promise<void>((r) =>
+        lockRun.driver.setOnTurnFinished(() => r()),
+      );
+      lockRun.transports[0].resolvePrompt("end_turn");
+      await done;
+    } finally {
+      lockRun.driver.dispose();
+      await lockRun.driver.waitForIdlePersistence();
+    }
+
+    // 5c. Suffixed transcript effort (`gemini-4-neon-high`) is overridden by an
+    //     explicit same-model `effort: "xhigh"` selection across restart, AND a
+    //     subsequent switch to a non-effort model (`gemini-4-flash`) does NOT
+    //     inherit that stale `xhigh` effort.
+    const modelId = "12121212-1212-4121-8121-121212121222";
+    await seedAgyManagedSession(tmpDir, modelId);
+    const modelLog = path.join(
+      tmpDir,
+      "brain",
+      modelId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    await fs.appendFile(
+      modelLog,
+      `${JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-high",
+        content: "Earlier high-effort reply",
+        tool_calls: [],
+      })}\n`,
+      "utf8",
+    );
+    const m1 = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      fetchAcpSessionList: async () => [
+        { sessionId: modelId, cwd: workspaceDir, title: "Model Change" },
+      ],
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      await m1.driver.updateSessionConfig(modelId, {
+        effort: "xhigh",
+        permissionMode: "plan",
+      });
+    } finally {
+      m1.driver.dispose();
+      await m1.driver.waitForIdlePersistence();
+    }
+    // Restart before next turn: `xhigh` must display AND replay on `gemini-4-neon`
+    // even though the previous transcript turn recorded `gemini-4-neon-high`.
+    const m1b = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      fetchAcpSessionList: async () => [
+        { sessionId: modelId, cwd: workspaceDir, title: "Model Change" },
+      ],
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      const snapSameModel = await m1b.driver.getSession(modelId);
+      assert.strictEqual(snapSameModel?.config?.model, "gemini-4-neon");
+      assert.strictEqual(snapSameModel?.config?.effort, "xhigh");
+      assert.strictEqual(snapSameModel?.config?.permissionMode, "plan");
+      await m1b.driver.sendMessage(modelId, { text: "Replay xhigh turn" });
+      assert.ok(hasConfigRpc(m1b.transports[0], "thought_level", "xhigh"));
+      assert.ok(hasConfigRpc(m1b.transports[0], "mode", "plan"));
+      const doneSame = new Promise<void>((r) =>
+        m1b.driver.setOnTurnFinished(() => r()),
+      );
+      m1b.transports[0].resolvePrompt("end_turn");
+      await doneSame;
+    } finally {
+      m1b.driver.dispose();
+      await m1b.driver.waitForIdlePersistence();
+    }
+    // Switching externally to `gemini-4-flash` must NOT inherit stale `xhigh`.
+    await fs.appendFile(
+      modelLog,
+      `${JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-flash",
+        content: "Non-effort reply",
+        tool_calls: [],
+      })}\n`,
+      "utf8",
+    );
+    const m2 = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      fetchAcpSessionList: async () => [
+        { sessionId: modelId, cwd: workspaceDir, title: "Model Change" },
+      ],
+      createTransport: () => makeTransport("default", { includeEffort: false }),
+    });
+    try {
+      const snap = await m2.driver.getSession(modelId);
+      assert.strictEqual(snap?.config?.model, "gemini-4-flash");
+      assert.strictEqual(snap?.config?.effort, undefined);
+      assert.strictEqual(snap?.config?.permissionMode, "plan");
+    } finally {
+      m2.driver.dispose();
+    }
+
+    // 5d. New Chat without explicit effort/mode must NOT pollute the store.
+    const newId = "12121212-1212-4121-8121-121212121223";
+    const newRun = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      createTransport: () =>
+        new ScriptedAcpTransport({
+          pid: 9150,
+          config: {
+            state: {
+              model: "gemini-4-neon",
+              thought_level: "high",
+              mode: "default",
+            },
+            build: (s) => agyConfigOptions(s, { includeNames: true }),
+            newSessionId: () => newId,
+          },
+        }),
+    });
+    try {
+      await newRun.driver.createSession({
+        cwd: workspaceDir,
+        text: "Default new chat",
+      });
+      const done = new Promise<void>((r) =>
+        newRun.driver.setOnTurnFinished(() => r()),
+      );
+      newRun.transports[0].resolvePrompt("end_turn");
+      await done;
+    } finally {
+      newRun.driver.dispose();
+      await newRun.driver.waitForIdlePersistence();
+    }
+    assert.strictEqual(
+      await new PodiumSessionConfigStore(edgeHome).get(`antigravity:${newId}`),
+      undefined,
+    );
+
+    // 5e. Pre-turn fork mid-turn `bypassPermissions` edit does not corrupt
+    //     `.podium-fork.json` baseline or cause `beforeSpawn`/`afterLoad` mismatch,
+    //     AND a mid-turn downgrade from `bypassPermissions` -> `plan` persists
+    //     so bypass is NOT resurrected after Turn 1 writes a transcript & restarts.
+    const forkId = "12121212-1212-4121-8121-121212121224";
+    await seedAgyForkSession(tmpDir, forkId, {
+      cwd: workspaceDir,
+      forkedFrom: "antigravity:parent-fork",
+      safePermissionMode: "default",
+    });
+    const f1 = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      await f1.driver.sendMessage(forkId, { text: "Fork Turn 1" });
+      await f1.driver.updateSessionConfig(forkId, {
+        permissionMode: "bypassPermissions",
+      });
+    } finally {
+      f1.driver.dispose();
+      await f1.driver.waitForIdlePersistence();
+    }
+    const f2 = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      // Fork still has no disk transcript -> `.podium-fork.json` (`default`) wins consistently.
+      await f2.driver.sendMessage(forkId, { text: "Fork Retry Turn 1" });
+      assert.strictEqual(f2.spawned[0].bypassPermissions, false);
+      const done = new Promise<void>((r) =>
+        f2.driver.setOnTurnFinished(() => r()),
+      );
+      f2.transports[0].resolvePrompt("end_turn");
+      await done;
+    } finally {
+      f2.driver.dispose();
+      await f2.driver.waitForIdlePersistence();
+    }
+
+    const forkDownId = "12121212-1212-4121-8121-121212121225";
+    await seedAgyForkSession(tmpDir, forkDownId, {
+      cwd: workspaceDir,
+      forkedFrom: "antigravity:parent-fork",
+      safePermissionMode: "default",
+    });
+    const fd1 = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      await fd1.driver.updateSessionConfig(forkDownId, {
+        permissionMode: "bypassPermissions",
+      });
+      await fd1.driver.sendMessage(forkDownId, { text: "Fork Bypass Turn 1" });
+      assert.strictEqual(fd1.spawned[0].bypassPermissions, true);
+      // Mid-turn downgrade before Turn 1 transcript is flushed to disk.
+      await fd1.driver.updateSessionConfig(forkDownId, {
+        permissionMode: "plan",
+      });
+      const done = new Promise<void>((r) =>
+        fd1.driver.setOnTurnFinished(() => r()),
+      );
+      fd1.transports[0].resolvePrompt("end_turn");
+      await done;
+    } finally {
+      fd1.driver.dispose();
+      await fd1.driver.waitForIdlePersistence();
+    }
+    // Simulate Turn 1 transcript written on disk, then restart: must restore `plan`, never bypass.
+    await seedAgyManagedSession(tmpDir, forkDownId);
+    const fd2 = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: 60_000,
+      sessionConfigStore: new PodiumSessionConfigStore(edgeHome),
+      fetchAcpSessionList: async () => [
+        { sessionId: forkDownId, cwd: workspaceDir, title: "Fork Downgraded" },
+      ],
+      createTransport: () => makeTransport("default"),
+    });
+    try {
+      const snap = await fd2.driver.getSession(forkDownId);
+      assert.strictEqual(snap?.config?.permissionMode, "plan");
+      await fd2.driver.sendMessage(forkDownId, { text: "Fork Turn 2 Plan" });
+      assert.strictEqual(fd2.spawned[0].bypassPermissions, false);
+      assert.ok(hasConfigRpc(fd2.transports[0], "mode", "plan"));
+      const done = new Promise<void>((r) =>
+        fd2.driver.setOnTurnFinished(() => r()),
+      );
+      fd2.transports[0].resolvePrompt("end_turn");
+      await done;
+    } finally {
+      fd2.driver.dispose();
+      await fd2.driver.waitForIdlePersistence();
     }
   });
 });

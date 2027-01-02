@@ -243,6 +243,17 @@ export class SessionHub {
     return this.queueManager.waitForIdleAndRelease();
   }
 
+  /** Waits for already-enqueued driver metadata persistence operations to settle on shutdown. */
+  async waitForIdleDriverPersistence(): Promise<void> {
+    await Promise.all(
+      Array.from(this.drivers.values(), (driver) =>
+        Promise.resolve(driver.waitForIdlePersistence?.()).catch(
+          () => undefined,
+        ),
+      ),
+    );
+  }
+
   /** Waits for in-flight Host queue drains/pauses/writes without disarming. */
   waitForHostQueueIdle(): Promise<void> {
     return this.queueManager.waitForIdle();

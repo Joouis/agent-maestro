@@ -5,6 +5,7 @@ import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
+import { PodiumSessionConfigStore } from "../../server/utils/podiumSessionConfigStore";
 import {
   buildCliSpawnSpec,
   createCliVersionCache,
@@ -456,6 +457,8 @@ export interface AgyDriverOptions {
   probeTaskLogActivity?: ManagedBackgroundTaskTrackerOptions["probeLogActivity"];
   /** Optional `JsonlTailer` limits (for unit tests exercising oversized transcripts). */
   tailerOptions?: JsonlTailerOptions;
+  /** Optional persistent Podium metadata store mapping `sessionId` to saved session config. */
+  sessionConfigStore?: PodiumSessionConfigStore;
 }
 
 interface AgyBackgroundRuntimeState {
@@ -1872,6 +1875,7 @@ export class AgyDriver implements AgentDriver {
   private readonly now: () => number;
   private readonly probeTaskLogActivityOverride?: ManagedBackgroundTaskTrackerOptions["probeLogActivity"];
   private readonly tailerOptions?: JsonlTailerOptions;
+  private readonly sessionConfigStore?: PodiumSessionConfigStore;
   private readonly loggedSnapshotErrors = new Set<string>();
   /** Latest non-ENOENT transcript inspection error per session (e.g., EACCES on logs dir or file before readNewLines). */
   private readonly transcriptInspectErrors = new Map<string, unknown>();
@@ -1936,7 +1940,13 @@ export class AgyDriver implements AgentDriver {
   /** Provisional metadata staged during `afterCreate` and promoted ONLY once `startPrompt` succeeds. */
   private readonly stagedCreatedSessions = new Map<
     string,
-    { cwd: string; title: string; createdAt: string; config?: SessionConfig }
+    {
+      cwd: string;
+      title: string;
+      createdAt: string;
+      config?: SessionConfig;
+      explicitConfig?: SessionConfig;
+    }
   >();
   /** Bounded cache of created session cwds to avoid unnecessary `session/list` spawns. */
   private readonly createdCwdBySession = new Map<string, string>();
@@ -2047,6 +2057,7 @@ export class AgyDriver implements AgentDriver {
     this.now = options.now ?? (() => Date.now());
     this.probeTaskLogActivityOverride = options.probeTaskLogActivity;
     this.tailerOptions = options.tailerOptions;
+    this.sessionConfigStore = options.sessionConfigStore;
     if (options.flockAvailable !== undefined) {
       this.flockAvailableCache = options.flockAvailable;
     }
@@ -2110,10 +2121,11 @@ export class AgyDriver implements AgentDriver {
         )?.permissionMode;
         const pendingPerm =
           this.pendingConfigOverrides.get(nativeId)?.permissionMode;
+        const savedConfig = await this.getSavedSessionConfig(nativeId);
         const desiredPermission =
           !hasDisk && forkMarker
             ? (pendingPerm ?? idlePerm ?? forkEffectiveBaseline)
-            : (pendingPerm ?? idlePerm);
+            : (pendingPerm ?? idlePerm ?? savedConfig?.permissionMode);
         const bypassPermissions =
           desiredPermission === AGY_BYPASS_PERMISSION_MODE ||
           (desiredPermission === undefined &&
@@ -2122,6 +2134,7 @@ export class AgyDriver implements AgentDriver {
           hasDisk,
           forkMarker,
           forkEffectiveBaseline,
+          savedConfig,
           requiresVerifiedCwd: !hasDisk && Boolean(forkMarker),
           verifiedCwd,
           bypassPermissions,
@@ -2171,7 +2184,38 @@ export class AgyDriver implements AgentDriver {
           nativeId,
           this.getPersistedTailRevision(nativeId),
         );
-        const pending = applySessionSelection(restored, queued);
+        const savedConfig = preCtx?.savedConfig as SessionConfig | undefined;
+        // Apply saved effort only when (a) the loaded ACP child advertises it
+        // for the active model and (b) the saved effort belongs to the loaded
+        // model (so external switches to a different or non-effort model like
+        // `gemini-4-flash` never replay a stale effort, while an explicit
+        // pre-turn effort change on the same model still replays across
+        // restarts even when an earlier transcript turn recorded a different
+        // effort suffix). Suppress saved `permissionMode` on pre-turn forks
+        // (`!hasDisk && forkMarker`) so `.podium-fork.json` remains consistent
+        // across `beforeSpawn`, `afterLoad`, and `buildSessionSnapshot`.
+        const loadedState = this.acpConfigBySession.get(nativeId);
+        const loadedEfforts = loadedState?.efforts ?? [];
+        const loadedModel =
+          loadedState?.current?.model ??
+          this.activeTails.get(nativeId)?.normalizer.model;
+        const savedEffortMatchesModel =
+          savedConfig?.effort !== undefined &&
+          loadedEfforts.some((e) => e.value === savedConfig.effort) &&
+          (!savedConfig.model ||
+            !loadedModel ||
+            savedConfig.model === loadedModel);
+        const effectiveSaved: SessionConfig | undefined = savedConfig
+          ? {
+              ...(savedConfig.effort && savedEffortMatchesModel
+                ? { effort: savedConfig.effort }
+                : {}),
+              ...(!(!hasDisk && forkMarker) && savedConfig.permissionMode
+                ? { permissionMode: savedConfig.permissionMode }
+                : {}),
+            }
+          : undefined;
+        const pending = applySessionSelection(effectiveSaved, restored, queued);
         const requiredPermissionMode =
           !hasDisk && forkMarker
             ? (pending?.permissionMode ?? forkEffectiveBaseline)
@@ -2238,6 +2282,39 @@ export class AgyDriver implements AgentDriver {
             // unattempted fields (especially restrictive permission downgrades
             // such as `"plan"`) pending for retry, dropping only the failing
             // field plus any dangerous `bypassPermissions` launch-flag upgrade.
+            const savedToDrop: Partial<Record<keyof SessionConfig, boolean>> =
+              {};
+            if (
+              failureState.failedField &&
+              (effectiveSaved?.[failureState.failedField] !== undefined ||
+                (queued?.[failureState.failedField] !== undefined &&
+                  savedConfig?.[failureState.failedField] ===
+                    queued[failureState.failedField]))
+            ) {
+              // Drop a saved field that the CLI rejected on load (except a
+              // restrictive saved `plan` restored across reload without a newer
+              // queued override) so the user isn't stuck on an invalid config.
+              const keepSavedPlan =
+                failureState.failedField === "permissionMode" &&
+                effectiveSaved?.permissionMode === "plan" &&
+                queued?.permissionMode === undefined;
+              if (!keepSavedPlan) {
+                savedToDrop[failureState.failedField] = true;
+                if (failureState.failedField === "effort") {
+                  savedToDrop.model = true;
+                }
+              }
+            }
+            if (
+              queued?.permissionMode === AGY_BYPASS_PERMISSION_MODE ||
+              (failureState.failedField !== undefined &&
+                effectiveSaved?.permissionMode === AGY_BYPASS_PERMISSION_MODE)
+            ) {
+              savedToDrop.permissionMode = true;
+            }
+            if (Object.keys(savedToDrop).length > 0) {
+              void this.clearSavedSessionConfig(nativeId, savedToDrop);
+            }
             if (
               queued &&
               this.pendingConfigOverrides.get(nativeId) === queued
@@ -2271,9 +2348,21 @@ export class AgyDriver implements AgentDriver {
           }
         }
 
+        const clearRejectedAfterLoadPermission = () => {
+          const keepSavedPlan =
+            effectiveSaved?.permissionMode === "plan" &&
+            queued?.permissionMode === undefined;
+          if (!keepSavedPlan) {
+            void this.clearSavedSessionConfig(nativeId, {
+              permissionMode: true,
+            });
+          }
+        };
+
         if (requiredPermissionMode === AGY_BYPASS_PERMISSION_MODE) {
           if (!bypassSpawned) {
             this.sessionBypassEnabled.delete(nativeId);
+            clearRejectedAfterLoadPermission();
             throw new AgentControlError(
               "unsupported",
               "Antigravity runtime was not started with --dangerously-skip-permissions",
@@ -2288,6 +2377,7 @@ export class AgyDriver implements AgentDriver {
                 permissionMode: wirePermissionMode,
               });
             } catch (error) {
+              clearRejectedAfterLoadPermission();
               throw new AgentControlError(
                 "unsupported",
                 error instanceof Error
@@ -2298,6 +2388,7 @@ export class AgyDriver implements AgentDriver {
             effectivePerm =
               this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
             if (effectivePerm !== wirePermissionMode) {
+              clearRejectedAfterLoadPermission();
               throw new AgentControlError(
                 "unsupported",
                 `Antigravity failed to confirm permission mode "${wirePermissionMode}" (effective: ${effectivePerm ?? "unknown"})`,
@@ -2332,6 +2423,9 @@ export class AgyDriver implements AgentDriver {
           ) {
             const postAwaitPerm =
               this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+            if (requiredPermissionMode !== "plan") {
+              clearRejectedAfterLoadPermission();
+            }
             throw new AgentControlError(
               "unsupported",
               `Antigravity permission mode reverted to "${postAwaitPerm ?? "unknown"}" before prompt dispatch (expected "${requiredPermissionMode}")`,
@@ -2490,6 +2584,24 @@ export class AgyDriver implements AgentDriver {
               : undefined,
           ),
         );
+        const explicitRequestedEffort =
+          info.requestedConfig?.effort &&
+          availableEfforts.some((e) => e.value === info.requestedConfig?.effort)
+            ? info.requestedConfig.effort
+            : undefined;
+        const explicitConfig: SessionConfig | undefined = mergeConfigValues({
+          ...(explicitRequestedEffort
+            ? {
+                effort: explicitRequestedEffort,
+                ...(effectiveConfig?.model
+                  ? { model: effectiveConfig.model }
+                  : {}),
+              }
+            : {}),
+          ...(targetPermission !== "default"
+            ? { permissionMode: targetPermission }
+            : {}),
+        });
         this.lastErrorBySession.delete(nativeId);
         this.stagedCreatedSessions.set(nativeId, {
           cwd: info.cwd,
@@ -2498,6 +2610,7 @@ export class AgyDriver implements AgentDriver {
             `Antigravity session ${nativeId.slice(0, 8)}`,
           createdAt: new Date().toISOString(),
           ...(effectiveConfig ? { config: effectiveConfig } : {}),
+          ...(explicitConfig ? { explicitConfig } : {}),
         });
         await this.initBackgroundRuntimeTracker(nativeId, true);
       },
@@ -2507,6 +2620,9 @@ export class AgyDriver implements AgentDriver {
           this.stagedCreatedSessions.delete(nativeId);
           this.createdSessions.set(nativeId, staged);
           this.recordCreatedCwd(nativeId, staged.cwd);
+          if (staged.explicitConfig) {
+            void this.saveSessionConfig(nativeId, staged.explicitConfig);
+          }
         }
       },
       onConfigUpdate: (nativeId, update) => {
@@ -2746,6 +2862,36 @@ export class AgyDriver implements AgentDriver {
             );
             if (restored) {
               this.pendingConfigOverrides.set(nativeId, restored);
+            }
+          }
+          if (!abortedForExternalLock) {
+            if (ambiguousPermTimeout && preRequestPerm === "plan") {
+              void this.saveSessionConfig(nativeId, { permissionMode: "plan" });
+            } else if (failureState.failedField === "permissionMode") {
+              if (preRequestPerm === "plan") {
+                void this.saveSessionConfig(nativeId, {
+                  permissionMode: "plan",
+                });
+              } else {
+                void this.clearSavedSessionConfig(nativeId, {
+                  permissionMode: true,
+                });
+              }
+            } else if (failureState.failedField === "effort") {
+              void this.clearSavedSessionConfig(nativeId, {
+                effort: true,
+                model: true,
+              });
+            }
+            if (
+              !runtimeClosed &&
+              applied.model !== undefined &&
+              pending?.effort === undefined
+            ) {
+              void this.clearSavedSessionConfig(nativeId, {
+                effort: true,
+                model: true,
+              });
             }
           }
           if (!abortedForExternalLock) {
@@ -5734,6 +5880,7 @@ export class AgyDriver implements AgentDriver {
     this.acpConfigBySession.delete(nativeId);
     this.lastErrorBySession.delete(nativeId);
     this.idleConfigs.forget(nativeId);
+    void this.clearSavedSessionConfig(nativeId);
     this.clearBackgroundRuntimeTracker(nativeId);
     this.evictChildTaskTailsForDeletedSession(nativeId);
     this.acpListCache = undefined;
@@ -5840,6 +5987,11 @@ export class AgyDriver implements AgentDriver {
 
     const lockBefore = await this.checkPresenceLockedForDelete(nativeId);
     if (lockBefore !== "unlocked") {
+      if (lockBefore === "locked") {
+        this.managed.retireIdleForExternalLock(nativeId);
+        this.clearElevatedPendingOnExternalLock(nativeId);
+        this.emitSessionUpdateSafely("deleteSession", nativeId);
+      }
       throw new AgentControlError(
         "session_busy",
         lockBefore === "locked"
@@ -5944,6 +6096,10 @@ export class AgyDriver implements AgentDriver {
 
     const lockAfter = await this.checkPresenceLockedForDelete(nativeId);
     if (lockAfter !== "unlocked") {
+      if (lockAfter === "locked") {
+        this.clearElevatedPendingOnExternalLock(nativeId);
+        this.emitSessionUpdateSafely("deleteSession", nativeId);
+      }
       throw new AgentControlError(
         "session_busy",
         lockAfter === "locked"
@@ -5968,6 +6124,10 @@ export class AgyDriver implements AgentDriver {
         );
       }
       const timeoutLock = await this.checkPresenceLockedForDelete(nativeId);
+      if (timeoutLock === "locked") {
+        this.clearElevatedPendingOnExternalLock(nativeId);
+        this.emitSessionUpdateSafely("deleteSession", nativeId);
+      }
       if (timeoutLock === "unlocked") {
         const outcome = await this.reconcileAgyDeleteArtifacts(
           canonicalAgyHome,
@@ -5988,6 +6148,10 @@ export class AgyDriver implements AgentDriver {
 
     const postCleanLock = await this.checkPresenceLockedForDelete(nativeId);
     if (postCleanLock !== "unlocked") {
+      if (postCleanLock === "locked") {
+        this.clearElevatedPendingOnExternalLock(nativeId);
+        this.emitSessionUpdateSafely("deleteSession", nativeId);
+      }
       throw new AgentControlError(
         "session_busy",
         postCleanLock === "locked"
@@ -6050,6 +6214,10 @@ export class AgyDriver implements AgentDriver {
         if (outcome === "present") {
           const orphanLock = await this.checkPresenceLockedForDelete(nativeId);
           if (orphanLock !== "unlocked") {
+            if (orphanLock === "locked") {
+              this.clearElevatedPendingOnExternalLock(nativeId);
+              this.emitSessionUpdateSafely("deleteSession", nativeId);
+            }
             throw new AgentControlError(
               "session_busy",
               orphanLock === "locked"
@@ -6256,6 +6424,76 @@ export class AgyDriver implements AgentDriver {
     this.stopWatching();
   }
 
+  async waitForIdlePersistence(): Promise<void> {
+    await this.sessionConfigStore?.waitForIdle();
+  }
+
+  private async getSavedSessionConfig(
+    nativeId: string,
+  ): Promise<SessionConfig | undefined> {
+    if (!this.sessionConfigStore || !isSafeNativeId(nativeId)) {
+      return undefined;
+    }
+    const raw = await this.sessionConfigStore.get(
+      makeSessionId(this.id, nativeId),
+    );
+    if (!raw) {
+      return undefined;
+    }
+    const sanitized: SessionConfig = {
+      ...(raw.model ? { model: raw.model } : {}),
+      ...(raw.effort && AGY_VALID_EFFORTS.has(raw.effort)
+        ? { effort: raw.effort }
+        : {}),
+      ...(raw.permissionMode && AGY_VALID_MODES.has(raw.permissionMode)
+        ? { permissionMode: raw.permissionMode }
+        : {}),
+    };
+    return Object.keys(sanitized).length > 0 ? sanitized : undefined;
+  }
+
+  private async saveSessionConfig(
+    nativeId: string,
+    patch: SessionConfig,
+    options?: { clearEffort?: boolean },
+  ): Promise<void> {
+    if (!this.sessionConfigStore || !isSafeNativeId(nativeId)) {
+      return;
+    }
+    const sanitized: SessionConfig = {
+      ...(patch.model ? { model: patch.model } : {}),
+      ...(patch.effort && AGY_VALID_EFFORTS.has(patch.effort)
+        ? { effort: patch.effort }
+        : {}),
+      ...(patch.permissionMode && AGY_VALID_MODES.has(patch.permissionMode)
+        ? { permissionMode: patch.permissionMode }
+        : {}),
+    };
+    if (Object.keys(sanitized).length === 0 && !options?.clearEffort) {
+      return;
+    }
+    await this.sessionConfigStore.set(
+      makeSessionId(this.id, nativeId),
+      sanitized,
+      options,
+    );
+  }
+
+  private async clearSavedSessionConfig(
+    nativeId: string,
+    fields?: Partial<Record<keyof SessionConfig, boolean>>,
+    options?: { onlyIfPermissionMode?: string },
+  ): Promise<void> {
+    if (!this.sessionConfigStore || !isSafeNativeId(nativeId)) {
+      return;
+    }
+    await this.sessionConfigStore.clear(
+      makeSessionId(this.id, nativeId),
+      fields,
+      options,
+    );
+  }
+
   private recordCreatedCwd(nativeId: string, cwd: string): void {
     if (this.createdCwdBySession.has(nativeId)) {
       this.createdCwdBySession.delete(nativeId);
@@ -6398,6 +6636,9 @@ export class AgyDriver implements AgentDriver {
       const wasCreated = this.createdSessions.delete(nativeId);
       this.createdCwdBySession.delete(nativeId);
       this.sessionBypassEnabled.delete(nativeId);
+      if (wasCreated) {
+        void this.clearSavedSessionConfig(nativeId);
+      }
       this.activeTails.delete(nativeId);
       this.transcriptInspectErrors.delete(nativeId);
       this.lastErrorBySession.delete(nativeId);
@@ -7155,6 +7396,55 @@ export class AgyDriver implements AgentDriver {
               appliedLive.model !== undefined &&
               normalizedPatch.effort === undefined,
           });
+          if (this.managed.hasRuntime(nativeId)) {
+            const partialClearEffort =
+              appliedLive.model !== undefined &&
+              normalizedPatch.effort === undefined;
+            const partialSave: SessionConfig = {
+              ...(appliedLive.effort
+                ? {
+                    effort: appliedLive.effort,
+                    ...(this.acpConfigBySession.get(nativeId)?.current?.model
+                      ? {
+                          model:
+                            this.acpConfigBySession.get(nativeId)?.current
+                              ?.model,
+                        }
+                      : {}),
+                  }
+                : {}),
+              ...(appliedLive.permissionMode
+                ? { permissionMode: appliedLive.permissionMode }
+                : {}),
+            };
+            if (Object.keys(partialSave).length > 0 || partialClearEffort) {
+              void this.saveSessionConfig(nativeId, partialSave, {
+                clearEffort: partialClearEffort,
+              });
+            }
+          }
+          if (
+            failureState.failedField &&
+            normalizedPatch[failureState.failedField] === undefined &&
+            existingPending?.[failureState.failedField] !== undefined
+          ) {
+            if (failureState.failedField === "permissionMode") {
+              if (preRequestPerm === "plan") {
+                void this.saveSessionConfig(nativeId, {
+                  permissionMode: "plan",
+                });
+              } else {
+                void this.clearSavedSessionConfig(nativeId, {
+                  permissionMode: true,
+                });
+              }
+            } else if (failureState.failedField === "effort") {
+              void this.clearSavedSessionConfig(nativeId, {
+                effort: true,
+                model: true,
+              });
+            }
+          }
           this.lastEmittedState.delete(nativeId);
           this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
         }
@@ -7165,6 +7455,7 @@ export class AgyDriver implements AgentDriver {
             { permissionMode: "plan" },
           );
           this.idleConfigs.remember(nativeId, revision, restoredIdle);
+          void this.saveSessionConfig(nativeId, { permissionMode: "plan" });
           this.lastEmittedState.delete(nativeId);
           this.emitSessionUpdateSafely("updateSessionConfig", nativeId);
         }
@@ -7322,6 +7613,37 @@ export class AgyDriver implements AgentDriver {
         this.pendingConfigOverrides.set(nativeId, effectiveSelection);
       }
     }
+
+    const effectiveModelForEffort =
+      effectiveSelection.model ??
+      this.acpConfigBySession.get(nativeId)?.current?.model ??
+      existingSnap.config?.model;
+    const isPreTurnFork =
+      !(await this.hasDiskTranscript(nativeId)) &&
+      Boolean(await this.readForkMarker(nativeId));
+    const skipPreTurnForkMidTurnUpgrade =
+      isRunningTurn &&
+      isPreTurnFork &&
+      normalizedPatch.permissionMode === AGY_BYPASS_PERMISSION_MODE;
+    const savePatch: SessionConfig = {
+      ...(normalizedPatch.effort
+        ? {
+            effort: normalizedPatch.effort,
+            ...(effectiveModelForEffort
+              ? { model: effectiveModelForEffort }
+              : {}),
+          }
+        : {}),
+      ...(normalizedPatch.permissionMode && !skipPreTurnForkMidTurnUpgrade
+        ? { permissionMode: normalizedPatch.permissionMode }
+        : {}),
+    };
+    const clearEffortOnModelChange =
+      normalizedPatch.model !== undefined &&
+      normalizedPatch.effort === undefined;
+    await this.saveSessionConfig(nativeId, savePatch, {
+      clearEffort: clearEffortOnModelChange,
+    });
 
     const updated = await this.buildSessionSnapshot(nativeId, false);
     if (!updated) {
@@ -9008,10 +9330,31 @@ export class AgyDriver implements AgentDriver {
               forkMarker.safePermissionMode,
           }
         : undefined;
+    const savedConfig = !externallyLocked
+      ? await this.getSavedSessionConfig(nativeId)
+      : undefined;
     const diskConfig = mergeConfigValues({
       ...(tail?.normalizer.model ? { model: tail.normalizer.model } : {}),
       ...(tail?.normalizer.effort ? { effort: tail.normalizer.effort } : {}),
     });
+    const isPreTurnForkSnap = !hasPersistedTail && Boolean(forkMarker);
+    const savedEffortApplicable =
+      savedConfig?.effort !== undefined &&
+      // Never attach saved effort to a different (e.g. non-effort) transcript model,
+      // while allowing an explicit pre-turn effort selection on the same model
+      // to survive restart even when an earlier transcript turn recorded a
+      // different effort suffix (e.g. `gemini-4-neon-high` -> `xhigh`).
+      (!diskConfig?.model ||
+        (savedConfig.model !== undefined &&
+          savedConfig.model === diskConfig.model));
+    const savedConfigBase: SessionConfig | undefined = savedConfig
+      ? {
+          ...(savedEffortApplicable ? { effort: savedConfig.effort } : {}),
+          ...(!isPreTurnForkSnap && savedConfig.permissionMode
+            ? { permissionMode: savedConfig.permissionMode }
+            : {}),
+        }
+      : undefined;
     const acpConfig = runtime
       ? mergeConfigValues(
           this.acpConfigBySession.get(nativeId)?.current,
@@ -9031,7 +9374,10 @@ export class AgyDriver implements AgentDriver {
             this.getPersistedTailRevision(nativeId),
           );
     const rawSessionConfig = applySessionSelection(
-      mergeConfigValues(created?.config, diskConfig),
+      mergeConfigValues(
+        mergeConfigValues(created?.config, diskConfig),
+        savedConfigBase,
+      ),
       forkPermissionConfig,
       acpConfig,
       restored,
@@ -9304,6 +9650,11 @@ export class AgyDriver implements AgentDriver {
    */
   private clearElevatedPendingOnExternalLock(nativeId: string): void {
     this.sessionBypassEnabled.delete(nativeId);
+    void this.clearSavedSessionConfig(
+      nativeId,
+      { permissionMode: true },
+      { onlyIfPermissionMode: AGY_BYPASS_PERMISSION_MODE },
+    );
     const pending = this.pendingConfigOverrides.get(nativeId);
     if (pending?.permissionMode === AGY_BYPASS_PERMISSION_MODE) {
       const remaining = mergeConfigValues({
