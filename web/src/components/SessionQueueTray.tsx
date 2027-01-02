@@ -722,8 +722,8 @@ export function SessionQueueTray({
                       </div>
                     </div>
                   ) : (
-                    <div className="flex items-start gap-2">
-                      <span className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-slate-100 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-slate-100 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                         {index + 1}
                       </span>
                       <div className="min-w-0 flex-1">

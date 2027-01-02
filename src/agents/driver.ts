@@ -226,4 +226,6 @@ export interface AgentDriver {
   stopWatching(): void;
   /** Terminate any managed/proxy runtimes on server shutdown. */
   dispose?(): void;
+  /** Wait for already-enqueued driver-owned metadata persistence operations to settle on shutdown. */
+  waitForIdlePersistence?(): Promise<void>;
 }

@@ -92,6 +92,7 @@ import { registerOpenaiRoutes } from "./routes/openai/openaiRoutes";
 import { registerPodiumRoutes } from "./routes/podiumRoutes";
 import { registerStaticRoutes } from "./routes/staticRoutes";
 import { registerWorkspaceRoutes } from "./routes/workspaceRoutes";
+import { PodiumSessionConfigStore } from "./utils/podiumSessionConfigStore";
 import { CodexStandaloneWebSearch } from "./webSearch/codexStandaloneWebSearch";
 import { EXA_CODEX_TOOLS, ExaMcpClient } from "./webSearch/exaMcpClient";
 import { ExaMcpWebSearchProvider } from "./webSearch/exaMcpWebSearchProvider";
@@ -122,7 +123,7 @@ export interface ProxyServerOptions {
   getCopilotHome?: () => string;
   /** Override `<agyHome>` resolution (useful in tests). */
   getAgyHome?: () => string;
-  /** Override directory containing `podium-queues.json` (useful in tests). */
+  /** Override directory containing Podium metadata stores (`podium-queues.json`, `podium-session-configs.json`) in tests. */
   queueHome?: string;
   /** Override open local workspace folders (useful in tests). */
   getWorkspaceFolders?: () => Array<{ name: string; path: string }>;
@@ -1260,6 +1261,9 @@ export class ProxyServer {
         new AgyDriver({
           getAgyHome: () => this.resolveAgyHome(),
           platform: this.platformOverride,
+          sessionConfigStore: new PodiumSessionConfigStore(
+            this.customQueueHome ?? os.homedir(),
+          ),
         }),
       ],
       this.customQueueHome ? { queueHome: this.customQueueHome } : undefined,
@@ -1573,11 +1577,12 @@ export class ProxyServer {
     this.sessionHub.dispose();
     this.hubDisposed = true;
 
-    // The next port owner must read a settled snapshot of pairings, queue state, and notification settings.
+    // The next port owner must read a settled snapshot of pairings, queue state, driver persistence, and notification settings.
     await Promise.all([
       pendingEndpoints,
       this.notificationManager.waitForIdleMutations(),
       this.sessionHub.waitForIdleQueueMutations(),
+      this.sessionHub.waitForIdleDriverPersistence(),
     ]);
 
     if (!this.isRunning) {

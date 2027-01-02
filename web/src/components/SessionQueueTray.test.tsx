@@ -597,4 +597,35 @@ describe("SessionQueueTray", () => {
       screen.queryByRole("textbox", { name: "Edit queued message 1" }),
     ).toBeNull();
   });
+
+  it("vertically centers the queue index badge with the message text and action buttons", () => {
+    const { container } = render(
+      <SessionQueueTray
+        queue={makeQueue([
+          makeItem("q1", "Single line queued prompt"),
+          makeItem("q2", "First line\nSecond line", {
+            attachmentSummary: "1 image attachment",
+          }),
+        ])}
+        onUpdateItem={vi.fn().mockResolvedValue(undefined)}
+        onDeleteItem={vi.fn().mockResolvedValue(undefined)}
+        onReorderItems={vi.fn().mockResolvedValue(undefined)}
+        onResumeQueue={vi.fn().mockResolvedValue(undefined)}
+        onClearQueue={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    for (const [id, expectedIndex] of [
+      ["q1", "1"],
+      ["q2", "2"],
+    ] as const) {
+      const row = container.querySelector(`[data-queue-item-id="${id}"] > div`);
+      expect(row?.className).toContain("items-center");
+      expect(row?.className).not.toContain("items-start");
+
+      const badge = row?.querySelector("span");
+      expect(badge?.textContent).toBe(expectedIndex);
+      expect(badge?.className).not.toContain("mt-0.5");
+    }
+  });
 });
