@@ -298,4 +298,142 @@ suite("SessionConfigGate", () => {
     assert.equal(gate.hasPending("s1"), false);
     assert.equal(gate.hasPending("s2"), false);
   });
+
+  test("invokes onDrained synchronously with zero microtask gap on empty capture", async () => {
+    const gate = new SessionConfigGate();
+    let admitted = false;
+
+    const captured = gate.capture("s1");
+    assert.equal(captured.length, 0);
+
+    const waitPromise = gate.awaitPending("s1", captured, {
+      onDrained: () => {
+        admitted = true;
+        return "token";
+      },
+    });
+
+    // Without yielding a microtask, onDrained has already reserved admission
+    // synchronously because nothing was pending on entry or in the gate.
+    assert.equal(admitted, true);
+    assert.equal(await waitPromise, "token");
+  });
+
+  test("drains chained updates before running onDrained and skips onDrained when a chained update rejects", async () => {
+    const gate = new SessionConfigGate();
+    const first = deferred<void>();
+    const second = deferred<void>();
+    const events: string[] = [];
+    let admitted = false;
+
+    // Mirror non-async driver `updateSessionConfig` returning `gate.run(...)` directly.
+    const updateConfig = (fn: () => Promise<void>) => gate.run("s1", fn);
+
+    const pA = updateConfig(async () => {
+      events.push("A:start");
+      await first.promise;
+      events.push("A:end");
+    });
+
+    const captured = gate.capture("s1");
+    const waitPromise = gate.awaitPending("s1", captured, {
+      onDrained: () => {
+        events.push("onDrained");
+        admitted = true;
+        return "reserved";
+      },
+    });
+
+    // Caller chains a second config update B immediately on pA's settlement.
+    let pB!: Promise<void>;
+    const chained = pA.then(() => {
+      events.push(`B:enqueue(admitted=${admitted})`);
+      pB = updateConfig(async () => {
+        events.push(`B:start(admitted=${admitted})`);
+        await second.promise;
+        events.push("B:end");
+      });
+      return pB;
+    });
+
+    first.resolve();
+    await pA;
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(admitted, false);
+
+    second.resolve();
+    await chained;
+    assert.equal(await waitPromise, "reserved");
+    assert.equal(admitted, true);
+    assert.deepEqual(events, [
+      "A:start",
+      "A:end",
+      "B:enqueue(admitted=false)",
+      "B:start(admitted=false)",
+      "B:end",
+      "onDrained",
+    ]);
+
+    // Fail-closed case: chained update rejects -> awaitPending rejects and onDrained never runs.
+    const third = deferred<void>();
+    let failedAdmitted = false;
+    const pC = updateConfig(async () => {
+      await third.promise;
+    });
+    const capturedFail = gate.capture("s1");
+    const waitFail = gate.awaitPending("s1", capturedFail, {
+      onDrained: () => {
+        failedAdmitted = true;
+      },
+    });
+    const chainedFail = pC.then(() =>
+      updateConfig(async () => {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "chained downgrade failed",
+        );
+      }),
+    );
+    chainedFail.catch(() => undefined);
+
+    third.resolve();
+    await assert.rejects(
+      waitFail,
+      (err: unknown) =>
+        err instanceof AgentControlError &&
+        err.code === "runtime_unavailable" &&
+        err.message === "chained downgrade failed",
+    );
+    assert.equal(failedAdmitted, false);
+    assert.equal(gate.hasPending("s1"), false);
+  });
+
+  test("propagates synchronous errors thrown inside onDrained without corrupting gate state", async () => {
+    const gate = new SessionConfigGate();
+    const conflict = new AgentControlError(
+      "queue_conflict",
+      "Already starting queued message",
+    );
+
+    await assert.rejects(
+      gate.awaitPending("s1", gate.capture("s1"), {
+        onDrained: () => {
+          throw conflict;
+        },
+      }),
+      (err: unknown) => err === conflict,
+    );
+    assert.equal(gate.hasPending("s1"), false);
+
+    // Subsequent updates and waits still work cleanly.
+    const value = await gate.run("s1", async () => "ok");
+    assert.equal(value, "ok");
+    assert.equal(
+      await gate.awaitPending("s1", gate.capture("s1"), {
+        onDrained: () => 42,
+      }),
+      42,
+    );
+  });
 });

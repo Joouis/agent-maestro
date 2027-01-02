@@ -5307,12 +5307,14 @@ export class AgyDriver implements AgentDriver {
       }
     }
 
-    await this.configGate.awaitPending(nativeId, pendingConfigsOnEntry);
-
-    this.sendAdmissions.set(
-      nativeId,
-      (this.sendAdmissions.get(nativeId) ?? 0) + 1,
-    );
+    await this.configGate.awaitPending(nativeId, pendingConfigsOnEntry, {
+      onDrained: () => {
+        this.sendAdmissions.set(
+          nativeId,
+          (this.sendAdmissions.get(nativeId) ?? 0) + 1,
+        );
+      },
+    });
     try {
       await this.ensureTail(nativeId);
       // If a mid-turn config edit toggled `bypassPermissions` relative to the
@@ -7086,35 +7088,43 @@ export class AgyDriver implements AgentDriver {
     };
   }
 
-  async updateSessionConfig(
+  updateSessionConfig(
     nativeId: string,
     patch: UpdateSessionConfigInput,
   ): Promise<UnifiedSession> {
     if (this.disposed) {
-      throw new AgentControlError(
-        "runtime_unavailable",
-        "Antigravity driver has been disposed",
+      return Promise.reject(
+        new AgentControlError(
+          "runtime_unavailable",
+          "Antigravity driver has been disposed",
+        ),
       );
     }
     if (!isSafeNativeId(nativeId)) {
-      throw new AgentControlError("session_not_found", "Session not found");
+      return Promise.reject(
+        new AgentControlError("session_not_found", "Session not found"),
+      );
     }
     if (
       patch.permissionMode !== undefined &&
       !AGY_VALID_MODES.has(patch.permissionMode)
     ) {
-      throw new AgentControlError(
-        "unsupported",
-        `Unsupported Antigravity mode "${patch.permissionMode}"`,
+      return Promise.reject(
+        new AgentControlError(
+          "unsupported",
+          `Unsupported Antigravity mode "${patch.permissionMode}"`,
+        ),
       );
     }
     if (
       patch.effort !== undefined &&
       !AGY_VALID_EFFORTS.has(patch.effort.toLowerCase())
     ) {
-      throw new AgentControlError(
-        "unsupported",
-        `Unsupported Antigravity reasoning effort "${patch.effort}"`,
+      return Promise.reject(
+        new AgentControlError(
+          "unsupported",
+          `Unsupported Antigravity reasoning effort "${patch.effort}"`,
+        ),
       );
     }
     // Register into `configGate` synchronously BEFORE any await so a concurrent

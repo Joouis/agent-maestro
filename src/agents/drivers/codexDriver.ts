@@ -8094,13 +8094,15 @@ export class CodexDriver implements AgentDriver {
     return receipt;
   }
 
-  private async awaitPendingConfigUpdates(
+  private awaitPendingConfigUpdates<T = void>(
     nativeId: string,
     pendingConfigsOnEntry: Promise<unknown>[],
     actionLabel: string,
-  ): Promise<void> {
-    await this.configGate.awaitPending(nativeId, pendingConfigsOnEntry, {
+    onDrained?: () => T,
+  ): Promise<T> {
+    return this.configGate.awaitPending(nativeId, pendingConfigsOnEntry, {
       actionLabel,
+      onDrained,
     });
   }
 
@@ -8152,13 +8154,12 @@ export class CodexDriver implements AgentDriver {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
 
-    await this.awaitPendingConfigUpdates(
+    const releaseAdmission = await this.awaitPendingConfigUpdates(
       nativeId,
       pendingConfigsOnEntry,
       "send",
+      () => this.reserveSendAdmission(nativeId),
     );
-
-    const releaseAdmission = this.reserveSendAdmission(nativeId);
     const isQuestionReply = isCodexQuestionReplyEnvelope(text);
     let reservedQuestionReply = false;
     let runtime: ThreadRuntimeState | undefined;
@@ -9574,12 +9575,12 @@ export class CodexDriver implements AgentDriver {
       // slip past `sendAdmissions` and suspend before publishing its override.
       const pendingConfigsInQueue = this.configGate.capture(nativeId);
       await this.ensureCodexQueueReady(nativeId);
-      await this.awaitPendingConfigUpdates(
+      const releaseAdmission = await this.awaitPendingConfigUpdates(
         nativeId,
         pendingConfigsInQueue,
         "queueing",
+        () => this.reserveSendAdmission(nativeId),
       );
-      const releaseAdmission = this.reserveSendAdmission(nativeId);
       let runtime: ThreadRuntimeState | undefined;
       try {
         // Native `thread/queue/add` requires an already-loaded runtime (or attaching
@@ -9828,22 +9829,25 @@ export class CodexDriver implements AgentDriver {
     // concurrent permission downgrade settles before the queued turn starts.
     const pendingConfigsOnEntry = this.configGate.capture(nativeId);
     await this.ensureCodexQueueReady(nativeId);
-    await this.awaitPendingConfigUpdates(
+    const releaseAdmission = await this.awaitPendingConfigUpdates(
       nativeId,
       pendingConfigsOnEntry,
       "queue start",
+      () => {
+        // Fail closed if another `resumeSessionQueue` is already in flight so two
+        // overlapping Start next calls cannot clear the shared guard early and let
+        // a normal Send race `thread/queue/start`.
+        if (this.inFlightQueueStarts.has(nativeId)) {
+          throw new AgentControlError(
+            "queue_conflict",
+            "This Codex session is already starting a queued message.",
+          );
+        }
+        const release = this.reserveSendAdmission(nativeId);
+        this.inFlightQueueStarts.add(nativeId);
+        return release;
+      },
     );
-    // Fail closed if another `resumeSessionQueue` is already in flight so two
-    // overlapping Start next calls cannot clear the shared guard early and let
-    // a normal Send race `thread/queue/start`.
-    if (this.inFlightQueueStarts.has(nativeId)) {
-      throw new AgentControlError(
-        "queue_conflict",
-        "This Codex session is already starting a queued message.",
-      );
-    }
-    const releaseAdmission = this.reserveSendAdmission(nativeId);
-    this.inFlightQueueStarts.add(nativeId);
     let runtime: ThreadRuntimeState | undefined;
     try {
       return await this.serializeQueueOp(nativeId, async () => {
@@ -11264,32 +11268,38 @@ export class CodexDriver implements AgentDriver {
     };
   }
 
-  async updateSessionConfig(
+  updateSessionConfig(
     nativeId: string,
     patch: UpdateSessionConfigInput,
   ): Promise<UnifiedSession> {
     if (this.disposed) {
-      throw new AgentControlError(
-        "runtime_unavailable",
-        "Codex driver has been disposed",
+      return Promise.reject(
+        new AgentControlError(
+          "runtime_unavailable",
+          "Codex driver has been disposed",
+        ),
       );
     }
     if (
       patch.permissionMode !== undefined &&
       !codexPermissionModeToTurnOverrides(patch.permissionMode)
     ) {
-      throw new AgentControlError(
-        "unsupported",
-        `Unsupported Codex permission mode "${patch.permissionMode}"`,
+      return Promise.reject(
+        new AgentControlError(
+          "unsupported",
+          `Unsupported Codex permission mode "${patch.permissionMode}"`,
+        ),
       );
     }
     if (
       patch.effort !== undefined &&
       !CODEX_VALID_EFFORTS.has(patch.effort.toLowerCase())
     ) {
-      throw new AgentControlError(
-        "unsupported",
-        `Unsupported Codex reasoning effort "${patch.effort}"`,
+      return Promise.reject(
+        new AgentControlError(
+          "unsupported",
+          `Unsupported Codex reasoning effort "${patch.effort}"`,
+        ),
       );
     }
 

@@ -5796,12 +5796,13 @@ export class CopilotDriver implements AgentDriver {
     // `sendMessage` rather than starting a prompt under stale permissions.
     await this.configGate.awaitPending(nativeId, pendingConfigsOnEntry, {
       getSideBarrier: (id) => this.renameChains.get(id),
+      onDrained: () => {
+        this.sendAdmissions.set(
+          nativeId,
+          (this.sendAdmissions.get(nativeId) ?? 0) + 1,
+        );
+      },
     });
-
-    this.sendAdmissions.set(
-      nativeId,
-      (this.sendAdmissions.get(nativeId) ?? 0) + 1,
-    );
     try {
       await this.ensureTail(nativeId);
       return await this.managed.sendMessage(nativeId, session.cwd, input);
@@ -7725,35 +7726,43 @@ export class CopilotDriver implements AgentDriver {
     };
   }
 
-  async updateSessionConfig(
+  updateSessionConfig(
     nativeId: string,
     patch: UpdateSessionConfigInput,
   ): Promise<UnifiedSession> {
     if (this.disposed) {
-      throw new AgentControlError(
-        "runtime_unavailable",
-        "Copilot driver has been disposed",
+      return Promise.reject(
+        new AgentControlError(
+          "runtime_unavailable",
+          "Copilot driver has been disposed",
+        ),
       );
     }
     if (!isSafeNativeId(nativeId)) {
-      throw new AgentControlError("session_not_found", "Session not found");
+      return Promise.reject(
+        new AgentControlError("session_not_found", "Session not found"),
+      );
     }
     if (
       patch.permissionMode !== undefined &&
       !COPILOT_VALID_PERMISSION_VALUES.has(patch.permissionMode)
     ) {
-      throw new AgentControlError(
-        "unsupported",
-        `Unsupported Copilot permission mode "${patch.permissionMode}"`,
+      return Promise.reject(
+        new AgentControlError(
+          "unsupported",
+          `Unsupported Copilot permission mode "${patch.permissionMode}"`,
+        ),
       );
     }
     let normalizedEffort: string | undefined;
     if (patch.effort !== undefined) {
       normalizedEffort = patch.effort.toLowerCase();
       if (!COPILOT_VALID_EFFORT_VALUES.has(normalizedEffort)) {
-        throw new AgentControlError(
-          "unsupported",
-          `Unsupported Copilot reasoning effort "${patch.effort}"`,
+        return Promise.reject(
+          new AgentControlError(
+            "unsupported",
+            `Unsupported Copilot reasoning effort "${patch.effort}"`,
+          ),
         );
       }
     }

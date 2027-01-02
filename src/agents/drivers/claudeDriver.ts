@@ -7857,12 +7857,13 @@ export class ClaudeDriver implements AgentDriver {
     // `sendMessage` rather than sending the prompt under stale permissions.
     await this.configGate.awaitPending(nativeId, pendingConfigsOnEntry, {
       getSideBarrier: (id) => this.renameChains.get(id),
+      onDrained: () => {
+        this.sendAdmissions.set(
+          nativeId,
+          (this.sendAdmissions.get(nativeId) ?? 0) + 1,
+        );
+      },
     });
-
-    this.sendAdmissions.set(
-      nativeId,
-      (this.sendAdmissions.get(nativeId) ?? 0) + 1,
-    );
     try {
       if (this.hasActiveOrInflightHook(nativeId)) {
         void this.emitSessionUpdateForThread(nativeId);
@@ -10493,35 +10494,43 @@ export class ClaudeDriver implements AgentDriver {
     };
   }
 
-  async updateSessionConfig(
+  updateSessionConfig(
     nativeId: string,
     patch: UpdateSessionConfigInput,
   ): Promise<UnifiedSession> {
     if (this.disposed) {
-      throw new AgentControlError(
-        "runtime_unavailable",
-        "Claude driver has been disposed",
+      return Promise.reject(
+        new AgentControlError(
+          "runtime_unavailable",
+          "Claude driver has been disposed",
+        ),
       );
     }
     if (!this.isSafeNativeId(nativeId)) {
-      throw new AgentControlError("session_not_found", "Session not found");
+      return Promise.reject(
+        new AgentControlError("session_not_found", "Session not found"),
+      );
     }
     if (
       patch.permissionMode !== undefined &&
       !CLAUDE_VALID_PERMISSION_MODES.has(patch.permissionMode)
     ) {
-      throw new AgentControlError(
-        "unsupported",
-        `Unsupported Claude permission mode "${patch.permissionMode}"`,
+      return Promise.reject(
+        new AgentControlError(
+          "unsupported",
+          `Unsupported Claude permission mode "${patch.permissionMode}"`,
+        ),
       );
     }
     if (
       patch.permissionMode === "bypassPermissions" &&
       this.allowBypassFlagUnsupported
     ) {
-      throw new AgentControlError(
-        "unsupported",
-        "Claude Code bypassPermissions mode is unavailable in this environment",
+      return Promise.reject(
+        new AgentControlError(
+          "unsupported",
+          "Claude Code bypassPermissions mode is unavailable in this environment",
+        ),
       );
     }
     let normalizedEffort: string | undefined;
@@ -10534,9 +10543,11 @@ export class ClaudeDriver implements AgentDriver {
         }
       }
       if (!catalogEfforts.has(normalizedEffort)) {
-        throw new AgentControlError(
-          "unsupported",
-          `Unsupported Claude effort level "${patch.effort}"`,
+        return Promise.reject(
+          new AgentControlError(
+            "unsupported",
+            `Unsupported Claude effort level "${patch.effort}"`,
+          ),
         );
       }
     }

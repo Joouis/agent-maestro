@@ -1,6 +1,6 @@
 import { AgentControlError } from "../types";
 
-export interface AwaitSessionConfigOptions {
+export interface AwaitSessionConfigOptions<T = void> {
   /**
    * Action name embedded into wrapped non-`AgentControlError` failure messages
    * (e.g. `"send"`, `"queueing"`, `"queue start"`).
@@ -12,6 +12,12 @@ export interface AwaitSessionConfigOptions {
    * `getSideBarrier` are ignored just like the drivers' rename waits.
    */
   getSideBarrier?: (sessionKey: string) => Promise<unknown> | undefined;
+  /**
+   * Optional synchronous callback invoked immediately after the final drain
+   * check passes with zero intervening microtask yield (e.g. to reserve
+   * `sendAdmissions` atomically before any chained config update can enter).
+   */
+  onDrained?: () => T;
 }
 
 /**
@@ -85,12 +91,16 @@ export class SessionConfigGate {
    * Wait until all `capturedOnEntry` updates and any newly arrived config
    * updates (plus optional `getSideBarrier` promises) for `sessionKey` have
    * settled. Fails closed if any awaited config update rejects.
+   *
+   * When `options.onDrained` is provided, it runs synchronously right after
+   * the final pending check succeeds so callers can reserve admission without
+   * leaving a microtask gap for a concurrent config update to slip in.
    */
-  async awaitPending(
+  async awaitPending<T = void>(
     sessionKey: string,
     capturedOnEntry: ReadonlyArray<Promise<unknown>>,
-    options: AwaitSessionConfigOptions = {},
-  ): Promise<void> {
+    options: AwaitSessionConfigOptions<T> = {},
+  ): Promise<T> {
     const actionLabel = options.actionLabel ?? "send";
     const getSideBarrier = options.getSideBarrier;
     const awaited = new Set<Promise<unknown>>();
@@ -138,6 +148,7 @@ export class SessionConfigGate {
         }
       }
     }
+    return options.onDrained ? options.onDrained() : (undefined as T);
   }
 
   /**
