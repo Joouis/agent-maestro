@@ -8201,9 +8201,9 @@ export class CodexDriver implements AgentDriver {
     const releaseAdmission = this.reserveSendAdmission(nativeId);
     const isQuestionReply = isCodexQuestionReplyEnvelope(text);
     let reservedQuestionReply = false;
+    let runtime: ThreadRuntimeState | undefined;
     try {
       const mode = input.mode ?? "auto";
-      let runtime: ThreadRuntimeState | undefined;
       let dispatchMode = mode;
       if (isQuestionReply) {
         if (
@@ -8559,7 +8559,6 @@ export class CodexDriver implements AgentDriver {
         if (!runtime.activeTurnId) {
           runtime.status = "idle";
         }
-        this.scheduleIdleRelease(runtime);
         throw this.translateRpcError(error);
       }
     } finally {
@@ -8567,6 +8566,17 @@ export class CodexDriver implements AgentDriver {
         this.inFlightQuestionReplies.delete(nativeId);
       }
       releaseAdmission();
+      if (
+        runtime &&
+        (this.sendAdmissions.get(nativeId) ?? 0) === 0 &&
+        this.runtimes.get(nativeId) === runtime &&
+        runtime.status !== "running" &&
+        !runtime.activeTurnId &&
+        !runtime.idleTimer &&
+        this.getPendingInteractions(nativeId).length === 0
+      ) {
+        this.scheduleIdleRelease(runtime);
+      }
     }
   }
 

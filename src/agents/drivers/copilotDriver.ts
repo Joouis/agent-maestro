@@ -6112,10 +6112,25 @@ export class CopilotDriver implements AgentDriver {
     canonicalRoot: string,
     targetDir: string,
   ): Promise<void> {
-    await assertSafeDescendantDir(canonicalRoot, targetDir, this.platform);
-    const entries = await fsPromises.readdir(targetDir, {
-      withFileTypes: true,
-    });
+    try {
+      await assertSafeDescendantDir(canonicalRoot, targetDir, this.platform);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return;
+      }
+      throw error;
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsPromises.readdir(targetDir, {
+        withFileTypes: true,
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return;
+      }
+      throw error;
+    }
     for (const entry of entries) {
       const childPath = path.join(targetDir, entry.name);
       let lst: fs.Stats;

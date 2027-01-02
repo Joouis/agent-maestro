@@ -1,7 +1,9 @@
 import * as assert from "assert";
 import { execFile, spawn } from "child_process";
 import { createHash } from "crypto";
+import * as fs from "fs";
 import * as fsPromises from "fs/promises";
+import { mock } from "node:test";
 import * as os from "os";
 import * as path from "path";
 import { promisify } from "util";
@@ -2302,6 +2304,104 @@ suite("Session Delete Drivers", () => {
       try {
         await driver.deleteSession(nativeId);
         assert.strictEqual(await exists(path.join(stateDir, nativeId)), false);
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("tolerates ENOENT in removeCopilotSubtreeSafely when a companion subdirectory disappears concurrently (D6)", async () => {
+      const copilotHome = path.join(tmpDir, "copilot-enoent-subtree");
+      const nativeId = "copilot-enoent-subtree-1";
+      const sessionDir = await seedCopilotSession(copilotHome, nativeId);
+      const canonicalSessionDir = await fsPromises.realpath(sessionDir);
+
+      const { driver } = makeCopilotDriver(copilotHome, {
+        checkCliAvailable: async () => false,
+      });
+
+      try {
+        const helper = driver as unknown as {
+          removeCopilotSubtreeSafely: (
+            canonicalRoot: string,
+            targetDir: string,
+          ) => Promise<void>;
+        };
+        // 1) Missing target directory hits assertSafeDescendantDir's ENOENT catch.
+        await helper.removeCopilotSubtreeSafely(
+          canonicalSessionDir,
+          path.join(canonicalSessionDir, "vanished-subdir"),
+        );
+
+        // 2) Directory disappearing between assertSafeDescendantDir and readdir
+        //    hits readdir's ENOENT catch, while non-ENOENT errors still propagate.
+        const racingDir = path.join(canonicalSessionDir, "racing-subdir");
+        await fsPromises.mkdir(racingDir, { recursive: true });
+        const origReaddir = fs.promises.readdir.bind(fs.promises);
+        let removedOnce = false;
+        const readdirMock = mock.method(
+          fs.promises,
+          "readdir",
+          async (
+            target: Parameters<typeof fs.promises.readdir>[0],
+            options?: Parameters<typeof fs.promises.readdir>[1],
+          ) => {
+            if (!removedOnce && String(target) === racingDir) {
+              removedOnce = true;
+              await fsPromises.rmdir(racingDir);
+            }
+            return origReaddir(target, options as never);
+          },
+        );
+        try {
+          await helper.removeCopilotSubtreeSafely(
+            canonicalSessionDir,
+            racingDir,
+          );
+          assert.strictEqual(removedOnce, true);
+        } finally {
+          readdirMock.mock.restore();
+        }
+
+        // Non-ENOENT readdir errors (e.g. EACCES) must still propagate.
+        if (process.platform !== "win32" && process.getuid?.() !== 0) {
+          const unreadableDir = path.join(
+            canonicalSessionDir,
+            "unreadable-subdir",
+          );
+          await fsPromises.mkdir(unreadableDir, { recursive: true });
+          await fsPromises.chmod(unreadableDir, 0o000);
+          try {
+            await assert.rejects(
+              () =>
+                helper.removeCopilotSubtreeSafely(
+                  canonicalSessionDir,
+                  unreadableDir,
+                ),
+              (err: unknown) =>
+                (err as NodeJS.ErrnoException)?.code === "EACCES",
+            );
+          } finally {
+            await fsPromises.chmod(unreadableDir, 0o755).catch(() => undefined);
+            await fsPromises.rmdir(unreadableDir).catch(() => undefined);
+          }
+        }
+
+        // 3) Existing nested directory with files is still removed cleanly.
+        const nestedDir = path.join(canonicalSessionDir, "files", "nested");
+        await fsPromises.mkdir(nestedDir, { recursive: true });
+        await fsPromises.writeFile(
+          path.join(nestedDir, "artifact.txt"),
+          "ok",
+          "utf8",
+        );
+        await helper.removeCopilotSubtreeSafely(
+          canonicalSessionDir,
+          path.join(canonicalSessionDir, "files"),
+        );
+        assert.strictEqual(
+          await exists(path.join(canonicalSessionDir, "files")),
+          false,
+        );
       } finally {
         driver.dispose();
       }

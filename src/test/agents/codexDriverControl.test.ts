@@ -5509,4 +5509,93 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       driver.dispose();
     }
   });
+
+  test("re-arms managed idle release timer after failed turn/steer when thread becomes idle (D1)", async () => {
+    const threadId = "00000000-0000-4000-8000-000000000d10";
+    const idleThreadId = "00000000-0000-4000-8000-000000000d11";
+    await writeCodexRollout(tmpDir, threadId, "Steer failure idle timer");
+    await writeCodexRollout(tmpDir, idleThreadId, "Idle steer rejection");
+
+    let steerCalls = 0;
+    const { driver, transports } = makeCodexDriver(tmpDir, {
+      managedIdleTimeoutMs: 40,
+      routes: {
+        "thread/resume": () => IDLE_THREAD_RESUME,
+        "turn/start": () => ({ result: { turn: { id: "turn_d1" } } }),
+        "turn/steer": () => {
+          steerCalls++;
+          // Simulate turn/completed arriving right as steer fails in strict mode:
+          // activeTurnId and status are cleared before steer rejects, so the
+          // cleared idle timer must be re-armed in finally.
+          const rt = (
+            driver as unknown as {
+              runtimes: Map<
+                string,
+                { status: string; activeTurnId?: string; idleTimer?: unknown }
+              >;
+            }
+          ).runtimes.get(threadId);
+          if (rt) {
+            rt.activeTurnId = undefined;
+            rt.status = "idle";
+          }
+          return {
+            error: { code: -32600, message: "no active turn to steer" },
+          };
+        },
+      },
+    });
+
+    try {
+      const runtimesMap = (
+        driver as unknown as { runtimes: Map<string, unknown> }
+      ).runtimes;
+
+      // Case 1: strict steer against an idle resumed thread (no state mutation).
+      await assert.rejects(
+        driver.sendMessage(idleThreadId, {
+          text: "Steer idle thread",
+          mode: "steer",
+        }),
+        { code: "turn_not_running" },
+      );
+      assert.strictEqual(transports.length, 1);
+      const idleDeadline = Date.now() + 2_000;
+      while (runtimesMap.has(idleThreadId) && Date.now() < idleDeadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.strictEqual(
+        runtimesMap.has(idleThreadId),
+        false,
+        "strict steer against an idle resumed thread must re-arm idle release and close transport",
+      );
+      assert.strictEqual(transports[0]!.closed, true);
+
+      // Case 2: strict turn/steer RPC rejection after turn becomes idle.
+      await driver.sendMessage(threadId, { text: "Start turn" });
+      assert.strictEqual(transports.length, 2);
+
+      await assert.rejects(
+        driver.sendMessage(threadId, {
+          text: "Steer after end",
+          mode: "steer",
+        }),
+        { code: "runtime_unavailable" },
+      );
+      assert.strictEqual(steerCalls, 1);
+
+      const deadline = Date.now() + 2_000;
+      while (runtimesMap.has(threadId) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.strictEqual(
+        runtimesMap.has(threadId),
+        false,
+        "idle managed Codex runtime must be released after steer failure instead of leaking without an idleTimer",
+      );
+      assert.strictEqual(transports[1]!.closed, true);
+    } finally {
+      driver.dispose();
+    }
+  });
 });
