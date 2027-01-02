@@ -161,6 +161,15 @@ import {
 } from "../utils/sessionPreview";
 import { sessionProjects } from "../utils/sessionProjects";
 import { transcriptWindow } from "../utils/transcriptWindow";
+import {
+  MAX_GLOBAL_SSE_QUEUED_BYTES,
+  MAX_SSE_QUEUED_BYTES,
+  type NodeOutgoingResponseLike,
+  SSE_BACKPRESSURE_HIGH_WATER_BYTES,
+  SSE_STALL_TIMEOUT_MS,
+  createPodiumSseWriter,
+  createSseMemoryBudget,
+} from "./podiumSseWriter";
 
 const PODIUM_SSE_KEEPALIVE_MS = 15_000;
 // Some relays buffer small writes. Keep idle peer feeds moving without
@@ -168,18 +177,7 @@ const PODIUM_SSE_KEEPALIVE_MS = 15_000;
 const PEER_SSE_OPEN = ": connected".padEnd(4096) + "\n\n";
 const PEER_SSE_HEARTBEAT = ": keep-alive".padEnd(4096) + "\n\n";
 const MAX_RECENT_WORKSPACES = 20;
-const MAX_SSE_QUEUED_BYTES = 4 * 1024 * 1024;
-const SSE_BACKPRESSURE_HIGH_WATER_BYTES = Math.floor(MAX_SSE_QUEUED_BYTES / 2);
-const SSE_BACKPRESSURE_LOW_WATER_BYTES = Math.floor(MAX_SSE_QUEUED_BYTES / 4);
-const SSE_WRITE_SLICE_BYTES = 256 * 1024;
-const SSE_STALL_TIMEOUT_MS = 60_000;
 const MAX_LOCAL_LIVE_BUFFER_BYTES = 4 * 1024 * 1024;
-const MAX_GLOBAL_SSE_QUEUED_BYTES = 32 * 1024 * 1024;
-
-interface ActiveSseTracker {
-  getQueuedBytes: () => number;
-  close: () => void;
-}
 
 const FEDERATION_ERROR_RESPONSES = {
   400: {
@@ -2017,22 +2015,10 @@ function parseNonNegativeInt(raw: string | undefined): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
-function getNodeOutgoingResponse(c: Context):
-  | {
-      once?: (ev: string, cb: () => void) => void;
-      off?: (ev: string, cb: () => void) => void;
-      destroy?: () => void;
-    }
-  | undefined {
-  const env = c.env as
-    | {
-        outgoing?: {
-          once?: (ev: string, cb: () => void) => void;
-          off?: (ev: string, cb: () => void) => void;
-          destroy?: () => void;
-        };
-      }
-    | undefined;
+function getNodeOutgoingResponse(
+  c: Context,
+): NodeOutgoingResponseLike | undefined {
+  const env = c.env as { outgoing?: NodeOutgoingResponseLike } | undefined;
   return env?.outgoing;
 }
 
@@ -2091,34 +2077,7 @@ export function registerPodiumRoutes(
     canUseExternalReplies = () => false,
     registerClientSseCloser,
   } = options;
-  const activeSseTrackers = new Set<ActiveSseTracker>();
-
-  const enforceGlobalSseMemoryBudget = () => {
-    let total = 0;
-    for (const tracker of activeSseTrackers) {
-      total += tracker.getQueuedBytes();
-    }
-    while (total > MAX_GLOBAL_SSE_QUEUED_BYTES && activeSseTrackers.size > 0) {
-      let victim: ActiveSseTracker | undefined;
-      let maxBytes = -1;
-      for (const tracker of activeSseTrackers) {
-        const bytes = tracker.getQueuedBytes();
-        if (bytes > maxBytes) {
-          maxBytes = bytes;
-          victim = tracker;
-        }
-      }
-      if (!victim || maxBytes <= 0) {
-        break;
-      }
-      logger.warn(
-        `Closing stalled SSE stream (${maxBytes} bytes queued) to enforce global SSE memory cap`,
-      );
-      activeSseTrackers.delete(victim);
-      total -= maxBytes;
-      victim.close();
-    }
-  };
+  const sseMemoryBudget = createSseMemoryBudget(MAX_GLOBAL_SSE_QUEUED_BYTES);
 
   const resolveRemoteEndpointParam = (
     c: Context,
@@ -4097,153 +4056,49 @@ export function registerPodiumRoutes(
     c.header("X-Accel-Buffering", "no");
 
     return stream(c, async (sseStream) => {
-      let closed = false;
-      let queuedBytes = 0;
-      let writeChain: Promise<void> = Promise.resolve();
       let unsubscribePodiumState: (() => void) | undefined;
       let unsubscribeGlobal: (() => void) | undefined;
       let unregisterPeerResponder: (() => void) | undefined;
       let unsubscribePins: (() => void) | undefined;
       let unsubscribeEndpoints: (() => void) | undefined;
       let unregisterClientCloser: (() => void) | undefined;
-      let keepAliveTimer: NodeJS.Timeout | undefined;
-      let stallTimer: NodeJS.Timeout | undefined;
       let offDispose: (() => void) | undefined;
-      let resolveFinish: (() => void) | undefined;
 
       const openedAt = Date.now();
       const outgoing = getNodeOutgoingResponse(c);
-      let evicted = false;
-      const tracker: ActiveSseTracker = {
-        getQueuedBytes: () => queuedBytes,
-        close: () => {
-          evicted = true;
-          done("evicted");
-          outgoing?.destroy?.();
-          void sseStream.close().catch(() => undefined);
-        },
-      };
-
-      const clearStallTimer = () => {
-        if (stallTimer) {
-          clearTimeout(stallTimer);
-          stallTimer = undefined;
-        }
-      };
-
-      const armStallTimer = () => {
-        clearStallTimer();
-        if (closed || queuedBytes <= 0 || sseStallTimeoutMs <= 0) {
-          return;
-        }
-        stallTimer = setTimeout(() => {
-          if (closed || queuedBytes <= 0) {
-            return;
-          }
-          logger.warn(
-            "Closing stalled global SSE client after write drain timeout",
+      const writer = createPodiumSseWriter({
+        stream: sseStream,
+        outgoing,
+        requestSignal: c.req.raw.signal,
+        budget: sseMemoryBudget,
+        maxQueuedBytes: MAX_SSE_QUEUED_BYTES,
+        stallTimeoutMs: sseStallTimeoutMs,
+        clientLabel: "global SSE client",
+        writeErrorLabel: "Global SSE stream write failed",
+        onClose: ({ reason, evicted }) => {
+          logger.debug(
+            `Global SSE stream closed (${isPeer ? "peer" : "browser"}, reason=${reason}, age=${Date.now() - openedAt}ms, evicted=${evicted})`,
           );
-          evicted = true;
-          done("write_stall");
-          outgoing?.destroy?.();
-          void sseStream.close().catch(() => undefined);
-        }, sseStallTimeoutMs);
-        stallTimer.unref?.();
-      };
-
-      const done = (reason = "unknown") => {
-        if (closed) {
-          return;
-        }
-        closed = true;
-        queuedBytes = 0;
-        clearStallTimer();
-        activeSseTrackers.delete(tracker);
-        logger.debug(
-          `Global SSE stream closed (${isPeer ? "peer" : "browser"}, reason=${reason}, age=${Date.now() - openedAt}ms, evicted=${evicted})`,
-        );
-        if (keepAliveTimer) {
-          clearInterval(keepAliveTimer);
-          keepAliveTimer = undefined;
-        }
-        unregisterClientCloser?.();
-        unregisterClientCloser = undefined;
-        offDispose?.();
-        offDispose = undefined;
-        outgoing?.off?.("close", onOutgoingClose);
-        c.req.raw.signal.removeEventListener("abort", onSignalAbort);
-        unsubscribePodiumState?.();
-        unsubscribePodiumState = undefined;
-        unsubscribeGlobal?.();
-        unsubscribeGlobal = undefined;
-        unregisterPeerResponder?.();
-        unregisterPeerResponder = undefined;
-        unsubscribePins?.();
-        unsubscribePins = undefined;
-        unsubscribeEndpoints?.();
-        unsubscribeEndpoints = undefined;
-        resolveFinish?.();
-      };
-      const onOutgoingClose = () => done("response_close");
-      const onSignalAbort = () => done("signal_abort");
-      const onStreamAbort = () => done("stream_abort");
+          unregisterClientCloser?.();
+          unregisterClientCloser = undefined;
+          offDispose?.();
+          offDispose = undefined;
+          unsubscribePodiumState?.();
+          unsubscribePodiumState = undefined;
+          unsubscribeGlobal?.();
+          unsubscribeGlobal = undefined;
+          unregisterPeerResponder?.();
+          unregisterPeerResponder = undefined;
+          unsubscribePins?.();
+          unsubscribePins = undefined;
+          unsubscribeEndpoints?.();
+          unsubscribeEndpoints = undefined;
+        },
+      });
+      const done = (reason = "unknown") => writer.close(reason);
+      const enqueue = (chunk: string) => writer.enqueue(chunk);
       const onHubDispose = () => done("hub_dispose");
       const onClientCloser = () => done("client_closer");
-
-      const finishPromise = new Promise<void>((resolve) => {
-        resolveFinish = resolve;
-      });
-
-      const enqueue = (chunk: string) => {
-        if (closed || sseStream.aborted) {
-          done("stream_aborted");
-          return;
-        }
-        const chunkBytes = Buffer.byteLength(chunk, "utf8");
-        if (queuedBytes + chunkBytes > MAX_SSE_QUEUED_BYTES) {
-          logger.warn(
-            "Closing stalled global SSE client after exceeding queued byte limit",
-          );
-          evicted = true;
-          done("queue_overflow");
-          outgoing?.destroy?.();
-          void sseStream.close().catch(() => undefined);
-          return;
-        }
-        const wasIdle = queuedBytes === 0;
-        queuedBytes += chunkBytes;
-        enforceGlobalSseMemoryBudget();
-        if (closed) {
-          return;
-        }
-        if (wasIdle) {
-          armStallTimer();
-        }
-        writeChain = writeChain
-          .then(async () => {
-            if (closed || sseStream.aborted) {
-              done("stream_aborted");
-              return;
-            }
-            await sseStream.write(chunk);
-            if (closed) {
-              return;
-            }
-            queuedBytes = Math.max(0, queuedBytes - chunkBytes);
-            if (queuedBytes === 0) {
-              clearStallTimer();
-            } else {
-              armStallTimer();
-            }
-            if (sseStream.aborted) {
-              done("stream_aborted");
-            }
-          })
-          .catch((error) => {
-            logger.debug("Global SSE stream write failed:", error);
-            done("write_error");
-          });
-      };
 
       if (c.req.raw.signal.aborted || sseStream.aborted) {
         done("already_aborted");
@@ -4251,25 +4106,20 @@ export function registerPodiumRoutes(
       }
 
       try {
-        activeSseTrackers.add(tracker);
+        writer.registerBudget();
         unregisterClientCloser = registerClientSseCloser?.(c, onClientCloser);
         if (registerClientSseCloser && !unregisterClientCloser) {
           done("auth_rejected");
           return;
         }
         offDispose = hub.onDispose(onHubDispose);
-        sseStream.onAbort(onStreamAbort);
-        // Bind Node ServerResponse `close` (never `incoming.close`, which fires
-        // immediately on zero-body GET requests in Node 22+).
-        outgoing?.once?.("close", onOutgoingClose);
-        c.req.raw.signal.addEventListener("abort", onSignalAbort, {
-          once: true,
+        writer.attachLifecycle({
+          keepAliveMs,
+          keepAliveChunk: isPeer ? PEER_SSE_HEARTBEAT : ": keep-alive\n\n",
         });
-
-        keepAliveTimer = setInterval(() => {
-          enqueue(isPeer ? PEER_SSE_HEARTBEAT : ": keep-alive\n\n");
-        }, keepAliveMs);
-        keepAliveTimer.unref();
+        if (writer.closed) {
+          return;
+        }
 
         if (!peerScoped) {
           unsubscribePins = preferences.onPinsChanged(() =>
@@ -4323,7 +4173,7 @@ export function registerPodiumRoutes(
         // (emits mandatory initial `endpoint_status` + cached `endpoint_sessions_sync`
         // BEFORE live deltas). Keyless tunnel tabs and `?scope=local` tabs never
         // start upstream connections or receive remote snapshots.
-        if (canFederate && endpointManager && !closed) {
+        if (canFederate && endpointManager && !writer.closed) {
           unsubscribeEndpoints = endpointManager.subscribeFederatedEvents(
             (frame) => {
               if (frame.event === "endpoint_sessions_sync") {
@@ -4385,7 +4235,7 @@ export function registerPodiumRoutes(
           // those snapshots overflow `MAX_SSE_QUEUED_BYTES` or trigger global SSE
           // budget eviction, `done()` has already run while `unsubscribeEndpoints`
           // was still undefined; clean up immediately so the listener cannot leak.
-          if (closed) {
+          if (writer.closed) {
             unsubscribeEndpoints();
             unsubscribeEndpoints = undefined;
           }
@@ -4394,7 +4244,7 @@ export function registerPodiumRoutes(
           !isPeer &&
           endpointManager?.multiEndpointEnabled &&
           !checkFederationAccess(c) &&
-          !closed
+          !writer.closed
         ) {
           // Signal graceful local-only degradation over keyless non-loopback tunnels.
           enqueue(
@@ -4410,13 +4260,13 @@ export function registerPodiumRoutes(
 
         if (c.req.raw.signal.aborted || sseStream.aborted) {
           done("already_aborted");
-        } else if (!isPeer && settingsController && !closed) {
+        } else if (!isPeer && settingsController && !writer.closed) {
           // Push an initial `podium_state` snapshot reflecting post-subscribe
           // `activeClients` so slow startup GET responses cannot race ahead.
           void settingsController
             .getPodiumSettings()
             .then((settings) => {
-              if (!closed) {
+              if (!writer.closed) {
                 enqueue(formatSseFrame("podium_state", settings));
               }
             })
@@ -4428,10 +4278,8 @@ export function registerPodiumRoutes(
             });
         }
 
-        await finishPromise;
-        if (!evicted) {
-          await writeChain;
-        }
+        await writer.finishPromise;
+        await writer.drainPendingWrites();
       } finally {
         done("finally");
       }
@@ -4597,58 +4445,15 @@ export function registerPodiumRoutes(
       c.header("X-Accel-Buffering", "no");
 
       return stream(c, async (sseStream) => {
-        let closed = false;
-        let queuedBytes = 0;
-        let writeChain: Promise<void> = Promise.resolve();
-        let keepAliveTimer: NodeJS.Timeout | undefined;
         let offDispose: (() => void) | undefined;
         let unregisterClientCloser: (() => void) | undefined;
         let upstreamControls: PeerSseStreamControls | undefined;
         let upstreamPaused = false;
-        let stallTimer: NodeJS.Timeout | undefined;
         const streamAbort = new AbortController();
 
         const outgoing = getNodeOutgoingResponse(c);
-        let evicted = false;
-        const tracker: ActiveSseTracker = {
-          getQueuedBytes: () => queuedBytes,
-          close: () => {
-            evicted = true;
-            done();
-            outgoing?.destroy?.();
-            void sseStream.close().catch(() => undefined);
-          },
-        };
-
-        const clearStallTimer = () => {
-          if (stallTimer) {
-            clearTimeout(stallTimer);
-            stallTimer = undefined;
-          }
-        };
-
-        const armStallTimer = () => {
-          clearStallTimer();
-          if (closed || queuedBytes <= 0 || sseStallTimeoutMs <= 0) {
-            return;
-          }
-          stallTimer = setTimeout(() => {
-            if (closed || queuedBytes <= 0) {
-              return;
-            }
-            logger.warn(
-              `Closing stalled remote session SSE client for ${logTarget} after write drain timeout`,
-            );
-            evicted = true;
-            done();
-            outgoing?.destroy?.();
-            void sseStream.close().catch(() => undefined);
-          }, sseStallTimeoutMs);
-          stallTimer.unref?.();
-        };
-
         const pauseUpstream = () => {
-          if (closed || upstreamPaused || !upstreamControls) {
+          if (writer.closed || upstreamPaused || !upstreamControls) {
             return;
           }
           upstreamPaused = true;
@@ -4660,96 +4465,34 @@ export function registerPodiumRoutes(
             return;
           }
           upstreamPaused = false;
-          if (!closed) {
+          if (!writer.closed) {
             upstreamControls?.resume();
           }
         };
 
-        const done = () => {
-          if (closed) {
-            return;
-          }
-          closed = true;
-          queuedBytes = 0;
-          upstreamPaused = false;
-          upstreamControls = undefined;
-          clearStallTimer();
-          activeSseTrackers.delete(tracker);
-          if (keepAliveTimer) {
-            clearInterval(keepAliveTimer);
-            keepAliveTimer = undefined;
-          }
-          unregisterClientCloser?.();
-          unregisterClientCloser = undefined;
-          offDispose?.();
-          offDispose = undefined;
-          outgoing?.off?.("close", done);
-          c.req.raw.signal.removeEventListener("abort", done);
-          streamAbort.abort();
-        };
-
-        const enqueue = (chunk: string) => {
-          if (closed || sseStream.aborted) {
-            done();
-            return;
-          }
-          const chunkBytes = Buffer.byteLength(chunk, "utf8");
-          if (queuedBytes + chunkBytes > MAX_SSE_QUEUED_BYTES) {
-            logger.warn(
-              `Closing stalled remote session SSE client for ${logTarget} after exceeding queued byte limit`,
-            );
-            evicted = true;
-            done();
-            outgoing?.destroy?.();
-            void sseStream.close().catch(() => undefined);
-            return;
-          }
-          const wasIdle = queuedBytes === 0;
-          queuedBytes += chunkBytes;
-          enforceGlobalSseMemoryBudget();
-          if (closed) {
-            return;
-          }
-          if (wasIdle) {
-            armStallTimer();
-          }
-          if (queuedBytes >= SSE_BACKPRESSURE_HIGH_WATER_BYTES) {
-            pauseUpstream();
-          }
-          writeChain = writeChain
-            .then(async () => {
-              if (closed || sseStream.aborted) {
-                done();
-                return;
-              }
-              await sseStream.write(chunk);
-              if (closed) {
-                return;
-              }
-              queuedBytes = Math.max(0, queuedBytes - chunkBytes);
-              if (queuedBytes === 0) {
-                clearStallTimer();
-              } else {
-                armStallTimer();
-              }
-              if (
-                upstreamPaused &&
-                queuedBytes <= SSE_BACKPRESSURE_LOW_WATER_BYTES
-              ) {
-                resumeUpstream();
-              }
-              if (sseStream.aborted) {
-                done();
-              }
-            })
-            .catch((error) => {
-              logger.debug(
-                `Remote session SSE write failed for ${logTarget}:`,
-                error,
-              );
-              done();
-            });
-        };
+        const writer = createPodiumSseWriter({
+          stream: sseStream,
+          outgoing,
+          requestSignal: c.req.raw.signal,
+          budget: sseMemoryBudget,
+          maxQueuedBytes: MAX_SSE_QUEUED_BYTES,
+          stallTimeoutMs: sseStallTimeoutMs,
+          clientLabel: `remote session SSE client for ${logTarget}`,
+          writeErrorLabel: `Remote session SSE write failed for ${logTarget}`,
+          onHighWater: pauseUpstream,
+          onLowWater: resumeUpstream,
+          onClose: () => {
+            upstreamPaused = false;
+            upstreamControls = undefined;
+            unregisterClientCloser?.();
+            unregisterClientCloser = undefined;
+            offDispose?.();
+            offDispose = undefined;
+            streamAbort.abort();
+          },
+        });
+        const done = () => writer.close();
+        const enqueue = (chunk: string) => writer.enqueue(chunk);
 
         if (c.req.raw.signal.aborted || sseStream.aborted) {
           done();
@@ -4758,22 +4501,20 @@ export function registerPodiumRoutes(
         }
 
         try {
-          activeSseTrackers.add(tracker);
+          writer.registerBudget();
           unregisterClientCloser = registerClientSseCloser?.(c, done);
           if (registerClientSseCloser && !unregisterClientCloser) {
             return;
           }
           offDispose = hub.onDispose(done);
-          sseStream.onAbort(done);
-          outgoing?.once?.("close", done);
-          c.req.raw.signal.addEventListener("abort", done, { once: true });
-
-          keepAliveTimer = setInterval(() => {
-            if (queuedBytes === 0) {
-              enqueue(": keep-alive\n\n");
-            }
-          }, keepAliveMs);
-          keepAliveTimer.unref();
+          writer.attachLifecycle({
+            keepAliveMs,
+            keepAliveChunk: ": keep-alive\n\n",
+            keepAliveOnlyWhenIdle: true,
+          });
+          if (writer.closed) {
+            return;
+          }
 
           enqueue(": connected\n\n");
 
@@ -4790,7 +4531,7 @@ export function registerPodiumRoutes(
             onOpen: (controls) => {
               upstreamControls = controls;
               upstreamPaused = false;
-              if (queuedBytes >= SSE_BACKPRESSURE_HIGH_WATER_BYTES) {
+              if (writer.queuedBytes >= SSE_BACKPRESSURE_HIGH_WATER_BYTES) {
                 pauseUpstream();
               }
             },
@@ -4799,9 +4540,7 @@ export function registerPodiumRoutes(
             },
           });
 
-          if (!evicted && !closed) {
-            await writeChain;
-          }
+          await writer.drainPendingWrites({ skipWhenClosed: true });
         } finally {
           done();
           prepared.release();
@@ -4896,10 +4635,7 @@ export function registerPodiumRoutes(
     c.header("X-Accel-Buffering", "no");
 
     return stream(c, async (sseStream) => {
-      let closed = false;
-      let queuedBytes = 0;
       let liveBufferBytes = 0;
-      let retainedFrameBytes = 0;
       let snapshotPhase = true;
       let snapshotOverflowed = false;
       let snapshotHeadSeq = afterSeq;
@@ -4930,226 +4666,37 @@ export function registerPodiumRoutes(
       const liveBuffer: Array<{ item: SessionStreamEvent; bytes: number }> = [];
       const hasQueuedReset = () =>
         liveBuffer.some((entry) => entry.item.kind === "reset");
-      let writeChain: Promise<void> = Promise.resolve();
       let unsubscribeSession: (() => void) | undefined;
       let unregisterClientCloser: (() => void) | undefined;
-      let keepAliveTimer: NodeJS.Timeout | undefined;
-      let stallTimer: NodeJS.Timeout | undefined;
       let offDispose: (() => void) | undefined;
-      let resolveFinish: (() => void) | undefined;
 
       const outgoing = getNodeOutgoingResponse(c);
-      let evicted = false;
-      const evictClient = (reason: string) => {
-        if (closed) {
-          return;
-        }
-        logger.warn(
-          `Closing stalled session SSE client for ${logTarget} ${reason}`,
-        );
-        evicted = true;
-        done();
-        outgoing?.destroy?.();
-        void sseStream.close().catch(() => undefined);
-      };
-      const tracker: ActiveSseTracker = {
-        getQueuedBytes: () =>
-          queuedBytes + liveBufferBytes + retainedFrameBytes,
-        close: () => {
-          evicted = true;
-          done();
-          outgoing?.destroy?.();
-          void sseStream.close().catch(() => undefined);
+      const writer = createPodiumSseWriter({
+        stream: sseStream,
+        outgoing,
+        requestSignal: c.req.raw.signal,
+        budget: sseMemoryBudget,
+        maxQueuedBytes: MAX_SSE_QUEUED_BYTES,
+        stallTimeoutMs: sseStallTimeoutMs,
+        getExtraBytes: () => liveBufferBytes,
+        clientLabel: `session SSE client for ${logTarget}`,
+        writeErrorLabel: `Session SSE stream write failed for ${logTarget}`,
+        onClose: () => {
+          liveBufferBytes = 0;
+          liveBuffer.length = 0;
+          unregisterClientCloser?.();
+          unregisterClientCloser = undefined;
+          offDispose?.();
+          offDispose = undefined;
+          unsubscribeSession?.();
+          unsubscribeSession = undefined;
         },
-      };
-
-      const clearStallTimer = () => {
-        if (stallTimer) {
-          clearTimeout(stallTimer);
-          stallTimer = undefined;
-        }
-      };
-
-      const armStallTimer = () => {
-        clearStallTimer();
-        if (closed || queuedBytes <= 0 || sseStallTimeoutMs <= 0) {
-          return;
-        }
-        stallTimer = setTimeout(() => {
-          if (closed || queuedBytes <= 0) {
-            return;
-          }
-          evictClient("after write drain timeout");
-        }, sseStallTimeoutMs);
-        stallTimer.unref?.();
-      };
-
-      const done = () => {
-        if (closed) {
-          return;
-        }
-        closed = true;
-        queuedBytes = 0;
-        liveBufferBytes = 0;
-        retainedFrameBytes = 0;
-        liveBuffer.length = 0;
-        clearStallTimer();
-        activeSseTrackers.delete(tracker);
-        if (keepAliveTimer) {
-          clearInterval(keepAliveTimer);
-          keepAliveTimer = undefined;
-        }
-        unregisterClientCloser?.();
-        unregisterClientCloser = undefined;
-        offDispose?.();
-        offDispose = undefined;
-        outgoing?.off?.("close", done);
-        c.req.raw.signal.removeEventListener("abort", done);
-        unsubscribeSession?.();
-        unsubscribeSession = undefined;
-        resolveFinish?.();
-      };
-
-      const finishPromise = new Promise<void>((resolve) => {
-        resolveFinish = resolve;
       });
-
-      const enqueue = (chunk: string) => {
-        if (closed || sseStream.aborted) {
-          done();
-          return;
-        }
-        const chunkBytes = Buffer.byteLength(chunk, "utf8");
-        if (queuedBytes + chunkBytes > MAX_SSE_QUEUED_BYTES) {
-          evictClient("after exceeding queued byte limit");
-          return;
-        }
-        const wasIdle = queuedBytes === 0;
-        queuedBytes += chunkBytes;
-        enforceGlobalSseMemoryBudget();
-        if (closed) {
-          return;
-        }
-        if (wasIdle) {
-          armStallTimer();
-        }
-        writeChain = writeChain
-          .then(async () => {
-            if (closed || sseStream.aborted) {
-              done();
-              return;
-            }
-            await sseStream.write(chunk);
-            if (closed) {
-              return;
-            }
-            queuedBytes = Math.max(0, queuedBytes - chunkBytes);
-            if (queuedBytes === 0) {
-              clearStallTimer();
-            } else {
-              armStallTimer();
-            }
-            if (sseStream.aborted) {
-              done();
-            }
-          })
-          .catch((error) => {
-            logger.debug(
-              `Session SSE stream write failed for ${logTarget}:`,
-              error,
-            );
-            done();
-          });
-      };
-
-      // Write replay chunks with cooperative backpressure so large sessions (>4 MiB)
-      // and oversized single frames (>4 MiB) flush to the socket in bounded slices
-      // instead of overflowing `MAX_SSE_QUEUED_BYTES` synchronously.
-      const writeChunkWithBackpressure = async (
-        chunk: string,
-      ): Promise<boolean> => {
-        if (closed || sseStream.aborted) {
-          done();
-          return false;
-        }
-        const totalBytes = Buffer.byteLength(chunk, "utf8");
-        const flushPendingWrites = async (): Promise<boolean> => {
-          if (queuedBytes <= 0) {
-            return !closed;
-          }
-          await Promise.race([writeChain, finishPromise]);
-          if (closed || sseStream.aborted) {
-            done();
-            return false;
-          }
-          return true;
-        };
-
-        if (totalBytes <= SSE_BACKPRESSURE_HIGH_WATER_BYTES) {
-          if (
-            queuedBytes > 0 &&
-            queuedBytes + totalBytes > SSE_BACKPRESSURE_HIGH_WATER_BYTES
-          ) {
-            if (!(await flushPendingWrites())) {
-              return false;
-            }
-          }
-          enqueue(chunk);
-          return !closed;
-        }
-
-        // Oversized single SSE frame: slice the UTF-16 string incrementally so
-        // only one ~256 KiB slice is UTF-8 encoded in flight at a time (avoiding
-        // full-frame Buffer copies per reader) while never splitting surrogate pairs.
-        // Because each UTF-16 code unit encodes to at most 3 UTF-8 bytes (and a
-        // surrogate pair to 4 bytes), stepping by `floor(SSE_WRITE_SLICE_BYTES / 3)`
-        // guarantees every slice stays <= `SSE_WRITE_SLICE_BYTES`.
-        const maxCodeUnitsPerSlice = Math.max(
-          2,
-          Math.floor(SSE_WRITE_SLICE_BYTES / 3),
-        );
-        // Account for the un-enqueued remainder of this oversized frame string
-        // inside the global SSE memory tracker while awaiting slice writes.
-        retainedFrameBytes = totalBytes;
-        enforceGlobalSseMemoryBudget();
-        if (closed) {
-          retainedFrameBytes = 0;
-          return false;
-        }
-        let offset = 0;
-        try {
-          while (offset < chunk.length) {
-            let end = Math.min(chunk.length, offset + maxCodeUnitsPerSlice);
-            if (end < chunk.length) {
-              const lastCode = chunk.charCodeAt(end - 1);
-              // Keep UTF-16 high/low surrogate pair together.
-              if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-                end =
-                  end > offset + 1 ? end - 1 : Math.min(chunk.length, end + 1);
-              }
-            }
-            const slice = chunk.slice(offset, end);
-            offset = end;
-            const sliceBytes = Buffer.byteLength(slice, "utf8");
-            if (
-              queuedBytes > 0 &&
-              queuedBytes + sliceBytes > SSE_BACKPRESSURE_HIGH_WATER_BYTES
-            ) {
-              if (!(await flushPendingWrites())) {
-                return false;
-              }
-            }
-            retainedFrameBytes = Math.max(0, retainedFrameBytes - sliceBytes);
-            enqueue(slice);
-            if (closed) {
-              return false;
-            }
-          }
-        } finally {
-          retainedFrameBytes = 0;
-        }
-        return !closed;
-      };
+      const done = () => writer.close();
+      const enqueue = (chunk: string) => writer.enqueue(chunk);
+      const writeChunkWithBackpressure = (chunk: string): Promise<boolean> =>
+        writer.writeChunkWithBackpressure(chunk);
+      const evictClient = (reason: string) => writer.evict(reason);
 
       const estimateStreamItemBytes = (item: SessionStreamEvent): number => {
         try {
@@ -5264,7 +4811,7 @@ export function registerPodiumRoutes(
       }
 
       try {
-        activeSseTrackers.add(tracker);
+        writer.registerBudget();
         unregisterClientCloser = registerClientSseCloser?.(c, done);
         if (registerClientSseCloser && !unregisterClientCloser) {
           return;
@@ -5294,7 +4841,7 @@ export function registerPodiumRoutes(
         };
 
         const onStreamItem = (item: SessionStreamEvent) => {
-          if (closed) {
+          if (writer.closed) {
             return;
           }
           // Route every live `reset` through `drainBuffer` so post-reset
@@ -5368,7 +4915,7 @@ export function registerPodiumRoutes(
             }
             liveBuffer.push({ item, bytes });
             liveBufferBytes += bytes;
-            enforceGlobalSseMemoryBudget();
+            writer.enforceBudget();
           } else {
             emitStreamEvent(item);
           }
@@ -5387,7 +4934,7 @@ export function registerPodiumRoutes(
         // `done()` may have already fired (e.g. client logout / tracker eviction /
         // disconnect) while awaiting `subscribeTaskEvents` before `unsubscribeSession`
         // was assigned. Clean up immediately so the child tail/watcher cannot leak.
-        if (closed || c.req.raw.signal.aborted || sseStream.aborted) {
+        if (writer.closed || c.req.raw.signal.aborted || sseStream.aborted) {
           unsubscribeSession();
           unsubscribeSession = undefined;
           done();
@@ -5395,21 +4942,16 @@ export function registerPodiumRoutes(
         }
 
         offDispose = hub.onDispose(done);
-        sseStream.onAbort(done);
-        outgoing?.once?.("close", done);
-        c.req.raw.signal.addEventListener("abort", done, { once: true });
+        writer.attachLifecycle({
+          keepAliveMs,
+          keepAliveChunk: ": keep-alive\n\n",
+          keepAliveOnlyWhenIdle: true,
+        });
 
-        keepAliveTimer = setInterval(() => {
-          if (queuedBytes === 0) {
-            enqueue(": keep-alive\n\n");
-          }
-        }, keepAliveMs);
-        keepAliveTimer.unref();
-
-        if (c.req.raw.signal.aborted || sseStream.aborted) {
+        if (writer.closed || c.req.raw.signal.aborted || sseStream.aborted) {
           done();
-          await finishPromise;
-          await writeChain;
+          await writer.finishPromise;
+          await writer.drainPendingWrites();
           return;
         }
 
@@ -5447,7 +4989,7 @@ export function registerPodiumRoutes(
           do {
             sawReset = false;
             initialEvents = (await readEvents(0)) ?? [];
-          } while (sawReset && !closed);
+          } while (sawReset && !writer.closed);
         }
         if (fullResumeHistory && !replaceSnapshot) {
           for (const ev of fullResumeHistory) {
@@ -5470,7 +5012,7 @@ export function registerPodiumRoutes(
           events: typeof initialEvents,
         ): Promise<void> => {
           for (const ev of events) {
-            if (closed) {
+            if (writer.closed) {
               break;
             }
             if (ev.seq > highestSentSeq) {
@@ -5511,7 +5053,7 @@ export function registerPodiumRoutes(
             }
             replayedOutcomes.add(JSON.stringify(outcome));
             if (
-              closed ||
+              writer.closed ||
               sawReset ||
               !(await writeChunkWithBackpressure(
                 formatSseFrame("turn_outcome", outcome),
@@ -5528,7 +5070,7 @@ export function registerPodiumRoutes(
         if (!isTaskStream) {
           const initialPending = hub.getPendingInteractions(localId);
           for (const interaction of initialPending) {
-            if (closed) {
+            if (writer.closed) {
               break;
             }
             if (!allowSubagentInteractions && interaction.origin) {
@@ -5553,10 +5095,10 @@ export function registerPodiumRoutes(
           session !== undefined &&
           Boolean(hub.getDriver(session.agentId)?.getSessionQueue);
         const replayedCachedHostQueue =
-          !closed && !skipQueueHydration && !nativeQueueDriver && session
+          !writer.closed && !skipQueueHydration && !nativeQueueDriver && session
             ? hub.getCachedHostQueueSnapshot(localId, session)
             : undefined;
-        if (!closed && replayedCachedHostQueue) {
+        if (!writer.closed && replayedCachedHostQueue) {
           await writeChunkWithBackpressure(
             formatSseFrame("queue_state", replayedCachedHostQueue),
           );
@@ -5565,11 +5107,11 @@ export function registerPodiumRoutes(
         // Replay cached task projection synchronously (never blocking on RPC)
         // before `replay_complete`. Live RPC / metadata refreshes run
         // asynchronously after `replay_complete`.
-        const replayedCachedTaskSnapshot = !closed
+        const replayedCachedTaskSnapshot = !writer.closed
           ? readCachedTasks()
           : undefined;
         if (
-          !closed &&
+          !writer.closed &&
           replayedCachedTaskSnapshot &&
           shouldSendTaskState(replayedCachedTaskSnapshot)
         ) {
@@ -5579,7 +5121,7 @@ export function registerPodiumRoutes(
           );
         }
 
-        if (!closed) {
+        if (!writer.closed) {
           await writeChunkWithBackpressure(
             formatSseFrame("replay_complete", {
               sessionId: localId,
@@ -5594,7 +5136,7 @@ export function registerPodiumRoutes(
         const emitOrBufferTaskState = (
           taskSnapshot: SessionTaskSnapshot,
         ): void => {
-          if (closed) {
+          if (writer.closed) {
             return;
           }
           const item: SessionStreamEvent = {
@@ -5609,16 +5151,20 @@ export function registerPodiumRoutes(
             }
             liveBuffer.push({ item, bytes });
             liveBufferBytes += bytes;
-            enforceGlobalSseMemoryBudget();
+            writer.enforceBudget();
           } else {
             emitStreamEvent(item);
           }
         };
 
-        if (!closed) {
+        if (!writer.closed) {
           void refreshTasks()
             .then((freshTasks) => {
-              if (closed || !freshTasks || !shouldSendTaskState(freshTasks)) {
+              if (
+                writer.closed ||
+                !freshTasks ||
+                !shouldSendTaskState(freshTasks)
+              ) {
                 return;
               }
               if (
@@ -5643,11 +5189,11 @@ export function registerPodiumRoutes(
             });
         }
 
-        if (!closed && !skipQueueHydration) {
+        if (!writer.closed && !skipQueueHydration) {
           const emitOrBufferQueueState = (
             queueSnapshot: SessionQueueSnapshot,
           ): void => {
-            if (closed) {
+            if (writer.closed) {
               return;
             }
             const item: SessionStreamEvent = {
@@ -5662,7 +5208,7 @@ export function registerPodiumRoutes(
               }
               liveBuffer.push({ item, bytes });
               liveBufferBytes += bytes;
-              enforceGlobalSseMemoryBudget();
+              writer.enforceBudget();
             } else {
               emitStreamEvent(item);
             }
@@ -5687,7 +5233,7 @@ export function registerPodiumRoutes(
             void hub
               .getSessionQueue(localId)
               .then((freshQueue) => {
-                if (closed) {
+                if (writer.closed) {
                   return;
                 }
                 const sameAsCached =
@@ -5721,7 +5267,7 @@ export function registerPodiumRoutes(
         // `replay_complete` so live `turn_status` transitions preserve the client's
         // post-replay boundary. If a `reset` is queued, catch-up runs from seq 0
         // right after the `reset` frame is emitted in the drain loop below.
-        if (snapshotOverflowed && !closed && !hasQueuedReset()) {
+        if (snapshotOverflowed && !writer.closed && !hasQueuedReset()) {
           const catchupEvents = (await readEvents(highestSentSeq)) ?? [];
           await replayEvents(catchupEvents);
           pruneBufferedEventsUpTo(highestSentSeq);
@@ -5731,7 +5277,7 @@ export function registerPodiumRoutes(
           // Keep `buffering = true` across every async drain step so newly arriving
           // live events stay strictly ordered behind buffered events; flip to false
           // synchronously only once `liveBuffer` is completely empty.
-          while (!closed && liveBuffer.length > 0) {
+          while (!writer.closed && liveBuffer.length > 0) {
             const entry = liveBuffer.shift()!;
             liveBufferBytes = Math.max(0, liveBufferBytes - entry.bytes);
             const buffered = entry.item;
@@ -5757,7 +5303,7 @@ export function registerPodiumRoutes(
                 (pendingResetHead !== undefined ||
                   snapshotOverflowed ||
                   resetPage) &&
-                !closed &&
+                !writer.closed &&
                 (pendingResetHead === undefined || !hasQueuedReset())
               ) {
                 const postResetEvents = (await readEvents(0)) ?? [];
@@ -5778,7 +5324,7 @@ export function registerPodiumRoutes(
                 // getEvents can capture a snapshot before the driver finishes
                 // publishing it. Recover any append that raced that read.
                 if (
-                  !closed &&
+                  !writer.closed &&
                   suppressedThrough > highestSentSeq &&
                   !hasQueuedReset()
                 ) {
@@ -5789,7 +5335,7 @@ export function registerPodiumRoutes(
                 }
                 pruneBufferedEventsUpTo(highestSentSeq);
               }
-              if (!closed && !hasQueuedReset()) {
+              if (!writer.closed && !hasQueuedReset()) {
                 const postResetTasks = readCachedTasks();
                 if (postResetTasks && shouldSendTaskState(postResetTasks)) {
                   markSentTaskState(postResetTasks);
@@ -5804,7 +5350,7 @@ export function registerPodiumRoutes(
                 void refreshTasks()
                   .then((freshTasks) => {
                     if (
-                      closed ||
+                      writer.closed ||
                       !freshTasks ||
                       !shouldSendTaskState(freshTasks)
                     ) {
@@ -5908,10 +5454,8 @@ export function registerPodiumRoutes(
         }
         await drainBuffer();
 
-        await finishPromise;
-        if (!evicted && !closed) {
-          await writeChain;
-        }
+        await writer.finishPromise;
+        await writer.drainPendingWrites({ skipWhenClosed: true });
       } finally {
         done();
       }
