@@ -8399,11 +8399,10 @@ export class CopilotDriver implements AgentDriver {
   }
 
   /**
-   * Ensures a fork session's `events.jsonl` tail is current and readable
-   * (exists on disk with no read/limit error and no retired-tail contention)
-   * before evaluating `isPreTurnForkWorkspace` or applying permission changes.
-   * Allows harmless trailing partial lines (`hasPartialLine`) while still
-   * rejecting missing transcripts (`ENOENT`), read errors, and retired tails.
+   * Ensures a fork session's `events.jsonl` tail is current and completely
+   * verified (`outcome === "verified"`, no read/limit error, no skipped lines,
+   * no trailing partial line, and no retired-tail contention) before evaluating
+   * `isPreTurnForkWorkspace` or applying permission changes.
    */
   private async requireVerifiedForkTail(
     nativeId: string,
@@ -8424,10 +8423,9 @@ export class CopilotDriver implements AgentDriver {
         continue;
       }
       if (
+        outcome === "verified" &&
         tail.lastReadError === undefined &&
-        !tail.tailer.hasSkippedLines &&
-        (outcome === "verified" ||
-          (tail.tailer.hasPartialLine && tail.lastMtimeMs > 0))
+        !tail.tailer.hasSkippedLines
       ) {
         return tail;
       }

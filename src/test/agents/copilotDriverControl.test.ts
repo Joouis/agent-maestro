@@ -5456,6 +5456,46 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       } finally {
         skippedLineDriver.dispose();
       }
+
+      // An unterminated post-fork `user.message` (missing trailing `\n`) stays
+      // buffered in `JsonlTailer` (`hasPartialLine === true`), so turn count is
+      // unverified and `requireVerifiedForkTail` must fail closed.
+      const partialForkId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f208";
+      const { dir: partialForkDir, yamlPath: partialForkYaml } =
+        await seedCopilotForkSession(tmpDir, partialForkId, workspaceDir, {
+          forkedFrom: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          safeMode: "off",
+          explicitMode: "on",
+          name: "Partial-Line Fork",
+        });
+      await fs.appendFile(
+        partialForkYaml,
+        "podium_fork_base_user_turns: 1\npodium_fork_base_user_turns_version: 2\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(partialForkDir, "events.jsonl"),
+        `${JSON.stringify({
+          type: "user.message",
+          id: "u-partial-base",
+          timestamp: "2026-12-10T04:26:00.000Z",
+          data: { content: "Base" },
+        })}\n${JSON.stringify({
+          type: "user.message",
+          id: "u-partial-post",
+          timestamp: "2026-12-10T04:26:05.000Z",
+          data: { content: "Post-fork without newline" },
+        })}`,
+        "utf8",
+      );
+      const transportsBeforePartial = transports.length;
+      await assert.rejects(
+        driver.sendMessage(partialForkId, {
+          text: "Must reject fork with unterminated post-fork user.message",
+        }),
+        isControlError("runtime_unavailable"),
+      );
+      assert.strictEqual(transports.length, transportsBeforePartial);
       driver.stopWatching();
     } finally {
       driver.dispose();
