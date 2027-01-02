@@ -1885,6 +1885,9 @@ export function App() {
     const valid = () =>
       !ctrl.signal.aborted && version === connectionVersion.current;
     const probe = async () => {
+      const originalEndpoints = new Map(
+        endpointsRef.current.map((ep) => [ep.id, ep]),
+      );
       try {
         const hosts = await fetchEndpoints(ctrl.signal);
         if (valid()) {
@@ -1892,10 +1895,17 @@ export function App() {
             !currentPrimary.current ||
             currentPrimary.current === hosts.local.nodeId;
           setLocalNode(hosts.local);
-          setEndpoints(
-            hosts.endpoints.filter(
-              (ep) => !deletedEndpointsRef.current.has(ep.id),
-            ),
+          setEndpoints((live) =>
+            samePrimary
+              ? mergeEndpointSnapshot(
+                  originalEndpoints,
+                  live,
+                  hosts.endpoints,
+                  deletedEndpointsRef.current,
+                )
+              : hosts.endpoints.filter(
+                  (ep) => !deletedEndpointsRef.current.has(ep.id),
+                ),
           );
           setEndpointAccess(hosts);
           verifiedPrimaryRef.current = hosts.local.nodeId;

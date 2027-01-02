@@ -217,7 +217,10 @@ export class VSCodeTunnelProvider implements TunnelProvider {
   private authEpoch = 0;
   private interactiveSignInEpoch = 0;
   private lastSignInPromptAt?: number;
-  private signInAuthInFlight?: Promise<boolean>;
+  private signInAuthInFlight?: {
+    forced: boolean;
+    promise: Promise<boolean>;
+  };
   private readonly notifySignIn?: (
     onAllow: () => Promise<void>,
     reason: TunnelSignInReason,
@@ -259,44 +262,44 @@ export class VSCodeTunnelProvider implements TunnelProvider {
   /** Prompts for interactive GitHub sign-in/consent without requiring a tunnel URL. */
   async ensureSignedIn(options?: { forceNewSession?: boolean }): Promise<void> {
     const forceNewSession = Boolean(options?.forceNewSession);
-    if (this.signInAuthInFlight) {
-      const succeeded = await this.signInAuthInFlight;
-      if (succeeded && !forceNewSession) {
+    while (this.signInAuthInFlight) {
+      const joined = this.signInAuthInFlight;
+      const succeeded = await joined.promise;
+      if (succeeded && (!forceNewSession || joined.forced)) {
         return;
       }
       if (!forceNewSession) {
         throw signIn("missing_session");
       }
-      // Re-check in case another forced auth started while we waited.
-      if (this.signInAuthInFlight) {
-        const forcedSucceeded = await this.signInAuthInFlight;
-        if (!forcedSucceeded) {
-          throw signIn("token_rejected");
-        }
-        return;
+      if (joined.forced) {
+        throw signIn("token_rejected");
       }
+      // Joined attempt was non-forced; loop to re-check or upgrade to a forced sign-in.
     }
-    const run = (async (): Promise<boolean> => {
-      let user: { accessToken: string } | undefined;
-      try {
-        user = await Promise.resolve(this.session(true, forceNewSession));
-      } catch (err) {
-        logger.warn("Interactive VS Code GitHub sign-in failed:", err);
-        return false;
-      }
-      if (!user) {
-        return false;
-      }
-      this.interactiveSignInEpoch += 1;
-      this.clearCache("github");
-      return true;
-    })();
-    this.signInAuthInFlight = run;
+    const entry = {
+      forced: forceNewSession,
+      promise: (async (): Promise<boolean> => {
+        let user: { accessToken: string } | undefined;
+        try {
+          user = await Promise.resolve(this.session(true, forceNewSession));
+        } catch (err) {
+          logger.warn("Interactive VS Code GitHub sign-in failed:", err);
+          return false;
+        }
+        if (!user) {
+          return false;
+        }
+        this.interactiveSignInEpoch += 1;
+        this.clearCache("github");
+        return true;
+      })(),
+    };
+    this.signInAuthInFlight = entry;
     let ok: boolean;
     try {
-      ok = await run;
+      ok = await entry.promise;
     } finally {
-      if (this.signInAuthInFlight === run) {
+      if (this.signInAuthInFlight === entry) {
         this.signInAuthInFlight = undefined;
       }
     }
@@ -349,62 +352,65 @@ export class VSCodeTunnelProvider implements TunnelProvider {
       if (options?.canApply && !options.canApply()) {
         return;
       }
-      const run = (async (): Promise<boolean> => {
-        if (
-          reason === "token_rejected" &&
-          this.interactiveSignInEpoch !== startSignInEpoch
-        ) {
-          // A newer interactive sign-in already succeeded since this toast was
-          // surfaced; skip a redundant second OAuth prompt if the token now works.
-          try {
-            await this.listActive();
+      const entry = {
+        forced: reason === "token_rejected",
+        promise: (async (): Promise<boolean> => {
+          if (
+            reason === "token_rejected" &&
+            this.interactiveSignInEpoch !== startSignInEpoch
+          ) {
+            // A newer interactive sign-in already succeeded since this toast was
+            // surfaced; skip a redundant second OAuth prompt if the token now works.
+            try {
+              await this.listActive();
+              if (options?.canApply && !options.canApply()) {
+                return false;
+              }
+              this.clearCache("github");
+              options?.onSignedIn?.();
+              return true;
+            } catch {
+              // Fall through to interactive re-authentication on auth or transient errors.
+            }
             if (options?.canApply && !options.canApply()) {
               return false;
             }
-            this.clearCache("github");
-            options?.onSignedIn?.();
-            return true;
-          } catch {
-            // Fall through to interactive re-authentication on auth or transient errors.
+          }
+          let user: { accessToken: string } | undefined;
+          let authErr: unknown;
+          try {
+            user = await Promise.resolve(
+              this.session(true, reason === "token_rejected"),
+            );
+          } catch (err) {
+            authErr = err;
+            logger.warn("Interactive VS Code GitHub sign-in failed:", err);
           }
           if (options?.canApply && !options.canApply()) {
             return false;
           }
-        }
-        let user: { accessToken: string } | undefined;
-        let authErr: unknown;
-        try {
-          user = await Promise.resolve(
-            this.session(true, reason === "token_rejected"),
-          );
-        } catch (err) {
-          authErr = err;
-          logger.warn("Interactive VS Code GitHub sign-in failed:", err);
-        }
-        if (options?.canApply && !options.canApply()) {
-          return false;
-        }
-        if (!user) {
-          if (authErr && !isAuthCancellation(authErr)) {
-            void vscode.window.showWarningMessage(
-              "Could not complete GitHub sign-in for Private Dev Tunnels. Run Agent Maestro: Connect Private Dev Tunnel to try again.",
-            );
+          if (!user) {
+            if (authErr && !isAuthCancellation(authErr)) {
+              void vscode.window.showWarningMessage(
+                "Could not complete GitHub sign-in for Private Dev Tunnels. Run Agent Maestro: Connect Private Dev Tunnel to try again.",
+              );
+            }
+            return false;
           }
-          return false;
-        }
-        this.interactiveSignInEpoch += 1;
-        this.clearCache("github");
-        options?.onSignedIn?.();
-        void vscode.window.showInformationMessage(
-          "GitHub Dev Tunnels sign-in is ready. Return to Podium to continue.",
-        );
-        return true;
-      })();
-      this.signInAuthInFlight = run;
+          this.interactiveSignInEpoch += 1;
+          this.clearCache("github");
+          options?.onSignedIn?.();
+          void vscode.window.showInformationMessage(
+            "GitHub Dev Tunnels sign-in is ready. Return to Podium to continue.",
+          );
+          return true;
+        })(),
+      };
+      this.signInAuthInFlight = entry;
       try {
-        await run;
+        await entry.promise;
       } finally {
-        if (this.signInAuthInFlight === run) {
+        if (this.signInAuthInFlight === entry) {
           this.signInAuthInFlight = undefined;
         }
       }

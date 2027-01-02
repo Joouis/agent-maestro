@@ -1389,6 +1389,41 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         finishInteractive(undefined);
         await allowPromise;
         assert.strictEqual(await ensurePromise, "tunnel_sign_in_required");
+
+        // Overlapping forced sign-ins share one OAuth prompt when the first succeeds.
+        let forcedSessionCalls = 0;
+        let finishForced!: (
+          session: { accessToken: string } | undefined,
+        ) => void;
+        const forcedProvider = new VSCodeTunnelProvider(
+          async (interactive) => {
+            if (!interactive) {
+              return undefined;
+            }
+            forcedSessionCalls++;
+            return new Promise<{ accessToken: string } | undefined>(
+              (resolve) => {
+                finishForced = resolve;
+              },
+            );
+          },
+          async () => Response.json({ value: [] }),
+          () => now,
+        );
+        const forced1 = forcedProvider.ensureSignedIn({
+          forceNewSession: true,
+        });
+        const forced2 = forcedProvider.ensureSignedIn({
+          forceNewSession: true,
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        finishForced({ accessToken: "fresh-forced-token" });
+        await Promise.all([forced1, forced2]);
+        assert.strictEqual(
+          forcedSessionCalls,
+          1,
+          "overlapping forced ensureSignedIn calls must share a single OAuth prompt",
+        );
       } finally {
         unsubscribe();
         vscode.window.showInformationMessage = origInfo;
