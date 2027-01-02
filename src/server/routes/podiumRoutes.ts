@@ -435,7 +435,7 @@ const testSavedEndpointRoute = createRoute({
   path: "/endpoints/{id}/test",
   tags: ["Podium"],
   summary:
-    "Re-test a saved remote endpoint using its stored API key, or run a non-mutating Edit probe with optional baseUrl, apiKey, clearApiKey, or reconnectPrivateTunnel overrides",
+    "Re-test a saved remote endpoint using its stored API key, reconnect a private tunnel, or run a non-mutating Edit probe with optional dryRun, baseUrl, apiKey, clearApiKey, or reconnectPrivateTunnel overrides",
   request: {
     params: z.object({ id: z.string().min(1) }),
     body: {
@@ -2782,6 +2782,7 @@ export function registerPodiumRoutes(
         ...(body.reconnectPrivateTunnel !== undefined
           ? { reconnectPrivateTunnel: body.reconnectPrivateTunnel }
           : {}),
+        ...(body.dryRun !== undefined ? { dryRun: body.dryRun } : {}),
         allowSilentTunnelObo,
       });
       return c.json(result, 200);

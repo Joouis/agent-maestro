@@ -4666,3 +4666,203 @@ it("keeps an Antigravity draft editable and focused across global SSE reconnect 
   )) as HTMLTextAreaElement;
   expect(reopenedInput.value).toBe("");
 });
+
+it("wires global tunnel_auth_ready SSE into EndpointsModal to auto-continue waiting Test Connection", async () => {
+  const testSpy = vi
+    .spyOn(api, "testCandidateEndpoint")
+    .mockResolvedValueOnce({
+      ok: false,
+      code: "tunnel_sign_in_required",
+      message: "Sign in or allow Dev Tunnels access in VS Code.",
+      awaitingSignIn: true,
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      node: {
+        nodeId: "remote-node-1",
+        hostname: "paired-mac",
+        version: "3.3.0",
+        platform: "darwin",
+        pathSeparator: "/",
+        protocolVersion: 1,
+        authRequired: true,
+      },
+      latencyMs: 14,
+    });
+
+  const view = await renderLiveConversation();
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Manage remote Agent Maestro endpoints",
+    }),
+  );
+  fireEvent.click(await screen.findByTestId("open-add-endpoint-button"));
+  fireEvent.change(screen.getByLabelText("Endpoint URL"), {
+    target: { value: "https://paired-23333.usw2.devtunnels.ms" },
+  });
+  fireEvent.click(screen.getByTestId("test-endpoint-button"));
+
+  await screen.findByTestId("endpoint-tunnel-auth-waiting");
+  expect(testSpy).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    view.currentGlobal().send("tunnel_auth_ready", { provider: "github" });
+  });
+
+  await waitFor(() => {
+    expect(testSpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("endpoint-test-result").textContent).toMatch(
+      /Connected to paired-mac/i,
+    );
+  });
+  expect(screen.queryByTestId("endpoint-tunnel-auth-waiting")).toBeNull();
+});
+
+it("waits for primary identity verification before reconnect fallback retry and closes EndpointsModal on primary replacement", async () => {
+  const testSpy = vi.spyOn(api, "testCandidateEndpoint").mockResolvedValue({
+    ok: false,
+    code: "tunnel_sign_in_required",
+    message: "Sign in or allow Dev Tunnels access in VS Code.",
+    awaitingSignIn: true,
+  });
+
+  const view = await renderLiveConversation();
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Manage remote Agent Maestro endpoints",
+    }),
+  );
+  fireEvent.click(await screen.findByTestId("open-add-endpoint-button"));
+  fireEvent.change(screen.getByLabelText("Endpoint URL"), {
+    target: { value: "https://paired-23333.usw2.devtunnels.ms" },
+  });
+  fireEvent.click(screen.getByTestId("test-endpoint-button"));
+  await screen.findByTestId("endpoint-tunnel-auth-waiting");
+  expect(testSpy).toHaveBeenCalledTimes(1);
+
+  // Replacement primary reconnect: EndpointsModal closes and no auto-retry is sent to the new primary.
+  await act(async () => {
+    await view.replace("replacement-primary");
+  });
+  expect(screen.queryByTestId("endpoints-modal")).toBeNull();
+  expect(testSpy).toHaveBeenCalledTimes(1);
+
+  // Reopen on the replacement primary, enter waiting state, and reconnect to the SAME primary:
+  // fallback retry fires only after fetchEndpoints confirms the same primary identity.
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Manage remote Agent Maestro endpoints",
+    }),
+  );
+  fireEvent.click(await screen.findByTestId("open-add-endpoint-button"));
+  fireEvent.change(screen.getByLabelText("Endpoint URL"), {
+    target: { value: "https://paired-23333.usw2.devtunnels.ms" },
+  });
+  fireEvent.click(screen.getByTestId("test-endpoint-button"));
+  await screen.findByTestId("endpoint-tunnel-auth-waiting");
+  expect(testSpy).toHaveBeenCalledTimes(2);
+
+  await act(async () => {
+    await view.replace("replacement-primary");
+  });
+  await waitFor(() => {
+    expect(testSpy).toHaveBeenCalledTimes(3);
+  });
+
+  // Direct `tunnel_auth_ready` SSE arriving while reconnect identity probe (`fetchEndpoints`)
+  // is still pending MUST NOT fire against a replacement primary before identity is confirmed.
+  const pendingProbes: Array<
+    (value: Awaited<ReturnType<typeof api.fetchEndpoints>>) => void
+  > = [];
+  const endpointsSpy = vi.spyOn(api, "fetchEndpoints").mockImplementation(
+    () =>
+      new Promise<Awaited<ReturnType<typeof api.fetchEndpoints>>>((resolve) => {
+        pendingProbes.push(resolve);
+      }),
+  );
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      view.currentGlobal().onerror?.();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_600);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+  await act(async () => {
+    view.currentGlobal().onopen?.();
+    view.currentGlobal().send("tunnel_auth_ready", { provider: "github" });
+  });
+  // Still unverified -> must NOT have retried yet.
+  expect(pendingProbes.length).toBeGreaterThanOrEqual(1);
+  expect(testSpy).toHaveBeenCalledTimes(3);
+
+  // Resolving the identity probe with the SAME primary delivers the queued direct
+  // `tunnel_auth_ready` immediately (bypassing the 10s fallback throttle).
+  await act(async () => {
+    for (const resolve of pendingProbes.splice(0)) {
+      resolve({
+        local: {
+          nodeId: "replacement-primary",
+          hostname: "replacement-host",
+          version: "3.3.0",
+          platform: "linux",
+          pathSeparator: "/",
+          protocolVersion: 1,
+          authRequired: true,
+        },
+        endpoints: [],
+        federationAllowed: true,
+      });
+    }
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(testSpy).toHaveBeenCalledTimes(4);
+  });
+
+  // Next reconnect with a DIFFERENT primary: direct `tunnel_auth_ready` arriving while
+  // unverified must NOT fire, and resolving with the new primary closes the modal cleanly.
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      view.currentGlobal().onerror?.();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_600);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+  await act(async () => {
+    view.currentGlobal().onopen?.();
+    view.currentGlobal().send("tunnel_auth_ready", { provider: "github" });
+  });
+  expect(testSpy).toHaveBeenCalledTimes(4);
+
+  await act(async () => {
+    for (const resolve of pendingProbes.splice(0)) {
+      resolve({
+        local: {
+          nodeId: "third-primary",
+          hostname: "third-host",
+          version: "3.3.0",
+          platform: "linux",
+          pathSeparator: "/",
+          protocolVersion: 1,
+          authRequired: true,
+        },
+        endpoints: [],
+        federationAllowed: true,
+      });
+    }
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(screen.queryByTestId("endpoints-modal")).toBeNull();
+  });
+  expect(testSpy).toHaveBeenCalledTimes(4);
+  endpointsSpy.mockRestore();
+});

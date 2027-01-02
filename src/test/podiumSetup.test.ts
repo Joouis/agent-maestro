@@ -941,6 +941,7 @@ suite("Podium setup", () => {
     assert.ok(!html.includes(guideCommands.copy));
     assert.ok(!html.includes(guideCommands.forward));
     assert.ok(html.includes(`command:${guideCommands.qr}`));
+    assert.ok(html.includes(`command:${guideCommands.authorizePrivateTunnel}`));
     assert.match(html, /Private.*HTTP/);
     assert.ok(html.includes(`<code>${expected}</code>`));
     assert.match(html, /default-src 'none'; img-src data:/);

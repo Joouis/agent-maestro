@@ -40,12 +40,30 @@ import { QrScannerOverlay, isCameraQrScanSupported } from "./QrScannerOverlay";
 import { acquireAppRootInert } from "./modalRootInert";
 
 const MAX_MANIFEST_BYTES = 256 * 1024;
+const TUNNEL_AUTH_WAIT_TIMEOUT_MS = 120_000;
+
+function isTransientAutoRetryError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) {
+    return true;
+  }
+  if (
+    err.code === "endpoint_secret_locked" ||
+    err.code === "tunnel_access_unavailable"
+  ) {
+    return false;
+  }
+  return err.status === 429 || err.status >= 500 || err.code === "rate_limited";
+}
 
 export interface EndpointsModalProps {
   open: boolean;
   localNode: PodiumNodeInfo | null;
   endpoints: EndpointPublicView[];
   federationAllowed: boolean;
+  /** Whether the current primary SSE connection has confirmed its node identity. Defaults to true for standalone usage/tests. */
+  primaryVerified?: boolean;
+  /** Monotonic version incremented when the host reports GitHub Dev Tunnel auth ready or on throttled reconnect/visibility resume. */
+  tunnelAuthVersion?: number;
   onClose: () => void;
   onDiscoverTunnels?: (
     signal?: AbortSignal,
@@ -171,10 +189,11 @@ function TunnelHelp({
           </p>
           <p className="mt-1">
             If VS Code on{" "}
-            <strong>{hostname || "the computer serving Podium"}</strong> asks
-            for sign-in or consent, run{" "}
-            <strong>Agent Maestro: Connect Private Dev Tunnel</strong> there
-            once, then retry here.
+            <strong>{hostname || "the computer serving Podium"}</strong> needs
+            one-time consent, click <strong>Allow GitHub Access</strong> in the
+            VS Code notification (check the Notifications bell or Accounts icon)
+            or run <strong>Agent Maestro: Connect Private Dev Tunnel</strong>{" "}
+            there once.
           </p>
         </>
       ) : (
@@ -192,11 +211,90 @@ function TunnelHelp({
   );
 }
 
+function TunnelAuthWaitingCard({
+  hostname,
+  detail,
+  timedOut,
+  retrying,
+  onRetry,
+  onCancel,
+  testId,
+}: {
+  hostname?: string;
+  detail: string;
+  timedOut: boolean;
+  retrying: boolean;
+  onRetry: () => void;
+  onCancel: () => void;
+  testId: string;
+}) {
+  const hostLabel = hostname || "the computer serving Podium";
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid={testId}
+      className="flex flex-col gap-2 rounded-lg border border-amber-200 bg-amber-50/90 px-3 py-2.5 text-xs text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-100"
+    >
+      <div className="flex items-start gap-2">
+        {timedOut && !retrying ? (
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+        ) : (
+          <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-amber-600 dark:text-amber-400" />
+        )}
+        <div className="min-w-0 flex-1 space-y-1">
+          <p className="font-medium">
+            {timedOut && !retrying
+              ? "Still waiting for GitHub access in VS Code"
+              : "Waiting for GitHub access in VS Code"}
+          </p>
+          <p className="leading-relaxed text-amber-900/90 dark:text-amber-200/90">
+            Approve the request in the VS Code window serving Podium (
+            <strong>{hostLabel}</strong>). If you don&apos;t see a popup, check
+            the <strong>Notifications bell</strong> (bottom-right) or{" "}
+            <strong>Accounts</strong> icon (bottom-left) in VS Code.{" "}
+            {timedOut && !retrying
+              ? "Click Retry now once approved, or wait for VS Code to finish signing in."
+              : "This will continue automatically."}
+          </p>
+          {detail && (
+            <p className="text-[11px] leading-relaxed text-amber-800/80 dark:text-amber-300/80">
+              {detail}
+            </p>
+          )}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center justify-end gap-1.5">
+        <button
+          type="button"
+          onClick={onCancel}
+          data-testid={`${testId}-cancel`}
+          className="inline-flex items-center rounded-md border border-amber-300/80 bg-white/80 px-2.5 py-1 text-[11px] font-medium text-amber-900 transition hover:bg-white dark:border-amber-800 dark:bg-amber-950/80 dark:text-amber-200 dark:hover:bg-amber-900/60"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={retrying}
+          onClick={onRetry}
+          data-testid={`${testId}-retry`}
+          className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-amber-500 disabled:opacity-50 dark:bg-amber-600 dark:hover:bg-amber-500"
+        >
+          {retrying && <Loader2 className="h-3 w-3 animate-spin" />}
+          <span>Retry now</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function EndpointsModal({
   open,
   localNode,
   endpoints,
   federationAllowed,
+  primaryVerified = true,
+  tunnelAuthVersion = 0,
   onClose,
   onDiscoverTunnels,
   onExportManifest,
@@ -221,6 +319,7 @@ export function EndpointsModal({
     useState(false);
   const [testResult, setTestResult] = useState<EndpointTestResult | null>(null);
   const [testing, setTesting] = useState(false);
+  const [testWaitTimedOut, setTestWaitTimedOut] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [formErrorCode, setFormErrorCode] = useState<string | undefined>(
@@ -228,6 +327,14 @@ export function EndpointsModal({
   );
   const [listNotice, setListNotice] = useState<string | null>(null);
   const [listError, setListError] = useState<string | null>(null);
+  const [listAuthWait, setListAuthWait] = useState<{
+    endpointId: string;
+    endpointName: string;
+    detail: string;
+    reconnectPrivateTunnel: boolean;
+    startedWithPrivateTunnel: boolean;
+  } | null>(null);
+  const [listWaitTimedOut, setListWaitTimedOut] = useState(false);
   const [busyAction, setBusyAction] = useState<{
     id: string;
     kind: "test" | "reconnect" | "toggle" | "delete";
@@ -235,6 +342,7 @@ export function EndpointsModal({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [discoverOpen, setDiscoverOpen] = useState(false);
   const [discovering, setDiscovering] = useState(false);
+  const [discoverWaitTimedOut, setDiscoverWaitTimedOut] = useState(false);
   const [discoveredTunnels, setDiscoveredTunnels] = useState<
     DiscoveredDevTunnel[] | null
   >(null);
@@ -255,10 +363,41 @@ export function EndpointsModal({
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const testSeqRef = useRef(0);
   const submitSeqRef = useRef(0);
+  const listActionSeqRef = useRef(0);
   const discoverAbortRef = useRef<AbortController | null>(null);
   const discoverSeqRef = useRef(0);
+  const tunnelAuthVersionRef = useRef(tunnelAuthVersion);
+  tunnelAuthVersionRef.current = tunnelAuthVersion;
+  const testAuthWaitVersionRef = useRef(tunnelAuthVersion);
+  const discoverAuthWaitVersionRef = useRef(tunnelAuthVersion);
+  const listAuthWaitVersionRef = useRef(tunnelAuthVersion);
+  const autoRetryTestRef = useRef<(() => void) | null>(null);
+  const autoRetryDiscoverRef = useRef<(() => void) | null>(null);
+  const autoRetryListRef = useRef<(() => void) | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  const isTestWaitingForSignIn = Boolean(
+    testResult && !testResult.ok && testResult.awaitingSignIn,
+  );
+  const isDiscoverWaitingForSignIn = Boolean(
+    discoverOpen &&
+    discoverError?.code === "tunnel_sign_in_required" &&
+    localNode?.authRequired,
+  );
+  const listAuthWaitEndpoint = listAuthWait
+    ? endpoints.find((ep) => ep.id === listAuthWait.endpointId)
+    : undefined;
+  const isListWaitingForSignIn = Boolean(
+    listAuthWait &&
+    listAuthWaitEndpoint &&
+    listAuthWaitEndpoint.enabled &&
+    listAuthWaitEndpoint.status !== "connected" &&
+    !(
+      listAuthWait.startedWithPrivateTunnel &&
+      !listAuthWaitEndpoint.privateTunnel
+    ),
+  );
 
   const resetDiscovery = () => {
     discoverSeqRef.current += 1;
@@ -266,6 +405,7 @@ export function EndpointsModal({
     discoverAbortRef.current = null;
     setDiscoverOpen(false);
     setDiscovering(false);
+    setDiscoverWaitTimedOut(false);
     setDiscoveredTunnels(null);
     setDiscoverError(null);
   };
@@ -285,6 +425,7 @@ export function EndpointsModal({
     setAllowUnauthenticatedRemote(false);
     setPromptUnauthenticatedConfirm(false);
     setTestResult(null);
+    setTestWaitTimedOut(false);
     setFormError(null);
     setFormErrorCode(undefined);
     setTesting(false);
@@ -293,9 +434,12 @@ export function EndpointsModal({
 
   useEffect(() => {
     if (!open) {
+      listActionSeqRef.current += 1;
       resetForm();
       setListNotice(null);
       setListError(null);
+      setListAuthWait(null);
+      setListWaitTimedOut(false);
       setBusyAction(null);
       setManifestBusy(null);
       setConfirmDeleteId(null);
@@ -382,11 +526,112 @@ export function EndpointsModal({
     };
   }, [open]);
 
+  useEffect(() => {
+    if (!open || !isTestWaitingForSignIn) {
+      setTestWaitTimedOut(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setTestWaitTimedOut(true);
+    }, TUNNEL_AUTH_WAIT_TIMEOUT_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [open, isTestWaitingForSignIn]);
+
+  useEffect(() => {
+    if (!open || !isDiscoverWaitingForSignIn) {
+      setDiscoverWaitTimedOut(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDiscoverWaitTimedOut(true);
+    }, TUNNEL_AUTH_WAIT_TIMEOUT_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [open, isDiscoverWaitingForSignIn]);
+
+  useEffect(() => {
+    if (listAuthWait && !isListWaitingForSignIn) {
+      setListAuthWait(null);
+      setListWaitTimedOut(false);
+    }
+  }, [listAuthWait, isListWaitingForSignIn]);
+
+  useEffect(() => {
+    if (!open || !isListWaitingForSignIn) {
+      setListWaitTimedOut(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setListWaitTimedOut(true);
+    }, TUNNEL_AUTH_WAIT_TIMEOUT_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [open, isListWaitingForSignIn]);
+
+  // Auto-continue a waiting Test, Discover, or List Reconnect once the host
+  // signals GitHub Dev Tunnel authorization is ready (or on throttled
+  // reconnect/visibility resume). Consumes each `tunnelAuthVersion` at most
+  // once per waiting request and only while the current Primary is verified.
+  useEffect(() => {
+    if (!open || !federationAllowed || !primaryVerified) {
+      return;
+    }
+    if (mode === "list") {
+      if (
+        isListWaitingForSignIn &&
+        busyAction === null &&
+        tunnelAuthVersion > listAuthWaitVersionRef.current
+      ) {
+        autoRetryListRef.current?.();
+      }
+      return;
+    }
+    if (mode !== "add" && mode !== "edit") {
+      return;
+    }
+    if (
+      isTestWaitingForSignIn &&
+      !testing &&
+      !saving &&
+      tunnelAuthVersion > testAuthWaitVersionRef.current
+    ) {
+      autoRetryTestRef.current?.();
+    }
+    if (
+      isDiscoverWaitingForSignIn &&
+      !discovering &&
+      tunnelAuthVersion > discoverAuthWaitVersionRef.current
+    ) {
+      autoRetryDiscoverRef.current?.();
+    }
+  }, [
+    open,
+    federationAllowed,
+    primaryVerified,
+    mode,
+    isListWaitingForSignIn,
+    isTestWaitingForSignIn,
+    isDiscoverWaitingForSignIn,
+    busyAction,
+    testing,
+    saving,
+    discovering,
+    tunnelAuthVersion,
+  ]);
+
   if (!open) {
     return null;
   }
 
   const startAdd = () => {
+    listActionSeqRef.current += 1;
+    setListAuthWait(null);
+    setListWaitTimedOut(false);
+    setBusyAction(null);
     resetDiscovery();
     setQrScannerOpen(false);
     setMode("add");
@@ -406,6 +651,10 @@ export function EndpointsModal({
   };
 
   const startEdit = (ep: EndpointPublicView) => {
+    listActionSeqRef.current += 1;
+    setListAuthWait(null);
+    setListWaitTimedOut(false);
+    setBusyAction(null);
     resetDiscovery();
     setQrScannerOpen(false);
     setMode("edit");
@@ -424,25 +673,58 @@ export function EndpointsModal({
     setListNotice(null);
   };
 
-  const handleDiscoverTunnels = async () => {
+  const handleCancelDiscoverWait = () => {
+    discoverSeqRef.current += 1;
+    discoverAbortRef.current?.abort();
+    discoverAbortRef.current = null;
+    setDiscovering(false);
+    setDiscoverWaitTimedOut(false);
+    setDiscoverError(null);
+    if (discoveredTunnels === null) {
+      setDiscoverOpen(false);
+    }
+  };
+
+  const handleDiscoverTunnels = async (options?: {
+    isAutoRetry?: boolean;
+    keepWaitingCard?: boolean;
+    preserveWaitingOnThrow?: { message: string; code?: string };
+  }) => {
     if (!onDiscoverTunnels) {
       return;
     }
     const seq = ++discoverSeqRef.current;
+    discoverAuthWaitVersionRef.current = tunnelAuthVersionRef.current;
     discoverAbortRef.current?.abort();
     const ctrl = new AbortController();
     discoverAbortRef.current = ctrl;
     setDiscoverOpen(true);
     setDiscovering(true);
-    setDiscoverError(null);
+    if (!options?.isAutoRetry && !options?.keepWaitingCard) {
+      setDiscoverWaitTimedOut(false);
+      setDiscoverError(null);
+    }
     try {
       const res = await onDiscoverTunnels(ctrl.signal);
       if (discoverSeqRef.current !== seq || ctrl.signal.aborted) {
         return;
       }
+      setDiscoverError(null);
+      setDiscoverWaitTimedOut(false);
       setDiscoveredTunnels(res.tunnels);
     } catch (err) {
       if (discoverSeqRef.current !== seq || ctrl.signal.aborted) {
+        return;
+      }
+      const code = err instanceof ApiError ? err.code : undefined;
+      if (
+        options?.isAutoRetry &&
+        options.preserveWaitingOnThrow &&
+        code !== "tunnel_sign_in_required" &&
+        isTransientAutoRetryError(err)
+      ) {
+        // Keep the calm waiting card on transient auto-retry errors (e.g. offline/429).
+        setDiscoverError(options.preserveWaitingOnThrow);
         return;
       }
       setDiscoveredTunnels(null);
@@ -451,7 +733,7 @@ export function EndpointsModal({
           err instanceof Error
             ? err.message
             : "Could not discover active Dev Tunnels.",
-        code: err instanceof ApiError ? err.code : undefined,
+        code,
       });
     } finally {
       if (discoverSeqRef.current === seq) {
@@ -479,6 +761,12 @@ export function EndpointsModal({
   const handleQrScanned = (scannedUrl: string) => {
     testSeqRef.current += 1;
     setTesting(false);
+    if (
+      isDiscoverWaitingForSignIn ||
+      (discovering && discoveredTunnels === null)
+    ) {
+      handleCancelDiscoverWait();
+    }
     setQrScannerOpen(false);
     setBaseUrl(scannedUrl);
     setFormError(null);
@@ -573,15 +861,23 @@ export function EndpointsModal({
     }
   })();
 
-  const handleTestForm = async () => {
+  const handleTestForm = async (options?: {
+    isAutoRetry?: boolean;
+    keepWaitingCard?: boolean;
+    preserveWaitingOnThrow?: EndpointTestResult;
+  }) => {
     if (testing || invalidLink || !baseUrl.trim()) {
       return;
     }
     const seq = ++testSeqRef.current;
+    testAuthWaitVersionRef.current = tunnelAuthVersionRef.current;
     setTesting(true);
     setFormError(null);
     setFormErrorCode(undefined);
-    setTestResult(null);
+    if (!options?.isAutoRetry && !options?.keepWaitingCard) {
+      setTestWaitTimedOut(false);
+      setTestResult(null);
+    }
     try {
       const trimmedKey = apiKey.trim();
       let result: EndpointTestResult;
@@ -594,6 +890,10 @@ export function EndpointsModal({
         }
         if (reconnectTunnelInEdit) {
           opts.reconnectPrivateTunnel = true;
+          if (!clearApiKey && !trimmedKey) {
+            // Keep Edit-mode reconnect probes strictly non-mutating until Save.
+            opts.dryRun = true;
+          }
         }
         result =
           Object.keys(opts).length > 0
@@ -620,6 +920,7 @@ export function EndpointsModal({
       }
       setTestResult(result);
       if (result.ok) {
+        setTestWaitTimedOut(false);
         if (!name.trim() && result.node.hostname) {
           setName(result.node.hostname);
         }
@@ -633,6 +934,17 @@ export function EndpointsModal({
       if (testSeqRef.current !== seq) {
         return;
       }
+      if (
+        options?.isAutoRetry &&
+        options.preserveWaitingOnThrow &&
+        isTransientAutoRetryError(err)
+      ) {
+        // Keep the waiting card on transient auto-retry errors (e.g. offline/429).
+        setTestResult(options.preserveWaitingOnThrow);
+        return;
+      }
+      setTestResult(null);
+      setTestWaitTimedOut(false);
       setFormError(
         err instanceof Error ? err.message : "Failed to test connection",
       );
@@ -641,6 +953,33 @@ export function EndpointsModal({
         setTesting(false);
       }
     }
+  };
+
+  autoRetryTestRef.current = () => {
+    void handleTestForm({
+      isAutoRetry: true,
+      preserveWaitingOnThrow: testResult ?? undefined,
+    });
+  };
+  autoRetryDiscoverRef.current = () => {
+    void handleDiscoverTunnels({
+      isAutoRetry: true,
+      preserveWaitingOnThrow: discoverError ?? undefined,
+    });
+  };
+
+  const handleCancelTestWait = () => {
+    testSeqRef.current += 1;
+    setTesting(false);
+    setTestWaitTimedOut(false);
+    setTestResult(null);
+  };
+
+  const handleCancelListWait = () => {
+    listActionSeqRef.current += 1;
+    setBusyAction(null);
+    setListAuthWait(null);
+    setListWaitTimedOut(false);
   };
 
   const handleSubmitForm = async (e: React.FormEvent) => {
@@ -656,6 +995,8 @@ export function EndpointsModal({
     }
 
     const seq = ++submitSeqRef.current;
+    const startTestSeq = testSeqRef.current;
+    const startAuthVersion = tunnelAuthVersionRef.current;
     setSaving(true);
     setFormError(null);
     setFormErrorCode(undefined);
@@ -702,6 +1043,36 @@ export function EndpointsModal({
       if (submitSeqRef.current !== seq) {
         return;
       }
+      const editHasPrivateTunnelHandshake =
+        mode === "edit" &&
+        Boolean(editingEndpoint?.privateTunnel) &&
+        (Boolean(apiKey.trim()) || clearApiKey || allowUnauthenticatedRemote);
+      if (
+        err instanceof ApiError &&
+        err.code === "tunnel_sign_in_required" &&
+        localNode?.authRequired &&
+        (mode === "add" ||
+          urlChangedInEdit ||
+          reconnectTunnelInEdit ||
+          editHasPrivateTunnelHandshake)
+      ) {
+        if (testSeqRef.current === startTestSeq) {
+          // Never auto-submit a mutating Save later: hand off to the non-mutating
+          // Test waiting state so Podium verifies automatically once approved,
+          // then the user explicitly clicks Save.
+          testAuthWaitVersionRef.current = startAuthVersion;
+          setTestWaitTimedOut(false);
+          setTestResult({
+            ok: false,
+            code: err.code,
+            message: err.message,
+            awaitingSignIn: true,
+          });
+          setFormError(null);
+          setFormErrorCode(undefined);
+        }
+        return;
+      }
       if (err instanceof ApiError && err.code === "remote_auth_recommended") {
         setPromptUnauthenticatedConfirm(true);
       }
@@ -719,10 +1090,16 @@ export function EndpointsModal({
   const handleTestSaved = async (
     ep: EndpointPublicView,
     options?: TestSavedEndpointInput,
+    retryOpts?: {
+      isAutoRetry?: boolean;
+      keepWaitingCard?: boolean;
+    },
   ) => {
     if (busyAction) {
       return;
     }
+    const seq = ++listActionSeqRef.current;
+    listAuthWaitVersionRef.current = tunnelAuthVersionRef.current;
     setBusyAction({
       id: ep.id,
       kind: options?.reconnectPrivateTunnel ? "reconnect" : "test",
@@ -730,32 +1107,77 @@ export function EndpointsModal({
     setConfirmDeleteId(null);
     setListError(null);
     setListNotice(null);
+    if (!retryOpts?.isAutoRetry && !retryOpts?.keepWaitingCard) {
+      setListAuthWait(null);
+      setListWaitTimedOut(false);
+    }
     try {
       const result = options
         ? await onTestSaved(ep.id, options)
         : await onTestSaved(ep.id);
+      if (listActionSeqRef.current !== seq) {
+        return;
+      }
       if (result.ok) {
+        setListAuthWait(null);
+        setListWaitTimedOut(false);
         setListNotice(
           options?.reconnectPrivateTunnel
             ? `${ep.name}: private tunnel reconnected (${result.latencyMs}ms · v${result.node.version})`
             : `${ep.name}: reachable (${result.latencyMs}ms · v${result.node.version})`,
         );
+      } else if (result.awaitingSignIn) {
+        setListAuthWait({
+          endpointId: ep.id,
+          endpointName: ep.name,
+          detail: result.message,
+          reconnectPrivateTunnel: Boolean(options?.reconnectPrivateTunnel),
+          startedWithPrivateTunnel: Boolean(ep.privateTunnel),
+        });
       } else {
+        setListAuthWait(null);
+        setListWaitTimedOut(false);
         setListError(`${ep.name}: ${result.message}`);
       }
     } catch (err) {
+      if (listActionSeqRef.current !== seq) {
+        return;
+      }
+      if (retryOpts?.isAutoRetry && isTransientAutoRetryError(err)) {
+        return;
+      }
+      setListAuthWait(null);
+      setListWaitTimedOut(false);
       setListError(
         `${ep.name}: ${err instanceof Error ? err.message : "Test failed"}`,
       );
     } finally {
-      setBusyAction(null);
+      if (listActionSeqRef.current === seq) {
+        setBusyAction(null);
+      }
     }
+  };
+
+  autoRetryListRef.current = () => {
+    if (!listAuthWait || !listAuthWaitEndpoint) {
+      return;
+    }
+    void handleTestSaved(
+      listAuthWaitEndpoint,
+      listAuthWait.reconnectPrivateTunnel
+        ? { reconnectPrivateTunnel: true }
+        : undefined,
+      { isAutoRetry: true },
+    );
   };
 
   const handleToggleEnabled = async (ep: EndpointPublicView) => {
     if (busyAction) {
       return;
     }
+    const seq = ++listActionSeqRef.current;
+    setListAuthWait(null);
+    setListWaitTimedOut(false);
     setBusyAction({ id: ep.id, kind: "toggle" });
     setConfirmDeleteId(null);
     setListError(null);
@@ -763,11 +1185,16 @@ export function EndpointsModal({
     try {
       await onUpdateEndpoint(ep.id, { enabled: !ep.enabled });
     } catch (err) {
+      if (listActionSeqRef.current !== seq) {
+        return;
+      }
       setListError(
         err instanceof Error ? err.message : "Failed to update endpoint",
       );
     } finally {
-      setBusyAction(null);
+      if (listActionSeqRef.current === seq) {
+        setBusyAction(null);
+      }
     }
   };
 
@@ -871,23 +1298,34 @@ export function EndpointsModal({
     if (busyAction) {
       return;
     }
+    const seq = ++listActionSeqRef.current;
+    setListAuthWait(null);
+    setListWaitTimedOut(false);
     setBusyAction({ id: ep.id, kind: "delete" });
     setConfirmDeleteId(null);
     setListError(null);
     setListNotice(null);
     try {
       const res = await onDeleteEndpoint(ep.id);
+      if (listActionSeqRef.current !== seq) {
+        return;
+      }
       setListNotice(
         res.warning
           ? `${ep.name} removed (${res.warning})`
           : `Removed "${ep.name}".`,
       );
     } catch (err) {
+      if (listActionSeqRef.current !== seq) {
+        return;
+      }
       setListError(
         err instanceof Error ? err.message : "Failed to remove endpoint",
       );
     } finally {
-      setBusyAction(null);
+      if (listActionSeqRef.current === seq) {
+        setBusyAction(null);
+      }
     }
   };
 
@@ -1020,6 +1458,30 @@ export function EndpointsModal({
               <span className="min-w-0 flex-1 break-words">{listError}</span>
             </div>
           )}
+
+          {federationAllowed &&
+            mode === "list" &&
+            isListWaitingForSignIn &&
+            listAuthWait &&
+            listAuthWaitEndpoint && (
+              <TunnelAuthWaitingCard
+                hostname={localNode?.hostname}
+                detail={`${listAuthWait.endpointName}: ${listAuthWait.detail}`}
+                timedOut={listWaitTimedOut}
+                retrying={busyAction?.id === listAuthWait.endpointId}
+                onRetry={() =>
+                  void handleTestSaved(
+                    listAuthWaitEndpoint,
+                    listAuthWait.reconnectPrivateTunnel
+                      ? { reconnectPrivateTunnel: true }
+                      : undefined,
+                    { keepWaitingCard: true },
+                  )
+                }
+                onCancel={handleCancelListWait}
+                testId="list-tunnel-auth-waiting"
+              />
+            )}
 
           {federationAllowed && mode === "list" && (
             <div className="space-y-2.5">
@@ -1373,6 +1835,12 @@ export function EndpointsModal({
                     onChange={(e) => {
                       testSeqRef.current += 1;
                       setTesting(false);
+                      if (
+                        isDiscoverWaitingForSignIn ||
+                        (discovering && discoveredTunnels === null)
+                      ) {
+                        handleCancelDiscoverWait();
+                      }
                       setBaseUrl(e.target.value);
                       setFormError(null);
                       setFormErrorCode(undefined);
@@ -1424,7 +1892,19 @@ export function EndpointsModal({
                         Hide
                       </button>
                     </div>
-                    {discovering ? (
+                    {isDiscoverWaitingForSignIn ? (
+                      <TunnelAuthWaitingCard
+                        hostname={localNode?.hostname}
+                        detail={discoverError!.message}
+                        timedOut={discoverWaitTimedOut}
+                        retrying={discovering}
+                        onRetry={() =>
+                          void handleDiscoverTunnels({ keepWaitingCard: true })
+                        }
+                        onCancel={handleCancelDiscoverWait}
+                        testId="discover-tunnel-auth-waiting"
+                      />
+                    ) : discovering ? (
                       <div className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         <span>Checking active Dev Tunnels…</span>
@@ -1514,6 +1994,7 @@ export function EndpointsModal({
                       expanded={
                         !!testResult &&
                         !testResult.ok &&
+                        !isTestWaitingForSignIn &&
                         needsTunnelAttention(testResult.code)
                       }
                     />
@@ -1554,6 +2035,9 @@ export function EndpointsModal({
                   onChange={(e) => {
                     testSeqRef.current += 1;
                     setTesting(false);
+                    if (isDiscoverWaitingForSignIn) {
+                      handleCancelDiscoverWait();
+                    }
                     setApiKey(e.target.value);
                     setTestResult(null);
                   }}
@@ -1568,6 +2052,9 @@ export function EndpointsModal({
                       onChange={(e) => {
                         testSeqRef.current += 1;
                         setTesting(false);
+                        if (isDiscoverWaitingForSignIn) {
+                          handleCancelDiscoverWait();
+                        }
                         setClearApiKey(e.target.checked);
                         setTestResult(null);
                         if (e.target.checked) {
@@ -1588,6 +2075,9 @@ export function EndpointsModal({
                       onChange={(e) => {
                         testSeqRef.current += 1;
                         setTesting(false);
+                        if (isDiscoverWaitingForSignIn) {
+                          handleCancelDiscoverWait();
+                        }
                         setReconnectTunnelInEdit(e.target.checked);
                         setTestResult(null);
                       }}
@@ -1618,28 +2108,41 @@ export function EndpointsModal({
                 </label>
               )}
 
-              {testResult && (
-                <div
-                  role={testResult.ok ? "status" : "alert"}
-                  data-testid="endpoint-test-result"
-                  className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs ${
-                    testResult.ok
-                      ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300"
-                      : "border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
-                  }`}
-                >
-                  {testResult.ok ? (
-                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  )}
-                  <span className="min-w-0 flex-1 break-words">
-                    {testResult.ok
-                      ? `Connected to ${testResult.node.hostname} (v${testResult.node.version} · ${testResult.latencyMs}ms)`
-                      : testResult.message}
-                  </span>
-                </div>
-              )}
+              {testResult &&
+                (isTestWaitingForSignIn ? (
+                  <TunnelAuthWaitingCard
+                    hostname={localNode?.hostname}
+                    detail={testResult.ok ? "" : testResult.message}
+                    timedOut={testWaitTimedOut}
+                    retrying={testing}
+                    onRetry={() =>
+                      void handleTestForm({ keepWaitingCard: true })
+                    }
+                    onCancel={handleCancelTestWait}
+                    testId="endpoint-tunnel-auth-waiting"
+                  />
+                ) : (
+                  <div
+                    role={testResult.ok ? "status" : "alert"}
+                    data-testid="endpoint-test-result"
+                    className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs ${
+                      testResult.ok
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300"
+                        : "border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+                    }`}
+                  >
+                    {testResult.ok ? (
+                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="min-w-0 flex-1 break-words">
+                      {testResult.ok
+                        ? `Connected to ${testResult.node.hostname} (v${testResult.node.version} · ${testResult.latencyMs}ms)`
+                        : testResult.message}
+                    </span>
+                  </div>
+                ))}
 
               {formError && (
                 <div

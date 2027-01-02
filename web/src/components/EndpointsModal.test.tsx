@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -8,7 +9,11 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "../api";
-import type { EndpointPublicView, PodiumNodeInfo } from "../types";
+import type {
+  EndpointPublicView,
+  EndpointTestResult,
+  PodiumNodeInfo,
+} from "../types";
 import { EndpointsModal } from "./EndpointsModal";
 
 const jsqrMock = vi.hoisted(() => vi.fn());
@@ -383,7 +388,7 @@ describe("EndpointsModal", () => {
     ).toBeTruthy();
   });
 
-  it("discovers active Dev Tunnels from VS Code account, populates URL, and expands TunnelHelp on sign-in error", async () => {
+  it("discovers active Dev Tunnels from VS Code account, populates URL, and enters waiting card on sign-in required with auto-continue", async () => {
     const onDiscoverTunnels = vi
       .fn()
       .mockResolvedValueOnce({
@@ -413,14 +418,27 @@ describe("EndpointsModal", () => {
           "Sign in or allow Dev Tunnels access in VS Code on the Podium host.",
           "tunnel_sign_in_required",
         ),
-      );
+      )
+      .mockResolvedValueOnce({
+        tunnels: [
+          {
+            origin: "https://devbox-23333.usw2.devtunnels.ms",
+            port: 23333,
+            cluster: "usw2",
+            tunnelId: "devbox",
+            provider: "github" as const,
+            matchesDefaultPort: true,
+          },
+        ],
+      });
 
-    render(
+    const { rerender } = render(
       <EndpointsModal
         open={true}
         localNode={{ ...LOCAL_NODE, authRequired: true }}
         endpoints={[REMOTE_ENDPOINT]}
         federationAllowed={true}
+        tunnelAuthVersion={0}
         onClose={vi.fn()}
         onDiscoverTunnels={onDiscoverTunnels}
         onTestCandidate={vi.fn()}
@@ -447,13 +465,513 @@ describe("EndpointsModal", () => {
       (screen.getByLabelText("Display Name") as HTMLInputElement).value,
     ).toBe("devbox");
 
-    // Refresh triggers sign-in error -> expands TunnelHelp inside discovery panel.
+    // Refresh triggers tunnel_sign_in_required -> calm waiting card (not red error).
     fireEvent.click(screen.getByTestId("discover-tunnels-button"));
-    await screen.findByText(/Sign in or allow Dev Tunnels access/i);
+    const waiting = await screen.findByTestId("discover-tunnel-auth-waiting");
+    expect(waiting.getAttribute("role")).toBe("status");
+    expect(waiting.textContent).toMatch(
+      /Waiting for GitHub access in VS Code/i,
+    );
+    expect(waiting.textContent).toMatch(/Notifications bell/i);
+
+    // Host broadcasts tunnel_auth_ready -> version bump auto-retries Discover and shows tunnels.
+    rerender(
+      <EndpointsModal
+        open={true}
+        localNode={{ ...LOCAL_NODE, authRequired: true }}
+        endpoints={[REMOTE_ENDPOINT]}
+        federationAllowed={true}
+        tunnelAuthVersion={1}
+        onClose={vi.fn()}
+        onDiscoverTunnels={onDiscoverTunnels}
+        onTestCandidate={vi.fn()}
+        onTestSaved={vi.fn()}
+        onCreateEndpoint={vi.fn()}
+        onUpdateEndpoint={vi.fn()}
+        onDeleteEndpoint={vi.fn()}
+      />,
+    );
+    await screen.findByTestId("discovered-tunnel-devbox-23333");
+    expect(screen.queryByTestId("discover-tunnel-auth-waiting")).toBeNull();
+    expect(onDiscoverTunnels).toHaveBeenCalledTimes(3);
+  });
+
+  it("shows waiting card on Test awaitingSignIn, auto-continues once on tunnelAuthVersion bump (including mid-request approval), cancels on URL edit, and never auto-submits Save", async () => {
+    let resolveFirstTest!: (value: EndpointTestResult) => void;
+    const onTestCandidate = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<EndpointTestResult>((resolve) => {
+            resolveFirstTest = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        node: { ...LOCAL_NODE, hostname: "remote-wsl", version: "3.3.0" },
+        latencyMs: 18,
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        code: "tunnel_sign_in_required",
+        message: "Sign in or allow Dev Tunnels access in VS Code.",
+        awaitingSignIn: true,
+      })
+      .mockRejectedValueOnce(new Error("429 rate limited"))
+      .mockResolvedValueOnce({
+        ok: true,
+        node: { ...LOCAL_NODE, hostname: "remote-wsl", version: "3.3.0" },
+        latencyMs: 21,
+      });
+    const onCreateEndpoint = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiError(
+          502,
+          "Sign in or allow Dev Tunnels access in VS Code.",
+          "tunnel_sign_in_required",
+        ),
+      );
+
+    const makeProps = (tunnelAuthVersion: number) => ({
+      open: true,
+      localNode: { ...LOCAL_NODE, authRequired: true },
+      endpoints: [] as EndpointPublicView[],
+      federationAllowed: true,
+      tunnelAuthVersion,
+      onClose: vi.fn(),
+      onTestCandidate,
+      onTestSaved: vi.fn(),
+      onCreateEndpoint,
+      onUpdateEndpoint: vi.fn(),
+      onDeleteEndpoint: vi.fn(),
+    });
+
+    const { rerender } = render(<EndpointsModal {...makeProps(0)} />);
+    fireEvent.click(screen.getByTestId("open-add-endpoint-button"));
+    fireEvent.change(screen.getByLabelText("Endpoint URL"), {
+      target: { value: "https://remote-23333.usw2.devtunnels.ms" },
+    });
+    fireEvent.change(screen.getByLabelText(/Remote Admin API Key/), {
+      target: { value: "remote-key" },
+    });
+
+    // 1) Approval lands mid-request (version bumps 0 -> 1 before first Test resolves):
+    // when Test settles with awaitingSignIn, modal auto-continues immediately without requiring another event.
+    fireEvent.click(screen.getByTestId("test-endpoint-button"));
+    expect(onTestCandidate).toHaveBeenCalledTimes(1);
+    rerender(<EndpointsModal {...makeProps(1)} />);
+    resolveFirstTest({
+      ok: false,
+      code: "tunnel_sign_in_required",
+      message: "Sign in or allow Dev Tunnels access in VS Code.",
+      awaitingSignIn: true,
+    });
+    await waitFor(() => {
+      expect(onTestCandidate).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("endpoint-test-result").textContent).toMatch(
+        /Connected to remote-wsl/i,
+      );
+    });
+    expect(screen.queryByTestId("endpoint-tunnel-auth-waiting")).toBeNull();
+
+    // 2) Test returns awaitingSignIn -> shows calm waiting card (not red error, TunnelHelp collapsed),
+    // transient auto-retry throw keeps waiting card calm, and editing URL cancels wait so next bump does not fire.
+    fireEvent.click(screen.getByTestId("test-endpoint-button"));
+    const waitCard = await screen.findByTestId("endpoint-tunnel-auth-waiting");
+    expect(waitCard.getAttribute("role")).toBe("status");
+    expect(screen.queryByTestId("endpoint-test-result")).toBeNull();
     expect(
-      screen.getAllByText("Private Dev Tunnel access")[0]?.closest("details")
-        ?.open,
+      screen.getByText("Private Dev Tunnel access").closest("details")?.open,
+    ).toBe(false);
+
+    // Auto-retry #4 throws transient error -> keeps waiting card instead of red formError.
+    rerender(<EndpointsModal {...makeProps(2)} />);
+    await waitFor(() => expect(onTestCandidate).toHaveBeenCalledTimes(4));
+    expect(screen.getByTestId("endpoint-tunnel-auth-waiting")).toBeTruthy();
+    expect(screen.queryByTestId("endpoint-form-error")).toBeNull();
+
+    // Editing URL cancels waiting; subsequent version bump must NOT trigger a retry.
+    fireEvent.change(screen.getByLabelText("Endpoint URL"), {
+      target: { value: "https://other-23333.usw2.devtunnels.ms" },
+    });
+    expect(screen.queryByTestId("endpoint-tunnel-auth-waiting")).toBeNull();
+    rerender(<EndpointsModal {...makeProps(3)} />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onTestCandidate).toHaveBeenCalledTimes(4);
+
+    // 3) Save hitting tunnel_sign_in_required hands off to non-mutating Test wait and NEVER auto-submits Save.
+    fireEvent.change(screen.getByLabelText("Display Name"), {
+      target: { value: "Remote WSL" },
+    });
+    fireEvent.click(screen.getByTestId("save-endpoint-button"));
+    await screen.findByTestId("endpoint-tunnel-auth-waiting");
+    expect(screen.queryByTestId("endpoint-form-error")).toBeNull();
+    expect(onCreateEndpoint).toHaveBeenCalledTimes(1);
+
+    // Auth becomes ready -> runs non-mutating Test (#5) and shows Connected; Save count stays 1!
+    rerender(<EndpointsModal {...makeProps(4)} />);
+    await waitFor(() => {
+      expect(onTestCandidate).toHaveBeenCalledTimes(5);
+      expect(screen.getByTestId("endpoint-test-result").textContent).toMatch(
+        /Connected to remote-wsl/i,
+      );
+    });
+    expect(onCreateEndpoint).toHaveBeenCalledTimes(1);
+
+    // 4) Key-only Edit Save on an existing private-tunnel endpoint hitting tunnel_sign_in_required
+    //    hands off to non-mutating Test waiting card and auto-continues Test without auto-saving.
+    const savedPrivate: EndpointPublicView = {
+      ...REMOTE_ENDPOINT,
+      privateTunnel: true,
+    };
+    const onUpdateEndpoint = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiError(
+          502,
+          "Dev Tunnels rejected your VS Code GitHub token.",
+          "tunnel_sign_in_required",
+        ),
+      );
+    const onTestSaved = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      node: { ...LOCAL_NODE, hostname: "macbook-pro", version: "3.3.0" },
+      latencyMs: 17,
+    });
+    const makeEditProps = (tunnelAuthVersion: number) => ({
+      ...makeProps(tunnelAuthVersion),
+      endpoints: [savedPrivate],
+      onUpdateEndpoint,
+      onTestSaved,
+    });
+    rerender(<EndpointsModal {...makeEditProps(4)} />);
+    fireEvent.click(screen.getByText("Cancel"));
+    fireEvent.click(
+      screen.getByRole("button", { name: `Edit ${savedPrivate.name}` }),
+    );
+    fireEvent.change(screen.getByLabelText(/Remote Admin API Key/), {
+      target: { value: "rotated-admin-key" },
+    });
+    fireEvent.click(screen.getByTestId("save-endpoint-button"));
+    await screen.findByTestId("endpoint-tunnel-auth-waiting");
+    expect(screen.queryByTestId("endpoint-form-error")).toBeNull();
+    expect(onUpdateEndpoint).toHaveBeenCalledTimes(1);
+
+    rerender(<EndpointsModal {...makeEditProps(5)} />);
+    await waitFor(() => {
+      expect(onTestSaved).toHaveBeenCalledTimes(1);
+      expect(onTestSaved).toHaveBeenCalledWith(savedPrivate.id, {
+        apiKey: "rotated-admin-key",
+      });
+      expect(screen.getByTestId("endpoint-test-result").textContent).toMatch(
+        /Connected to macbook-pro/i,
+      );
+    });
+    expect(onUpdateEndpoint).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows waiting card on list Reconnect awaitingSignIn, auto-continues on tunnelAuthVersion bump, and supports Cancel", async () => {
+    const onTestSaved = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        code: "tunnel_sign_in_required",
+        message: "Sign in or allow Dev Tunnels access in VS Code.",
+        awaitingSignIn: true,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        node: { ...LOCAL_NODE, hostname: "macbook-pro", version: "3.3.0" },
+        latencyMs: 19,
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        code: "tunnel_sign_in_required",
+        message: "Sign in or allow Dev Tunnels access in VS Code.",
+        awaitingSignIn: true,
+      });
+    const disconnectedTunnel: EndpointPublicView = {
+      ...REMOTE_ENDPOINT,
+      privateTunnel: false,
+      status: "auth_error",
+      lastErrorCode: "tunnel_sign_in_required",
+      lastError: "Sign in or allow Dev Tunnels access in VS Code.",
+    };
+    const makeProps = (tunnelAuthVersion: number) => ({
+      open: true,
+      localNode: { ...LOCAL_NODE, authRequired: true },
+      endpoints: [disconnectedTunnel],
+      federationAllowed: true,
+      tunnelAuthVersion,
+      onClose: vi.fn(),
+      onTestCandidate: vi.fn(),
+      onTestSaved,
+      onCreateEndpoint: vi.fn(),
+      onUpdateEndpoint: vi.fn(),
+      onDeleteEndpoint: vi.fn(),
+    });
+    const { rerender } = render(<EndpointsModal {...makeProps(0)} />);
+    fireEvent.click(
+      screen.getByTestId(`reconnect-tunnel-${disconnectedTunnel.id}`),
+    );
+    const waitCard = await screen.findByTestId("list-tunnel-auth-waiting");
+    expect(waitCard.getAttribute("role")).toBe("status");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(onTestSaved).toHaveBeenCalledTimes(1);
+
+    // Host signals tunnel_auth_ready -> auto-retries Reconnect and shows success notice.
+    rerender(<EndpointsModal {...makeProps(1)} />);
+    await waitFor(() => {
+      expect(onTestSaved).toHaveBeenCalledTimes(2);
+      expect(onTestSaved).toHaveBeenNthCalledWith(2, disconnectedTunnel.id, {
+        reconnectPrivateTunnel: true,
+      });
+      expect(
+        screen.getByText(/MacBook Pro: private tunnel reconnected/i),
+      ).toBeTruthy();
+    });
+    expect(screen.queryByTestId("list-tunnel-auth-waiting")).toBeNull();
+
+    // Cancel dismisses the list waiting card and prevents subsequent auto-retries.
+    fireEvent.click(
+      screen.getByTestId(`reconnect-tunnel-${disconnectedTunnel.id}`),
+    );
+    await screen.findByTestId("list-tunnel-auth-waiting");
+    fireEvent.click(screen.getByTestId("list-tunnel-auth-waiting-cancel"));
+    expect(screen.queryByTestId("list-tunnel-auth-waiting")).toBeNull();
+    rerender(<EndpointsModal {...makeProps(2)} />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onTestSaved).toHaveBeenCalledTimes(3);
+
+    // Explicit Disconnect (privateTunnel: true -> false) while waiting must cancel pending
+    // auto-retry so approval never silently re-persists a revoked grant.
+    const existingPrivateTunnel: EndpointPublicView = {
+      ...REMOTE_ENDPOINT,
+      privateTunnel: true,
+      status: "auth_error",
+      lastErrorCode: "tunnel_sign_in_required",
+      lastError: "Sign in or allow Dev Tunnels access in VS Code.",
+    };
+    onTestSaved.mockResolvedValueOnce({
+      ok: false,
+      code: "tunnel_sign_in_required",
+      message: "Sign in or allow Dev Tunnels access in VS Code.",
+      awaitingSignIn: true,
+    });
+    rerender(
+      <EndpointsModal {...makeProps(2)} endpoints={[existingPrivateTunnel]} />,
+    );
+    fireEvent.click(
+      screen.getByTestId(`reconnect-tunnel-${existingPrivateTunnel.id}`),
+    );
+    await screen.findByTestId("list-tunnel-auth-waiting");
+    expect(onTestSaved).toHaveBeenCalledTimes(4);
+
+    rerender(
+      <EndpointsModal
+        {...makeProps(3)}
+        endpoints={[
+          {
+            ...existingPrivateTunnel,
+            privateTunnel: false,
+            status: "connecting",
+          },
+        ]}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId("list-tunnel-auth-waiting")).toBeNull();
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onTestSaved).toHaveBeenCalledTimes(4);
+  });
+
+  it("handles Edit-mode dryRun Save handoff, permanent 404 auto-retry errors, Retry now stability, Discover Cancel/edit cancellation, and 120s timeout", async () => {
+    const disconnectedTunnel: EndpointPublicView = {
+      ...REMOTE_ENDPOINT,
+      privateTunnel: false,
+      status: "auth_error",
+      lastErrorCode: "tunnel_auth_required",
+      lastError: "Sign in to Dev Tunnels on the Podium host.",
+    };
+    const onUpdateEndpoint = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiError(
+          502,
+          "Sign in or allow Dev Tunnels access in VS Code.",
+          "tunnel_sign_in_required",
+        ),
+      );
+    let resolveManualRetry!: (value: EndpointTestResult) => void;
+    const onTestSaved = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        node: { ...LOCAL_NODE, hostname: "macbook-pro", version: "3.3.0" },
+        latencyMs: 12,
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        code: "tunnel_sign_in_required",
+        message: "Sign in or allow Dev Tunnels access in VS Code.",
+        awaitingSignIn: true,
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise<EndpointTestResult>((resolve) => {
+            resolveManualRetry = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(
+        new ApiError(404, "Endpoint not found", "endpoint_not_found"),
+      );
+    const onDiscoverTunnels = vi
+      .fn()
+      .mockRejectedValue(
+        new ApiError(
+          502,
+          "Sign in or allow Dev Tunnels access in VS Code.",
+          "tunnel_sign_in_required",
+        ),
+      );
+
+    const makeProps = (tunnelAuthVersion: number) => ({
+      open: true,
+      localNode: { ...LOCAL_NODE, authRequired: true },
+      endpoints: [disconnectedTunnel],
+      federationAllowed: true,
+      tunnelAuthVersion,
+      onClose: vi.fn(),
+      onDiscoverTunnels,
+      onTestCandidate: vi.fn(),
+      onTestSaved,
+      onCreateEndpoint: vi.fn(),
+      onUpdateEndpoint,
+      onDeleteEndpoint: vi.fn(),
+    });
+
+    const { rerender, unmount } = render(<EndpointsModal {...makeProps(0)} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit MacBook Pro" }));
+    fireEvent.click(screen.getByTestId("edit-reconnect-tunnel-checkbox"));
+
+    // 1) Save hitting tunnel_sign_in_required hands off to non-mutating dryRun Test wait;
+    //    auto-continue calls onTestSaved with { reconnectPrivateTunnel: true, dryRun: true } and never re-calls Save.
+    fireEvent.click(screen.getByTestId("save-endpoint-button"));
+    await screen.findByTestId("endpoint-tunnel-auth-waiting");
+    expect(onUpdateEndpoint).toHaveBeenCalledTimes(1);
+
+    rerender(<EndpointsModal {...makeProps(1)} />);
+    await waitFor(() => {
+      expect(onTestSaved).toHaveBeenCalledWith(disconnectedTunnel.id, {
+        reconnectPrivateTunnel: true,
+        dryRun: true,
+      });
+      expect(screen.getByTestId("endpoint-test-result").textContent).toMatch(
+        /Connected to macbook-pro/i,
+      );
+    });
+    expect(onUpdateEndpoint).toHaveBeenCalledTimes(1);
+
+    // 2) Manual Retry now keeps waiting card mounted with disabled Retry button;
+    //    permanent 404 on subsequent auto-retry exits waiting card and surfaces endpoint-form-error.
+    fireEvent.click(screen.getByTestId("test-endpoint-button"));
+    await screen.findByTestId("endpoint-tunnel-auth-waiting");
+    fireEvent.click(screen.getByTestId("endpoint-tunnel-auth-waiting-retry"));
+    expect(screen.getByTestId("endpoint-tunnel-auth-waiting")).toBeTruthy();
+    expect(
+      (
+        screen.getByTestId(
+          "endpoint-tunnel-auth-waiting-retry",
+        ) as HTMLButtonElement
+      ).disabled,
     ).toBe(true);
+    resolveManualRetry({
+      ok: false,
+      code: "tunnel_sign_in_required",
+      message: "Sign in or allow Dev Tunnels access in VS Code.",
+      awaitingSignIn: true,
+    });
+    await waitFor(() => {
+      expect(
+        (
+          screen.getByTestId(
+            "endpoint-tunnel-auth-waiting-retry",
+          ) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false);
+    });
+
+    rerender(<EndpointsModal {...makeProps(2)} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("endpoint-form-error").textContent).toMatch(
+        /Endpoint not found/i,
+      );
+    });
+    expect(screen.queryByTestId("endpoint-tunnel-auth-waiting")).toBeNull();
+
+    // 3) Discover waiting Cancel closes empty panel; editing URL also cancels pending Discover wait.
+    fireEvent.click(screen.getByTestId("discover-tunnels-button"));
+    await screen.findByTestId("discover-tunnel-auth-waiting");
+    fireEvent.click(screen.getByTestId("discover-tunnel-auth-waiting-cancel"));
+    expect(screen.queryByTestId("discovered-tunnels-panel")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("discover-tunnels-button"));
+    await screen.findByTestId("discover-tunnel-auth-waiting");
+    const discoverCallsBeforeEdit = onDiscoverTunnels.mock.calls.length;
+    fireEvent.change(screen.getByLabelText("Endpoint URL"), {
+      target: { value: "https://edited-23333.usw2.devtunnels.ms" },
+    });
+    expect(screen.queryByTestId("discovered-tunnels-panel")).toBeNull();
+    rerender(<EndpointsModal {...makeProps(3)} />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onDiscoverTunnels).toHaveBeenCalledTimes(discoverCallsBeforeEdit);
+    unmount();
+
+    // 4) 120s timeout transitions the waiting card heading to "Still waiting".
+    vi.useFakeTimers();
+    try {
+      const timeoutTestCandidate = vi.fn().mockResolvedValue({
+        ok: false,
+        code: "tunnel_sign_in_required",
+        message: "Sign in or allow Dev Tunnels access in VS Code.",
+        awaitingSignIn: true,
+      });
+      render(
+        <EndpointsModal
+          open={true}
+          localNode={{ ...LOCAL_NODE, authRequired: true }}
+          endpoints={[]}
+          federationAllowed={true}
+          onClose={vi.fn()}
+          onTestCandidate={timeoutTestCandidate}
+          onTestSaved={vi.fn()}
+          onCreateEndpoint={vi.fn()}
+          onUpdateEndpoint={vi.fn()}
+          onDeleteEndpoint={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("open-add-endpoint-button"));
+      fireEvent.change(screen.getByLabelText("Endpoint URL"), {
+        target: { value: "https://slow-23333.usw2.devtunnels.ms" },
+      });
+      fireEvent.click(screen.getByTestId("test-endpoint-button"));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(
+        screen.getByTestId("endpoint-tunnel-auth-waiting").textContent,
+      ).toMatch(/Waiting for GitHub access in VS Code/i);
+      await act(async () => {
+        vi.advanceTimersByTime(120_000);
+      });
+      expect(
+        screen.getByTestId("endpoint-tunnel-auth-waiting").textContent,
+      ).toMatch(/Still waiting for GitHub access in VS Code/i);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("tests rotated Private Dev Tunnel URL in Edit mode via onTestSaved({ baseUrl }) and requires key for non-tunnel URL change", async () => {

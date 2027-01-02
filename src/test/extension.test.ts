@@ -39,6 +39,7 @@ suite("Extension Test Suite", () => {
         "agent-maestro.getProxyServerStatus",
         "agent-maestro.openPodiumOnPhone",
         "agent-maestro.connectPrivateDevTunnel",
+        "agent-maestro.authorizePrivateDevTunnel",
         "agent-maestro.disconnectPrivateDevTunnel",
         "agent-maestro.exportFleetBundle",
         "agent-maestro.importFleetBundle",

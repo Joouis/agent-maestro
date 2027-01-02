@@ -452,6 +452,18 @@ export function App() {
     null,
   );
   const [endpointsModalOpen, setEndpointsModalOpen] = useState(false);
+  const [tunnelAuthVersion, setTunnelAuthVersion] = useState(0);
+  const lastTunnelAuthFallbackAtRef = useRef(0);
+  const pendingTunnelAuthFallbackRef = useRef(false);
+  const pendingTunnelAuthReadyRef = useRef(false);
+  const bumpTunnelAuthFallback = useCallback(() => {
+    const now = Date.now();
+    if (now - lastTunnelAuthFallbackAtRef.current < 10_000) {
+      return;
+    }
+    lastTunnelAuthFallbackAtRef.current = now;
+    setTunnelAuthVersion((n) => n + 1);
+  }, []);
   const [peerStreamError, setPeerStreamError] = useState<{
     sessionId: string;
     code: string;
@@ -556,6 +568,8 @@ export function App() {
   const [identityAttempt, refreshIdentity] = useState(0);
   const [verifiedHosts, verifyHosts] = useState<EndpointsListResponse>();
   const verifiedPrimary = verifiedHosts?.local.nodeId;
+  const verifiedPrimaryRef = useRef<string | undefined>(verifiedPrimary);
+  verifiedPrimaryRef.current = verifiedPrimary;
   const peerKey = JSON.stringify(
     endpoints.map((e) => [e.id, e.nodeId, e.enabled]).sort(),
   );
@@ -571,7 +585,10 @@ export function App() {
       authResetVersionRef.current++;
       endpointScope.current++;
       pendingForkRef.current = null;
+      pendingTunnelAuthFallbackRef.current = false;
+      pendingTunnelAuthReadyRef.current = false;
       removedSessionReasonsRef.current.clear();
+      setEndpointsModalOpen(false);
       setForkDialog(null);
       setDeleteDialog(null);
       setForkFallbackError(null);
@@ -593,6 +610,7 @@ export function App() {
       setSessionTaskSnapshot(null);
       setChildStack([]);
       if (verifiedPrimary !== localNode.nodeId) {
+        verifiedPrimaryRef.current = undefined;
         verifyHosts(undefined);
         refreshIdentity((n) => n + 1);
       }
@@ -855,7 +873,10 @@ export function App() {
         if (authEpoch.current === epoch) {
           if (!status.authenticated) {
             pendingForkRef.current = null;
+            pendingTunnelAuthFallbackRef.current = false;
+            pendingTunnelAuthReadyRef.current = false;
             removedSessionReasonsRef.current.clear();
+            setEndpointsModalOpen(false);
             setForkDialog(null);
             setDeleteDialog(null);
             setForkFallbackError(null);
@@ -866,6 +887,7 @@ export function App() {
             connectionVersion.current++;
             authResetVersionRef.current++;
             drafts.clear();
+            verifiedPrimaryRef.current = undefined;
             verifyHosts(undefined);
           }
           setAuthStatus(status);
@@ -904,7 +926,10 @@ export function App() {
       setAuthStatus(null);
       drafts.clear();
       pendingForkRef.current = null;
+      pendingTunnelAuthFallbackRef.current = false;
+      pendingTunnelAuthReadyRef.current = false;
       removedSessionReasonsRef.current.clear();
+      setEndpointsModalOpen(false);
       setForkDialog(null);
       setDeleteDialog(null);
       setForkFallbackError(null);
@@ -914,6 +939,7 @@ export function App() {
       activityMemory.current.clear();
       connectionVersion.current++;
       authResetVersionRef.current++;
+      verifiedPrimaryRef.current = undefined;
       verifyHosts(undefined);
       refreshIdentity((n) => n + 1);
       void checkAuth();
@@ -1452,6 +1478,7 @@ export function App() {
   // Recreate both subscriptions, keeping the transcript cursor and draft receipts.
   const refreshLiveSession = useCallback(() => {
     connectionVersion.current++;
+    verifiedPrimaryRef.current = undefined;
     verifyHosts(undefined);
     setGlobalConn("reconnecting");
     setLiveRetryNonce((n) => n + 1);
@@ -1465,6 +1492,7 @@ export function App() {
       setLiveRetryNonce(0);
       setNewChatView("closed");
       setRestoredDraft(null);
+      verifiedPrimaryRef.current = undefined;
       verifyHosts(undefined);
       setGlobalConn("offline");
       lastSettingsRef.current = null;
@@ -1491,11 +1519,18 @@ export function App() {
       source.onopen = () => {
         if (!closed) {
           connectionVersion.current++;
+          verifiedPrimaryRef.current = undefined;
           verifyHosts(undefined);
           refreshIdentity((n) => n + 1);
           setGlobalConn("connected");
           reloadPins((n) => n + 1);
-          if (hasConnectedOnce || liveRetryNonce > 0) void loadInitialData();
+          if (hasConnectedOnce || liveRetryNonce > 0) {
+            void loadInitialData();
+            // Defer fallback retry until the identity probe verifies this stream
+            // still belongs to the same Primary (avoiding auto-retries against a
+            // replacement host after port handoff).
+            pendingTunnelAuthFallbackRef.current = true;
+          }
           void checkForUpdate();
           hasConnectedOnce = true;
         }
@@ -1753,6 +1788,20 @@ export function App() {
         }
       };
 
+      const handleTunnelAuthReady = () => {
+        if (closed) {
+          return;
+        }
+        if (
+          verifiedPrimaryRef.current &&
+          verifiedPrimaryRef.current === currentPrimary.current
+        ) {
+          setTunnelAuthVersion((n) => n + 1);
+        } else {
+          pendingTunnelAuthReadyRef.current = true;
+        }
+      };
+
       source.addEventListener("pins_changed", () => {
         if (!closed) reloadPins((n) => n + 1);
       });
@@ -1774,6 +1823,10 @@ export function App() {
         "endpoint_removed",
         handleEndpointRemoved as EventListener,
       );
+      source.addEventListener(
+        "tunnel_auth_ready",
+        handleTunnelAuthReady as EventListener,
+      );
 
       source.onerror = () => {
         if (closed) {
@@ -1781,6 +1834,7 @@ export function App() {
         }
         // Do not release drafts to a new connection until its own node is known.
         envRefreshEpochRef.current++;
+        verifiedPrimaryRef.current = undefined;
         verifyHosts(undefined);
         connectionVersion.current++;
         hasConnectedOnce = true;
@@ -1829,12 +1883,46 @@ export function App() {
     const valid = () =>
       !ctrl.signal.aborted && version === connectionVersion.current;
     const probe = async () => {
+      const originalEndpoints = new Map(
+        endpointsRef.current.map((ep) => [ep.id, ep]),
+      );
       try {
         const hosts = await fetchEndpoints(ctrl.signal);
         if (valid()) {
+          const samePrimary =
+            !currentPrimary.current ||
+            currentPrimary.current === hosts.local.nodeId;
           setLocalNode(hosts.local);
+          setEndpoints((live) =>
+            samePrimary
+              ? mergeEndpointSnapshot(
+                  originalEndpoints,
+                  live,
+                  hosts.endpoints,
+                  deletedEndpointsRef.current,
+                )
+              : hosts.endpoints.filter(
+                  (ep) => !deletedEndpointsRef.current.has(ep.id),
+                ),
+          );
           setEndpointAccess(hosts);
+          verifiedPrimaryRef.current = hosts.local.nodeId;
           verifyHosts(hosts);
+          if (
+            pendingTunnelAuthReadyRef.current ||
+            pendingTunnelAuthFallbackRef.current
+          ) {
+            const directReady = pendingTunnelAuthReadyRef.current;
+            pendingTunnelAuthReadyRef.current = false;
+            pendingTunnelAuthFallbackRef.current = false;
+            if (samePrimary) {
+              if (directReady) {
+                setTunnelAuthVersion((n) => n + 1);
+              } else {
+                bumpTunnelAuthFallback();
+              }
+            }
+          }
         }
       } catch (err) {
         if (!valid()) return;
@@ -1847,7 +1935,14 @@ export function App() {
       ctrl.abort();
       window.clearTimeout(retry);
     };
-  }, [isAuthorized, globalConn, identityAttempt, peerKey, checkAuth]);
+  }, [
+    isAuthorized,
+    globalConn,
+    identityAttempt,
+    peerKey,
+    checkAuth,
+    bumpTunnelAuthFallback,
+  ]);
 
   const sessionsRef = useRef<UnifiedSession[]>(sessions);
   sessionsRef.current = sessions;
@@ -4255,6 +4350,7 @@ export function App() {
   useEffect(() => {
     if (!isAuthorized) {
       pendingVisibilityWakeRef.current = false;
+      pendingTunnelAuthFallbackRef.current = false;
       return;
     }
     const wakeIfOffline = () => {
@@ -4263,20 +4359,36 @@ export function App() {
       }
       if (document.visibilityState !== "visible") {
         pendingVisibilityWakeRef.current = false;
+        pendingTunnelAuthFallbackRef.current = false;
         return;
       }
       if (globalConnRef.current !== "connected") {
         pendingVisibilityWakeRef.current = true;
+        pendingTunnelAuthFallbackRef.current = true;
         return;
       }
       pendingVisibilityWakeRef.current = false;
+      pendingTunnelAuthFallbackRef.current = false;
       triggerThrottledWake(false);
+      if (
+        verifiedPrimaryRef.current &&
+        verifiedPrimaryRef.current === currentPrimary.current
+      ) {
+        bumpTunnelAuthFallback();
+      } else {
+        pendingTunnelAuthFallbackRef.current = true;
+      }
     };
     document.addEventListener("visibilitychange", wakeIfOffline);
     return () => {
       document.removeEventListener("visibilitychange", wakeIfOffline);
     };
-  }, [isAuthorized, triggerThrottledWake]);
+  }, [
+    isAuthorized,
+    verifiedPrimary,
+    triggerThrottledWake,
+    bumpTunnelAuthFallback,
+  ]);
 
   useEffect(() => {
     if (
@@ -5862,11 +5974,13 @@ export function App() {
         apiKey?: string;
         clearApiKey?: boolean;
         reconnectPrivateTunnel?: boolean;
+        dryRun?: boolean;
       },
     ) => {
       const scope = endpointScope.current;
       const result = await testSavedEndpoint(endpointId, options);
       const isNonMutatingEditProbe =
+        Boolean(options?.dryRun) ||
         options?.baseUrl !== undefined ||
         options?.apiKey !== undefined ||
         Boolean(options?.clearApiKey);
@@ -6600,6 +6714,11 @@ export function App() {
             localNode={localNode}
             endpoints={endpoints}
             federationAllowed={endpointAccess.federationAllowed}
+            primaryVerified={
+              Boolean(verifiedPrimary) &&
+              verifiedPrimary === currentPrimary.current
+            }
+            tunnelAuthVersion={tunnelAuthVersion}
             onClose={() => setEndpointsModalOpen(false)}
             onDiscoverTunnels={discoverDevTunnels}
             onExportManifest={handleExportFleetManifest}
