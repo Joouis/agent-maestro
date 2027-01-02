@@ -145,7 +145,7 @@ function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
     nativeId,
     title: overrides.title ?? "SUPER SECRET REPO /etc/passwd",
     cwd: overrides.cwd ?? "/secret/workspace/path",
-    source: "cli",
+    source: overrides.source ?? "cli",
     controlMode: "managed",
     status: overrides.status ?? "running",
     capabilities: {
@@ -162,6 +162,7 @@ function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
     },
     createdAt: "2026-12-12T00:00:00.000Z",
     updatedAt: overrides.updatedAt ?? "2026-12-12T00:01:00.000Z",
+    ...(overrides.lineage ? { lineage: overrides.lineage } : {}),
     ...(overrides.pendingInteractions
       ? { pendingInteractions: overrides.pendingInteractions }
       : {}),
@@ -2144,6 +2145,773 @@ suite("NotificationManager & Podium Notifications API", () => {
     } finally {
       proxy.getNotificationManager().stop();
       hub.dispose();
+    }
+  });
+
+  test("defaults turnComplete to true and normalizes legacy approval/error=false on load and patch while preserving turnComplete=false", async () => {
+    const secrets = createMockSecretStorage();
+    const ctx = createMockContext(tmpDir, secrets);
+    const { hub, emitDelta } = createControllableHub();
+    const ep = createFakeEndpointManager();
+    const keys: ApiKeys = {
+      admin: { status: "set", value: "admin-secret-0123456789" },
+      llm: { status: "unset" },
+    };
+    const delivered: PodiumPushPayload[] = [];
+    const client = createClientKeys();
+
+    const mgr1 = new NotificationManager({
+      context: ctx,
+      port: 34015,
+      storageDir: tmpDir,
+      endpointManager: ep.manager,
+      getApiKeys: () => keys,
+      sendPushFn: async (req) => {
+        const plain = decryptWebPushPayload(
+          req.body,
+          client.privateKey,
+          client.auth,
+        );
+        delivered.push(JSON.parse(plain.toString("utf8")) as PodiumPushPayload);
+        return { status: 201, headers: {} };
+      },
+    });
+    await mgr1.start(hub);
+
+    // Default enrollment has turnComplete: true (plus approval/error: true).
+    const { subscription: created } = await mgr1.upsertSubscription(
+      {
+        endpoint: "https://fcm.googleapis.com/fcm/send/default-prefs-test",
+        keys: { p256dh: client.p256dh, auth: client.authB64 },
+      },
+      mgr1.authGeneration,
+    );
+    assert.deepStrictEqual(created.preferences, {
+      approval: true,
+      error: true,
+      turnComplete: true,
+      muted: false,
+    });
+
+    // PATCH trying to set approval: false / error: false still normalizes them to true,
+    // while allowing turnComplete: false to stick.
+    const patched = await mgr1.updateSubscription(
+      created.id,
+      { preferences: { approval: false, error: false, turnComplete: false } },
+      mgr1.authGeneration,
+    );
+    assert.deepStrictEqual(patched.preferences, {
+      approval: true,
+      error: true,
+      turnComplete: false,
+      muted: false,
+    });
+    mgr1.stop();
+
+    // Simulate legacy on-disk metadata with approval: false, error: false, turnComplete: false
+    const metaPath = path.join(tmpDir, "podium-push-subs-34015.json");
+    const rawDisk = JSON.parse(await fs.readFile(metaPath, "utf8")) as {
+      v: 1;
+      subscriptions: Array<{
+        preferences: {
+          approval: boolean;
+          error: boolean;
+          turnComplete: boolean;
+          muted: boolean;
+        };
+      }>;
+    };
+    rawDisk.subscriptions[0].preferences = {
+      approval: false,
+      error: false,
+      turnComplete: false,
+      muted: false,
+    };
+    await fs.writeFile(metaPath, JSON.stringify(rawDisk, null, 2), "utf8");
+
+    // Reload on fresh NotificationManager: approval/error normalized to true, turnComplete stays false
+    const mgr2 = new NotificationManager({
+      context: ctx,
+      port: 34015,
+      storageDir: tmpDir,
+      endpointManager: ep.manager,
+      getApiKeys: () => keys,
+      sendPushFn: async (req) => {
+        const plain = decryptWebPushPayload(
+          req.body,
+          client.privateKey,
+          client.auth,
+        );
+        delivered.push(JSON.parse(plain.toString("utf8")) as PodiumPushPayload);
+        return { status: 201, headers: {} };
+      },
+    });
+    await mgr2.start(hub);
+    try {
+      const cfg = await mgr2.getConfig();
+      assert.deepStrictEqual(cfg.subscriptions[0]?.preferences, {
+        approval: true,
+        error: true,
+        turnComplete: false,
+        muted: false,
+      });
+
+      // Verify approval push is actually delivered (and Away Mode responder can activate after test push)
+      await waitFor(() => ep.getBgClients() === 1);
+      await new Promise((r) => setTimeout(r, 30));
+      const testRes = await mgr2.sendTestNotification(created.id);
+      assert.strictEqual(testRes.ok, true);
+      assert.strictEqual(mgr2.hasActiveApprovalPushSubscriber(), true);
+
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:legacy-norm",
+        session: makeSession({
+          id: "codex:legacy-norm",
+          nativeId: "legacy-norm",
+          status: "waiting_approval",
+          pendingInteractions: [
+            {
+              requestId: "req-norm",
+              sessionId: "codex:legacy-norm",
+              ts: "2026-12-12T00:02:00.000Z",
+              kind: "command_approval",
+              title: "echo ok",
+            },
+          ],
+        }),
+      });
+      // Running -> idle should NOT notify because legacy turnComplete: false was preserved
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:legacy-norm",
+        session: makeSession({
+          id: "codex:legacy-norm",
+          nativeId: "legacy-norm",
+          status: "running",
+        }),
+      });
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:legacy-norm",
+        session: makeSession({
+          id: "codex:legacy-norm",
+          nativeId: "legacy-norm",
+          status: "idle",
+        }),
+      });
+      await waitFor(() => delivered.some((p) => p.kind === "approval"));
+      await new Promise((r) => setTimeout(r, 40));
+      assert.strictEqual(
+        delivered.some((p) => p.kind === "turn_complete"),
+        false,
+      );
+    } finally {
+      mgr2.stop();
+    }
+  });
+
+  test("filters subagent and programmatic sessions from all notification kinds while keeping parent bubbled subagent approvals", async () => {
+    const secrets = createMockSecretStorage();
+    const ctx = createMockContext(tmpDir, secrets);
+    const { hub, emitDelta } = createControllableHub();
+    const ep = createFakeEndpointManager();
+    const keys: ApiKeys = {
+      admin: { status: "set", value: "admin-secret-0123456789" },
+      llm: { status: "unset" },
+    };
+    const delivered: PodiumPushPayload[] = [];
+    const client = createClientKeys();
+
+    const mgr = new NotificationManager({
+      context: ctx,
+      port: 34016,
+      storageDir: tmpDir,
+      endpointManager: ep.manager,
+      getApiKeys: () => keys,
+      waitingTurnCompleteDebounceMs: 25,
+      sendPushFn: async (req) => {
+        const plain = decryptWebPushPayload(
+          req.body,
+          client.privateKey,
+          client.auth,
+        );
+        delivered.push(JSON.parse(plain.toString("utf8")) as PodiumPushPayload);
+        return { status: 201, headers: {} };
+      },
+    });
+    await mgr.start(hub);
+    try {
+      await mgr.upsertSubscription(
+        {
+          endpoint: "https://fcm.googleapis.com/fcm/send/filter-test",
+          keys: { p256dh: client.p256dh, auth: client.authB64 },
+        },
+        mgr.authGeneration,
+      );
+      await waitFor(() => ep.getBgClients() === 1);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const excludedCases: UnifiedSession[] = [
+        makeSession({
+          id: "codex:sub-child",
+          nativeId: "sub-child",
+          source: "cli",
+          lineage: { relation: "subagent", parentSessionId: "codex:parent-1" },
+          status: "waiting_approval",
+          pendingInteractions: [
+            {
+              requestId: "sub-req",
+              sessionId: "codex:sub-child",
+              ts: "2026-12-12T00:02:00.000Z",
+              kind: "command_approval",
+              title: "sub cmd",
+            },
+          ],
+        }),
+        makeSession({
+          id: "codex:exec-run",
+          nativeId: "exec-run",
+          source: "exec",
+          status: "running",
+        }),
+        makeSession({
+          id: "claude:sdk-run",
+          agentId: "claude",
+          nativeId: "sdk-run",
+          source: "sdk-cli",
+          status: "error",
+          lastError: "SDK crashed",
+        }),
+        makeSession({
+          id: "claude:sdk-raw",
+          agentId: "claude",
+          nativeId: "sdk-raw",
+          source: "sdk",
+          status: "waiting_question",
+          pendingInteractions: [
+            {
+              requestId: "sdk-q",
+              sessionId: "claude:sdk-raw",
+              ts: "2026-12-12T00:02:00.000Z",
+              kind: "user_input",
+              title: "sdk question",
+            },
+          ],
+        }),
+      ];
+
+      for (const s of excludedCases) {
+        emitDelta({ type: "session_upsert", sessionId: s.id, session: s });
+      }
+      // Transition exec-run running -> idle and remove it with a crash reason
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:exec-run",
+        session: makeSession({
+          id: "codex:exec-run",
+          nativeId: "exec-run",
+          source: "exec",
+          status: "idle",
+        }),
+      });
+      emitDelta({
+        type: "session_removed",
+        sessionId: "codex:exec-run",
+        reason: "exec exited non-zero",
+      });
+
+      // Remote first seed with liveRequestKeys and bufferedRemovedErrors for excluded
+      // sessions must stay silent, and reconnect bufferedRemovedErrors for previously
+      // tracked excluded sessions must also stay silent (processed before eviction).
+      ep.emit({
+        event: "endpoint_sessions_sync",
+        data: {
+          endpointId: "ep12345678",
+          sessions: [
+            makeSession({
+              id: "ep:ep12345678:claude:remote-sdk",
+              agentId: "claude",
+              nativeId: "remote-sdk",
+              endpointId: "ep12345678",
+              source: "sdk",
+              status: "waiting_approval",
+              pendingInteractions: [
+                {
+                  requestId: "remote-sdk-req",
+                  sessionId: "ep:ep12345678:claude:remote-sdk",
+                  ts: "2026-12-12T00:02:00.000Z",
+                  kind: "command_approval",
+                  title: "remote sdk",
+                },
+              ],
+            }),
+          ],
+          liveRequestKeys: ["ep:ep12345678:claude:remote-sdk:remote-sdk-req"],
+          bufferedRemovedErrors: [
+            {
+              sessionId: "ep:ep12345678:codex:remote-sub-seed",
+              reason: "seed subagent crash",
+              excluded: true,
+            },
+          ],
+        },
+      });
+      // Reconnect sync drops `remote-sdk` from `sessions` and reports it in
+      // `bufferedRemovedErrors` (even without `excluded` flag on the wire,
+      // previously tracked `prev.excluded` must suppress it).
+      ep.emit({
+        event: "endpoint_sessions_sync",
+        data: {
+          endpointId: "ep12345678",
+          sessions: [],
+          bufferedRemovedErrors: [
+            {
+              sessionId: "ep:ep12345678:claude:remote-sdk",
+              reason: "remote sdk crashed while reconnecting",
+            },
+            {
+              sessionId: "ep:ep12345678:codex:remote-exec-new",
+              reason: "exec crashed while disconnected",
+              excluded: true,
+            },
+          ],
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 80));
+      assert.strictEqual(
+        delivered.length,
+        0,
+        "subagent and programmatic sessions must emit zero notifications",
+      );
+
+      // Parent session with a bubbled child-origin approval MUST still alert for the approval,
+      // and when that child approval clears on an already-idle parent, MUST NOT emit turn_complete.
+      const childApproval = {
+        requestId: "child-bubbled-1",
+        sessionId: "codex:parent-1",
+        ts: "2026-12-12T00:03:00.000Z",
+        kind: "command_approval" as const,
+        title: "child cmd",
+        origin: { taskId: "sub-1", label: "Worker" },
+      };
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:parent-1",
+        session: makeSession({
+          id: "codex:parent-1",
+          nativeId: "parent-1",
+          source: "cli",
+          status: "idle",
+          pendingInteractions: [childApproval],
+        }),
+      });
+      await waitFor(() => delivered.length >= 1);
+      assert.strictEqual(delivered[0].kind, "approval");
+      assert.strictEqual(delivered[0].sessionId, "codex:parent-1");
+
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:parent-1",
+        session: makeSession({
+          id: "codex:parent-1",
+          nativeId: "parent-1",
+          source: "cli",
+          status: "idle",
+          pendingInteractions: [],
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.strictEqual(
+        delivered.length,
+        1,
+        "clearing a child-origin approval on an idle parent must not trigger turn_complete",
+      );
+
+      // Parent running -> idle MUST still emit immediate turn_complete even while
+      // a child-origin approval remains pending on the parent row.
+      const childApproval2 = {
+        ...childApproval,
+        requestId: "child-bubbled-2",
+      };
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:parent-2",
+        session: makeSession({
+          id: "codex:parent-2",
+          nativeId: "parent-2",
+          source: "cli",
+          status: "running",
+          pendingInteractions: [childApproval2],
+        }),
+      });
+      await waitFor(() => delivered.length >= 2);
+      assert.strictEqual(delivered[1].kind, "approval");
+
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:parent-2",
+        session: makeSession({
+          id: "codex:parent-2",
+          nativeId: "parent-2",
+          source: "cli",
+          status: "idle",
+          pendingInteractions: [childApproval2],
+        }),
+      });
+      await waitFor(() => delivered.length >= 3);
+      assert.strictEqual(delivered[2].kind, "turn_complete");
+      assert.strictEqual(delivered[2].sessionId, "codex:parent-2");
+    } finally {
+      mgr.stop();
+    }
+  });
+
+  test("debounces foreground waiting_* -> idle turn_complete, cancels on bounce, and suppresses turn_complete when error fires", async () => {
+    const secrets = createMockSecretStorage();
+    const ctx = createMockContext(tmpDir, secrets);
+    const { hub, emitDelta } = createControllableHub();
+    const ep = createFakeEndpointManager();
+    const keys: ApiKeys = {
+      admin: { status: "set", value: "admin-secret-0123456789" },
+      llm: { status: "unset" },
+    };
+    const delivered: PodiumPushPayload[] = [];
+    const client = createClientKeys();
+
+    const mgr = new NotificationManager({
+      context: ctx,
+      port: 34017,
+      storageDir: tmpDir,
+      endpointManager: ep.manager,
+      getApiKeys: () => keys,
+      cooldownMs: 0,
+      waitingTurnCompleteDebounceMs: 60,
+      sendPushFn: async (req) => {
+        const plain = decryptWebPushPayload(
+          req.body,
+          client.privateKey,
+          client.auth,
+        );
+        delivered.push(JSON.parse(plain.toString("utf8")) as PodiumPushPayload);
+        return { status: 201, headers: {} };
+      },
+    });
+    await mgr.start(hub);
+    try {
+      await mgr.upsertSubscription(
+        {
+          endpoint: "https://fcm.googleapis.com/fcm/send/debounce-test",
+          keys: { p256dh: client.p256dh, auth: client.authB64 },
+        },
+        mgr.authGeneration,
+      );
+      await waitFor(() => ep.getBgClients() === 1);
+      await new Promise((r) => setTimeout(r, 30));
+
+      // 1. Direct waiting_approval -> idle settles after debounce and emits turn_complete
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:wait-idle",
+        session: makeSession({
+          id: "codex:wait-idle",
+          nativeId: "wait-idle",
+          status: "waiting_approval",
+          pendingInteractions: [
+            {
+              requestId: "wait-req-1",
+              sessionId: "codex:wait-idle",
+              ts: "2026-12-12T00:01:00.000Z",
+              kind: "command_approval",
+              title: "ls",
+            },
+          ],
+        }),
+      });
+      await waitFor(() => delivered.length >= 1);
+      assert.strictEqual(delivered[0].kind, "approval");
+
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:wait-idle",
+        session: makeSession({
+          id: "codex:wait-idle",
+          nativeId: "wait-idle",
+          status: "idle",
+          pendingInteractions: [],
+        }),
+      });
+      // Before debounce elapses, no turn_complete yet
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(delivered.length, 1);
+      // After debounce elapses, turn_complete arrives
+      await waitFor(() => delivered.length >= 2);
+      assert.strictEqual(delivered[1].kind, "turn_complete");
+      assert.strictEqual(delivered[1].sessionId, "codex:wait-idle");
+
+      // 2. waiting_question -> idle -> running bounce cancels debounce (no premature turn_complete)
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:wait-bounce",
+        session: makeSession({
+          id: "codex:wait-bounce",
+          nativeId: "wait-bounce",
+          status: "waiting_question",
+          pendingInteractions: [
+            {
+              requestId: "q-bounce",
+              sessionId: "codex:wait-bounce",
+              ts: "2026-12-12T00:02:00.000Z",
+              kind: "user_input",
+              title: "choose",
+            },
+          ],
+        }),
+      });
+      await waitFor(() => delivered.length >= 3);
+      assert.strictEqual(delivered[2].kind, "question");
+
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:wait-bounce",
+        session: makeSession({
+          id: "codex:wait-bounce",
+          nativeId: "wait-bounce",
+          status: "idle",
+          pendingInteractions: [],
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:wait-bounce",
+        session: makeSession({
+          id: "codex:wait-bounce",
+          nativeId: "wait-bounce",
+          status: "running",
+          pendingInteractions: [],
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      assert.strictEqual(
+        delivered.length,
+        3,
+        "bouncing idle -> running within debounce window must cancel waiting_* -> idle turn_complete",
+      );
+
+      // 3. Error + running -> idle on the same upsert emits ONLY error (never double-buzzes turn_complete)
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:err-mutex",
+        session: makeSession({
+          id: "codex:err-mutex",
+          nativeId: "err-mutex",
+          status: "running",
+        }),
+      });
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:err-mutex",
+        session: makeSession({
+          id: "codex:err-mutex",
+          nativeId: "err-mutex",
+          status: "idle",
+          lastError: "Upstream model failure",
+        }),
+      });
+      await waitFor(() => delivered.length >= 4);
+      await new Promise((r) => setTimeout(r, 90));
+      assert.strictEqual(delivered.length, 4);
+      assert.strictEqual(delivered[3].kind, "error");
+      assert.strictEqual(delivered[3].sessionId, "codex:err-mutex");
+
+      // 4. Debounce cancellation on session_removed, endpoint disable, and mgr.stop()
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:wait-removed",
+        session: makeSession({
+          id: "codex:wait-removed",
+          nativeId: "wait-removed",
+          status: "waiting_approval",
+          pendingInteractions: [
+            {
+              requestId: "wr-1",
+              sessionId: "codex:wait-removed",
+              ts: "2026-12-12T00:03:00.000Z",
+              kind: "command_approval",
+              title: "rm",
+            },
+          ],
+        }),
+      });
+      await waitFor(() => delivered.length >= 5);
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:wait-removed",
+        session: makeSession({
+          id: "codex:wait-removed",
+          nativeId: "wait-removed",
+          status: "idle",
+          pendingInteractions: [],
+        }),
+      });
+      emitDelta({
+        type: "session_removed",
+        sessionId: "codex:wait-removed",
+      });
+
+      // Remote waiting_approval -> idle followed by transient peer disconnect (`connecting`)
+      // must cancel pending debounce while keeping trackedSessions intact for reconnect.
+      ep.emit({
+        event: "endpoint_sessions_sync",
+        data: {
+          endpointId: "ep12345678",
+          sessions: [
+            makeSession({
+              id: "ep:ep12345678:codex:r-drop",
+              nativeId: "r-drop",
+              endpointId: "ep12345678",
+              status: "waiting_approval",
+              pendingInteractions: [
+                {
+                  requestId: "rd-1",
+                  sessionId: "ep:ep12345678:codex:r-drop",
+                  ts: "2026-12-12T00:03:00.000Z",
+                  kind: "command_approval",
+                  title: "remote drop",
+                },
+              ],
+            }),
+          ],
+        },
+      });
+      ep.emit({
+        event: "session_upsert",
+        data: {
+          type: "session_upsert",
+          sessionId: "ep:ep12345678:codex:r-drop",
+          session: makeSession({
+            id: "ep:ep12345678:codex:r-drop",
+            nativeId: "r-drop",
+            endpointId: "ep12345678",
+            status: "idle",
+            pendingInteractions: [],
+          }),
+        },
+      });
+      ep.emit({
+        event: "endpoint_status",
+        data: { endpointId: "ep12345678", status: "connecting" },
+      });
+      // Wait past the 60ms debounce BEFORE reconnecting to prove `connecting`
+      // itself cancelled `r-drop`'s pending timer (not the later reconnect sync).
+      await new Promise((r) => setTimeout(r, 100));
+      assert.strictEqual(
+        delivered.length,
+        5,
+        "peer disconnect (`connecting`) must itself cancel pending waiting_* -> idle debounce timers",
+      );
+
+      // Remote waiting_approval -> idle followed by endpoint disable must cancel debounce
+      ep.emit({
+        event: "endpoint_status",
+        data: { endpointId: "ep12345678", status: "connected" },
+      });
+      ep.emit({
+        event: "endpoint_sessions_sync",
+        data: {
+          endpointId: "ep12345678",
+          sessions: [
+            makeSession({
+              id: "ep:ep12345678:codex:r-wait",
+              nativeId: "r-wait",
+              endpointId: "ep12345678",
+              status: "waiting_approval",
+              pendingInteractions: [
+                {
+                  requestId: "rw-1",
+                  sessionId: "ep:ep12345678:codex:r-wait",
+                  ts: "2026-12-12T00:03:00.000Z",
+                  kind: "command_approval",
+                  title: "remote cmd",
+                },
+              ],
+            }),
+          ],
+        },
+      });
+      ep.emit({
+        event: "session_upsert",
+        data: {
+          type: "session_upsert",
+          sessionId: "ep:ep12345678:codex:r-wait",
+          session: makeSession({
+            id: "ep:ep12345678:codex:r-wait",
+            nativeId: "r-wait",
+            endpointId: "ep12345678",
+            status: "idle",
+            pendingInteractions: [],
+          }),
+        },
+      });
+      ep.emit({
+        event: "endpoint_status",
+        data: { endpointId: "ep12345678", status: "disabled" },
+      });
+
+      await new Promise((r) => setTimeout(r, 100));
+      // `connecting` cancelled `r-drop`'s pending debounce while keeping the
+      // endpoint seeded, so the reconnect sync delivered `r-wait`'s new `rw-1`
+      // approval (6th push), and `disabled` cancelled `r-wait`'s debounce (no turn_complete).
+      assert.strictEqual(delivered.length, 6);
+      assert.strictEqual(delivered[5].kind, "approval");
+      assert.strictEqual(delivered[5].sessionId, "ep:ep12345678:codex:r-wait");
+      assert.strictEqual(
+        delivered.filter((p) => p.kind === "turn_complete").length,
+        1,
+        "session_removed, peer disconnect, and endpoint disable must cancel pending waiting_* -> idle debounce timers",
+      );
+
+      // Pending timer cancelled cleanly by mgr.stop()
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:wait-stop",
+        session: makeSession({
+          id: "codex:wait-stop",
+          nativeId: "wait-stop",
+          status: "waiting_approval",
+          pendingInteractions: [
+            {
+              requestId: "ws-1",
+              sessionId: "codex:wait-stop",
+              ts: "2026-12-12T00:04:00.000Z",
+              kind: "command_approval",
+              title: "stop cmd",
+            },
+          ],
+        }),
+      });
+      await waitFor(() => delivered.length >= 7);
+      emitDelta({
+        type: "session_upsert",
+        sessionId: "codex:wait-stop",
+        session: makeSession({
+          id: "codex:wait-stop",
+          nativeId: "wait-stop",
+          status: "idle",
+          pendingInteractions: [],
+        }),
+      });
+      mgr.stop();
+      await new Promise((r) => setTimeout(r, 100));
+      assert.strictEqual(
+        delivered.length,
+        7,
+        "mgr.stop() must cancel pending turn_complete debounce timers",
+      );
+    } finally {
+      mgr.stop();
     }
   });
 });

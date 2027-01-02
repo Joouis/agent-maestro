@@ -6,6 +6,7 @@ import { z } from "zod";
 import {
   SUBAGENT_LIST_LIMIT,
   isConfirmedSubagentSession,
+  isNotificationExcludedSession,
   isTurnOpener,
   reboundTaskSnapshotToByteCeiling,
 } from "../../agents/backgroundTasks";
@@ -7607,6 +7608,7 @@ export class EndpointManager {
       const bufferedRemovedErrors: Array<{
         sessionId: string;
         reason: string;
+        excluded?: boolean;
       }> = [];
       for (const deletedId of state.syncDeletedIds) {
         merged.delete(deletedId);
@@ -7614,6 +7616,7 @@ export class EndpointManager {
       }
       for (const item of state.syncBuffer) {
         if (item.delta.type === "session_removed") {
+          const removedRow = merged.get(item.delta.sessionId);
           merged.delete(item.delta.sessionId);
           if (item.delta.deleted === true) {
             bufferedDeletedIdSet.add(item.delta.sessionId);
@@ -7622,6 +7625,9 @@ export class EndpointManager {
             bufferedRemovedErrors.push({
               sessionId: item.delta.sessionId,
               reason: item.delta.reason,
+              ...(isNotificationExcludedSession(removedRow)
+                ? { excluded: true }
+                : {}),
             });
           }
         } else if (item.delta.session) {

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { PushSubscriptionPublicView } from "../types";
 import {
+  BROWSER_FALLBACK_PREFS_KEY,
   DEFAULT_NOTIFICATION_PREFERENCES,
   arrayBufferToBase64Url,
   base64UrlToUint8Array,
@@ -10,6 +11,7 @@ import {
   deriveNotificationBellStatus,
   isPushSubscriptionHealthyAndActive,
   isSafePodiumSessionId,
+  readBrowserFallbackPrefs,
 } from "./notifications";
 
 function makeSub(
@@ -156,5 +158,41 @@ describe("notifications client utilities", () => {
         permission: "granted",
       }),
     ).toBe("active");
+  });
+
+  it("defaults turnComplete to true and normalizes legacy approval/error=false in readBrowserFallbackPrefs", () => {
+    window.localStorage.removeItem(BROWSER_FALLBACK_PREFS_KEY);
+    expect(DEFAULT_NOTIFICATION_PREFERENCES).toEqual({
+      approval: true,
+      error: true,
+      turnComplete: true,
+      muted: false,
+    });
+    expect(readBrowserFallbackPrefs()).toEqual({
+      approval: true,
+      error: true,
+      turnComplete: true,
+      muted: false,
+    });
+
+    window.localStorage.setItem(
+      BROWSER_FALLBACK_PREFS_KEY,
+      JSON.stringify({
+        approval: false,
+        error: false,
+        turnComplete: false,
+        muted: true,
+      }),
+    );
+    try {
+      expect(readBrowserFallbackPrefs()).toEqual({
+        approval: true,
+        error: true,
+        turnComplete: false,
+        muted: true,
+      });
+    } finally {
+      window.localStorage.removeItem(BROWSER_FALLBACK_PREFS_KEY);
+    }
   });
 });

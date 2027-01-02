@@ -15,6 +15,7 @@ import {
   SessionTaskProjectionStore,
   activitySummariesEqual,
   deriveSessionActivitySummary,
+  isNotificationExcludedSession,
   isTurnOpener,
   sanitizeTaskId,
   truncateTaskMultiline,
@@ -677,6 +678,7 @@ interface LockInfo {
 interface ExternalOwnerInfo {
   pid: number;
   status?: string;
+  entrypoint?: string;
   crossOs: boolean;
 }
 
@@ -3315,6 +3317,13 @@ export class ClaudeDriver implements AgentDriver {
       activityKey: string;
     }
   >();
+  /** Timestamp (ms) when a Podium-held external hook settled via an explicit Podium decision, keeping recency alive if the transcript was idle >2m during the wait. */
+  private readonly hookSettledAtBySession = new Map<string, number>();
+  /** Suppressed transcript `AskUserQuestion` call IDs already answered via an external Podium hook, cleared once JSONL resolves or recency expires. */
+  private readonly answeredHookQuestionBySession = new Map<
+    string,
+    { callId?: string; settledAt: number }
+  >();
   private readonly crashedSessions = new Map<string, string>();
   private readonly configChains = new Map<string, Promise<unknown>>();
   private readonly activeConfigUpdates = new Map<
@@ -5326,9 +5335,12 @@ export class ClaudeDriver implements AgentDriver {
       }
 
       const status = asString(rec?.status);
+      const entrypoint = asString(rec?.entrypoint)?.trim() || undefined;
       const existing = owners.get(sessionId);
       if (!existing || status === "busy") {
-        owners.set(sessionId, { pid, status, crossOs });
+        owners.set(sessionId, { pid, status, entrypoint, crossOs });
+      } else if (!existing.entrypoint && entrypoint) {
+        existing.entrypoint = entrypoint;
       }
     }
 
@@ -5548,6 +5560,18 @@ export class ClaudeDriver implements AgentDriver {
       : hasHookPending
         ? "attached"
         : "discovered";
+    let hookSettledAt = this.hookSettledAtBySession.get(base.nativeId);
+    if (
+      hookSettledAt !== undefined &&
+      (lastTurnSignal === "idle" ||
+        mtimeMs >= hookSettledAt ||
+        this.now() - hookSettledAt >= RUNNING_RECENCY_MS)
+    ) {
+      this.hookSettledAtBySession.delete(base.nativeId);
+      hookSettledAt = undefined;
+    }
+    const effectiveMtimeMs =
+      hookSettledAt !== undefined ? Math.max(mtimeMs, hookSettledAt) : mtimeMs;
     let status: SessionStatus = runtime
       ? runtime.status
       : this.crashedSessions.has(base.nativeId)
@@ -5555,12 +5579,35 @@ export class ClaudeDriver implements AgentDriver {
         : inferDiscoveredClaudeStatus(
             externalOwner,
             lastTurnSignal,
-            mtimeMs,
+            effectiveMtimeMs,
             this.now(),
           );
 
+    let answeredQuestion = this.answeredHookQuestionBySession.get(
+      base.nativeId,
+    );
+    if (
+      answeredQuestion &&
+      (lastTurnSignal === "idle" ||
+        !base.observedRequestId ||
+        (answeredQuestion.callId
+          ? base.observedRequestId !== answeredQuestion.callId
+          : mtimeMs > answeredQuestion.settledAt) ||
+        this.now() - answeredQuestion.settledAt >= RUNNING_RECENCY_MS)
+    ) {
+      this.answeredHookQuestionBySession.delete(base.nativeId);
+      answeredQuestion = undefined;
+    }
+    const suppressObservedQuestion =
+      answeredQuestion !== undefined &&
+      (!answeredQuestion.callId ||
+        answeredQuestion.callId === base.observedRequestId);
+
     const observedRequestId =
-      !runtime && !foregroundPending.length && status === "running"
+      !runtime &&
+      !foregroundPending.length &&
+      status === "running" &&
+      !suppressObservedQuestion
         ? base.observedRequestId
         : undefined;
     if (
@@ -8918,19 +8965,24 @@ export class ClaudeDriver implements AgentDriver {
 
       let baselineSeq = 0;
       const preExistingResultCallIds = new Set<string>();
+      let excludedByDiscovery = false;
 
       if (filePath) {
         const existed = this.activeTails.has(sessionId);
         const active = await this.ensureActiveTail(sessionId);
+        let readOk = false;
         if (active) {
           openedNewTail = !existed;
           // Bring the tail current BEFORE capturing baseline so unread
           // prior-turn `turn_duration` / `tool_result` entries (or concurrent
           // pendingActiveTails reads) cannot mis-dismiss this prompt.
-          await this.pollActiveTail(
+          readOk = await this.pollActiveTail(
             active,
             this.viewedNativeIds.has(sessionId),
           );
+          if (readOk && isNotificationExcludedSession(active.session)) {
+            excludedByDiscovery = true;
+          }
           baselineSeq = active.events.at(-1)?.seq ?? 0;
           for (const ev of active.events) {
             if (ev.type === "tool_result") {
@@ -8938,9 +8990,37 @@ export class ClaudeDriver implements AgentDriver {
             }
           }
         }
+        if (!excludedByDiscovery) {
+          const cachedMeta = this.metaCache.get(filePath)?.session;
+          if (isNotificationExcludedSession(cachedMeta)) {
+            excludedByDiscovery = true;
+          } else if (!readOk && !cachedMeta && !admission.cancelled) {
+            // Bounded head/tail metadata scan recovers `entrypoint` / `isSidechain`
+            // even when full tailing fails (e.g. `JsonlTailLimitError`) on a cold cache.
+            const indexed = await this.indexFileMetadata(filePath);
+            if (isNotificationExcludedSession(indexed?.session)) {
+              excludedByDiscovery = true;
+            }
+          }
+        }
+      }
+      if (!excludedByDiscovery && !admission.cancelled) {
+        const owners = await this.scanExternalSessionOwners();
+        const ownerEntrypoint = owners.get(sessionId)?.entrypoint;
+        if (
+          ownerEntrypoint &&
+          isNotificationExcludedSession({
+            source: normalizeSource(ownerEntrypoint),
+          })
+        ) {
+          excludedByDiscovery = true;
+        }
       }
 
       // 4. Post-await TOCTOU re-check before promoting into pendingInteractions.
+      // Also pass through programmatic (`sdk`/`sdk-cli`/`exec`) and confirmed
+      // subagent sessions whose alerts Podium intentionally filters out so
+      // Away Mode never stalls a non-interactive caller waiting on an approval.
       removeAdmission();
       const remainingMs = deadlineAtMs - this.now();
       if (
@@ -8951,7 +9031,8 @@ export class ClaudeDriver implements AgentDriver {
         admission.authSecretGeneration !== this.getHookSecretGenerationFn() ||
         !this.isAwayModeActiveFn() ||
         this.runtimes.has(sessionId) ||
-        this.spawningRuntimes.has(sessionId)
+        this.spawningRuntimes.has(sessionId) ||
+        excludedByDiscovery
       ) {
         admission.cancelled = true;
         clearTimeout(admission.deadlineTimer);
@@ -9115,6 +9196,24 @@ export class ClaudeDriver implements AgentDriver {
             }
           }
           this.emitInteractionResolved(sessionId, requestId, outcome);
+          if (decision !== null) {
+            // Keep transcript recency alive briefly after an explicit Podium
+            // decision so a prompt answered >2m after the last JSONL write does
+            // not briefly flash `idle` while the approved tool starts running.
+            const settledNow = this.now();
+            this.hookSettledAtBySession.set(sessionId, settledNow);
+            if (entry.toolName === "AskUserQuestion") {
+              this.answeredHookQuestionBySession.set(sessionId, {
+                callId: entry.matchedCallId,
+                settledAt: settledNow,
+              });
+            }
+          } else {
+            this.hookSettledAtBySession.delete(sessionId);
+            if (entry.toolName === "AskUserQuestion") {
+              this.answeredHookQuestionBySession.delete(sessionId);
+            }
+          }
           finishOuter(decision);
 
           // If this was the final pending hook on the session, clean up
@@ -9125,6 +9224,8 @@ export class ClaudeDriver implements AgentDriver {
               this.activeTails.has(sessionId) || this.idToPath.has(sessionId);
             if (hasTransient && !hasFile) {
               this.transientSessions.delete(sessionId);
+              this.hookSettledAtBySession.delete(sessionId);
+              this.answeredHookQuestionBySession.delete(sessionId);
               this.lastEmittedState.delete(sessionId);
               this.onSessionCb?.({
                 type: "session_removed",
@@ -10150,6 +10251,8 @@ export class ClaudeDriver implements AgentDriver {
     this.viewedNativeIds.delete(nativeId);
     this.createdSessions.delete(nativeId);
     this.transientSessions.delete(nativeId);
+    this.hookSettledAtBySession.delete(nativeId);
+    this.answeredHookQuestionBySession.delete(nativeId);
     this.lastEmittedState.delete(nativeId);
     this.crashedSessions.delete(nativeId);
     this.pendingConfigOverrides.delete(nativeId);
@@ -10286,6 +10389,8 @@ export class ClaudeDriver implements AgentDriver {
     this.spawningRuntimes.clear();
     this.pendingInteractions.clear();
     this.transientSessions.clear();
+    this.hookSettledAtBySession.clear();
+    this.answeredHookQuestionBySession.clear();
     this.createdSessions.clear();
     this.activeTails.clear();
     this.pendingActiveTails.clear();
@@ -12537,6 +12642,18 @@ export class ClaudeDriver implements AgentDriver {
       (entry): entry is PendingHookInteractionEntry => entry.source === "hook",
     );
     if (hookEntries.length === 0) {
+      return;
+    }
+
+    // If late transcript discovery reveals a programmatic (`sdk`/`sdk-cli`/`exec`)
+    // or confirmed subagent session, pass all held hooks through immediately so
+    // non-interactive callers are never stalled for the full hold timeout.
+    if (isNotificationExcludedSession(state.session)) {
+      for (const entry of hookEntries) {
+        entry.settle(null, "expired");
+      }
+      this.hookSettledAtBySession.delete(state.nativeId);
+      this.answeredHookQuestionBySession.delete(state.nativeId);
       return;
     }
 

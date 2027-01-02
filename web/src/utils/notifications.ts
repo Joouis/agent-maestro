@@ -1,8 +1,22 @@
-import type {
-  AgentId,
-  NotificationPreferences,
-  PushSubscriptionPublicView,
+import { isProgrammaticSource } from "../agentMeta";
+import {
+  type AgentId,
+  type NotificationPreferences,
+  type PushSubscriptionPublicView,
+  type UnifiedSession,
+  isConfirmedSubagentSession,
 } from "../types";
+
+export function isNotificationExcludedSession(
+  session: Pick<UnifiedSession, "lineage" | "source"> | undefined,
+): boolean {
+  if (!session) {
+    return false;
+  }
+  return (
+    isConfirmedSubagentSession(session) || isProgrammaticSource(session.source)
+  );
+}
 
 export const PUSH_SUBSCRIPTION_ID_KEY = "podium.pushSubscriptionId";
 export const PUSH_LAST_SYNCED_ENDPOINT_KEY = "podium.pushLastSyncedEndpoint";
@@ -13,7 +27,7 @@ export const BROWSER_FALLBACK_PREFS_KEY = "podium.browserFallbackPrefs";
 export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
   approval: true,
   error: true,
-  turnComplete: false,
+  turnComplete: true,
   muted: false,
 };
 
@@ -489,14 +503,10 @@ export function readBrowserFallbackPrefs(): NotificationPreferences {
     }
     const parsed = JSON.parse(raw) as Partial<NotificationPreferences>;
     return {
-      approval:
-        typeof parsed.approval === "boolean"
-          ? parsed.approval
-          : DEFAULT_NOTIFICATION_PREFERENCES.approval,
-      error:
-        typeof parsed.error === "boolean"
-          ? parsed.error
-          : DEFAULT_NOTIFICATION_PREFERENCES.error,
+      // Approvals/questions and session errors are always active when unmuted;
+      // normalize legacy stored `false` values so hidden toggles cannot strand a tab.
+      approval: true,
+      error: true,
       turnComplete:
         typeof parsed.turnComplete === "boolean"
           ? parsed.turnComplete

@@ -893,7 +893,11 @@ export interface EndpointSessionsSyncEvent {
    * from `syncBuffer` during snapshot sync so NotificationManager never loses them.
    * Stripped before serializing browser SSE frames.
    */
-  bufferedRemovedErrors?: Array<{ sessionId: string; reason: string }>;
+  bufferedRemovedErrors?: Array<{
+    sessionId: string;
+    reason: string;
+    excluded?: boolean;
+  }>;
   /**
    * Explicitly deleted federated session IDs folded from `syncBuffer` during a
    * live reconnect snapshot sync so browser tabs clear selected/created rows.

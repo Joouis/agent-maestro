@@ -316,7 +316,7 @@ describe("NotificationsModal", () => {
     });
     const updatedSub = makeSub({
       ...sub,
-      preferences: { ...sub.preferences, turnComplete: true },
+      preferences: { ...sub.preferences, turnComplete: false },
     });
     mockApi.fetchNotificationsConfig.mockResolvedValue(
       makeConfig({ subscriptions: [sub] }),
@@ -347,13 +347,16 @@ describe("NotificationsModal", () => {
       expect(badge.getAttribute("title")).toContain("old-tunnel.devtunnels.ms");
     });
 
-    // Toggle Reply finished preference (uses direct PushSubscriptionPublicView return shape)
+    // Toggle Reply finished preference (default true -> toggles to false; uses direct PushSubscriptionPublicView return shape)
     const turnCompleteToggle = screen.getByTestId("pref-turnComplete");
+    expect((turnCompleteToggle as HTMLInputElement).checked).toBe(true);
+    expect(screen.queryByTestId("pref-approval")).toBeNull();
+    expect(screen.queryByTestId("pref-error")).toBeNull();
     fireEvent.click(turnCompleteToggle);
     await waitFor(() => {
       expect(mockApi.updatePushSubscription).toHaveBeenCalledWith(
         "subactive123",
-        { preferences: { turnComplete: true } },
+        { preferences: { turnComplete: false } },
       );
     });
 
@@ -452,17 +455,13 @@ describe("NotificationsModal", () => {
       expect(screen.getByTestId("enable-push-button")).toBeTruthy();
       expect(screen.getByTestId("send-test-push-button")).toBeTruthy();
       expect(screen.getByTestId("push-muted-paused-hint")).toBeTruthy();
-      expect(
-        (screen.getByTestId("pref-approval") as HTMLInputElement).disabled,
-      ).toBe(true);
-      expect(
-        (screen.getByTestId("pref-approval") as HTMLInputElement).checked,
-      ).toBe(true);
-      expect(
-        (screen.getByTestId("pref-error") as HTMLInputElement).disabled,
-      ).toBe(true);
+      expect(screen.queryByTestId("pref-approval")).toBeNull();
+      expect(screen.queryByTestId("pref-error")).toBeNull();
       expect(
         (screen.getByTestId("pref-turnComplete") as HTMLInputElement).disabled,
+      ).toBe(true);
+      expect(
+        (screen.getByTestId("pref-turnComplete") as HTMLInputElement).checked,
       ).toBe(true);
       expect(
         (screen.getByTestId("pref-muted") as HTMLInputElement).disabled,
@@ -470,13 +469,13 @@ describe("NotificationsModal", () => {
     });
   });
 
-  it("toggles Mute on/off while disabling triggers and preserving mixed preferences for both Web Push and Foreground Fallback", async () => {
+  it("toggles Mute on/off while disabling Reply finished and preserving its state for both Web Push and Foreground Fallback", async () => {
     const subUnmuted: PushSubscriptionPublicView = makeSub({
       id: "sub-mute-toggle",
       preferences: {
         approval: true,
-        error: false,
-        turnComplete: true,
+        error: true,
+        turnComplete: false,
         muted: false,
       },
     });
@@ -515,17 +514,16 @@ describe("NotificationsModal", () => {
       "pref-muted",
     )) as HTMLInputElement;
     expect(muteBox.checked).toBe(false);
+    expect(screen.queryByTestId("pref-approval")).toBeNull();
+    expect(screen.queryByTestId("pref-error")).toBeNull();
     expect(
-      (screen.getByTestId("pref-approval") as HTMLInputElement).disabled,
+      (screen.getByTestId("pref-turnComplete") as HTMLInputElement).disabled,
     ).toBe(false);
-    expect((screen.getByTestId("pref-error") as HTMLInputElement).checked).toBe(
-      false,
-    );
     expect(
       (screen.getByTestId("pref-turnComplete") as HTMLInputElement).checked,
-    ).toBe(true);
+    ).toBe(false);
 
-    // Toggle Mute ON -> PATCHes only { muted: true }, dims/disables all 3 triggers, preserves mixed checked values
+    // Toggle Mute ON -> PATCHes only { muted: true }, dims/disables Reply finished, preserves checked value
     fireEvent.click(muteBox);
     await waitFor(() => {
       expect(mockApi.updatePushSubscription).toHaveBeenCalledWith(
@@ -534,29 +532,19 @@ describe("NotificationsModal", () => {
       );
       expect(screen.getByTestId("push-muted-paused-hint")).toBeTruthy();
       expect(
-        (screen.getByTestId("pref-approval") as HTMLInputElement).disabled,
-      ).toBe(true);
-      expect(
-        (screen.getByTestId("pref-approval") as HTMLInputElement).checked,
-      ).toBe(true);
-      expect(
-        (screen.getByTestId("pref-error") as HTMLInputElement).disabled,
-      ).toBe(true);
-      expect(
-        (screen.getByTestId("pref-error") as HTMLInputElement).checked,
-      ).toBe(false);
-      expect(
         (screen.getByTestId("pref-turnComplete") as HTMLInputElement).disabled,
       ).toBe(true);
       expect(
         (screen.getByTestId("pref-turnComplete") as HTMLInputElement).checked,
-      ).toBe(true);
+      ).toBe(false);
       expect(
-        screen.getByTestId("pref-approval").getAttribute("aria-describedby"),
+        screen
+          .getByTestId("pref-turnComplete")
+          .getAttribute("aria-describedby"),
       ).toBe("push-muted-paused-hint");
     });
 
-    // Toggle Mute OFF -> re-enables triggers with original mixed preferences intact
+    // Toggle Mute OFF -> re-enables Reply finished with original checked value intact
     fireEvent.click(screen.getByTestId("pref-muted"));
     await waitFor(() => {
       expect(mockApi.updatePushSubscription).toHaveBeenCalledWith(
@@ -565,14 +553,11 @@ describe("NotificationsModal", () => {
       );
       expect(screen.queryByTestId("push-muted-paused-hint")).toBeNull();
       expect(
-        (screen.getByTestId("pref-approval") as HTMLInputElement).disabled,
-      ).toBe(false);
-      expect(
-        (screen.getByTestId("pref-error") as HTMLInputElement).checked,
+        (screen.getByTestId("pref-turnComplete") as HTMLInputElement).disabled,
       ).toBe(false);
       expect(
         (screen.getByTestId("pref-turnComplete") as HTMLInputElement).checked,
-      ).toBe(true);
+      ).toBe(false);
     });
 
     // Foreground Browser Fallback Mute toggle (no active Web Push subscription)
@@ -584,7 +569,7 @@ describe("NotificationsModal", () => {
     const onUpdateFallback = vi.fn();
     const initialFallbackPrefs = {
       approval: true,
-      error: false,
+      error: true,
       turnComplete: true,
       muted: false,
     };
@@ -603,6 +588,8 @@ describe("NotificationsModal", () => {
     const fbMute = (await screen.findByTestId(
       "fallback-pref-muted",
     )) as HTMLInputElement;
+    expect(screen.queryByTestId("fallback-pref-approval")).toBeNull();
+    expect(screen.queryByTestId("fallback-pref-error")).toBeNull();
     fireEvent.click(fbMute);
     expect(onUpdateFallback).toHaveBeenCalledWith(true, {
       ...initialFallbackPrefs,
@@ -622,18 +609,15 @@ describe("NotificationsModal", () => {
     );
     expect(screen.getByTestId("fallback-muted-paused-hint")).toBeTruthy();
     expect(
-      (screen.getByTestId("fallback-pref-approval") as HTMLInputElement)
+      (screen.getByTestId("fallback-pref-turnComplete") as HTMLInputElement)
         .disabled,
     ).toBe(true);
-    expect(
-      (screen.getByTestId("fallback-pref-error") as HTMLInputElement).checked,
-    ).toBe(false);
     expect(
       (screen.getByTestId("fallback-pref-turnComplete") as HTMLInputElement)
         .checked,
     ).toBe(true);
 
-    // Toggle Mute OFF -> triggers re-enable with their original mixed values intact
+    // Toggle Mute OFF -> Reply finished re-enables with original value intact
     onUpdateFallback.mockClear();
     fireEvent.click(screen.getByTestId("fallback-pref-muted"));
     expect(onUpdateFallback).toHaveBeenCalledWith(true, {
@@ -653,20 +637,6 @@ describe("NotificationsModal", () => {
       />,
     );
     expect(screen.queryByTestId("fallback-muted-paused-hint")).toBeNull();
-    expect(
-      (screen.getByTestId("fallback-pref-approval") as HTMLInputElement)
-        .disabled,
-    ).toBe(false);
-    expect(
-      (screen.getByTestId("fallback-pref-approval") as HTMLInputElement)
-        .checked,
-    ).toBe(true);
-    expect(
-      (screen.getByTestId("fallback-pref-error") as HTMLInputElement).disabled,
-    ).toBe(false);
-    expect(
-      (screen.getByTestId("fallback-pref-error") as HTMLInputElement).checked,
-    ).toBe(false);
     expect(
       (screen.getByTestId("fallback-pref-turnComplete") as HTMLInputElement)
         .disabled,

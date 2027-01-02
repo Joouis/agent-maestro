@@ -1802,4 +1802,426 @@ suite("ClaudeDriver external PermissionRequest hooks", () => {
     await pendingPromise;
     driver.dispose();
   });
+
+  test("passes through Away Mode permission hooks for programmatic (sdk-cli / exec), fileless registry, and late-flushed sessions without holding", async () => {
+    const sidSdkCli = "99999999-9999-4999-8999-999999999999";
+    await writeSessionJsonl(claudeHome, sidSdkCli, workspaceDir, [
+      {
+        type: "user",
+        uuid: "u1",
+        timestamp: "2026-12-10T00:00:00.000Z",
+        entrypoint: "sdk-cli",
+        message: { role: "user", content: "automated check" },
+      },
+    ]);
+    const sidExec = "99999999-9999-4999-8999-999999999998";
+    await writeSessionJsonl(claudeHome, sidExec, workspaceDir, [
+      {
+        type: "user",
+        uuid: "u1",
+        timestamp: "2026-12-10T00:00:00.000Z",
+        entrypoint: "exec",
+        message: { role: "user", content: "exec check" },
+      },
+    ]);
+    // Fileless session whose `<claudeHome>/sessions/<pid>.json` declares `entrypoint: "sdk-cli"`
+    const sidFilelessRegistry = "99999999-9999-4999-8999-999999999997";
+    // Empty/unclassified JSONL transcript (no entrypoint in JSONL yet) paired with
+    // a live registry entry declaring `entrypoint: "sdk-cli"` must still pass through.
+    const sidEmptyJsonlRegistry = "99999999-9999-4999-8999-999999999995";
+    await writeSessionJsonl(claudeHome, sidEmptyJsonlRegistry, workspaceDir, [
+      {
+        type: "user",
+        uuid: "u1",
+        timestamp: "2026-12-10T00:00:00.000Z",
+        message: { role: "user", content: "missing entrypoint in transcript" },
+      },
+    ]);
+    // Oversized / failed-read transcript (`JsonlTailLimitError` via `maxUnreadBytes`)
+    // WITHOUT a registry entry must still fall back to bounded metadata scan (`indexFileMetadata`).
+    const sidOversizedHeader = "99999999-9999-4999-8999-999999999994";
+    await writeSessionJsonl(claudeHome, sidOversizedHeader, workspaceDir, [
+      {
+        type: "user",
+        uuid: "u1",
+        timestamp: "2026-12-10T00:00:00.000Z",
+        entrypoint: "sdk-cli",
+        message: { role: "user", content: "x".repeat(2048) },
+      },
+    ]);
+
+    await fs.mkdir(path.join(claudeHome, "sessions"), { recursive: true });
+    for (const [idx, sid] of [
+      sidFilelessRegistry,
+      sidEmptyJsonlRegistry,
+    ].entries()) {
+      await fs.writeFile(
+        path.join(claudeHome, "sessions", `${process.pid + idx}.json`),
+        JSON.stringify({
+          pid: process.pid + idx,
+          sessionId: sid,
+          cwd: workspaceDir,
+          startedAt: Date.now(),
+          entrypoint: "sdk-cli",
+        }),
+        "utf8",
+      );
+    }
+
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => claudeHome,
+      checkCliAvailable: async () => true,
+      isAwayModeActive: () => true,
+      getHookSecretGeneration: () => 5,
+      hookFollowUpPollDelayMs: 40,
+      tailerOptions: { maxUnreadBytes: 512 },
+      isPidAlive: (pid) => pid >= process.pid && pid <= process.pid + 1,
+    });
+
+    for (const sid of [
+      sidSdkCli,
+      sidExec,
+      sidFilelessRegistry,
+      sidEmptyJsonlRegistry,
+      sidOversizedHeader,
+    ]) {
+      const decision = await driver.handleExternalPermissionHook(
+        makeBashHookPayload(sid, workspaceDir, "echo automated"),
+        5,
+        new AbortController().signal,
+      );
+      assert.strictEqual(decision, null);
+      assert.strictEqual(driver.getPendingInteractions(sid).length, 0);
+      const activeTails = (
+        driver as unknown as { activeTails: Map<string, unknown> }
+      ).activeTails;
+      assert.strictEqual(activeTails.has(sid), false);
+    }
+
+    // Late-file discovery: hook arrives before JSONL or registry exists, then
+    // transcript flushes with `entrypoint: "sdk-cli"`; follow-up poll must
+    // immediately release the held hook with `null` instead of stalling 290s.
+    const sidLateFile = "99999999-9999-4999-8999-999999999996";
+    const latePromise = driver.handleExternalPermissionHook(
+      makeBashHookPayload(sidLateFile, workspaceDir, "echo late-sdk"),
+      5,
+      new AbortController().signal,
+    );
+    await waitFor(
+      () => driver.getPendingInteractions(sidLateFile).length === 1,
+    );
+    await writeSessionJsonl(claudeHome, sidLateFile, workspaceDir, [
+      {
+        type: "user",
+        uuid: "u1",
+        timestamp: "2026-12-10T00:00:00.000Z",
+        entrypoint: "sdk-cli",
+        message: { role: "user", content: "late flush" },
+      },
+    ]);
+    // Trigger a follow-up poll (deterministic even if initial 40ms timer fired before write)
+    await (
+      driver as unknown as { pollHookSessionNow: (id: string) => Promise<void> }
+    ).pollHookSessionNow(sidLateFile);
+    assert.strictEqual(await latePromise, null);
+    assert.strictEqual(driver.getPendingInteractions(sidLateFile).length, 0);
+    driver.dispose();
+  });
+
+  test("keeps discovered session running briefly after settling an external hook held >2m after last JSONL write", async () => {
+    const sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const filePath = await writeSessionJsonl(claudeHome, sid, workspaceDir, [
+      {
+        type: "user",
+        uuid: "u1",
+        timestamp: "2026-12-10T00:00:00.000Z",
+        message: { role: "user", content: "long prompt wait" },
+      },
+    ]);
+    // Set transcript mtime 5 minutes in the past (past RUNNING_RECENCY_MS = 2m).
+    const oldMs = Date.now() - 5 * 60 * 1000;
+    await fs.utimes(filePath, oldMs / 1000, oldMs / 1000);
+    await fs.mkdir(path.join(claudeHome, "sessions"), { recursive: true });
+    await fs.writeFile(
+      path.join(claudeHome, "sessions", `${process.pid}.json`),
+      JSON.stringify({
+        pid: process.pid,
+        sessionId: sid,
+        cwd: workspaceDir,
+        startedAt: oldMs,
+      }),
+      "utf8",
+    );
+
+    const emitted: SessionDelta[] = [];
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => claudeHome,
+      checkCliAvailable: async () => true,
+      isAwayModeActive: () => true,
+      getHookSecretGeneration: () => 5,
+      hookFollowUpPollDelayMs: 0,
+      isPidAlive: (pid) => pid === process.pid,
+    });
+    driver.startWatching(
+      (delta) => emitted.push(delta),
+      () => undefined,
+    );
+
+    const hookPromise = driver.handleExternalPermissionHook(
+      makeBashHookPayload(sid, workspaceDir, "echo slow-approve"),
+      5,
+      new AbortController().signal,
+    );
+    const pending = await waitFor(() => driver.getPendingInteractions(sid)[0]);
+    await waitFor(() =>
+      emitted.some(
+        (d) =>
+          d.type === "session_upsert" &&
+          d.sessionId === `claude:${sid}` &&
+          d.session?.status === "waiting_approval",
+      ),
+    );
+    emitted.length = 0;
+
+    await driver.respondInteraction(sid, pending.requestId, {
+      kind: "approval",
+      decision: "accept",
+    });
+    assert.ok((await hookPromise) !== null);
+
+    // Wait for the post-settle session upsert; status must transition directly to
+    // `running` (never flashing `idle` and risking a false Reply finished alert).
+    const afterSettle = await waitFor(() => {
+      const upserts = emitted.filter(
+        (d) =>
+          d.type === "session_upsert" &&
+          d.sessionId === `claude:${sid}` &&
+          d.session !== undefined &&
+          (d.session.pendingInteractions?.length ?? 0) === 0,
+      );
+      return upserts.at(-1)?.session;
+    });
+    assert.strictEqual(afterSettle.status, "running");
+    assert.strictEqual(
+      emitted.some(
+        (d) =>
+          d.type === "session_upsert" &&
+          d.sessionId === `claude:${sid}` &&
+          d.session?.status === "idle",
+      ),
+      false,
+    );
+
+    // Once the turn genuinely finishes on disk (`turn_duration`), status must
+    // still transition to `idle` immediately without waiting for recency expiry.
+    await appendJsonlLines(filePath, [
+      {
+        cwd: workspaceDir,
+        sessionId: sid,
+        type: "system",
+        subtype: "turn_duration",
+        durationMs: 1200,
+        timestamp: new Date().toISOString(),
+      },
+    ]);
+    const idleAfterTurn = await waitFor(
+      () =>
+        emitted.find(
+          (d) =>
+            d.type === "session_upsert" &&
+            d.sessionId === `claude:${sid}` &&
+            d.session?.status === "idle",
+        )?.session,
+    );
+    assert.strictEqual(idleAfterTurn.status, "idle");
+
+    // Answering an AskUserQuestion hook held >2m after the assistant flushed
+    // `AskUserQuestion` to JSONL must transition cleanly to `running` without
+    // re-exposing the already-answered transcript `observedRequestId`.
+    const sidQ = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const qFilePath = await writeSessionJsonl(claudeHome, sidQ, workspaceDir, [
+      {
+        type: "user",
+        uuid: "u1",
+        timestamp: "2026-12-10T00:00:00.000Z",
+        message: { role: "user", content: "ask me a question" },
+      },
+      {
+        type: "assistant",
+        uuid: "a1",
+        timestamp: "2026-12-10T00:00:01.000Z",
+        message: {
+          role: "assistant",
+          stop_reason: "tool_use",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_ask_1",
+              name: "AskUserQuestion",
+              input: {
+                questions: [
+                  {
+                    question: "Pick a target?",
+                    header: "Target",
+                    options: [
+                      { label: "Staging", description: "Deploy to staging" },
+                      { label: "Prod", description: "Deploy to prod" },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    ]);
+    await fs.utimes(qFilePath, oldMs / 1000, oldMs / 1000);
+    await fs.writeFile(
+      path.join(claudeHome, "sessions", `${process.pid + 1}.json`),
+      JSON.stringify({
+        pid: process.pid + 1,
+        sessionId: sidQ,
+        cwd: workspaceDir,
+        startedAt: oldMs,
+      }),
+      "utf8",
+    );
+    const driverQ = new ClaudeDriver({
+      getClaudeHome: () => claudeHome,
+      checkCliAvailable: async () => true,
+      isAwayModeActive: () => true,
+      getHookSecretGeneration: () => 5,
+      hookFollowUpPollDelayMs: 0,
+      isPidAlive: (pid) => pid === process.pid + 1,
+    });
+    const emittedQ: SessionDelta[] = [];
+    driverQ.startWatching(
+      (delta) => emittedQ.push(delta),
+      () => undefined,
+    );
+    const qHookPromise = driverQ.handleExternalPermissionHook(
+      {
+        session_id: sidQ,
+        cwd: workspaceDir,
+        hook_event_name: "PermissionRequest",
+        tool_name: "AskUserQuestion",
+        tool_input: {
+          questions: [
+            {
+              question: "Pick a target?",
+              header: "Target",
+              options: [
+                { label: "Staging", description: "Deploy to staging" },
+                { label: "Prod", description: "Deploy to prod" },
+              ],
+            },
+          ],
+        },
+      },
+      5,
+      new AbortController().signal,
+    );
+    const qPending = await waitFor(
+      () => driverQ.getPendingInteractions(sidQ)[0],
+    );
+    await waitFor(() =>
+      emittedQ.some(
+        (d) =>
+          d.type === "session_upsert" &&
+          d.sessionId === `claude:${sidQ}` &&
+          d.session?.status === "waiting_question",
+      ),
+    );
+    // Bind `matchedCallId` before answering so the exact-callId suppression path is exercised.
+    await (
+      driverQ as unknown as {
+        pollHookSessionNow: (id: string) => Promise<void>;
+      }
+    ).pollHookSessionNow(sidQ);
+    emittedQ.length = 0;
+
+    await driverQ.respondInteraction(sidQ, qPending.requestId, {
+      kind: "user_input",
+      answers: { [qPending.questions![0].id]: ["Staging"] },
+    });
+    assert.ok((await qHookPromise) !== null);
+
+    const afterAnswer = await waitFor(() => {
+      const upserts = emittedQ.filter(
+        (d) =>
+          d.type === "session_upsert" &&
+          d.sessionId === `claude:${sidQ}` &&
+          d.session !== undefined &&
+          (d.session.pendingInteractions?.length ?? 0) === 0,
+      );
+      return upserts.at(-1)?.session;
+    });
+    assert.strictEqual(afterAnswer.status, "running");
+    assert.strictEqual(afterAnswer.observedRequestId, undefined);
+
+    // A passive attachment write before `tool_result` advances mtime but must NOT
+    // re-expose the already-answered `toolu_ask_1`.
+    emittedQ.length = 0;
+    await appendJsonlLines(qFilePath, [
+      {
+        cwd: workspaceDir,
+        sessionId: sidQ,
+        type: "attachment",
+        attachment: { type: "memory" },
+        timestamp: new Date().toISOString(),
+      },
+    ]);
+    await driverQ.getSession(sidQ);
+    const refreshedAfterAttachment = await driverQ.getSession(sidQ);
+    assert.strictEqual(refreshedAfterAttachment?.status, "running");
+    assert.strictEqual(refreshedAfterAttachment?.observedRequestId, undefined);
+
+    // A genuinely new `AskUserQuestion` callId MUST still surface immediately.
+    await appendJsonlLines(qFilePath, [
+      {
+        cwd: workspaceDir,
+        sessionId: sidQ,
+        type: "assistant",
+        uuid: "a2",
+        timestamp: new Date().toISOString(),
+        message: {
+          role: "assistant",
+          stop_reason: "tool_use",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_ask_2",
+              name: "AskUserQuestion",
+              input: {
+                questions: [
+                  {
+                    question: "Confirm rollout?",
+                    header: "Confirm",
+                    options: [
+                      { label: "Yes", description: "Proceed" },
+                      { label: "No", description: "Abort" },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    ]);
+    const nextQuestion = await waitFor(
+      () =>
+        emittedQ.find(
+          (d) =>
+            d.type === "session_upsert" &&
+            d.sessionId === `claude:${sidQ}` &&
+            d.session?.observedRequestId === "toolu_ask_2",
+        )?.session,
+    );
+    assert.strictEqual(nextQuestion.status, "waiting_question");
+    assert.strictEqual(nextQuestion.observedRequestId, "toolu_ask_2");
+
+    driverQ.dispose();
+    driver.dispose();
+  });
 });
