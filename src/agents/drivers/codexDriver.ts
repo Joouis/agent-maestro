@@ -140,6 +140,7 @@ import {
   serializeCwdIdentity,
   writeSafeAtomicTextFile,
 } from "./pathSafety";
+import { SessionConfigGate } from "./sessionConfigGate";
 
 const READ_ONLY_CODEX_CAPABILITIES: AgentCapabilities = {
   discoverSessions: true,
@@ -4351,12 +4352,8 @@ export class CodexDriver implements AgentDriver {
   private readonly ephemeralClients = new Set<CodexAppServerClient>();
   /** Per-thread rename serialization chain. */
   private readonly renameChains = new Map<string, Promise<unknown>>();
-  /** Per-thread config serialization chain. */
-  private readonly configChains = new Map<string, Promise<unknown>>();
-  private readonly activeConfigUpdates = new Map<
-    string,
-    Set<Promise<unknown>>
-  >();
+  /** Per-thread config serialization and fail-closed admission gate. */
+  private readonly configGate = new SessionConfigGate();
   /** Per-thread active `resumeSessionQueue` calls so concurrent guarded `sendMessage` fails closed with `queue_conflict` instead of racing `thread/queue/start`. */
   private readonly inFlightQueueStarts = new Set<string>();
   /** Per-thread send admissions to block concurrent config mutations during send setup. */
@@ -7850,8 +7847,7 @@ export class CodexDriver implements AgentDriver {
       !this.pendingRuntimes.has(id) &&
       !this.createdSessions.has(id) &&
       !this.pendingConfigOverrides.has(id) &&
-      !this.activeConfigUpdates.has(id) &&
-      !this.configChains.has(id) &&
+      !this.configGate.hasPending(id) &&
       !this.renameChains.has(id) &&
       !this.sendAdmissions.has(id) &&
       this.hasRolloutTurnContext(id) &&
@@ -8098,50 +8094,16 @@ export class CodexDriver implements AgentDriver {
     return receipt;
   }
 
-  private async awaitPendingConfigUpdates(
+  private awaitPendingConfigUpdates<T = void>(
     nativeId: string,
     pendingConfigsOnEntry: Promise<unknown>[],
     actionLabel: string,
-  ): Promise<void> {
-    const awaitedConfigs = new Set<Promise<unknown>>();
-    const awaitConfigSet = async (list: Promise<unknown>[]) => {
-      for (const p of list) {
-        if (awaitedConfigs.has(p)) {
-          continue;
-        }
-        awaitedConfigs.add(p);
-        try {
-          await p;
-        } catch (err) {
-          if (err instanceof AgentControlError) {
-            throw err;
-          }
-          throw new AgentControlError(
-            "unsupported",
-            err instanceof Error
-              ? `Aborted ${actionLabel} because pending configuration update failed: ${err.message}`
-              : `Aborted ${actionLabel} because pending configuration update failed`,
-          );
-        }
-      }
-    };
-    await awaitConfigSet(pendingConfigsOnEntry);
-    while (
-      this.configChains.has(nativeId) ||
-      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
-    ) {
-      const activeSet = Array.from(
-        this.activeConfigUpdates.get(nativeId) ?? [],
-      );
-      if (activeSet.length > 0) {
-        await awaitConfigSet(activeSet);
-      } else {
-        const tail = this.configChains.get(nativeId);
-        if (tail) {
-          await awaitConfigSet([tail]);
-        }
-      }
-    }
+    onDrained?: () => T,
+  ): Promise<T> {
+    return this.configGate.awaitPending(nativeId, pendingConfigsOnEntry, {
+      actionLabel,
+      onDrained,
+    });
   }
 
   private reserveSendAdmission(nativeId: string): () => void {
@@ -8174,9 +8136,7 @@ export class CodexDriver implements AgentDriver {
     // Capture in-flight config updates synchronously BEFORE any await so a
     // concurrent permission downgrade that rejects during the home check
     // cannot be missed.
-    const pendingConfigsOnEntry = Array.from(
-      this.activeConfigUpdates.get(nativeId) ?? [],
-    );
+    const pendingConfigsOnEntry = this.configGate.capture(nativeId);
     if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_REASON);
     }
@@ -8194,13 +8154,12 @@ export class CodexDriver implements AgentDriver {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
 
-    await this.awaitPendingConfigUpdates(
+    const releaseAdmission = await this.awaitPendingConfigUpdates(
       nativeId,
       pendingConfigsOnEntry,
       "send",
+      () => this.reserveSendAdmission(nativeId),
     );
-
-    const releaseAdmission = this.reserveSendAdmission(nativeId);
     const isQuestionReply = isCodexQuestionReplyEnvelope(text);
     let reservedQuestionReply = false;
     let runtime: ThreadRuntimeState | undefined;
@@ -9594,9 +9553,7 @@ export class CodexDriver implements AgentDriver {
   ): Promise<EnqueueSessionMessageResult> {
     // Capture in-flight config updates synchronously BEFORE any await so a
     // concurrent permission downgrade cannot race `thread/queue/add`.
-    const pendingConfigsOnEntry = Array.from(
-      this.activeConfigUpdates.get(nativeId) ?? [],
-    );
+    const pendingConfigsOnEntry = this.configGate.capture(nativeId);
     await this.ensureCodexQueueReady(nativeId);
     const text = input.text.trim();
     if (!text) {
@@ -9616,16 +9573,14 @@ export class CodexDriver implements AgentDriver {
       // before any await inside the callback, then re-await them right before
       // reserving send admission so an in-flight permission downgrade cannot
       // slip past `sendAdmissions` and suspend before publishing its override.
-      const pendingConfigsInQueue = Array.from(
-        this.activeConfigUpdates.get(nativeId) ?? [],
-      );
+      const pendingConfigsInQueue = this.configGate.capture(nativeId);
       await this.ensureCodexQueueReady(nativeId);
-      await this.awaitPendingConfigUpdates(
+      const releaseAdmission = await this.awaitPendingConfigUpdates(
         nativeId,
         pendingConfigsInQueue,
         "queueing",
+        () => this.reserveSendAdmission(nativeId),
       );
-      const releaseAdmission = this.reserveSendAdmission(nativeId);
       let runtime: ThreadRuntimeState | undefined;
       try {
         // Native `thread/queue/add` requires an already-loaded runtime (or attaching
@@ -9872,26 +9827,27 @@ export class CodexDriver implements AgentDriver {
   ): Promise<SessionQueueSnapshot> {
     // Capture in-flight config updates synchronously BEFORE any await so a
     // concurrent permission downgrade settles before the queued turn starts.
-    const pendingConfigsOnEntry = Array.from(
-      this.activeConfigUpdates.get(nativeId) ?? [],
-    );
+    const pendingConfigsOnEntry = this.configGate.capture(nativeId);
     await this.ensureCodexQueueReady(nativeId);
-    await this.awaitPendingConfigUpdates(
+    const releaseAdmission = await this.awaitPendingConfigUpdates(
       nativeId,
       pendingConfigsOnEntry,
       "queue start",
+      () => {
+        // Fail closed if another `resumeSessionQueue` is already in flight so two
+        // overlapping Start next calls cannot clear the shared guard early and let
+        // a normal Send race `thread/queue/start`.
+        if (this.inFlightQueueStarts.has(nativeId)) {
+          throw new AgentControlError(
+            "queue_conflict",
+            "This Codex session is already starting a queued message.",
+          );
+        }
+        const release = this.reserveSendAdmission(nativeId);
+        this.inFlightQueueStarts.add(nativeId);
+        return release;
+      },
     );
-    // Fail closed if another `resumeSessionQueue` is already in flight so two
-    // overlapping Start next calls cannot clear the shared guard early and let
-    // a normal Send race `thread/queue/start`.
-    if (this.inFlightQueueStarts.has(nativeId)) {
-      throw new AgentControlError(
-        "queue_conflict",
-        "This Codex session is already starting a queued message.",
-      );
-    }
-    const releaseAdmission = this.reserveSendAdmission(nativeId);
-    this.inFlightQueueStarts.add(nativeId);
     let runtime: ThreadRuntimeState | undefined;
     try {
       return await this.serializeQueueOp(nativeId, async () => {
@@ -10615,8 +10571,7 @@ export class CodexDriver implements AgentDriver {
     }
     if (
       this.renameChains.has(nativeId) ||
-      this.configChains.has(nativeId) ||
-      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+      this.configGate.hasPending(nativeId)
     ) {
       throw new AgentControlError(
         "session_busy",
@@ -11313,61 +11268,48 @@ export class CodexDriver implements AgentDriver {
     };
   }
 
-  async updateSessionConfig(
+  updateSessionConfig(
     nativeId: string,
     patch: UpdateSessionConfigInput,
   ): Promise<UnifiedSession> {
     if (this.disposed) {
-      throw new AgentControlError(
-        "runtime_unavailable",
-        "Codex driver has been disposed",
+      return Promise.reject(
+        new AgentControlError(
+          "runtime_unavailable",
+          "Codex driver has been disposed",
+        ),
       );
     }
     if (
       patch.permissionMode !== undefined &&
       !codexPermissionModeToTurnOverrides(patch.permissionMode)
     ) {
-      throw new AgentControlError(
-        "unsupported",
-        `Unsupported Codex permission mode "${patch.permissionMode}"`,
+      return Promise.reject(
+        new AgentControlError(
+          "unsupported",
+          `Unsupported Codex permission mode "${patch.permissionMode}"`,
+        ),
       );
     }
     if (
       patch.effort !== undefined &&
       !CODEX_VALID_EFFORTS.has(patch.effort.toLowerCase())
     ) {
-      throw new AgentControlError(
-        "unsupported",
-        `Unsupported Codex reasoning effort "${patch.effort}"`,
+      return Promise.reject(
+        new AgentControlError(
+          "unsupported",
+          `Unsupported Codex reasoning effort "${patch.effort}"`,
+        ),
       );
     }
 
-    // Register into `configChains` / `activeConfigUpdates` synchronously BEFORE
-    // any await (`isCrossOsHomeCanonical`, `ensureCliAvailable`, etc.) so a
-    // concurrent `sendMessage` / `enqueueSessionMessage` / `resumeSessionQueue`
-    // can never slip ahead of an in-flight permission downgrade.
-    const prev = this.configChains.get(nativeId) ?? Promise.resolve();
-    const run = prev
-      .catch(() => undefined)
-      .then(() => this.performUpdateSessionConfig(nativeId, patch));
-    this.configChains.set(nativeId, run);
-    let activeSet = this.activeConfigUpdates.get(nativeId);
-    if (!activeSet) {
-      activeSet = new Set();
-      this.activeConfigUpdates.set(nativeId, activeSet);
-    }
-    activeSet.add(run);
-    try {
-      return await run;
-    } finally {
-      activeSet.delete(run);
-      if (activeSet.size === 0) {
-        this.activeConfigUpdates.delete(nativeId);
-      }
-      if (this.configChains.get(nativeId) === run) {
-        this.configChains.delete(nativeId);
-      }
-    }
+    // Register into `configGate` synchronously BEFORE any await
+    // (`isCrossOsHomeCanonical`, `ensureCliAvailable`, etc.) so a concurrent
+    // `sendMessage` / `enqueueSessionMessage` / `resumeSessionQueue` can never
+    // slip ahead of an in-flight permission downgrade.
+    return this.configGate.run(nativeId, () =>
+      this.performUpdateSessionConfig(nativeId, patch),
+    );
   }
 
   private async performUpdateSessionConfig(

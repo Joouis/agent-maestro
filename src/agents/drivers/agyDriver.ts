@@ -109,6 +109,7 @@ import {
   serializeCwdIdentity,
   writeSafeAtomicTextFile,
 } from "./pathSafety";
+import { SessionConfigGate } from "./sessionConfigGate";
 
 const READ_ONLY_AGY_CAPABILITIES: AgentCapabilities = {
   discoverSessions: true,
@@ -1910,11 +1911,7 @@ export class AgyDriver implements AgentDriver {
   /** Config fields replayed during `afterLoad` and consumed from `pendingConfigOverrides` so `beforePrompt` does not repeat RPCs, retained until `onPromptDispatched` so a pre-dispatch close restores them for retry. */
   private readonly unconfirmedReplayConfig = new Map<string, SessionConfig>();
   private readonly idleConfigs = new IdleSessionConfigs();
-  private readonly configChains = new Map<string, Promise<unknown>>();
-  private readonly activeConfigUpdates = new Map<
-    string,
-    Set<Promise<unknown>>
-  >();
+  private readonly configGate = new SessionConfigGate();
   private readonly sendAdmissions = new Map<string, number>();
   /** Live ACP configOptions observed per session. */
   private readonly acpConfigBySession = new Map<
@@ -5278,9 +5275,7 @@ export class AgyDriver implements AgentDriver {
     if (!isSafeNativeId(nativeId)) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
-    const pendingConfigsOnEntry = Array.from(
-      this.activeConfigUpdates.get(nativeId) ?? [],
-    );
+    const pendingConfigsOnEntry = this.configGate.capture(nativeId);
     const agyHome = this.getAgyHome();
     if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
@@ -5312,50 +5307,14 @@ export class AgyDriver implements AgentDriver {
       }
     }
 
-    const awaitedConfigs = new Set<Promise<unknown>>();
-    const awaitConfigSet = async (list: Promise<unknown>[]) => {
-      for (const p of list) {
-        if (awaitedConfigs.has(p)) {
-          continue;
-        }
-        awaitedConfigs.add(p);
-        try {
-          await p;
-        } catch (err) {
-          if (err instanceof AgentControlError) {
-            throw err;
-          }
-          throw new AgentControlError(
-            "unsupported",
-            err instanceof Error
-              ? `Aborted send because pending configuration update failed: ${err.message}`
-              : "Aborted send because pending configuration update failed",
-          );
-        }
-      }
-    };
-    await awaitConfigSet(pendingConfigsOnEntry);
-    while (
-      this.configChains.has(nativeId) ||
-      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
-    ) {
-      const activeSet = Array.from(
-        this.activeConfigUpdates.get(nativeId) ?? [],
-      );
-      if (activeSet.length > 0) {
-        await awaitConfigSet(activeSet);
-      } else {
-        const tail = this.configChains.get(nativeId);
-        if (tail) {
-          await awaitConfigSet([tail]);
-        }
-      }
-    }
-
-    this.sendAdmissions.set(
-      nativeId,
-      (this.sendAdmissions.get(nativeId) ?? 0) + 1,
-    );
+    await this.configGate.awaitPending(nativeId, pendingConfigsOnEntry, {
+      onDrained: () => {
+        this.sendAdmissions.set(
+          nativeId,
+          (this.sendAdmissions.get(nativeId) ?? 0) + 1,
+        );
+      },
+    });
     try {
       await this.ensureTail(nativeId);
       // If a mid-turn config edit toggled `bypassPermissions` relative to the
@@ -5981,10 +5940,7 @@ export class AgyDriver implements AgentDriver {
         "Cannot delete a session while a turn or pending request is active",
       );
     }
-    if (
-      this.configChains.has(nativeId) ||
-      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
-    ) {
+    if (this.configGate.hasPending(nativeId)) {
       throw new AgentControlError(
         "session_busy",
         "Another operation is currently in progress on this session",
@@ -6462,16 +6418,7 @@ export class AgyDriver implements AgentDriver {
   }
 
   async waitForIdlePersistence(): Promise<void> {
-    while (this.activeConfigUpdates.size > 0) {
-      const pending: Promise<unknown>[] = [];
-      for (const updates of this.activeConfigUpdates.values()) {
-        pending.push(...updates);
-      }
-      if (pending.length === 0) {
-        break;
-      }
-      await Promise.allSettled(pending);
-    }
+    await this.configGate.waitForAllSettled();
     await this.sessionConfigStore?.waitForIdle();
   }
 
@@ -7141,62 +7088,51 @@ export class AgyDriver implements AgentDriver {
     };
   }
 
-  async updateSessionConfig(
+  updateSessionConfig(
     nativeId: string,
     patch: UpdateSessionConfigInput,
   ): Promise<UnifiedSession> {
     if (this.disposed) {
-      throw new AgentControlError(
-        "runtime_unavailable",
-        "Antigravity driver has been disposed",
+      return Promise.reject(
+        new AgentControlError(
+          "runtime_unavailable",
+          "Antigravity driver has been disposed",
+        ),
       );
     }
     if (!isSafeNativeId(nativeId)) {
-      throw new AgentControlError("session_not_found", "Session not found");
+      return Promise.reject(
+        new AgentControlError("session_not_found", "Session not found"),
+      );
     }
     if (
       patch.permissionMode !== undefined &&
       !AGY_VALID_MODES.has(patch.permissionMode)
     ) {
-      throw new AgentControlError(
-        "unsupported",
-        `Unsupported Antigravity mode "${patch.permissionMode}"`,
+      return Promise.reject(
+        new AgentControlError(
+          "unsupported",
+          `Unsupported Antigravity mode "${patch.permissionMode}"`,
+        ),
       );
     }
     if (
       patch.effort !== undefined &&
       !AGY_VALID_EFFORTS.has(patch.effort.toLowerCase())
     ) {
-      throw new AgentControlError(
-        "unsupported",
-        `Unsupported Antigravity reasoning effort "${patch.effort}"`,
+      return Promise.reject(
+        new AgentControlError(
+          "unsupported",
+          `Unsupported Antigravity reasoning effort "${patch.effort}"`,
+        ),
       );
     }
-    // Register into `configChains` / `activeConfigUpdates` synchronously BEFORE
-    // any await so a concurrent `sendMessage` / queue auto-drain cannot slip
-    // ahead of an in-flight mid-turn permission downgrade.
-    const prev = this.configChains.get(nativeId) ?? Promise.resolve();
-    const run = prev
-      .catch(() => undefined)
-      .then(() => this.performUpdateSessionConfig(nativeId, patch));
-    this.configChains.set(nativeId, run);
-    let activeSet = this.activeConfigUpdates.get(nativeId);
-    if (!activeSet) {
-      activeSet = new Set();
-      this.activeConfigUpdates.set(nativeId, activeSet);
-    }
-    activeSet.add(run);
-    try {
-      return await run;
-    } finally {
-      activeSet.delete(run);
-      if (activeSet.size === 0) {
-        this.activeConfigUpdates.delete(nativeId);
-      }
-      if (this.configChains.get(nativeId) === run) {
-        this.configChains.delete(nativeId);
-      }
-    }
+    // Register into `configGate` synchronously BEFORE any await so a concurrent
+    // `sendMessage` / queue auto-drain cannot slip ahead of an in-flight
+    // mid-turn permission downgrade.
+    return this.configGate.run(nativeId, () =>
+      this.performUpdateSessionConfig(nativeId, patch),
+    );
   }
 
   private async performUpdateSessionConfig(
