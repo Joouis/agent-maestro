@@ -4866,3 +4866,355 @@ it("waits for primary identity verification before reconnect fallback retry and 
   expect(testSpy).toHaveBeenCalledTimes(4);
   endpointsSpy.mockRestore();
 });
+
+it("aborts and ignores stale child probe responses after switching child views or transcript reset, reconnects after valid 403 auth recheck, and keeps workspace_forbidden as view error", async () => {
+  const view = await renderLiveConversation({ mode: "idle", managed: true });
+  const childA: UnifiedSession = {
+    ...view.row,
+    id: "codex:childA",
+    nativeId: "childA",
+    title: "Child A",
+    source: "subagent",
+    controlMode: "discovered",
+    lineage: {
+      parentSessionId: view.row.id,
+      relation: "subagent",
+      taskId: "sub-child-a",
+      label: "Worker A",
+    },
+  };
+  const childB: UnifiedSession = {
+    ...view.row,
+    id: "codex:childB",
+    nativeId: "childB",
+    title: "Child B",
+    source: "subagent",
+    controlMode: "discovered",
+    lineage: {
+      parentSessionId: view.row.id,
+      relation: "subagent",
+      taskId: "sub-child-b",
+      label: "Worker B",
+    },
+  };
+
+  const fetchSessionsSpy = vi
+    .spyOn(api, "fetchSessions")
+    .mockResolvedValue([view.row, childA, childB]);
+  const probeSpy = vi.spyOn(api, "probeTaskTranscript");
+  const authSpy = vi.spyOn(api, "fetchAuthStatus");
+  const earlierTurnsSpy = vi.spyOn(api, "fetchEarlierTaskTurns");
+
+  try {
+    fireEvent.click(screen.getByTestId("toggle-show-subagents"));
+
+    // 1. Open Child A and trigger a stream error whose probe stays pending across a view switch.
+    fireEvent.click(await screen.findByText("Worker A"));
+    await waitFor(() =>
+      expect(view.currentStream().url).toContain("/tasks/sub-child-a/events"),
+    );
+    const streamA = view.currentStream();
+
+    let probeSignalA: AbortSignal | undefined;
+    let rejectProbeA: ((err: unknown) => void) | undefined;
+    probeSpy.mockImplementationOnce(
+      (_owner, _taskId, signal) =>
+        new Promise((_resolve, reject) => {
+          probeSignalA = signal;
+          rejectProbeA = reject;
+        }),
+    );
+
+    await act(async () => {
+      streamA.onerror?.();
+    });
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+    expect(probeSignalA?.aborted).toBe(false);
+
+    // Switch to Child B before Child A's probe settles: Child A's signal must abort,
+    // and even a late non-AbortError rejection from Child A must not mark Child B offline.
+    fireEvent.click(await screen.findByText("Worker B"));
+    await waitFor(() =>
+      expect(view.currentStream().url).toContain("/tasks/sub-child-b/events"),
+    );
+    expect(probeSignalA?.aborted).toBe(true);
+    const streamB = view.currentStream();
+    await act(async () => {
+      streamB.onopen?.();
+      streamB.send("event", {
+        seq: 2,
+        ts: "2026-12-15T00:00:05Z",
+        type: "assistant_text",
+        id: "cb1",
+        text: "Child B healthy",
+      });
+      streamB.send("replay_complete", { generation: "gen-b" });
+    });
+    expect(await screen.findByText("Child B healthy")).toBeTruthy();
+
+    await act(async () => {
+      rejectProbeA?.(new api.ApiError(404, "Task vanished", "task_not_found"));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByTestId("session-offline-banner")).toBeNull();
+    expect(screen.queryByTestId("session-reconnecting-banner")).toBeNull();
+
+    // 2. While Child B's probe is pending (source === null), an earlier-turns 409
+    // transcript_reset must still trigger resetChild, abort the pending probe, and reopen.
+    let probeSignalBReset: AbortSignal | undefined;
+    let rejectProbeBReset: ((err: unknown) => void) | undefined;
+    probeSpy.mockImplementationOnce(
+      (_owner, _taskId, signal) =>
+        new Promise((_resolve, reject) => {
+          probeSignalBReset = signal;
+          rejectProbeBReset = reject;
+        }),
+    );
+    earlierTurnsSpy.mockRejectedValueOnce(
+      new api.ApiError(409, "Transcript reset", "transcript_reset"),
+    );
+
+    const loadEarlierBtn = await screen.findByRole("button", {
+      name: /Load earlier/i,
+    });
+    await act(async () => {
+      streamB.onerror?.();
+    });
+    expect(probeSignalBReset?.aborted).toBe(false);
+
+    fireEvent.click(loadEarlierBtn);
+    await waitFor(() => {
+      expect(probeSignalBReset?.aborted).toBe(true);
+      expect(view.currentStream()).not.toBe(streamB);
+    });
+    const streamBReset = view.currentStream();
+    expect(streamBReset.url).toContain("/tasks/sub-child-b/events");
+    await act(async () => {
+      streamBReset.onopen?.();
+      streamBReset.send("event", {
+        seq: 1,
+        ts: "2026-12-15T00:00:06Z",
+        type: "assistant_text",
+        id: "cb2",
+        text: "Child B after reset",
+      });
+      streamBReset.send("replay_complete", { generation: "gen-b-2" });
+      rejectProbeBReset?.(
+        new api.ApiError(404, "Stale probe error", "task_not_found"),
+      );
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("Child B after reset")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByTestId("session-offline-banner")).toBeNull();
+    expect(screen.queryByTestId("session-reconnecting-banner")).toBeNull();
+
+    // 3. Origin/auth 403 on Child B triggers checkAuth() and schedules a reconnect
+    // when authentication is still valid — including when a concurrent global SSE
+    // reconnect supersedes the child's auth check.
+    vi.useFakeTimers();
+    try {
+      let resolveChildAuth:
+        | ((value: Awaited<ReturnType<typeof api.fetchAuthStatus>>) => void)
+        | undefined;
+      let resolveGlobalAuth:
+        | ((value: Awaited<ReturnType<typeof api.fetchAuthStatus>>) => void)
+        | undefined;
+      authSpy
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveChildAuth = resolve;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveGlobalAuth = resolve;
+            }),
+        );
+      probeSpy.mockRejectedValueOnce(new api.ApiError(403, "Forbidden origin"));
+      await act(async () => {
+        streamBReset.onerror?.();
+        await Promise.resolve();
+      });
+      expect(authSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByTestId("session-reconnecting-banner")).toBeTruthy();
+
+      // Trigger a global SSE error + 2.5s reconnect so checkAuth(true) supersedes
+      // the child's in-flight checkAuth().
+      await act(async () => {
+        view.currentGlobal().onerror?.();
+        await vi.advanceTimersByTimeAsync(2_500);
+      });
+      expect(authSpy).toHaveBeenCalledTimes(2);
+
+      // Both auth checks confirm authenticated=true: the superseded child check
+      // must still schedule its reconnect rather than stalling forever.
+      await act(async () => {
+        resolveGlobalAuth?.({
+          authRequired: true,
+          adminKeyConfigured: true,
+          authenticated: true,
+        });
+        resolveChildAuth?.({
+          authRequired: true,
+          adminKeyConfigured: true,
+          authenticated: true,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100);
+      });
+      expect(view.currentStream()).not.toBe(streamBReset);
+      expect(view.currentStream().url).toContain("/tasks/sub-child-b/events");
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 4. Non-auth 403 (workspace_forbidden) stays as a view-level child stream error without calling checkAuth().
+    fireEvent.click(await screen.findByText("Worker A"));
+    await waitFor(() =>
+      expect(view.currentStream().url).toContain("/tasks/sub-child-a/events"),
+    );
+    const streamA2 = view.currentStream();
+    authSpy.mockClear();
+    probeSpy.mockRejectedValueOnce(
+      new api.ApiError(403, "Outside workspace", "workspace_forbidden"),
+    );
+    await act(async () => {
+      streamA2.onerror?.();
+      await Promise.resolve();
+    });
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Outside workspace",
+    );
+    expect(authSpy).not.toHaveBeenCalled();
+  } finally {
+    earlierTurnsSpy.mockRestore();
+    probeSpy.mockRestore();
+    authSpy.mockRestore();
+    fetchSessionsSpy.mockRestore();
+  }
+});
+
+it("deduplicates browser fallback error notifications across error upsert, cooldown, and whitespace-only session_removed reason", async () => {
+  const alerts = vi.fn();
+  vi.stubGlobal(
+    "Notification",
+    class {
+      static permission = "granted";
+      constructor(title: string) {
+        alerts(title);
+      }
+      close() {}
+    },
+  );
+  localStorage.setItem("podium.browserFallbackNotifications", "1");
+  try {
+    const view = await renderLiveConversation({ mode: "idle" });
+    const other: UnifiedSession = {
+      ...view.row,
+      id: "codex:other-err",
+      nativeId: "other-err",
+      status: "running",
+      updatedAt: new Date().toISOString(),
+    };
+    const third: UnifiedSession = {
+      ...view.row,
+      id: "codex:third-err",
+      nativeId: "third-err",
+      status: "running",
+      updatedAt: new Date().toISOString(),
+    };
+    const fresh: UnifiedSession = {
+      ...view.row,
+      id: "codex:fresh-fail",
+      nativeId: "fresh-fail",
+      status: "running",
+      updatedAt: new Date().toISOString(),
+    };
+
+    // 1. Error upsert followed by session_removed with reason -> only 1 alert
+    // (prev.status === "error" suppresses duplicate removal alert even outside cooldown).
+    act(() => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: other.id,
+        session: { ...other, status: "error", lastError: "Boom" },
+      });
+    });
+    expect(alerts).toHaveBeenCalledTimes(1);
+
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_000);
+    try {
+      act(() => {
+        view.currentGlobal().send("session_removed", {
+          type: "session_removed",
+          sessionId: other.id,
+          reason: "Boom",
+        });
+      });
+      expect(alerts).toHaveBeenCalledTimes(1);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // 2. Non-error session that alerted via lastError within 5s cooldown -> removal alert suppressed.
+    act(() => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: third.id,
+        session: { ...third, status: "idle", lastError: "Turn failed" },
+      });
+    });
+    expect(alerts).toHaveBeenCalledTimes(2);
+    act(() => {
+      view.currentGlobal().send("session_removed", {
+        type: "session_removed",
+        sessionId: third.id,
+        reason: "Removed after failure",
+      });
+    });
+    expect(alerts).toHaveBeenCalledTimes(2);
+
+    // 3. Whitespace-only reason on session_removed does not alert.
+    act(() => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: fresh.id,
+        session: fresh,
+      });
+      view.currentGlobal().send("session_removed", {
+        type: "session_removed",
+        sessionId: fresh.id,
+        reason: "   ",
+      });
+    });
+    expect(alerts).toHaveBeenCalledTimes(2);
+
+    // 4. Genuine fileless terminal failure (non-empty reason, no prior error) alerts once
+    // and respects the 5s error cooldown on repeated removal deltas.
+    act(() => {
+      view.currentGlobal().send("session_removed", {
+        type: "session_removed",
+        sessionId: fresh.id,
+        reason: "Process exited before writing history",
+      });
+      view.currentGlobal().send("session_removed", {
+        type: "session_removed",
+        sessionId: fresh.id,
+        reason: "Process exited before writing history",
+      });
+    });
+    expect(alerts).toHaveBeenCalledTimes(3);
+  } finally {
+    localStorage.removeItem("podium.browserFallbackNotifications");
+    vi.unstubAllGlobals();
+  }
+});

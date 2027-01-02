@@ -454,6 +454,19 @@ export function fetchEarlierTaskTurns(
   );
 }
 
+export function probeTaskTranscript(
+  ownerSessionId: string,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const encodedId = encodeURIComponent(ownerSessionId);
+  const encodedTaskId = encodeURIComponent(taskId);
+  return requestJson<unknown>(
+    `/api/v1/sessions/${encodedId}/tasks/${encodedTaskId}/events?turnLimit=1&includeNotices=1`,
+    { cache: "no-store", signal },
+  );
+}
+
 export function getGlobalEventsUrl(): string {
   return "/api/v1/events?includeSubagentInteractions=1";
 }
