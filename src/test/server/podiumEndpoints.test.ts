@@ -30,6 +30,7 @@ import {
 } from "../../server/endpoints/devTunnelAccess";
 import {
   EndpointManager,
+  EndpointOperationError,
   computeNodeIdHash,
   federateSession,
   tunnelProblem,
@@ -55,6 +56,7 @@ import {
   ENDPOINT_API_KEY_SECRET_PREFIX,
   PODIUM_ENDPOINTS_STATE_KEY,
 } from "../../utils/constant";
+import { logger } from "../../utils/logger";
 
 const PEER_B_KEY = "peer-b-admin-key-secret-0123456789";
 const PRIMARY_KEY = "primary-admin-key-secret-9876543210";
@@ -9763,6 +9765,354 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
     } finally {
       await lockedProxy.stop().catch(() => undefined);
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("global SSE cleans up federated listener when synchronous bootstrap snapshot overflows queue (F1)", async () => {
+    const { registerPodiumRoutes } =
+      await import("../../server/routes/podiumRoutes");
+    const hub = new SessionHub([], { idleGraceMs: 0 });
+    const ctx = createFakeContext("f1f10000-0000-4000-8000-000000000001");
+    const manager = new EndpointManager({
+      context: ctx.context,
+      getAuthRequired: () => true,
+      upstreamIdleGraceMs: 0,
+    });
+    manager.resume();
+
+    // Seed an enabled endpoint with a cached sessions snapshot whose serialized
+    // SSE frame exceeds MAX_SSE_QUEUED_BYTES (4 MiB) so subscribeFederatedEvents
+    // synchronously triggers queue_overflow -> done() before returning the
+    // unsubscribe handle.
+    const hugeTitle = "x".repeat(256 * 1024);
+    const hugeSessions: UnifiedSession[] = Array.from(
+      { length: 20 },
+      (_, idx) => ({
+        id: makeFederatedSessionId("ep-overflow", `codex:s-${idx}`),
+        agentId: "codex",
+        nativeId: `s-${idx}`,
+        endpointId: "ep-overflow",
+        title: `${hugeTitle}-${idx}`,
+        cwd: "/tmp/demo",
+        source: "native",
+        controlMode: "managed",
+        status: "idle",
+        createdAt: "2026-12-14T00:00:00.000Z",
+        updatedAt: "2026-12-14T00:00:00.000Z",
+        capabilities: {
+          discoverSessions: true,
+          liveTail: true,
+          sendMessage: true,
+          steerTurn: false,
+          approveInteraction: false,
+          interruptTurn: true,
+          forkSession: false,
+          renameSession: false,
+          configureSession: false,
+          createSession: false,
+        },
+      }),
+    );
+    const fakeState = {
+      record: {
+        id: "ep-overflow",
+        name: "Overflow Peer",
+        baseUrl: "http://192.168.99.10:23333",
+        enabled: true,
+        addedAt: "2026-12-14T00:00:00.000Z",
+      },
+      status: "connected",
+      generation: 1,
+      syncVersion: 1,
+      sseOpenEpoch: 1,
+      sseConnected: true,
+      syncingSnapshot: false,
+      syncedAt: Date.now(),
+      sessionsCache: hugeSessions,
+      liveReadRecoveryAttempt: 0,
+      reconnectAttempt: 0,
+      syncBuffer: [],
+      syncBufferBytes: 0,
+      syncDeletedIds: new Set<string>(),
+      activeSessionStreams: 0,
+      sessionStreamControllers: new Set<AbortController>(),
+      responderRetryAttempt: 0,
+    };
+    const internalMgr = manager as unknown as {
+      endpoints: Map<string, unknown>;
+      federatedListeners: Set<unknown>;
+      ensureAllUpstreamSseStarted: () => void;
+    };
+    internalMgr.endpoints.set("ep-overflow", fakeState);
+    // Avoid real network connect attempts when ensureAllUpstreamSseStarted runs.
+    internalMgr.ensureAllUpstreamSseStarted = () => undefined;
+
+    const podiumApp = new OpenAPIHono();
+    registerPodiumRoutes(podiumApp, {
+      hub,
+      endpointManager: manager,
+      checkFederationAccess: () => true,
+    });
+    const app = new OpenAPIHono();
+    app.route("/api/v1", podiumApp);
+
+    const warnSpy = mock.method(logger, "warn");
+    try {
+      const res = await app.request("http://127.0.0.1:23333/api/v1/events", {
+        headers: { accept: "text/event-stream" },
+      });
+      assert.strictEqual(res.status, 200);
+      // Assert overflow warning AND listener removal BEFORE cancelling the response
+      // so ordinary stream abort cleanup cannot mask a non-overflowing fixture.
+      await waitForCondition(
+        () =>
+          warnSpy.mock.calls.some((call) =>
+            String(call.arguments[0] ?? "").includes(
+              "exceeding queued byte limit",
+            ),
+          ),
+        1_000,
+      );
+      assert.strictEqual(
+        internalMgr.federatedListeners.size,
+        0,
+        "federated listener must be unsubscribed immediately when synchronous bootstrap snapshot triggers queue overflow",
+      );
+      await res.body?.cancel().catch(() => undefined);
+    } finally {
+      warnSpy.mock.restore();
+      await manager.stop();
+      hub.dispose();
+    }
+  });
+
+  test("runRemoteSessionStream guards stale 502 status updates with sseOpenEpoch and emits retryable stream_dropped on recovery (D3)", async () => {
+    const peerNodeId = "d3d30000-0000-4000-8000-000000000001";
+    const ctx = createFakeContext("d3d31111-0000-4000-8000-000000000002");
+    const peerOrigin = "http://192.168.99.20:23333";
+
+    const jsonMock = mock.method(
+      transport,
+      "safePeerJsonRequest",
+      async (input: transport.PeerJsonRequestInput) => {
+        const target = normalizeAndValidateEndpointUrl(input.baseUrl);
+        if (input.path === "/health") {
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify({ name: "Agent Maestro" }),
+            target,
+          };
+        }
+        if (input.path === "/api/v1/podium/node") {
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify({
+              nodeId: peerNodeId,
+              hostname: "peer-d3",
+              version: "3.0.0",
+              platform: "linux",
+              pathSeparator: "/",
+              protocolVersion: 1,
+              authRequired: true,
+            }),
+            target,
+          };
+        }
+        return {
+          status: 404,
+          headers: {},
+          bodyText: "{}",
+          target,
+        };
+      },
+    );
+
+    let managerRef: EndpointManager | undefined;
+    let endpointIdRef = "";
+    let sseFailureMode:
+      "recovered_http_500" | "unchanged_http_500" | "recovered_op_error" =
+      "recovered_http_500";
+    const sseMock = mock.method(transport, "safePeerSseRequest", async () => {
+      const state = (
+        managerRef as unknown as {
+          endpoints: Map<
+            string,
+            {
+              status: string;
+              sseConnected: boolean;
+              sseOpenEpoch: number;
+              syncingSnapshot: boolean;
+              lastError?: string;
+              lastErrorCode?: string;
+            }
+          >;
+        }
+      ).endpoints.get(endpointIdRef)!;
+      if (
+        sseFailureMode === "recovered_http_500" ||
+        sseFailureMode === "recovered_op_error"
+      ) {
+        // Simulate global upstream SSE reconnecting (bumping sseOpenEpoch and
+        // marking connected) while this session stream open fails.
+        state.sseConnected = true;
+        state.syncingSnapshot = false;
+        state.sseOpenEpoch += 1;
+        state.status = "connected";
+        state.lastError = undefined;
+        state.lastErrorCode = undefined;
+      }
+      if (sseFailureMode === "recovered_op_error") {
+        // Mirrors a retryable 502 EndpointOperationError rethrown from
+        // `ensureVerifiedPeer` during private-tunnel ticket renewal.
+        const err = new EndpointOperationError(
+          502,
+          "endpoint_unreachable",
+          "Remote endpoint unreachable during ticket renewal",
+        );
+        throw err;
+      }
+      throw new PeerSseStatusError(
+        500,
+        { "content-type": "text/plain" },
+        "upstream internal error",
+      );
+    });
+
+    const manager = new EndpointManager({
+      context: ctx.context,
+      getAuthRequired: () => true,
+      upstreamIdleGraceMs: 0,
+    });
+    managerRef = manager;
+    manager.resume();
+
+    try {
+      const added = await manager.createEndpoint({
+        name: "Peer D3",
+        baseUrl: peerOrigin,
+        apiKey: PEER_B_KEY,
+      });
+      endpointIdRef = added.id;
+
+      // 1) Stale 502 after sseOpenEpoch advanced must NOT downgrade the endpoint
+      //    and must emit retryable `stream_dropped` so browser backoff recovers.
+      const preparedRecovered = await manager.prepareRemoteSessionStream(
+        endpointIdRef,
+        "codex:s1",
+      );
+      const recoveredFrames: Array<{
+        event: string;
+        data: { code?: string };
+      }> = [];
+      const ctrl1 = new AbortController();
+      await manager.runRemoteSessionStream({
+        prepared: preparedRecovered,
+        remoteSessionId: "codex:s1",
+        afterSeq: 0,
+        signal: ctrl1.signal,
+        emitFrame: (event, data) =>
+          recoveredFrames.push({ event, data: data as { code?: string } }),
+      });
+
+      const recoveredErr = recoveredFrames.find(
+        (f) => f.event === "peer_error",
+      );
+      assert.strictEqual(
+        recoveredErr?.data.code,
+        "stream_dropped",
+        "suppressed stale 502 on a recovered peer must emit retryable stream_dropped",
+      );
+      const viewAfterRecovered = manager
+        .listPublicEndpoints()
+        .find((e) => e.id === endpointIdRef);
+      assert.strictEqual(
+        viewAfterRecovered?.status,
+        "connected",
+        "stale 502 from session stream must not downgrade endpoint after sseOpenEpoch advanced",
+      );
+      assert.strictEqual(viewAfterRecovered?.lastErrorCode, undefined);
+
+      // 2) Stale retryable 502 EndpointOperationError (e.g. from ticket renewal)
+      //    after sseOpenEpoch advanced must also emit retryable `stream_dropped`.
+      sseFailureMode = "recovered_op_error";
+      const preparedOpRecovered = await manager.prepareRemoteSessionStream(
+        endpointIdRef,
+        "codex:s1",
+      );
+      const opRecoveredFrames: Array<{
+        event: string;
+        data: { code?: string };
+      }> = [];
+      const ctrlOp = new AbortController();
+      await manager.runRemoteSessionStream({
+        prepared: preparedOpRecovered,
+        remoteSessionId: "codex:s1",
+        afterSeq: 0,
+        signal: ctrlOp.signal,
+        emitFrame: (event, data) =>
+          opRecoveredFrames.push({ event, data: data as { code?: string } }),
+      });
+
+      const opRecoveredErr = opRecoveredFrames.find(
+        (f) => f.event === "peer_error",
+      );
+      assert.strictEqual(
+        opRecoveredErr?.data.code,
+        "stream_dropped",
+        "retryable 502 EndpointOperationError on a recovered peer must emit retryable stream_dropped",
+      );
+      const viewAfterOpRecovered = manager
+        .listPublicEndpoints()
+        .find((e) => e.id === endpointIdRef);
+      assert.strictEqual(viewAfterOpRecovered?.status, "connected");
+
+      // 3) Control: without an sseOpenEpoch advance, the same HTTP 500 -> 502
+      //    must still downgrade the endpoint to `unreachable` and emit `endpoint_unreachable`.
+      sseFailureMode = "unchanged_http_500";
+      const preparedUnchanged = await manager.prepareRemoteSessionStream(
+        endpointIdRef,
+        "codex:s1",
+      );
+      const unchangedFrames: Array<{
+        event: string;
+        data: { code?: string };
+      }> = [];
+      const ctrl2 = new AbortController();
+      await manager.runRemoteSessionStream({
+        prepared: preparedUnchanged,
+        remoteSessionId: "codex:s1",
+        afterSeq: 0,
+        signal: ctrl2.signal,
+        emitFrame: (event, data) =>
+          unchangedFrames.push({ event, data: data as { code?: string } }),
+      });
+
+      const unchangedErr = unchangedFrames.find(
+        (f) => f.event === "peer_error",
+      );
+      assert.strictEqual(
+        unchangedErr?.data.code,
+        "endpoint_unreachable",
+        "genuine 502 without sseOpenEpoch advance must emit endpoint_unreachable",
+      );
+      const viewAfterUnchanged = manager
+        .listPublicEndpoints()
+        .find((e) => e.id === endpointIdRef);
+      assert.strictEqual(
+        viewAfterUnchanged?.status,
+        "unreachable",
+        "genuine 502 without sseOpenEpoch advance must still downgrade endpoint status",
+      );
+      assert.strictEqual(
+        viewAfterUnchanged?.lastErrorCode,
+        "endpoint_unreachable",
+      );
+    } finally {
+      await manager.stop();
+      sseMock.mock.restore();
+      jsonMock.mock.restore();
     }
   });
 });

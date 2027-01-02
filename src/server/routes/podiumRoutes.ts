@@ -4380,6 +4380,15 @@ export function registerPodiumRoutes(
               }
             },
           );
+          // `subscribeFederatedEvents` delivers bootstrap snapshots synchronously
+          // BEFORE adding the listener and returning the unsubscribe handle. If
+          // those snapshots overflow `MAX_SSE_QUEUED_BYTES` or trigger global SSE
+          // budget eviction, `done()` has already run while `unsubscribeEndpoints`
+          // was still undefined; clean up immediately so the listener cannot leak.
+          if (closed) {
+            unsubscribeEndpoints();
+            unsubscribeEndpoints = undefined;
+          }
         } else if (
           !peerScoped &&
           !isPeer &&

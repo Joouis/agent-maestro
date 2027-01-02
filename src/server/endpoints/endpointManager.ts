@@ -6950,6 +6950,7 @@ export class EndpointManager {
       : `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events?${params.toString()}`;
 
     const suppressedNoticeOpeners = new Map<number, string>();
+    const startSseOpenEpoch = state.sseOpenEpoch;
     try {
       await this.openPeerStream(state, prepared.ticket, {
         baseUrl: normalized.baseUrl,
@@ -6985,8 +6986,20 @@ export class EndpointManager {
       }
       let code = "stream_dropped";
       let message = "Remote session stream disconnected";
+      const recoveredDuringStream =
+        state.sseConnected && state.sseOpenEpoch > startSseOpenEpoch;
+      const isCurrentState =
+        state.generation === generation &&
+        this.endpoints.get(endpointId) === state;
       if (err instanceof EndpointOperationError) {
-        code = err.code;
+        const mappedStatus = this.errorCodeToStatus(err.code);
+        const suppressedStaleUnreachable =
+          err.status === 502 &&
+          isCurrentState &&
+          mappedStatus === "unreachable" &&
+          recoveredDuringStream &&
+          !this.isNonRetryableErrorCode(err.code);
+        code = suppressedStaleUnreachable ? "stream_dropped" : err.code;
         message = err.message;
       } else if (err instanceof PeerSseStatusError) {
         const mapped = this.mapUpstreamHttpError(
@@ -7000,8 +7013,23 @@ export class EndpointManager {
         );
         code = mapped.code;
         message = mapped.message;
-        if (mapped.status === 502) {
-          const mappedStatus = this.errorCodeToStatus(mapped.code);
+        const mappedStatus = this.errorCodeToStatus(mapped.code);
+        const suppressedStaleUnreachable =
+          mapped.status === 502 &&
+          isCurrentState &&
+          mappedStatus === "unreachable" &&
+          recoveredDuringStream &&
+          !this.isNonRetryableErrorCode(mapped.code);
+        if (suppressedStaleUnreachable) {
+          // Global SSE already reconnected while this stream open failed with a
+          // transient 502; avoid marking the recovered peer unreachable AND emit
+          // `stream_dropped` so browser backoff retries instead of parking offline.
+          code = "stream_dropped";
+        } else if (
+          mapped.status === 502 &&
+          isCurrentState &&
+          !(mappedStatus === "unreachable" && recoveredDuringStream)
+        ) {
           this.setEndpointStatus(state, mappedStatus, {
             lastError: mapped.message,
             lastErrorCode: mapped.code,
@@ -7012,7 +7040,7 @@ export class EndpointManager {
             state.sseConnected &&
             !state.syncingSnapshot
           ) {
-            this.scheduleLiveReadRecovery(state, state.generation);
+            this.scheduleLiveReadRecovery(state, generation);
           }
         }
       } else if (err instanceof PeerTransportError) {
