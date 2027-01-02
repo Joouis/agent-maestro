@@ -151,9 +151,6 @@ export function createPodiumSseWriter(
     requestSignal,
     budget,
     maxQueuedBytes = MAX_SSE_QUEUED_BYTES,
-    backpressureHighWaterBytes = SSE_BACKPRESSURE_HIGH_WATER_BYTES,
-    backpressureLowWaterBytes = SSE_BACKPRESSURE_LOW_WATER_BYTES,
-    writeSliceBytes = SSE_WRITE_SLICE_BYTES,
     stallTimeoutMs = SSE_STALL_TIMEOUT_MS,
     getExtraBytes,
     clientLabel,
@@ -162,6 +159,13 @@ export function createPodiumSseWriter(
     onLowWater,
     onClose,
   } = options;
+  const backpressureHighWaterBytes =
+    options.backpressureHighWaterBytes ?? Math.floor(maxQueuedBytes / 2);
+  const backpressureLowWaterBytes =
+    options.backpressureLowWaterBytes ?? Math.floor(maxQueuedBytes / 4);
+  const writeSliceBytes =
+    options.writeSliceBytes ??
+    Math.min(SSE_WRITE_SLICE_BYTES, Math.max(1, backpressureHighWaterBytes));
 
   let closed = false;
   let evicted = false;
@@ -274,9 +278,23 @@ export function createPodiumSseWriter(
     if (closed || lifecycleAttached) {
       return;
     }
+    if (requestSignal?.aborted) {
+      close("signal_abort");
+      return;
+    }
+    if (sseStream.aborted) {
+      close("stream_abort");
+      return;
+    }
     lifecycleAttached = true;
     budget.add(tracker);
     sseStream.onAbort(onStreamAbort);
+    // `onAbort` implementations may invoke the callback synchronously when the
+    // stream closed between the check above and listener registration; bail out
+    // before installing listeners or starting a keep-alive interval.
+    if (closed) {
+      return;
+    }
     // Bind Node ServerResponse `close` (never `incoming.close`, which fires
     // immediately on zero-body GET requests in Node 22+).
     outgoing?.once?.("close", onOutgoingClose);

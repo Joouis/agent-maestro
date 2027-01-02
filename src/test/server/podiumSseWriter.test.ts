@@ -123,9 +123,11 @@ function createFakeOutgoing(): FakeOutgoingControls {
 
 suite("Podium SSE Writer", () => {
   teardown(() => {
-    // Restore method spies (LIFO) BEFORE resetting mock timers so spies that
-    // wrapped mocked timer globals do not overwrite the restored real timers.
-    mock.restoreAll();
+    // Use `mock.reset()` (not `mock.restoreAll()`) BEFORE `mock.timers.reset()`:
+    // `mock.restoreAll()` keeps restored spies in Node's internal `#mocks` list,
+    // so a subsequent teardown without `mock.timers.enable()` would re-restore
+    // a stale `setInterval` spy pointing at the disabled mock-timer function.
+    mock.reset();
     mock.timers.reset();
   });
 
@@ -672,5 +674,101 @@ suite("Podium SSE Writer", () => {
     await flushMicrotasks();
     assert.deepStrictEqual(received, [": connected\n\n", ": keep-alive\n\n"]);
     writer.close("done");
+  });
+
+  test("derives default watermarks and slice size from a smaller maxQueuedBytes override", async () => {
+    const budget = createSseMemoryBudget(256 * 1024);
+    const fake = createFakeStream();
+    const writer = createPodiumSseWriter({
+      stream: fake.stream,
+      budget,
+      maxQueuedBytes: 64 * 1024,
+      stallTimeoutMs: 0,
+      clientLabel: "custom cap client",
+      writeErrorLabel: "Custom cap write failed",
+    });
+    writer.attachLifecycle();
+
+    const payload = "x".repeat(96 * 1024);
+    const ok = await writer.writeChunkWithBackpressure(payload);
+    assert.strictEqual(ok, true);
+    assert.strictEqual(writer.closed, false);
+    assert.strictEqual(writer.evicted, false);
+    await writer.drainPendingWrites();
+    assert.ok(fake.chunks.length > 1, "expected 96 KiB frame to be sliced");
+    assert.strictEqual(fake.chunks.join(""), payload);
+    writer.close("done");
+  });
+
+  test("attachLifecycle handles pre-aborted signals and synchronous onAbort without leaking timers or listeners", async () => {
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+
+    const setIntervalSpy = mock.method(globalThis, "setInterval");
+    const budget = createSseMemoryBudget(1024);
+
+    // Case 1: requestSignal is already aborted before attachLifecycle().
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const fake1 = createFakeStream();
+    const out1 = createFakeOutgoing();
+    const reasons1: string[] = [];
+    const writer1 = createPodiumSseWriter({
+      stream: fake1.stream,
+      outgoing: out1.outgoing,
+      requestSignal: preAborted.signal,
+      budget,
+      stallTimeoutMs: 0,
+      clientLabel: "pre-aborted client",
+      writeErrorLabel: "Write failed",
+      onClose: ({ reason }) => reasons1.push(reason),
+    });
+    writer1.registerBudget();
+    writer1.attachLifecycle({
+      keepAliveMs: 20,
+      keepAliveChunk: ": keep-alive\n\n",
+    });
+    assert.strictEqual(writer1.closed, true);
+    assert.deepStrictEqual(reasons1, ["signal_abort"]);
+    assert.strictEqual(budget.activeCount, 0);
+    assert.strictEqual(out1.listenerCount, 0);
+    assert.strictEqual(setIntervalSpy.mock.callCount(), 0);
+
+    // Case 2: stream.onAbort() fires synchronously during attachLifecycle().
+    const ac2 = new AbortController();
+    const addSignalSpy = mock.method(ac2.signal, "addEventListener");
+    const out2 = createFakeOutgoing();
+    const reasons2: string[] = [];
+    const syncAbortStream: SseWritableStream = {
+      aborted: false,
+      async write() {
+        return;
+      },
+      async close() {
+        return;
+      },
+      onAbort(listener) {
+        listener();
+      },
+    };
+    const writer2 = createPodiumSseWriter({
+      stream: syncAbortStream,
+      outgoing: out2.outgoing,
+      requestSignal: ac2.signal,
+      budget,
+      stallTimeoutMs: 0,
+      clientLabel: "sync-abort client",
+      writeErrorLabel: "Write failed",
+      onClose: ({ reason }) => reasons2.push(reason),
+    });
+    writer2.attachLifecycle({
+      keepAliveMs: 20,
+      keepAliveChunk: ": keep-alive\n\n",
+    });
+    assert.strictEqual(writer2.closed, true);
+    assert.deepStrictEqual(reasons2, ["stream_abort"]);
+    assert.strictEqual(budget.activeCount, 0);
+    assert.strictEqual(out2.listenerCount, 0);
+    assert.strictEqual(addSignalSpy.mock.callCount(), 0);
+    assert.strictEqual(setIntervalSpy.mock.callCount(), 0);
   });
 });
