@@ -1218,8 +1218,93 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
           }
         ).pollTail(tail, false);
         assert.strictEqual(polledFallbackCached, false);
+
+        // When a rejected full log skipped oversized lines AND no usable compact
+        // fallback exists (early no-update return), postBaselineSkippedLines must
+        // still be recorded so idle release stays fail-closed even after 3 failed polls.
+        bgState.postBaselineSkippedLines = false;
+        await fs.unlink(skipTranscriptPath);
+        const polledNoCompact = await (
+          skipAgyDriver as unknown as {
+            pollTail(t: unknown, emit: boolean): Promise<boolean>;
+          }
+        ).pollTail(tail, false);
+        assert.strictEqual(polledNoCompact, false);
+        assert.strictEqual(bgState.postBaselineSkippedLines, true);
+        for (let i = 0; i < 4; i++) {
+          const decisionAfterNoCompact = await (
+            skipAgyDriver as unknown as {
+              evaluateIdleRelease(id: string): Promise<"defer" | "release">;
+            }
+          ).evaluateIdleRelease(skipAgyId);
+          assert.strictEqual(decisionAfterNoCompact, "defer");
+        }
       } finally {
         skipAgyDriver.dispose();
+      }
+
+      // Permission failures during inspectTranscript() (before readNewLines() runs)
+      // must be preserved and reported by probe() instead of cleared as absent.
+      if (process.platform !== "win32" && process.getuid?.() !== 0) {
+        const permAgyHome = await fs.mkdtemp(
+          path.join(os.tmpdir(), "am-agy-perm-"),
+        );
+        const permId = "55555555-5555-4555-8555-555555555554";
+        const permTranscriptPath = await seedAgySession(permAgyHome, permId, {
+          createConversationPb: true,
+          transcript: [
+            {
+              step_index: 0,
+              type: "USER_INPUT",
+              source: "USER_EXPLICIT",
+              status: "DONE",
+              created_at: "2026-12-10T06:00:00.000Z",
+              content: "<USER_REQUEST>\nPermission test\n</USER_REQUEST>",
+            },
+          ],
+        });
+        const permDriver = new AgyDriver({
+          getAgyHome: () => permAgyHome,
+          getHomeDir: () => tmpDir,
+          checkCliAvailable: async () => true,
+          createTransport: () => {
+            throw new Error("not used");
+          },
+        });
+        try {
+          // 1) Cold probe when transcript is unreadable before any tail exists.
+          await fs.chmod(permTranscriptPath, 0o000);
+          const coldPermProbe = await permDriver.probe();
+          assert.ok(
+            coldPermProbe.warnings.some((w) =>
+              w.includes("1 Antigravity session could not be read"),
+            ),
+            `expected cold inspect permission warning, got: ${JSON.stringify(coldPermProbe.warnings)}`,
+          );
+
+          // 2) Restore permissions -> healthy probe clears the error.
+          await fs.chmod(permTranscriptPath, 0o644);
+          const healthyProbe = await permDriver.probe();
+          assert.strictEqual(healthyProbe.sessionCount, 1);
+          assert.ok(
+            !healthyProbe.warnings.some((w) => w.includes("could not be read")),
+            `expected cleared permission warning, got: ${JSON.stringify(healthyProbe.warnings)}`,
+          );
+
+          // 3) Revoke permissions after an active tail exists -> pollTail must NOT clear lastReadError.
+          await fs.chmod(permTranscriptPath, 0o000);
+          const hotPermProbe = await permDriver.probe();
+          assert.ok(
+            hotPermProbe.warnings.some((w) =>
+              w.includes("1 Antigravity session could not be read"),
+            ),
+            `expected hot inspect permission warning, got: ${JSON.stringify(hotPermProbe.warnings)}`,
+          );
+        } finally {
+          await fs.chmod(permTranscriptPath, 0o644).catch(() => undefined);
+          permDriver.dispose();
+          await fs.rm(permAgyHome, { recursive: true, force: true });
+        }
       }
     } finally {
       await fs.rm(agyLimitHome, { recursive: true, force: true });

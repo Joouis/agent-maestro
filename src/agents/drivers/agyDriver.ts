@@ -1873,6 +1873,8 @@ export class AgyDriver implements AgentDriver {
   private readonly probeTaskLogActivityOverride?: ManagedBackgroundTaskTrackerOptions["probeLogActivity"];
   private readonly tailerOptions?: JsonlTailerOptions;
   private readonly loggedSnapshotErrors = new Set<string>();
+  /** Latest non-ENOENT transcript inspection error per session (e.g., EACCES on logs dir or file before readNewLines). */
+  private readonly transcriptInspectErrors = new Map<string, unknown>();
   private readonly deleteGeneration = new Map<string, number>();
   private readonly closingDeleteHelpers = new Map<string, Set<Promise<void>>>();
   private readonly fetchAcpSessionListOverride?: () => Promise<
@@ -3578,7 +3580,9 @@ export class AgyDriver implements AgentDriver {
         summaryIndex,
         descriptorChildIds,
       );
-      const tailError = this.activeTails.get(nativeId)?.lastReadError;
+      const tailError =
+        this.activeTails.get(nativeId)?.lastReadError ??
+        this.transcriptInspectErrors.get(nativeId);
       if (tailError !== undefined) {
         this.logSessionReadError(context, nativeId, tailError);
         return { session, failed: true };
@@ -5707,6 +5711,7 @@ export class AgyDriver implements AgentDriver {
       (this.deleteGeneration.get(nativeId) ?? 0) + 1,
     );
     this.activeTails.delete(nativeId);
+    this.transcriptInspectErrors.delete(nativeId);
     this.pendingTails.delete(nativeId);
     this.taskProjection.delete(nativeId);
     this.clearSessionActivityEmitTimer(nativeId);
@@ -6247,6 +6252,7 @@ export class AgyDriver implements AgentDriver {
     this.summaryDbCache = undefined;
     this.summaryDbFailed = undefined;
     this.loggedSnapshotErrors.clear();
+    this.transcriptInspectErrors.clear();
     this.stopWatching();
   }
 
@@ -6393,6 +6399,7 @@ export class AgyDriver implements AgentDriver {
       this.createdCwdBySession.delete(nativeId);
       this.sessionBypassEnabled.delete(nativeId);
       this.activeTails.delete(nativeId);
+      this.transcriptInspectErrors.delete(nativeId);
       this.lastErrorBySession.delete(nativeId);
       this.lastEmittedState.delete(nativeId);
       if (wasCreated && !silent) {
@@ -7390,6 +7397,7 @@ export class AgyDriver implements AgentDriver {
     nativeId: string,
     kind: AgyTranscript["kind"],
     active?: JsonlTailer,
+    onError?: (error: unknown) => void,
   ): Promise<AgyTranscript | undefined | null> {
     const filePath = path.join(
       this.getAgyHome(),
@@ -7409,6 +7417,7 @@ export class AgyDriver implements AgentDriver {
     } catch (error) {
       // A recreated file may reuse both the inode and the old byte length.
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        onError?.(error);
         return null;
       }
       if (active?.filePath === filePath) {
@@ -7422,17 +7431,41 @@ export class AgyDriver implements AgentDriver {
     nativeId: string,
     active?: JsonlTailer,
   ): Promise<AgyTranscript | undefined> {
+    let inspectError: unknown;
+    const captureError = (err: unknown) => {
+      if (inspectError === undefined) {
+        inspectError = err;
+      }
+    };
     // The compact log can replace the middle of a reply with <truncated N bytes>.
-    const full = await this.inspectTranscript(nativeId, "full", active);
+    const full = await this.inspectTranscript(
+      nativeId,
+      "full",
+      active,
+      captureError,
+    );
     if (full && (full.stat.size || active?.filePath === full.filePath)) {
+      this.transcriptInspectErrors.delete(nativeId);
       return full;
     }
     // Keep an empty file watchable without treating it as persisted history.
-    return (
-      (await this.inspectTranscript(nativeId, "compact", active)) ??
-      full ??
-      undefined
+    const compact = await this.inspectTranscript(
+      nativeId,
+      "compact",
+      active,
+      captureError,
     );
+    const resolved = compact ?? full ?? undefined;
+    if (resolved) {
+      this.transcriptInspectErrors.delete(nativeId);
+      return resolved;
+    }
+    if (inspectError !== undefined) {
+      this.transcriptInspectErrors.set(nativeId, inspectError);
+    } else {
+      this.transcriptInspectErrors.delete(nativeId);
+    }
+    return undefined;
   }
 
   private async latestTranscriptMtimeMs(
@@ -7454,7 +7487,9 @@ export class AgyDriver implements AgentDriver {
 
   private async discoverBrainSessions(
     throwOnError = false,
-  ): Promise<Array<{ nativeId: string; mtimeMs: number }>> {
+  ): Promise<
+    Array<{ nativeId: string; mtimeMs: number; inspectError?: unknown }>
+  > {
     const agyHome = this.getAgyHome();
     const brainDir = path.join(agyHome, "brain");
     let entries: fs.Dirent[];
@@ -7472,7 +7507,11 @@ export class AgyDriver implements AgentDriver {
     // lock nor a history entry.
     const knownMainIds = await this.collectMainConversationIds(agyHome);
 
-    const found: Array<{ nativeId: string; mtimeMs: number }> = [];
+    const found: Array<{
+      nativeId: string;
+      mtimeMs: number;
+      inspectError?: unknown;
+    }> = [];
 
     for (const entry of entries) {
       if (entry.name.startsWith(".") || !isSafeNativeId(entry.name)) {
@@ -7484,9 +7523,30 @@ export class AgyDriver implements AgentDriver {
       if (knownMainIds && !knownMainIds.has(entry.name)) {
         continue;
       }
-      const transcriptMtimeMs = await this.latestTranscriptMtimeMs(entry.name);
+      let inspectError: unknown;
+      const captureError = (err: unknown) => {
+        if (inspectError === undefined) {
+          inspectError = err;
+        }
+      };
+      const [full, compact] = await Promise.all([
+        this.inspectTranscript(entry.name, "full", undefined, captureError),
+        this.inspectTranscript(entry.name, "compact", undefined, captureError),
+      ]);
+      const transcriptMtimeMs =
+        full?.stat.size || compact?.stat.size
+          ? Math.max(
+              full?.stat.size ? full.stat.mtimeMs : 0,
+              compact?.stat.size ? compact.stat.mtimeMs : 0,
+            )
+          : undefined;
       if (transcriptMtimeMs !== undefined) {
         found.push({ nativeId: entry.name, mtimeMs: transcriptMtimeMs });
+      } else if (inspectError !== undefined) {
+        // Surface brain sessions whose transcript inspection failed (e.g.
+        // EACCES on logs dir or transcript file) so probe()/Doctor reports them
+        // instead of silently dropping the session.
+        found.push({ nativeId: entry.name, mtimeMs: 0, inspectError });
       } else if (await this.hasForkMarkerWithDb(entry.name)) {
         // Only marked Podium forks qualify before the first transcript arrives.
         let mtimeMs = Date.now();
@@ -8234,7 +8294,8 @@ export class AgyDriver implements AgentDriver {
         tail.tailer,
       );
       if (!transcript) {
-        tail.lastReadError = undefined;
+        const inspectErr = this.transcriptInspectErrors.get(tail.nativeId);
+        tail.lastReadError = inspectErr;
         tail.pendingEmitEvents = false;
         return;
       }
@@ -8293,7 +8354,19 @@ export class AgyDriver implements AgentDriver {
         tail.pendingEmitEvents ||
         this.viewedNativeIds.has(tail.nativeId);
       tail.pendingEmitEvents = false;
-      if (!update || this.activeTails.get(tail.nativeId) !== tail) {
+      if (this.activeTails.get(tail.nativeId) !== tail) {
+        return;
+      }
+      if (!update) {
+        // A full transcript rejected after skipping oversized lines with no
+        // usable compact fallback must still fail closed on Delete/restart and
+        // idle release so untracked background work is not terminated early.
+        if (fullRejectedWithSkips) {
+          const bgState = this.backgroundTrackers.get(tail.nativeId);
+          if (bgState) {
+            bgState.postBaselineSkippedLines = true;
+          }
+        }
         return;
       }
       tail.lastReadError = undefined;
@@ -9048,6 +9121,7 @@ export class AgyDriver implements AgentDriver {
         )
       ) {
         this.activeTails.delete(nativeId);
+        this.transcriptInspectErrors.delete(nativeId);
         if (this.lastEmittedState.has(nativeId)) {
           this.lastEmittedState.delete(nativeId);
           this.onSessionCb({
