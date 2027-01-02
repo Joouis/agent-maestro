@@ -6,6 +6,7 @@ import * as path from "path";
 import {
   ClaudePreWriteClosedError,
   ClaudePromptWriteError,
+  ClaudeStreamClient,
 } from "../../agents/drivers/claudeStreamClient";
 import {
   AgentControlError,
@@ -3347,6 +3348,107 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       );
     } finally {
       partialRejectDriver.dispose();
+    }
+  });
+
+  test("retireRuntime does not wipe replacement runtime config snapshot, unconfirmed flush, or session activity timer", async () => {
+    const sessId = "22222222-2222-4222-8222-222222222299";
+    await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
+
+    const { driver, transports } = makeClaudeDriver(tmpDir, {
+      managedIdleTimeoutMs: 60_000,
+      createTransport: (idx) =>
+        new ScriptedClaudeTransport({
+          pid: 8800 + idx,
+          initializePid: 8800 + idx,
+        }),
+    });
+    try {
+      await driver.sendMessage(sessId, { text: "Turn 1 on old child" });
+      transports[0].emitResult({ subtype: "success" });
+      await sleep(20);
+
+      const internals = driver as unknown as {
+        runtimes: Map<string, { nativeId: string; client: ClaudeStreamClient }>;
+        runtimeConfigSnapshots: Map<string, { permissionMode?: string }>;
+        unconfirmedFlushConfig: Map<string, { permissionMode?: string }>;
+        activityEmitTimers: Map<string, NodeJS.Timeout>;
+        retireRuntime: (
+          runtime: { nativeId: string; client: ClaudeStreamClient },
+          options: {
+            rememberIdleConfig?: boolean;
+            unconfirmedFlush: "clear" | "restore" | "keep";
+            retainClosing?: boolean;
+            closeClient: boolean;
+          },
+        ) => void;
+      };
+      const oldRuntime = internals.runtimes.get(sessId);
+      assert.ok(oldRuntime, "expected initial managed runtime");
+
+      // Simulate old child exiting and a replacement runtime taking ownership
+      // before a stale caller finishes retiring `oldRuntime`.
+      const replacementTransport = new ScriptedClaudeTransport({
+        pid: 8899,
+        initializePid: 8899,
+      });
+      const replacementClient = new ClaudeStreamClient({
+        sessionId: sessId,
+        cwd: workspaceDir,
+        transport: replacementTransport,
+      });
+      const replacementRuntime = {
+        ...oldRuntime,
+        client: replacementClient,
+      };
+      internals.runtimes.set(sessId, replacementRuntime);
+      internals.runtimeConfigSnapshots.set(sessId, { permissionMode: "plan" });
+      internals.unconfirmedFlushConfig.set(sessId, { permissionMode: "plan" });
+      const timer = setTimeout(() => undefined, 60_000);
+      internals.activityEmitTimers.set(sessId, timer);
+
+      try {
+        internals.retireRuntime(oldRuntime, {
+          unconfirmedFlush: "clear",
+          closeClient: true,
+        });
+
+        assert.strictEqual(
+          internals.runtimes.get(sessId),
+          replacementRuntime,
+          "replacement runtime must remain registered",
+        );
+        assert.deepStrictEqual(
+          internals.runtimeConfigSnapshots.get(sessId),
+          { permissionMode: "plan" },
+          "replacement runtime config snapshot must stay intact",
+        );
+        assert.deepStrictEqual(
+          internals.unconfirmedFlushConfig.get(sessId),
+          { permissionMode: "plan" },
+          "replacement runtime unconfirmed flush config must stay intact",
+        );
+        assert.strictEqual(
+          internals.activityEmitTimers.get(sessId),
+          timer,
+          "replacement runtime session activity timer must stay intact",
+        );
+        assert.strictEqual(
+          transports[0].closed,
+          true,
+          "stale runtime client must still be closed when requested",
+        );
+        assert.strictEqual(
+          replacementTransport.closed,
+          false,
+          "replacement runtime client must remain open",
+        );
+      } finally {
+        clearTimeout(timer);
+        replacementClient.close();
+      }
+    } finally {
+      driver.dispose();
     }
   });
 });

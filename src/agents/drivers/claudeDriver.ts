@@ -10707,11 +10707,12 @@ export class ClaudeDriver implements AgentDriver {
             delete applied.model;
             delete applied.effort;
             delete applied.permissionMode;
+            const runtimeEvicted = this.runtimes.get(nativeId) === runtime;
             this.retireRuntime(runtime, {
               unconfirmedFlush: "clear",
               closeClient: true,
             });
-            throw Object.assign(permErr, { runtimeEvicted: true });
+            throw Object.assign(permErr, { runtimeEvicted });
           }
           throw permErr;
         }
@@ -11928,36 +11929,41 @@ export class ClaudeDriver implements AgentDriver {
     },
   ): void {
     const { nativeId } = runtime;
+    const isCurrentRuntime = this.runtimes.get(nativeId) === runtime;
     this.clearIdleTimer(runtime);
-    this.clearActivityEmitTimer(runtime);
+    if (runtime.activityEmitTimer) {
+      clearTimeout(runtime.activityEmitTimer);
+      runtime.activityEmitTimer = undefined;
+    }
     runtime.backgroundTasks.clear();
     runtime.liveTaskMeta.clear();
     runtime.lastEmittedActivity = undefined;
-    if (options.rememberIdleConfig) {
-      this.idleConfigs.remember(
-        nativeId,
-        runtime.idleMessageId,
-        this.runtimeConfigSnapshots.get(nativeId),
-      );
-    }
-    if (options.unconfirmedFlush === "clear") {
-      this.unconfirmedFlushConfig.delete(nativeId);
-    }
-    if (this.runtimes.get(nativeId) === runtime) {
-      this.runtimes.delete(nativeId);
-    }
-    this.publishTaskSnapshot(nativeId);
-    this.runtimeConfigSnapshots.delete(nativeId);
-    if (options.unconfirmedFlush === "restore") {
-      const unconfirmed = this.unconfirmedFlushConfig.get(nativeId);
-      this.unconfirmedFlushConfig.delete(nativeId);
-      if (unconfirmed && Object.keys(unconfirmed).length > 0) {
-        const restored = applySessionSelection(
-          unconfirmed,
-          this.pendingConfigOverrides.get(nativeId),
+    if (isCurrentRuntime) {
+      this.clearSessionActivityEmitTimer(nativeId);
+      if (options.rememberIdleConfig) {
+        this.idleConfigs.remember(
+          nativeId,
+          runtime.idleMessageId,
+          this.runtimeConfigSnapshots.get(nativeId),
         );
-        if (restored) {
-          this.pendingConfigOverrides.set(nativeId, restored);
+      }
+      if (options.unconfirmedFlush === "clear") {
+        this.unconfirmedFlushConfig.delete(nativeId);
+      }
+      this.runtimes.delete(nativeId);
+      this.publishTaskSnapshot(nativeId);
+      this.runtimeConfigSnapshots.delete(nativeId);
+      if (options.unconfirmedFlush === "restore") {
+        const unconfirmed = this.unconfirmedFlushConfig.get(nativeId);
+        this.unconfirmedFlushConfig.delete(nativeId);
+        if (unconfirmed && Object.keys(unconfirmed).length > 0) {
+          const restored = applySessionSelection(
+            unconfirmed,
+            this.pendingConfigOverrides.get(nativeId),
+          );
+          if (restored) {
+            this.pendingConfigOverrides.set(nativeId, restored);
+          }
         }
       }
     }
