@@ -27,28 +27,37 @@ export function createSseMemoryBudget(
   maxGlobalBytes = MAX_GLOBAL_SSE_QUEUED_BYTES,
 ): SseMemoryBudget {
   const activeTrackers = new Set<ActiveSseTracker>();
+  let enforcing = false;
 
   const enforce = (): void => {
-    while (activeTrackers.size > 0) {
-      let total = 0;
-      let victim: ActiveSseTracker | undefined;
-      let maxBytes = -1;
-      for (const tracker of activeTrackers) {
-        const bytes = tracker.getQueuedBytes();
-        total += bytes;
-        if (bytes > maxBytes) {
-          maxBytes = bytes;
-          victim = tracker;
+    if (enforcing) {
+      return;
+    }
+    enforcing = true;
+    try {
+      while (activeTrackers.size > 0) {
+        let total = 0;
+        let victim: ActiveSseTracker | undefined;
+        let maxBytes = -1;
+        for (const tracker of activeTrackers) {
+          const bytes = tracker.getQueuedBytes();
+          total += bytes;
+          if (bytes > maxBytes) {
+            maxBytes = bytes;
+            victim = tracker;
+          }
         }
+        if (total <= maxGlobalBytes || !victim || maxBytes <= 0) {
+          break;
+        }
+        logger.warn(
+          `Closing stalled SSE stream (${maxBytes} bytes queued) to enforce global SSE memory cap`,
+        );
+        activeTrackers.delete(victim);
+        victim.close();
       }
-      if (total <= maxGlobalBytes || !victim || maxBytes <= 0) {
-        break;
-      }
-      logger.warn(
-        `Closing stalled SSE stream (${maxBytes} bytes queued) to enforce global SSE memory cap`,
-      );
-      activeTrackers.delete(victim);
-      victim.close();
+    } finally {
+      enforcing = false;
     }
   };
 
@@ -162,9 +171,13 @@ export function createPodiumSseWriter(
   let stallTimer: NodeJS.Timeout | undefined;
   let keepAliveTimer: NodeJS.Timeout | undefined;
   let resolveFinish: (() => void) | undefined;
+  let resolveEvicted: (() => void) | undefined;
 
   const finishPromise = new Promise<void>((resolve) => {
     resolveFinish = resolve;
+  });
+  const evictedPromise = new Promise<void>((resolve) => {
+    resolveEvicted = resolve;
   });
 
   const onOutgoingClose = () => close("response_close");
@@ -241,6 +254,9 @@ export function createPodiumSseWriter(
     try {
       onClose?.({ reason, evicted });
     } finally {
+      if (evicted) {
+        resolveEvicted?.();
+      }
       resolveFinish?.();
     }
   };
@@ -424,10 +440,14 @@ export function createPodiumSseWriter(
     if (evicted) {
       return;
     }
-    if (drainOptions?.skipWhenClosed && closed) {
+    if (drainOptions?.skipWhenClosed) {
+      if (closed) {
+        return;
+      }
+      await Promise.race([writeChain, finishPromise]);
       return;
     }
-    await writeChain;
+    await Promise.race([writeChain, evictedPromise]);
   };
 
   return {

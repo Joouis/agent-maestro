@@ -211,6 +211,10 @@ suite("Podium SSE Writer", () => {
     await firstStarted.promise;
     assert.strictEqual(writer.closed, false);
 
+    // Start draining BEFORE triggering eviction so we verify an in-flight drain
+    // unblocks immediately when eviction occurs while `write` remains blocked.
+    const inFlightDrain = writer.drainPendingWrites();
+
     writer.enqueue("1234567");
     assert.strictEqual(writer.closed, true);
     assert.strictEqual(writer.evicted, true);
@@ -224,8 +228,38 @@ suite("Podium SSE Writer", () => {
     ]);
 
     await writer.finishPromise;
-    // Evicted writers must not hang waiting on the in-flight stalled write promise.
+    await inFlightDrain;
+    // Subsequent calls on an already-evicted writer must also return without hanging.
     await writer.drainPendingWrites();
+  });
+
+  test("drainPendingWrites with skipWhenClosed unblocks immediately if writer closes mid-drain", async () => {
+    const budget = createSseMemoryBudget(1024);
+    const firstStarted = createDeferred<void>();
+    const stalled = createDeferred<void>();
+    const fake = createFakeStream(async () => {
+      firstStarted.resolve();
+      await stalled.promise;
+    });
+
+    const writer = createPodiumSseWriter({
+      stream: fake.stream,
+      budget,
+      maxQueuedBytes: 256,
+      stallTimeoutMs: 0,
+      clientLabel: "remote client",
+      writeErrorLabel: "Remote write failed",
+    });
+    writer.attachLifecycle();
+
+    writer.enqueue("pending-frame");
+    await firstStarted.promise;
+
+    const drain = writer.drainPendingWrites({ skipWhenClosed: true });
+    writer.close("signal_abort");
+    await drain;
+    assert.strictEqual(writer.closed, true);
+    assert.strictEqual(writer.evicted, false);
   });
 
   test("evicts stalled writer after write drain timeout and re-arms timer on write progress", async () => {
@@ -315,8 +349,9 @@ suite("Podium SSE Writer", () => {
       clientLabel: "client A",
       writeErrorLabel: "Client A write failed",
       onClose: () => {
-        // Simulate sibling state release during close; budget.enforce() must re-sum
-        // remaining trackers instead of over-evicting writerB/writerC.
+        // Re-enter enforce() BEFORE releasing sibling bytes: the re-entrancy guard
+        // must defer re-summing to the outer pass instead of evicting B/C early.
+        budget.enforce();
         extraBytesB = 0;
       },
     });
