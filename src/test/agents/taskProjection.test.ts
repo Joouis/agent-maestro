@@ -563,6 +563,682 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
       assert.ok((shellTask.durationMs ?? 0) >= 3_600);
     });
 
+    test("projects Codex multi_agent_v1 CollabAgentToolCall spawns, Open task refs, and subagent_notification completions", async () => {
+      const parentId = "019a0000-0000-7000-8000-000000000051";
+      const childId = "019a0000-0000-7000-8000-000000000052";
+      const spawnCallId = "call_v1_spawn_01";
+
+      const spawnRecords = [
+        {
+          timestamp: "2027-01-01T12:06:32.660Z",
+          ordinal: 10,
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            status: "completed",
+            id: "fc_v1_spawn_1",
+            name: "spawn_agent",
+            namespace: "multi_agent_v1",
+            arguments: JSON.stringify({
+              message: "Inspect package.json and report back",
+            }),
+            call_id: spawnCallId,
+          },
+        },
+        {
+          timestamp: "2027-01-01T12:06:32.681Z",
+          ordinal: 12,
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            thread_id: parentId,
+            turn_id: "turn_v1_1",
+            item: {
+              type: "CollabAgentToolCall",
+              id: spawnCallId,
+              tool: "spawn_agent",
+              status: "completed",
+              sender_thread_id: parentId,
+              receiver_thread_ids: [childId],
+              receiver_agents: [
+                { thread_id: childId, agent_nickname: "Leibniz" },
+              ],
+              prompt: "Inspect package.json and report back",
+              model: "gpt-5.4",
+              reasoning_effort: "medium",
+              agents_states: { [childId]: "pending_init" },
+            },
+            started_at_ms: 1798805192669,
+            completed_at_ms: 1798805192681,
+          },
+        },
+        {
+          timestamp: "2027-01-01T12:06:32.686Z",
+          ordinal: 13,
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            id: "fco_v1_spawn_1",
+            call_id: spawnCallId,
+            output: JSON.stringify({ agent_id: childId, nickname: "Leibniz" }),
+          },
+        },
+      ];
+
+      const normalizer = new CodexRolloutNormalizer(
+        parentId,
+        "2027-01-01T12:06:32.000Z",
+      );
+      const spawnEvents = spawnRecords.flatMap((rec) =>
+        normalizer.feedLine(JSON.stringify(rec)),
+      );
+
+      const spawnCall = spawnEvents.find(
+        (e): e is Extract<UnifiedEvent, { type: "tool_call" }> =>
+          e.type === "tool_call" && e.callId === spawnCallId,
+      );
+      assert.ok(spawnCall, "expected multi_agent_v1.spawn_agent tool_call");
+      assert.equal(spawnCall.kind, "subagent");
+
+      const spawnResult = spawnEvents.find(
+        (e): e is Extract<UnifiedEvent, { type: "tool_result" }> =>
+          e.type === "tool_result" && e.callId === spawnCallId,
+      );
+      assert.ok(
+        spawnResult?.task,
+        "expected task ref on multi_agent_v1 spawn tool_result for Open button",
+      );
+      assert.equal(spawnResult.task.taskId, sanitizeTaskId("sub", childId));
+      assert.equal(spawnResult.task.kind, "subagent");
+      assert.equal(spawnResult.task.openTranscript, true);
+      assert.equal(spawnResult.task.childSessionId, `codex:${childId}`);
+
+      const pendingDiskTasks = normalizer.getProjectedDiskTasks();
+      assert.equal(pendingDiskTasks.length, 1);
+      assert.equal(pendingDiskTasks[0].label, "Leibniz");
+      assert.equal(pendingDiskTasks[0].originCallId, spawnCallId);
+      assert.equal(pendingDiskTasks[0].state, "unknown");
+      assert.equal(pendingDiskTasks[0].childSessionId, `codex:${childId}`);
+
+      // Verify cold listSessions bounded-tail scan detects unresolved CollabAgentToolCall spawn.
+      await withTempDir("podium-codex-v1-cold-", async (codexHome) => {
+        await writeCodexRollout(codexHome, parentId, {
+          cwd: "/workspace/demo",
+          includeTurn: false,
+          extraRecords: spawnRecords as Record<string, unknown>[],
+        });
+        const { driver } = makeCodexDriver(codexHome);
+        try {
+          const sessions = await driver.listSessions();
+          const parent = sessions.find((s) => s.nativeId === parentId);
+          assert.ok(parent, "expected parent session from listSessions");
+          assert.equal(parent.activity?.unknown, 1);
+          assert.equal(parent.activity?.evidence, "transcript");
+        } finally {
+          driver.dispose();
+        }
+      });
+
+      // Feed `<subagent_notification>` completion record: must transition task
+      // to completed + capture summary without emitting a fake user_message.
+      const notifRecord = {
+        timestamp: "2027-01-01T12:06:35.000Z",
+        ordinal: 21,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "msg_v1_subnotif_1",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: `<subagent_notification>\n${JSON.stringify({
+                agent_path: childId,
+                status: { completed: "V1_CHILD_RESULT_OK" },
+              })}\n</subagent_notification>`,
+            },
+          ],
+        },
+      };
+      const notifEvents = normalizer.feedLine(JSON.stringify(notifRecord));
+      assert.equal(
+        notifEvents.length,
+        0,
+        "subagent_notification must not emit a fake user_message",
+      );
+      const completedTasks = normalizer.getProjectedDiskTasks();
+      assert.equal(completedTasks.length, 1);
+      assert.equal(completedTasks[0].state, "completed");
+      assert.equal(completedTasks[0].resultSummary, "V1_CHILD_RESULT_OK");
+      assert.ok((completedTasks[0].durationMs ?? 0) >= 2_000);
+
+      // Verify cold listSessions clears `unknown` once `<subagent_notification>` is present.
+      await withTempDir("podium-codex-v1-done-", async (codexHome) => {
+        await writeCodexRollout(codexHome, parentId, {
+          cwd: "/workspace/demo",
+          includeTurn: false,
+          extraRecords: [...spawnRecords, notifRecord] as Record<
+            string,
+            unknown
+          >[],
+        });
+        const { driver } = makeCodexDriver(codexHome);
+        try {
+          const sessions = await driver.listSessions();
+          const parent = sessions.find((s) => s.nativeId === parentId);
+          assert.ok(parent);
+          assert.equal(parent.activity?.unknown ?? 0, 0);
+        } finally {
+          driver.dispose();
+        }
+      });
+
+      // Verify `CollabAgentToolCall` wait/close with terminal `agents_states`
+      // also reconciles disk state when `<subagent_notification>` was absent.
+      const normalizerWait = new CodexRolloutNormalizer(
+        parentId,
+        "2027-01-01T12:06:32.000Z",
+      );
+      for (const rec of spawnRecords) {
+        normalizerWait.feedLine(JSON.stringify(rec));
+      }
+      normalizerWait.feedLine(
+        JSON.stringify({
+          timestamp: "2027-01-01T12:06:38.000Z",
+          ordinal: 25,
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            thread_id: parentId,
+            turn_id: "turn_v1_2",
+            item: {
+              type: "CollabAgentToolCall",
+              id: "call_v1_wait_01",
+              tool: "wait",
+              status: "completed",
+              sender_thread_id: parentId,
+              receiver_thread_ids: [childId],
+              receiver_agents: [
+                { thread_id: childId, agent_nickname: "Leibniz" },
+              ],
+              agents_states: {
+                [childId]: { errored: "CHILD_FAILED_REASON" },
+              },
+            },
+            started_at_ms: 1798805198000,
+            completed_at_ms: 1798805198100,
+          },
+        }),
+      );
+      const waitTasks = normalizerWait.getProjectedDiskTasks();
+      assert.equal(waitTasks.length, 1);
+      assert.equal(waitTasks[0].state, "failed");
+      assert.equal(waitTasks[0].resultSummary, "CHILD_FAILED_REASON");
+      assert.equal(waitTasks[0].originCallId, spawnCallId);
+
+      // Verify `not_found` maps to `failed` in both normalizer and cold scan.
+      const notFoundWaitRecord = {
+        timestamp: "2027-01-01T12:06:39.000Z",
+        ordinal: 26,
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          thread_id: parentId,
+          turn_id: "turn_v1_3",
+          item: {
+            type: "CollabAgentToolCall",
+            id: "call_v1_wait_not_found",
+            tool: "wait",
+            status: "completed",
+            sender_thread_id: parentId,
+            receiver_thread_ids: [childId],
+            agents_states: {
+              [childId]: "not_found",
+            },
+          },
+          started_at_ms: 1798805199000,
+          completed_at_ms: 1798805199050,
+        },
+      };
+      const normalizerNotFound = new CodexRolloutNormalizer(
+        parentId,
+        "2027-01-01T12:06:32.000Z",
+      );
+      for (const rec of [...spawnRecords, notFoundWaitRecord]) {
+        normalizerNotFound.feedLine(JSON.stringify(rec));
+      }
+      const notFoundTasks = normalizerNotFound.getProjectedDiskTasks();
+      assert.equal(notFoundTasks.length, 1);
+      assert.equal(notFoundTasks[0].state, "failed");
+      await withTempDir("podium-codex-v1-notfound-", async (codexHome) => {
+        await writeCodexRollout(codexHome, parentId, {
+          cwd: "/workspace/demo",
+          includeTurn: false,
+          extraRecords: [...spawnRecords, notFoundWaitRecord] as Record<
+            string,
+            unknown
+          >[],
+        });
+        const { driver } = makeCodexDriver(codexHome);
+        try {
+          const sessions = await driver.listSessions();
+          const parent = sessions.find((s) => s.nativeId === parentId);
+          assert.ok(parent);
+          assert.equal(parent.activity?.unknown ?? 0, 0);
+        } finally {
+          driver.dispose();
+        }
+      });
+
+      // Verify `send_input` after completion reopens the task, clears stale
+      // timing/summary, re-adds the child to cold scan `unknown`, and records
+      // fresh timing + summary (or absence of summary) on the subsequent run.
+      const sendInputRecord = {
+        timestamp: "2027-01-01T12:06:40.000Z",
+        ordinal: 30,
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          thread_id: parentId,
+          turn_id: "turn_v1_4",
+          item: {
+            type: "CollabAgentToolCall",
+            id: "call_v1_send_input_01",
+            tool: "send_input",
+            status: "completed",
+            sender_thread_id: parentId,
+            receiver_thread_ids: [childId],
+            prompt: "Follow up on LICENSE file",
+            agents_states: {
+              [childId]: "running",
+            },
+          },
+          started_at_ms: 1798805200000,
+          completed_at_ms: 1798805200050,
+        },
+      };
+      normalizer.feedLine(JSON.stringify(sendInputRecord));
+      const reopenedTasks = normalizer.getProjectedDiskTasks();
+      assert.equal(reopenedTasks.length, 1);
+      assert.equal(reopenedTasks[0].state, "unknown");
+      assert.equal(reopenedTasks[0].endedAt, undefined);
+      assert.equal(reopenedTasks[0].durationMs, undefined);
+      assert.equal(reopenedTasks[0].resultSummary, undefined);
+      assert.equal(reopenedTasks[0].startedAt, "2027-01-01T12:06:40.000Z");
+
+      // Cold listSessions must count the resumed active child as unknown: 1.
+      await withTempDir("podium-codex-v1-resumed-", async (codexHome) => {
+        await writeCodexRollout(codexHome, parentId, {
+          cwd: "/workspace/demo",
+          includeTurn: false,
+          extraRecords: [
+            ...spawnRecords,
+            notifRecord,
+            sendInputRecord,
+          ] as Record<string, unknown>[],
+        });
+        const { driver } = makeCodexDriver(codexHome);
+        try {
+          const sessions = await driver.listSessions();
+          const parent = sessions.find((s) => s.nativeId === parentId);
+          assert.ok(parent);
+          assert.equal(parent.activity?.unknown, 1);
+        } finally {
+          driver.dispose();
+        }
+      });
+
+      // Second completion without text must NOT inherit the first run's summary
+      // and must compute duration relative to the reopened run's start time.
+      const secondNotifNoText = {
+        timestamp: "2027-01-01T12:06:42.500Z",
+        ordinal: 35,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "msg_v1_subnotif_2",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: `<subagent_notification>\n${JSON.stringify({
+                agent_path: childId,
+                status: { completed: null },
+              })}\n</subagent_notification>`,
+            },
+          ],
+        },
+      };
+      normalizer.feedLine(JSON.stringify(secondNotifNoText));
+      const secondDoneTasks = normalizer.getProjectedDiskTasks();
+      assert.equal(secondDoneTasks.length, 1);
+      assert.equal(secondDoneTasks[0].state, "completed");
+      assert.equal(secondDoneTasks[0].resultSummary, undefined);
+      assert.equal(secondDoneTasks[0].endedAt, "2027-01-01T12:06:42.500Z");
+      assert.equal(secondDoneTasks[0].durationMs, 2_500);
+
+      // A subsequent distinct `<subagent_notification>` without an intervening
+      // `CollabAgentToolCall` (e.g. second completion directly on disk) must
+      // also drop any prior summary/duration instead of retaining stale values.
+      const thirdNotifWithSummary = {
+        timestamp: "2027-01-01T12:06:45.000Z",
+        ordinal: 36,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "msg_v1_subnotif_3",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: `<subagent_notification>\n${JSON.stringify({
+                agent_path: childId,
+                status: { completed: "THIRD_SUMMARY" },
+              })}\n</subagent_notification>`,
+            },
+          ],
+        },
+      };
+      const fourthNotifNoSummary = {
+        timestamp: "2027-01-01T12:06:47.000Z",
+        ordinal: 37,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "msg_v1_subnotif_4",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: `<subagent_notification>\n${JSON.stringify({
+                agent_path: childId,
+                status: "completed",
+              })}\n</subagent_notification>`,
+            },
+          ],
+        },
+      };
+      normalizer.feedLine(JSON.stringify(thirdNotifWithSummary));
+      const thirdDoneTasks = normalizer.getProjectedDiskTasks();
+      assert.equal(thirdDoneTasks[0].resultSummary, "THIRD_SUMMARY");
+      assert.equal(thirdDoneTasks[0].startedAt, undefined);
+      assert.equal(thirdDoneTasks[0].durationMs, undefined);
+      normalizer.feedLine(JSON.stringify(fourthNotifNoSummary));
+      const fourthDoneTasks = normalizer.getProjectedDiskTasks();
+      assert.equal(fourthDoneTasks[0].state, "completed");
+      assert.equal(fourthDoneTasks[0].resultSummary, undefined);
+      assert.equal(fourthDoneTasks[0].startedAt, undefined);
+      assert.equal(fourthDoneTasks[0].durationMs, undefined);
+      assert.equal(fourthDoneTasks[0].endedAt, "2027-01-01T12:06:47.000Z");
+
+      // A distinct terminal `CollabAgentToolCall` (e.g. `wait` observing a new
+      // failure after an earlier completion without an intervening `send_input`)
+      // must also clear stale `startedAt` and `durationMs`.
+      const normalizerDistinctWait = new CodexRolloutNormalizer(
+        parentId,
+        "2027-01-01T12:06:32.000Z",
+      );
+      for (const rec of [...spawnRecords, notifRecord]) {
+        normalizerDistinctWait.feedLine(JSON.stringify(rec));
+      }
+      normalizerDistinctWait.feedLine(
+        JSON.stringify({
+          timestamp: "2027-01-01T12:07:10.000Z",
+          ordinal: 42,
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            thread_id: parentId,
+            turn_id: "turn_v1_distinct_wait",
+            item: {
+              type: "CollabAgentToolCall",
+              id: "call_v1_wait_distinct_fail",
+              tool: "wait",
+              status: "completed",
+              sender_thread_id: parentId,
+              receiver_thread_ids: [childId],
+              agents_states: {
+                [childId]: { errored: "SECOND_RUN_FAILED" },
+              },
+            },
+            started_at_ms: 1798805230000,
+            completed_at_ms: 1798805230050,
+          },
+        }),
+      );
+      const distinctWaitTask =
+        normalizerDistinctWait.getProjectedDiskTasks()[0];
+      assert.equal(distinctWaitTask.state, "failed");
+      assert.equal(distinctWaitTask.resultSummary, "SECOND_RUN_FAILED");
+      assert.equal(distinctWaitTask.startedAt, undefined);
+      assert.equal(distinctWaitTask.durationMs, undefined);
+
+      // Verify `resume_agent` returning an already-loaded child's unchanged
+      // terminal status preserves the original timing and summary instead of
+      // overwriting `startedAt`/`endedAt` with the resume call's timestamps.
+      const normalizerNoopResume = new CodexRolloutNormalizer(
+        parentId,
+        "2027-01-01T12:06:32.000Z",
+      );
+      for (const rec of [...spawnRecords, notifRecord]) {
+        normalizerNoopResume.feedLine(JSON.stringify(rec));
+      }
+      const beforeNoopResume = normalizerNoopResume.getProjectedDiskTasks()[0];
+      normalizerNoopResume.feedLine(
+        JSON.stringify({
+          timestamp: "2027-01-01T12:07:00.000Z",
+          ordinal: 40,
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            thread_id: parentId,
+            turn_id: "turn_v1_5",
+            item: {
+              type: "CollabAgentToolCall",
+              id: "call_v1_resume_noop",
+              tool: "resume_agent",
+              status: "completed",
+              sender_thread_id: parentId,
+              receiver_thread_ids: [childId],
+              agents_states: {
+                [childId]: { completed: "V1_CHILD_RESULT_OK" },
+              },
+            },
+            started_at_ms: 1798805220000,
+            completed_at_ms: 1798805220050,
+          },
+        }),
+      );
+      const afterNoopResume = normalizerNoopResume.getProjectedDiskTasks()[0];
+      assert.equal(afterNoopResume.state, "completed");
+      assert.equal(afterNoopResume.startedAt, beforeNoopResume.startedAt);
+      assert.equal(afterNoopResume.endedAt, beforeNoopResume.endedAt);
+      assert.equal(afterNoopResume.durationMs, beforeNoopResume.durationMs);
+      assert.equal(afterNoopResume.resultSummary, "V1_CHILD_RESULT_OK");
+
+      // Verify `close_agent` reporting pre-shutdown `running` state:
+      // 1) Failed close leaves active child unresolved (`unknown`).
+      // 2) Successful close cancels active child and removes it from cold scan.
+      // 3) Successful close on an already-finished child preserves its outcome.
+      const failedCloseRecord = {
+        timestamp: "2027-01-01T12:06:34.000Z",
+        ordinal: 18,
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          thread_id: parentId,
+          turn_id: "turn_v1_close_fail",
+          item: {
+            type: "CollabAgentToolCall",
+            id: "call_v1_close_failed",
+            tool: "close_agent",
+            status: "failed",
+            sender_thread_id: parentId,
+            receiver_thread_ids: [childId],
+            agents_states: {
+              [childId]: "running",
+            },
+          },
+          started_at_ms: 1798805194000,
+          completed_at_ms: 1798805194050,
+        },
+      };
+      const successCloseRunningRecord = {
+        timestamp: "2027-01-01T12:06:36.000Z",
+        ordinal: 19,
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          thread_id: parentId,
+          turn_id: "turn_v1_close_ok",
+          item: {
+            type: "CollabAgentToolCall",
+            id: "call_v1_close_ok",
+            tool: "close_agent",
+            status: "completed",
+            sender_thread_id: parentId,
+            receiver_thread_ids: [childId],
+            agents_states: {
+              [childId]: "running",
+            },
+          },
+          started_at_ms: 1798805196000,
+          completed_at_ms: 1798805196050,
+        },
+      };
+      const normalizerClose = new CodexRolloutNormalizer(
+        parentId,
+        "2027-01-01T12:06:32.000Z",
+      );
+      for (const rec of [...spawnRecords, failedCloseRecord]) {
+        normalizerClose.feedLine(JSON.stringify(rec));
+      }
+      assert.equal(normalizerClose.getProjectedDiskTasks()[0].state, "unknown");
+      normalizerClose.feedLine(JSON.stringify(successCloseRunningRecord));
+      assert.equal(
+        normalizerClose.getProjectedDiskTasks()[0].state,
+        "cancelled",
+      );
+
+      // Cold scan keeps failed close as unknown: 1 and clears successful close.
+      await withTempDir("podium-codex-v1-close-", async (codexHome) => {
+        await writeCodexRollout(codexHome, parentId, {
+          cwd: "/workspace/demo",
+          includeTurn: false,
+          extraRecords: [...spawnRecords, failedCloseRecord] as Record<
+            string,
+            unknown
+          >[],
+        });
+        const { driver } = makeCodexDriver(codexHome);
+        try {
+          const sessions = await driver.listSessions();
+          const parent = sessions.find((s) => s.nativeId === parentId);
+          assert.ok(parent);
+          assert.equal(parent.activity?.unknown, 1);
+        } finally {
+          driver.dispose();
+        }
+      });
+      await withTempDir("podium-codex-v1-closed-ok-", async (codexHome) => {
+        await writeCodexRollout(codexHome, parentId, {
+          cwd: "/workspace/demo",
+          includeTurn: false,
+          extraRecords: [...spawnRecords, successCloseRunningRecord] as Record<
+            string,
+            unknown
+          >[],
+        });
+        const { driver } = makeCodexDriver(codexHome);
+        try {
+          const sessions = await driver.listSessions();
+          const parent = sessions.find((s) => s.nativeId === parentId);
+          assert.ok(parent);
+          assert.equal(parent.activity?.unknown ?? 0, 0);
+        } finally {
+          driver.dispose();
+        }
+      });
+
+      // Closing an already-completed child whose `agents_states` reports
+      // `running` or `shutdown` preserves its completed result and timing.
+      normalizerNoopResume.feedLine(JSON.stringify(successCloseRunningRecord));
+      const afterCloseCompleted =
+        normalizerNoopResume.getProjectedDiskTasks()[0];
+      assert.equal(afterCloseCompleted.state, "completed");
+      assert.equal(afterCloseCompleted.resultSummary, "V1_CHILD_RESULT_OK");
+      assert.equal(afterCloseCompleted.endedAt, beforeNoopResume.endedAt);
+
+      // Trailing `<subagent_notification>` with `shutdown` (string or tagged
+      // object form) must preserve cancellation after `close_agent`, preserve
+      // failure after `errored`, and map an unfinished child to `cancelled`.
+      const shutdownNotifString = {
+        timestamp: "2027-01-01T12:06:37.000Z",
+        ordinal: 22,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "msg_v1_shutdown_str",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: `<subagent_notification>\n${JSON.stringify({
+                agent_path: childId,
+                status: "shutdown",
+              })}\n</subagent_notification>`,
+            },
+          ],
+        },
+      };
+      const shutdownNotifObject = {
+        timestamp: "2027-01-01T12:06:37.500Z",
+        ordinal: 23,
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: "msg_v1_shutdown_obj",
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: `<subagent_notification>\n${JSON.stringify({
+                agent_path: childId,
+                status: { shutdown: null },
+              })}\n</subagent_notification>`,
+            },
+          ],
+        },
+      };
+      // 1) Active child closed -> cancelled, followed by `shutdown` notification stays cancelled.
+      const beforeCloseShutdown = normalizerClose.getProjectedDiskTasks()[0];
+      normalizerClose.feedLine(JSON.stringify(shutdownNotifString));
+      normalizerClose.feedLine(JSON.stringify(shutdownNotifObject));
+      const afterCloseShutdown = normalizerClose.getProjectedDiskTasks()[0];
+      assert.equal(afterCloseShutdown.state, "cancelled");
+      assert.equal(afterCloseShutdown.endedAt, beforeCloseShutdown.endedAt);
+
+      // 2) Failed child followed by `shutdown` notification stays failed with its error summary.
+      normalizerWait.feedLine(JSON.stringify(shutdownNotifString));
+      normalizerWait.feedLine(JSON.stringify(shutdownNotifObject));
+      const afterFailShutdown = normalizerWait.getProjectedDiskTasks()[0];
+      assert.equal(afterFailShutdown.state, "failed");
+      assert.equal(afterFailShutdown.resultSummary, "CHILD_FAILED_REASON");
+
+      // 3) Unfinished child receiving only a `shutdown` notification transitions to cancelled.
+      const normalizerUnfinishedShutdown = new CodexRolloutNormalizer(
+        parentId,
+        "2027-01-01T12:06:32.000Z",
+      );
+      for (const rec of [...spawnRecords, shutdownNotifObject]) {
+        normalizerUnfinishedShutdown.feedLine(JSON.stringify(rec));
+      }
+      assert.equal(
+        normalizerUnfinishedShutdown.getProjectedDiskTasks()[0].state,
+        "cancelled",
+      );
+    });
+
     test("overlays live thread/backgroundTerminals/list, degrades gracefully on -32601, and downgrades on runtime close", async () => {
       await withTempDir("podium-p1-codex-", async (codexHome) => {
         const parentId = CODEX_BACKGROUND_TASK_FIXTURES.parentThreadId;
