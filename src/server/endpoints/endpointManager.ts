@@ -114,9 +114,17 @@ import {
   signInRequiredMessage,
 } from "./devTunnelAccess";
 import {
+  type EndpointRuntimeState,
+  createEndpointRuntime,
+} from "./endpointRuntime";
+import {
   type FleetBundlePayload,
   type FleetImportEntryInput,
 } from "./fleetBundle";
+import {
+  type PeerJsonRequest,
+  resolvePeerRequestPolicy,
+} from "./peerRequestPolicy";
 import {
   type ParsedSseFrame,
   type PeerSseRequestInput,
@@ -278,62 +286,6 @@ interface StoredSecretEnvelope {
   v: 1;
   baseUrl: string;
   apiKey: string;
-}
-
-interface EndpointRuntimeState {
-  record: StoredEndpointRecord;
-  generation: number;
-  syncVersion: number;
-  /** Incremented only when the upstream global SSE stream opens (actual recovery). */
-  sseOpenEpoch: number;
-  status: EndpointStatus;
-  lastError?: string;
-  lastErrorCode?: string;
-  latencyMs?: number;
-  verifiedNodeId?: string;
-  verifiedTicket?: TunnelTicket;
-  verifiedBaseUrl?: string;
-  version?: string;
-  sessionsCache: UnifiedSession[];
-  syncedAt?: number;
-  inFlightSessionsRefresh?: Promise<UnifiedSession[]>;
-  /** Bounded opt-in cache for `includeSubagents=1` peer listings (kept strictly separate from parent-only `sessionsCache`). */
-  subagentSessionsCache?: {
-    sessions: UnifiedSession[];
-    fetchedAt: number;
-    agentId?: AgentId;
-    limit: number;
-  };
-  inFlightSubagentSessionsRefresh?: {
-    key: string;
-    promise: Promise<UnifiedSession[]>;
-  };
-  sseAbort?: AbortController;
-  reconnectTimer?: NodeJS.Timeout;
-  /** Backed-off HTTP recovery timer when a foreground read failed while global SSE stayed open. */
-  liveReadRecoveryTimer?: NodeJS.Timeout;
-  liveReadRecoveryAttempt: number;
-  reconnectAttempt: number;
-  lastWakeAttemptAt?: number;
-  sseConnected: boolean;
-  syncingSnapshot: boolean;
-  syncBuffer: Array<{ delta: SessionDelta; bytes: number }>;
-  syncBufferBytes: number;
-  /** Confirmed federated deletions that occurred while an upstream snapshot GET was in flight. */
-  syncDeletedIds: Set<string>;
-  activeSessionStreams: number;
-  sessionStreamControllers: Set<AbortController>;
-  /** Active Global SSE connection ID paired with the remote peer's `peerResponders` registry. */
-  sseConnectionId?: string;
-  /** Last responder value confirmed on the current Global SSE connection. */
-  sentResponder?: boolean;
-  /** True when the remote peer returned 501/404 for `PUT /api/v1/podium/peer-responder` on this SSE connection. */
-  responderPutUnsupported?: boolean;
-  /** Serialized in-flight responder sync promise for the current SSE connection. */
-  responderSyncInFlight?: Promise<unknown>;
-  /** Retry timer for transient responder PUT failures while SSE stays open. */
-  responderRetryTimer?: NodeJS.Timeout;
-  responderRetryAttempt: number;
 }
 
 export type EndpointManagerEvent =
@@ -845,25 +797,10 @@ export class EndpointManager {
           record.privateTunnelId = raw.privateTunnelId;
           record.privateTunnelProvider = tunnelProvider;
         }
-        this.endpoints.set(record.id, {
-          record,
-          generation: 1,
-          syncVersion: 0,
-          sseOpenEpoch: 0,
-          status: record.enabled ? "connecting" : "disabled",
-          version: record.version,
-          sessionsCache: [],
-          liveReadRecoveryAttempt: 0,
-          reconnectAttempt: 0,
-          sseConnected: false,
-          syncingSnapshot: false,
-          syncBuffer: [],
-          syncBufferBytes: 0,
-          syncDeletedIds: new Set(),
-          activeSessionStreams: 0,
-          sessionStreamControllers: new Set(),
-          responderRetryAttempt: 0,
-        });
+        this.endpoints.set(
+          record.id,
+          createEndpointRuntime(record, { version: record.version }),
+        );
       } catch (err) {
         logger.warn(`Skipping invalid stored endpoint "${raw.id}":`, err);
       }
@@ -3063,29 +3000,12 @@ export class EndpointManager {
       };
     } catch (err) {
       if (err instanceof EndpointOperationError) {
-        const mappedStatus = this.errorCodeToStatus(err.code);
-        const recoveredDuringProbe =
-          state.sseConnected && state.sseOpenEpoch > startSseOpenEpoch;
-        if (
-          isStillCurrent() &&
-          state.record.enabled &&
-          !(mappedStatus === "unreachable" && recoveredDuringProbe)
-        ) {
-          this.setEndpointStatus(state, mappedStatus, {
-            lastError: err.message,
-            lastErrorCode: err.code,
+        if (isStillCurrent() && state.record.enabled) {
+          this.reportPeerFailure(state, err, {
+            startSseOpenEpoch,
+            generation: state.generation,
+            recovery: "probe",
           });
-          if (
-            mappedStatus === "unreachable" &&
-            !this.isNonRetryableErrorCode(err.code) &&
-            this.federatedListeners.size > 0
-          ) {
-            if (!state.sseAbort && !state.reconnectTimer) {
-              this.scheduleReconnect(state, state.generation);
-            } else if (state.sseConnected && !state.syncingSnapshot) {
-              this.scheduleLiveReadRecovery(state, state.generation);
-            }
-          }
         }
         return {
           ok: false,
@@ -3216,29 +3136,14 @@ export class EndpointManager {
         updatedAt: nowIso,
       };
 
-      const state: EndpointRuntimeState = {
-        record,
-        generation: 1,
-        syncVersion: 0,
-        sseOpenEpoch: 0,
+      const state = createEndpointRuntime(record, {
         status: enabled ? "connected" : "disabled",
         latencyMs,
         verifiedNodeId: enabled ? node.nodeId : undefined,
         verifiedBaseUrl: enabled ? record.baseUrl : undefined,
         verifiedTicket: enabled ? ephemeral?.ticket : undefined,
         version: node.version,
-        sessionsCache: [],
-        liveReadRecoveryAttempt: 0,
-        reconnectAttempt: 0,
-        sseConnected: false,
-        syncingSnapshot: false,
-        syncBuffer: [],
-        syncBufferBytes: 0,
-        syncDeletedIds: new Set(),
-        activeSessionStreams: 0,
-        sessionStreamControllers: new Set(),
-        responderRetryAttempt: 0,
-      };
+      });
 
       this.endpoints.set(id, state);
       try {
@@ -3547,29 +3452,14 @@ export class EndpointManager {
           updatedAt: nowIso,
         };
 
-        const freshState: EndpointRuntimeState = {
-          record: freshRecord,
-          generation: 1,
-          syncVersion: 0,
-          sseOpenEpoch: 0,
+        const freshState = createEndpointRuntime(freshRecord, {
           status: nextEnabled ? "connected" : "disabled",
           latencyMs,
           verifiedNodeId: nextEnabled ? verifiedNode.nodeId : undefined,
           verifiedBaseUrl: nextEnabled ? freshRecord.baseUrl : undefined,
           verifiedTicket: nextEnabled ? ephemeral?.ticket : undefined,
           version: verifiedNode.version,
-          sessionsCache: [],
-          liveReadRecoveryAttempt: 0,
-          reconnectAttempt: 0,
-          sseConnected: false,
-          syncingSnapshot: false,
-          syncBuffer: [],
-          syncBufferBytes: 0,
-          syncDeletedIds: new Set(),
-          activeSessionStreams: 0,
-          sessionStreamControllers: new Set(),
-          responderRetryAttempt: 0,
-        };
+        });
 
         // Commit globalState BEFORE retiring old streams/secrets so persistence
         // failures leave the existing endpoint completely intact.
@@ -3906,6 +3796,79 @@ export class EndpointManager {
   }
 
   /**
+   * Centralizes peer failure status reporting and recovery scheduling across
+   * probe, verification, JSON request, and remote session SSE paths so every
+   * caller consistently checks `sseOpenEpoch` before downgrading a recovered
+   * peer to `unreachable`.
+   */
+  private reportPeerFailure(
+    state: EndpointRuntimeState,
+    err: EndpointOperationError,
+    options: {
+      startSseOpenEpoch: number;
+      generation: number;
+      recovery: "liveRead" | "verify" | "probe";
+      require502?: boolean;
+      applyStatus?: boolean;
+    },
+  ): {
+    suppressedStaleUnreachable: boolean;
+  } {
+    const mappedStatus = this.errorCodeToStatus(err.code);
+    const recoveredDuringOp =
+      state.sseConnected && state.sseOpenEpoch > options.startSseOpenEpoch;
+    const isRetryableUnreachable =
+      mappedStatus === "unreachable" && !this.isNonRetryableErrorCode(err.code);
+    const statusEligible = !options.require502 || err.status === 502;
+    const suppressedStaleUnreachable =
+      statusEligible && isRetryableUnreachable && recoveredDuringOp;
+
+    if (
+      options.applyStatus !== false &&
+      statusEligible &&
+      !(mappedStatus === "unreachable" && recoveredDuringOp)
+    ) {
+      this.setEndpointStatus(state, mappedStatus, {
+        lastError: err.message,
+        lastErrorCode: err.code,
+      });
+
+      if (options.recovery === "probe") {
+        if (isRetryableUnreachable && this.federatedListeners.size > 0) {
+          if (!state.sseAbort && !state.reconnectTimer) {
+            this.scheduleReconnect(state, options.generation);
+          } else if (state.sseConnected && !state.syncingSnapshot) {
+            this.scheduleLiveReadRecovery(state, options.generation);
+          }
+        }
+      } else if (options.recovery === "verify") {
+        // A detail probe or recovery check can fail while global SSE is still
+        // open; no disconnect event will wake paused tabs.
+        if (state.sseConnected) {
+          if (
+            err.code === "tunnel_access_unavailable" ||
+            err.code === "tunnel_offline"
+          ) {
+            this.scheduleReconnect(state, options.generation);
+          } else if (isRetryableUnreachable && !state.syncingSnapshot) {
+            this.scheduleLiveReadRecovery(state, options.generation);
+          }
+        }
+      } else if (
+        isRetryableUnreachable &&
+        state.sseConnected &&
+        !state.syncingSnapshot
+      ) {
+        this.scheduleLiveReadRecovery(state, options.generation);
+      }
+    }
+
+    return {
+      suppressedStaleUnreachable,
+    };
+  }
+
+  /**
    * Ensures the endpoint has passed the full §3.4 handshake (including nodeId
    * pinning and `allowUnauthenticatedRemote` check) for its current `baseUrl`
    * before any read, write, or SSE request is dispatched.
@@ -4149,31 +4112,11 @@ export class EndpointManager {
         !options?.signal?.aborted &&
         isStillCurrent()
       ) {
-        const mappedStatus = this.errorCodeToStatus(err.code);
-        const recoveredDuringVerify =
-          state.sseConnected && state.sseOpenEpoch > startSseOpenEpoch;
-        if (!(mappedStatus === "unreachable" && recoveredDuringVerify)) {
-          this.setEndpointStatus(state, mappedStatus, {
-            lastError: err.message,
-            lastErrorCode: err.code,
-          });
-          // A detail probe or recovery check can fail while global SSE is still
-          // open; no disconnect event will wake paused tabs.
-          if (state.sseConnected) {
-            if (
-              err.code === "tunnel_access_unavailable" ||
-              err.code === "tunnel_offline"
-            ) {
-              this.scheduleReconnect(state, state.generation);
-            } else if (
-              mappedStatus === "unreachable" &&
-              !this.isNonRetryableErrorCode(err.code) &&
-              !state.syncingSnapshot
-            ) {
-              this.scheduleLiveReadRecovery(state, state.generation);
-            }
-          }
-        }
+        this.reportPeerFailure(state, err, {
+          startSseOpenEpoch,
+          generation: state.generation,
+          recovery: "verify",
+        });
       }
       throw err;
     }
@@ -4181,25 +4124,12 @@ export class EndpointManager {
 
   private async requestPeerJsonWithStatus<T>(
     state: EndpointRuntimeState,
-    input: {
-      path: string | ((features: readonly string[] | undefined) => string);
-      method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
-      body?: unknown;
-      schema: z.ZodType<T>;
-      timeoutMs?: number;
-      maxBodyBytes?: number;
-      historyPage?: boolean;
-      isMutation?: boolean;
-      signal?: AbortSignal;
-      forceVerify?: boolean;
-      requireAdmin?: boolean;
-      requiredFeature?: { feature: string; message: string };
-      rejected?: TunnelTicket;
-    },
+    input: PeerJsonRequest<T>,
   ): Promise<{ data: T; status: number }> {
+    const policy = resolvePeerRequestPolicy(input);
     // Background reads have no browser abort signal. Tie them to this server lifetime.
     const signal =
-      input.signal ?? (input.isMutation ? undefined : this.discovery.signal);
+      input.signal ?? (policy.isMutation ? undefined : this.discovery.signal);
     const gen = state.generation;
     const startSseOpenEpoch = state.sseOpenEpoch;
     const { normalized, apiKey, authRequired, ticket, features } =
@@ -4237,12 +4167,12 @@ export class EndpointManager {
         {
           baseUrl: normalized.baseUrl,
           path: resolvedPath,
-          method: input.method ?? "GET",
+          method: policy.method,
           headers: this.buildPeerHeaders(apiKey, ticket),
           body: input.body,
           timeoutMs:
             input.timeoutMs ??
-            (input.isMutation ? this.mutationTimeoutMs : this.jsonTimeoutMs),
+            (policy.isMutation ? this.mutationTimeoutMs : this.jsonTimeoutMs),
           maxBodyBytes: input.maxBodyBytes ?? DEFAULT_JSON_MAX_BYTES,
           signal,
         },
@@ -4260,33 +4190,18 @@ export class EndpointManager {
           "History page exceeds the remote transfer limit",
         );
       }
-      const mapped = this.mapTransportError(
-        err,
-        Boolean(input.isMutation),
-        normalized,
-      );
-      const mappedStatus = this.errorCodeToStatus(mapped.code);
-      const recoveredDuringRead =
-        state.sseConnected && state.sseOpenEpoch > startSseOpenEpoch;
+      const mapped = this.mapTransportError(err, policy.isMutation, normalized);
       if (
-        mapped.status === 502 &&
         !signal?.aborted &&
         gen === state.generation &&
-        this.endpoints.get(state.record.id) === state &&
-        !(mappedStatus === "unreachable" && recoveredDuringRead)
+        this.endpoints.get(state.record.id) === state
       ) {
-        this.setEndpointStatus(state, mappedStatus, {
-          lastError: mapped.message,
-          lastErrorCode: mapped.code,
+        this.reportPeerFailure(state, mapped, {
+          startSseOpenEpoch,
+          generation: gen,
+          recovery: "liveRead",
+          require502: true,
         });
-        if (
-          mappedStatus === "unreachable" &&
-          !this.isNonRetryableErrorCode(mapped.code) &&
-          state.sseConnected &&
-          !state.syncingSnapshot
-        ) {
-          this.scheduleLiveReadRecovery(state, gen);
-        }
       }
       throw mapped;
     }
@@ -4306,19 +4221,14 @@ export class EndpointManager {
         );
       }
       // Renew once for reads. A replayed write could submit the same user action twice.
-      if (
-        rejected &&
-        !input.rejected &&
-        !input.isMutation &&
-        (!input.method || input.method === "GET")
-      ) {
+      if (rejected && policy.canRetryOnRejectedTicket) {
         return this.requestPeerJsonWithStatus(state, {
           ...input,
           rejected: ticket,
         });
       }
       // A gateway may time out after the owner has already applied the write.
-      if (input.isMutation && res.status === 504 && !rejected) {
+      if (policy.isMutation && res.status === 504 && !rejected) {
         throw new EndpointOperationError(
           504,
           "endpoint_outcome_unknown",
@@ -4332,26 +4242,12 @@ export class EndpointManager {
             "The tunnel needs authorization. Test the saved endpoint to reconnect.",
           )
         : this.mapUpstreamHttpError(res, state.record.id);
-      const mappedStatus = this.errorCodeToStatus(mapped.code);
-      const recoveredDuringRead =
-        state.sseConnected && state.sseOpenEpoch > startSseOpenEpoch;
-      if (
-        mapped.status === 502 &&
-        !(mappedStatus === "unreachable" && recoveredDuringRead)
-      ) {
-        this.setEndpointStatus(state, mappedStatus, {
-          lastError: mapped.message,
-          lastErrorCode: mapped.code,
-        });
-        if (
-          mappedStatus === "unreachable" &&
-          !this.isNonRetryableErrorCode(mapped.code) &&
-          state.sseConnected &&
-          !state.syncingSnapshot
-        ) {
-          this.scheduleLiveReadRecovery(state, gen);
-        }
-      }
+      this.reportPeerFailure(state, mapped, {
+        startSseOpenEpoch,
+        generation: gen,
+        recovery: "liveRead",
+        require502: true,
+      });
       throw mapped;
     }
 
@@ -4369,21 +4265,7 @@ export class EndpointManager {
 
   private async requestPeerJson<T>(
     state: EndpointRuntimeState,
-    input: {
-      path: string | ((features: readonly string[] | undefined) => string);
-      method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
-      body?: unknown;
-      schema: z.ZodType<T>;
-      timeoutMs?: number;
-      maxBodyBytes?: number;
-      historyPage?: boolean;
-      isMutation?: boolean;
-      signal?: AbortSignal;
-      forceVerify?: boolean;
-      requireAdmin?: boolean;
-      requiredFeature?: { feature: string; message: string };
-      rejected?: TunnelTicket;
-    },
+    input: PeerJsonRequest<T>,
   ): Promise<T> {
     const { data } = await this.requestPeerJsonWithStatus(state, input);
     return data;
@@ -5190,7 +5072,7 @@ export class EndpointManager {
       body: { awayMode: input.awayMode, ownerNodeId: input.ownerNodeId },
       schema: PodiumSettingsSchema,
       requireAdmin: true,
-      isMutation: true,
+      kind: "mutation",
     });
     if (
       this.endpoints.get(endpointId) !== state ||
@@ -5236,7 +5118,7 @@ export class EndpointManager {
       },
       schema: PodiumSettingsSchema,
       requireAdmin: true,
-      isMutation: true,
+      kind: "mutation",
       requiredFeature: {
         feature: PEER_RESPONDER_FEATURE,
         message: `Update Agent Maestro on "${state.record.name}" to install or repair its Claude hook remotely.`,
@@ -5273,7 +5155,7 @@ export class EndpointManager {
       method: "DELETE",
       schema: PodiumSettingsSchema,
       requireAdmin: true,
-      isMutation: true,
+      kind: "mutation",
     });
     if (
       this.endpoints.get(endpointId) !== state ||
@@ -5315,7 +5197,7 @@ export class EndpointManager {
       body: { ownerNodeId: input.ownerNodeId },
       schema: CopilotConnectorStatusSchema,
       requireAdmin: true,
-      isMutation: true,
+      kind: "mutation",
       requiredFeature: {
         feature: REMOTE_COPILOT_CONNECTOR_FEATURE,
         message: `Update Agent Maestro on "${state.record.name}" to manage the Copilot connector remotely.`,
@@ -5755,24 +5637,7 @@ export class EndpointManager {
             updatedAt: nowIso,
           };
 
-          const state: EndpointRuntimeState = {
-            record,
-            generation: 1,
-            syncVersion: 0,
-            sseOpenEpoch: 0,
-            status: record.enabled ? "connecting" : "disabled",
-            sessionsCache: [],
-            liveReadRecoveryAttempt: 0,
-            reconnectAttempt: 0,
-            sseConnected: false,
-            syncingSnapshot: false,
-            syncBuffer: [],
-            syncBufferBytes: 0,
-            syncDeletedIds: new Set(),
-            activeSessionStreams: 0,
-            sessionStreamControllers: new Set(),
-            responderRetryAttempt: 0,
-          };
+          const state = createEndpointRuntime(record);
 
           this.endpoints.set(id, state);
           createdStates.push(state);
@@ -5867,6 +5732,7 @@ export class EndpointManager {
     return this.requestPeerJson(this.requireEnabledEndpoint(endpointId), {
       path: "/api/v1/podium/projects",
       method: "POST",
+      kind: "read",
       body: { ids },
       schema: SessionProjectsSchema,
     });
@@ -5917,7 +5783,7 @@ export class EndpointManager {
       method: "POST",
       body,
       schema: CreateSessionResponseSchema,
-      isMutation: true,
+      kind: "mutation",
     });
     const session = federateSession(state.record, raw.session);
     if (!session) {
@@ -5952,7 +5818,7 @@ export class EndpointManager {
       body: input,
       schema: WorkspaceAccessSchema,
       requireAdmin: true,
-      isMutation: true,
+      kind: "mutation",
     });
     if (
       this.endpoints.get(endpointId) !== state ||
@@ -5986,6 +5852,7 @@ export class EndpointManager {
     const result = await this.requestPeerJson(state, {
       path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/preview`,
       method: "POST",
+      kind: "read",
       body: input,
       schema: SessionPreviewSchema,
       signal,
@@ -6030,6 +5897,7 @@ export class EndpointManager {
     const result = await this.requestPeerJson(state, {
       path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/tasks/${encodeURIComponent(taskId)}/output`,
       method: "POST",
+      kind: "read",
       body: input,
       schema: ReadTaskOutputResponseSchema,
       signal,
@@ -6072,7 +5940,7 @@ export class EndpointManager {
       body: input,
       schema: StopTaskResponseSchema,
       requireAdmin: true,
-      isMutation: true,
+      kind: "mutation",
       requiredFeature: {
         feature: TASK_CONTROLS_V1_FEATURE,
         message: `Remote host "${peerLabel}" does not support stopping background tasks. Update Agent Maestro on that machine.`,
@@ -6331,7 +6199,7 @@ export class EndpointManager {
       method: "DELETE",
       schema: DeleteSessionResponseSchema,
       requireAdmin: true,
-      isMutation: true,
+      kind: "mutation",
     });
     const federatedId = makeFederatedSessionId(endpointId, remoteSessionId);
     if (
@@ -6416,7 +6284,7 @@ export class EndpointManager {
       method: "PATCH",
       body: { title },
       schema: UnifiedSessionSchema,
-      isMutation: true,
+      kind: "mutation",
     });
     const session = federateSession(state.record, raw);
     if (!session) {
@@ -6452,7 +6320,7 @@ export class EndpointManager {
       method: "PATCH",
       body: patch,
       schema: UnifiedSessionSchema,
-      isMutation: true,
+      kind: "mutation",
     });
     const session = federateSession(state.record, raw);
     if (!session) {
@@ -6473,6 +6341,7 @@ export class EndpointManager {
     return this.requestPeerJson(this.requireEnabledEndpoint(endpointId), {
       path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/reply-status`,
       method: "POST",
+      kind: "read",
       body: input,
       schema: ReplyStatusSchema,
       requireAdmin: true,
@@ -6491,7 +6360,7 @@ export class EndpointManager {
       body: input,
       schema: SendMessageResponseSchema,
       requireAdmin: input.mode === "externalReply",
-      isMutation: true,
+      kind: "mutation",
     });
   }
 
@@ -6504,7 +6373,7 @@ export class EndpointManager {
       path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/interrupt`,
       method: "POST",
       schema: InterruptTurnResponseSchema,
-      isMutation: true,
+      kind: "mutation",
     });
   }
 
@@ -6519,7 +6388,7 @@ export class EndpointManager {
       method: "POST",
       body: body ?? {},
       schema: ForkSessionResponseSchema,
-      isMutation: true,
+      kind: "mutation",
     });
     const session = federateSession(state.record, raw.session);
     const forkedFrom = rewriteLocalSessionId(endpointId, raw.forkedFrom);
@@ -6545,7 +6414,7 @@ export class EndpointManager {
       method: "POST",
       body: reply,
       schema: InteractionReplyResponseSchema,
-      isMutation: true,
+      kind: "mutation",
     });
   }
 
@@ -6596,7 +6465,7 @@ export class EndpointManager {
       body: input,
       schema: EnqueueSessionMessageResponseSchema,
       maxBodyBytes: QUEUE_JSON_MAX_BYTES,
-      isMutation: true,
+      kind: "mutation",
     });
     const deduplicated = raw.deduplicated ?? status === 200;
     return {
@@ -6619,7 +6488,7 @@ export class EndpointManager {
       body: { text },
       schema: UpdateSessionQueueItemResponseSchema,
       maxBodyBytes: QUEUE_JSON_MAX_BYTES,
-      isMutation: true,
+      kind: "mutation",
     });
     return {
       ...raw,
@@ -6638,7 +6507,7 @@ export class EndpointManager {
       method: "DELETE",
       schema: SessionQueueMutationResponseSchema,
       maxBodyBytes: QUEUE_JSON_MAX_BYTES,
-      isMutation: true,
+      kind: "mutation",
     });
     return this.rewriteQueueSnapshot(endpointId, raw.queue);
   }
@@ -6655,7 +6524,7 @@ export class EndpointManager {
       body: { itemIds },
       schema: SessionQueueMutationResponseSchema,
       maxBodyBytes: QUEUE_JSON_MAX_BYTES,
-      isMutation: true,
+      kind: "mutation",
     });
     return this.rewriteQueueSnapshot(endpointId, raw.queue);
   }
@@ -6672,7 +6541,7 @@ export class EndpointManager {
       body: input ?? {},
       schema: SessionQueueMutationResponseSchema,
       maxBodyBytes: QUEUE_JSON_MAX_BYTES,
-      isMutation: true,
+      kind: "mutation",
     });
     return this.rewriteQueueSnapshot(endpointId, raw.queue);
   }
@@ -6687,7 +6556,7 @@ export class EndpointManager {
       method: "DELETE",
       schema: SessionQueueMutationResponseSchema,
       maxBodyBytes: QUEUE_JSON_MAX_BYTES,
-      isMutation: true,
+      kind: "mutation",
     });
     return this.rewriteQueueSnapshot(endpointId, raw.queue);
   }
@@ -6986,20 +6855,22 @@ export class EndpointManager {
       }
       let code = "stream_dropped";
       let message = "Remote session stream disconnected";
-      const recoveredDuringStream =
-        state.sseConnected && state.sseOpenEpoch > startSseOpenEpoch;
       const isCurrentState =
         state.generation === generation &&
         this.endpoints.get(endpointId) === state;
       if (err instanceof EndpointOperationError) {
-        const mappedStatus = this.errorCodeToStatus(err.code);
-        const suppressedStaleUnreachable =
-          err.status === 502 &&
-          isCurrentState &&
-          mappedStatus === "unreachable" &&
-          recoveredDuringStream &&
-          !this.isNonRetryableErrorCode(err.code);
-        code = suppressedStaleUnreachable ? "stream_dropped" : err.code;
+        const outcome = isCurrentState
+          ? this.reportPeerFailure(state, err, {
+              startSseOpenEpoch,
+              generation,
+              recovery: "liveRead",
+              require502: true,
+              applyStatus: false,
+            })
+          : undefined;
+        code = outcome?.suppressedStaleUnreachable
+          ? "stream_dropped"
+          : err.code;
         message = err.message;
       } else if (err instanceof PeerSseStatusError) {
         const mapped = this.mapUpstreamHttpError(
@@ -7013,34 +6884,18 @@ export class EndpointManager {
         );
         code = mapped.code;
         message = mapped.message;
-        const mappedStatus = this.errorCodeToStatus(mapped.code);
-        const suppressedStaleUnreachable =
-          mapped.status === 502 &&
-          isCurrentState &&
-          mappedStatus === "unreachable" &&
-          recoveredDuringStream &&
-          !this.isNonRetryableErrorCode(mapped.code);
-        if (suppressedStaleUnreachable) {
-          // Global SSE already reconnected while this stream open failed with a
-          // transient 502; avoid marking the recovered peer unreachable AND emit
-          // `stream_dropped` so browser backoff retries instead of parking offline.
-          code = "stream_dropped";
-        } else if (
-          mapped.status === 502 &&
-          isCurrentState &&
-          !(mappedStatus === "unreachable" && recoveredDuringStream)
-        ) {
-          this.setEndpointStatus(state, mappedStatus, {
-            lastError: mapped.message,
-            lastErrorCode: mapped.code,
+        if (isCurrentState) {
+          const outcome = this.reportPeerFailure(state, mapped, {
+            startSseOpenEpoch,
+            generation,
+            recovery: "liveRead",
+            require502: true,
           });
-          if (
-            mappedStatus === "unreachable" &&
-            !this.isNonRetryableErrorCode(mapped.code) &&
-            state.sseConnected &&
-            !state.syncingSnapshot
-          ) {
-            this.scheduleLiveReadRecovery(state, generation);
+          if (outcome.suppressedStaleUnreachable) {
+            // Global SSE already reconnected while this stream open failed with a
+            // transient 502; avoid marking the recovered peer unreachable AND emit
+            // `stream_dropped` so browser backoff retries instead of parking offline.
+            code = "stream_dropped";
           }
         }
       } else if (err instanceof PeerTransportError) {
