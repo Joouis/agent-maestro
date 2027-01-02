@@ -8138,16 +8138,19 @@ export class AgyDriver implements AgentDriver {
         }
       }
     } catch (error) {
-      if (
-        reader.offset !== start ||
-        (error as NodeJS.ErrnoException).code === "ENOENT"
-      ) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (reader.offset !== start || code === "ENOENT") {
         reader.reset();
       }
       if (error instanceof JsonlTailLimitError) {
         tail.lastReadError = error;
         this.logSessionReadError("readTranscript", tail.nativeId, error);
       } else {
+        // Record persistent I/O failures (e.g. EACCES, EIO) so Doctor/probe()
+        // surfaces unreadable sessions; ignore transient ENOENT from atomic swaps.
+        if (code !== "ENOENT") {
+          tail.lastReadError = error;
+        }
         logger.debug("AgyDriver failed to read transcript", error);
       }
       return;
@@ -9850,7 +9853,8 @@ export class AgyDriver implements AgentDriver {
       bgState &&
       (bgState.tracker.hasActiveWork() ||
         bgState.postNoticeFollowUpPending ||
-        bgState.baselineUnverified)
+        bgState.baselineUnverified ||
+        bgState.postBaselineSkippedLines)
     ) {
       const exceeded = bgState.tracker.hasActiveWork()
         ? await bgState.tracker.isInactivityCeilingExceeded()

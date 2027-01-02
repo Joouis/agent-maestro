@@ -464,13 +464,31 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       };
       await fs.unlink(compact);
       assert.strictEqual(await read(), "Complete");
+      // Persistent EIO failure without a readable fallback must be surfaced by probe().
+      const ioProbe = await driver.probe();
+      assert.ok(
+        ioProbe.warnings.some((w) =>
+          w.includes("1 Antigravity session could not be read"),
+        ),
+        `expected probe warning on EIO read error, got: ${JSON.stringify(ioProbe.warnings)}`,
+      );
       await fs.writeFile(compact, short);
       assert.strictEqual(await read(), "Short");
       assert.strictEqual(
         driver["activeTails"].get(id)?.tailer.filePath,
         compact,
       );
+      assert.strictEqual(
+        driver["activeTails"].get(id)?.lastReadError,
+        undefined,
+        "falling back to a readable compact copy must clear lastReadError",
+      );
       assert.strictEqual(await read(), "Complete");
+      const recoveredProbe = await driver.probe();
+      assert.ok(
+        !recoveredProbe.warnings.some((w) => w.includes("could not be read")),
+        `expected recovered probe without read error warning, got: ${JSON.stringify(recoveredProbe.warnings)}`,
+      );
       await fs.writeFile(full, "{");
       assert.strictEqual(await read(), "Short");
     });
@@ -1159,6 +1177,16 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
         ).pollTail(tail, false);
         assert.strictEqual(polled, true);
         assert.strictEqual(bgState.postBaselineSkippedLines, true);
+
+        // Idle release must ALSO defer while postBaselineSkippedLines is true
+        // (within the inactivity ceiling) so untracked background tasks are not
+        // killed by automatic idle shutdown.
+        const idleDecision = await (
+          skipAgyDriver as unknown as {
+            evaluateIdleRelease(id: string): Promise<"defer" | "release">;
+          }
+        ).evaluateIdleRelease(skipAgyId);
+        assert.strictEqual(idleDecision, "defer");
 
         // Also verify rejected full-log fallback due to skipped lines does NOT
         // falsely mark a lagging compact fallback as verified.
