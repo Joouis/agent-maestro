@@ -140,7 +140,11 @@ export function getComposerState({
     external && session.agentId === "codex" && !replayComplete;
   const checkingReply =
     !pausedForSessionReconnect && ((idleLookup && !ready) || waitingForHistory);
-  const editRoute = checkingReply && !replyToken ? CHECKING_IDLE_ROUTE : route;
+  const editRoute = !ownerReady
+    ? undefined
+    : checkingReply && !replyToken
+      ? CHECKING_IDLE_ROUTE
+      : route;
   // Before the first lookup, the list row cannot tell us who will receive
   // the reply. Never overwrite a route already confirmed for this draft.
   const firstLookup =
@@ -318,6 +322,8 @@ export function getComposerState({
     sendTitle = "Loading recent messages…";
   } else if (checkingReply) {
     sendTitle = "Checking reply availability…";
+  } else if (!ownerReady) {
+    sendTitle = "Checking the session before sending…";
   } else if (waitingForUpdate) {
     sendTitle = SUBMITTED_STATUS;
   } else if (waitingForTurn) {
@@ -387,9 +393,8 @@ export function getComposerState({
       session.status === "waiting_question",
     input: {
       disabled:
-        !ownerReady ||
         sending ||
-        (!canSubmitNow && !canEnqueueNow && (!draft || isBusyLocked)) ||
+        (!canSubmitNow && !canEnqueueNow && (!draft || showLock)) ||
         (coldCodexQueueBlocking && !draft),
       checking: checkingReply && !probeFailed,
       placeholder,

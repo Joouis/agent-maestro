@@ -93,7 +93,6 @@ import { useNarrowLayout } from "./useNarrowLayout";
 import { type SessionPins, sidebarEligible } from "./useSessionPins";
 
 interface SessionSidebarProps {
-  draftIds?: ReadonlySet<string>;
   pins?: SessionPins;
   streamObserver?: React.MutableRefObject<
     ((row: UnifiedSession) => void) | null
@@ -317,7 +316,6 @@ function SessionList({
 
 export function SessionSidebar({
   sessions: allSessions,
-  draftIds,
   pins,
   retired,
   streamObserver,
@@ -1291,14 +1289,6 @@ export function SessionSidebar({
                 <span className="shrink-0 pt-0.5 text-xs tabular-nums text-slate-600 dark:text-slate-400">
                   {formatRelativeTime(session.updatedAt)}
                 </span>
-                {draftIds?.has(session.id) && (
-                  <span
-                    data-reply-draft=""
-                    className="shrink-0 rounded bg-amber-100 px-1 text-[10px] font-medium text-amber-800 dark:bg-amber-900 dark:text-amber-100"
-                  >
-                    Draft
-                  </span>
-                )}
               </div>
 
               <div
