@@ -173,6 +173,7 @@ import {
   extractPushSubscriptionKeys,
   getExistingPodiumSwRegistration,
   getSubscriptionApplicationServerKeyB64,
+  isNotificationExcludedSession,
   isPushSubscriptionHealthyAndActive,
   isSafePodiumSessionId,
   readBrowserFallbackEnabled,
@@ -575,12 +576,14 @@ export function App() {
   );
   const currentPrimary = useRef(localNode?.nodeId);
   const signOutChannel = useRef<BroadcastChannel | null>(null);
+  const resetFallbackTrackingStateRef = useRef<() => void>(() => undefined);
   useLayoutEffect(() => {
     if (
       currentPrimary.current &&
       localNode &&
       currentPrimary.current !== localNode.nodeId
     ) {
+      resetFallbackTrackingStateRef.current();
       connectionVersion.current++;
       authResetVersionRef.current++;
       endpointScope.current++;
@@ -842,6 +845,83 @@ export function App() {
   const syncedFallbackPeers = useRef(new Set<string>());
   const fallbackNotifiedRequestsRef = useRef<Set<string>>(new Set());
   const fallbackCooldownsRef = useRef<Map<string, number>>(new Map());
+  const fallbackLatestSessionsRef = useRef<Map<string, UnifiedSession>>(
+    new Map(),
+  );
+  const fallbackTurnCompleteTimersRef = useRef<Map<string, number>>(new Map());
+  /** True while local SSE has dropped/reconnected and its fresh `loadInitialData()` scan has not yet reconciled pre-disconnect baselines. */
+  const fallbackLocalReconnectPendingRef = useRef(false);
+
+  const cancelFallbackTurnCompleteTimer = useCallback((sessionId: string) => {
+    const timer = fallbackTurnCompleteTimersRef.current.get(sessionId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      fallbackTurnCompleteTimersRef.current.delete(sessionId);
+    }
+  }, []);
+
+  const clearAllFallbackTurnCompleteTimers = useCallback(() => {
+    for (const timer of fallbackTurnCompleteTimersRef.current.values()) {
+      window.clearTimeout(timer);
+    }
+    fallbackTurnCompleteTimersRef.current.clear();
+  }, []);
+
+  const resetFallbackTrackingState = useCallback(() => {
+    fallbackLocalReconnectPendingRef.current = false;
+    clearAllFallbackTurnCompleteTimers();
+    fallbackLatestSessionsRef.current.clear();
+  }, [clearAllFallbackTurnCompleteTimers]);
+  resetFallbackTrackingStateRef.current = resetFallbackTrackingState;
+
+  const cancelEndpointFallbackTimersOnly = useCallback((endpointId: string) => {
+    const prefix = `ep:${endpointId}:`;
+    for (const [key, timer] of fallbackTurnCompleteTimersRef.current) {
+      if (key.startsWith(prefix)) {
+        window.clearTimeout(timer);
+        fallbackTurnCompleteTimersRef.current.delete(key);
+      }
+    }
+  }, []);
+
+  const recordFallbackLatestSession = useCallback(
+    (session: UnifiedSession) => {
+      const map = fallbackLatestSessionsRef.current;
+      if (map.has(session.id)) {
+        map.delete(session.id);
+      }
+      map.set(session.id, session);
+      while (map.size > 1_000) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        cancelFallbackTurnCompleteTimer(oldest);
+        map.delete(oldest);
+      }
+    },
+    [cancelFallbackTurnCompleteTimer],
+  );
+
+  const cancelEndpointFallbackTurnCompleteTimers = useCallback(
+    (endpointId: string) => {
+      cancelEndpointFallbackTimersOnly(endpointId);
+      const prefix = `ep:${endpointId}:`;
+      for (const key of Array.from(fallbackLatestSessionsRef.current.keys())) {
+        if (key.startsWith(prefix)) {
+          fallbackLatestSessionsRef.current.delete(key);
+        }
+      }
+    },
+    [cancelEndpointFallbackTimersOnly],
+  );
+
+  useEffect(
+    () => () => {
+      clearAllFallbackTurnCompleteTimers();
+    },
+    [clearAllFallbackTurnCompleteTimers],
+  );
   const lastSettingsRef = useRef<{
     serverInstanceId: string;
     version: number;
@@ -1025,6 +1105,7 @@ export function App() {
         return;
       }
       syncedFallbackPeers.current.delete(endpointId);
+      cancelEndpointFallbackTurnCompleteTimers(endpointId);
       setSessions((prev) =>
         prev.filter((s) => getSessionEndpointId(s) !== endpointId),
       );
@@ -1057,7 +1138,11 @@ export function App() {
         prev && prev.owner.endpointId === endpointId ? null : prev,
       );
     },
-    [announceStatus, retireChildViewKeys],
+    [
+      announceStatus,
+      cancelEndpointFallbackTurnCompleteTimers,
+      retireChildViewKeys,
+    ],
   );
 
   const purgeEndpointState = useCallback(
@@ -1066,6 +1151,7 @@ export function App() {
         return;
       }
       syncedFallbackPeers.current.delete(endpointId);
+      cancelEndpointFallbackTurnCompleteTimers(endpointId);
       deletedEndpointsRef.current.add(endpointId);
       drafts.dropWhere((id) => getEndpointIdFromSessionId(id) === endpointId);
       purgeEndpointDraftStorage(endpointId);
@@ -1092,7 +1178,11 @@ export function App() {
       });
       clearDisabledEndpointSelections(endpointId);
     },
-    [clearDisabledEndpointSelections, drafts],
+    [
+      cancelEndpointFallbackTurnCompleteTimers,
+      clearDisabledEndpointSelections,
+      drafts,
+    ],
   );
 
   const restoreDesktopFocusAfterDelete = useCallback(
@@ -1413,12 +1503,51 @@ export function App() {
         }),
       );
       const currentSelected = selectedSessionIdRef.current;
-      if (
-        currentSelected &&
+      const pendingSelectedLookup =
+        Boolean(currentSelected) &&
         !changedHost &&
-        !excluded.has(getEndpointIdFromSessionId(currentSelected)) &&
-        !sessionList.some((s) => s.id === currentSelected)
-      ) {
+        !excluded.has(getEndpointIdFromSessionId(currentSelected!)) &&
+        !sessionList.some((s) => s.id === currentSelected);
+      // Reconcile the synchronous fallback snapshot cache with this fresh scan
+      // so a session that transitioned while disconnected cannot compare against
+      // a stale pre-disconnect row, while preserving deltas arrived mid-scan.
+      if (changedHost) {
+        resetFallbackTrackingState();
+      } else {
+        for (const [id, cached] of Array.from(
+          fallbackLatestSessionsRef.current.entries(),
+        )) {
+          const owner = getSessionEndpointId(cached);
+          if (
+            !changes.updated.has(id) &&
+            !changes.synced.has(owner) &&
+            (excluded.has(owner) ||
+              removedSessionReasonsRef.current.has(id) ||
+              !sessionList.some((row) => row.id === id))
+          ) {
+            cancelFallbackTurnCompleteTimer(id);
+            fallbackLatestSessionsRef.current.delete(id);
+          }
+        }
+        for (const row of sessionList) {
+          const owner = getSessionEndpointId(row);
+          if (
+            !changes.updated.has(row.id) &&
+            !changes.synced.has(owner) &&
+            !excluded.has(owner) &&
+            !removedSessionReasonsRef.current.has(row.id)
+          ) {
+            if (row.status !== "idle" || isNotificationExcludedSession(row)) {
+              cancelFallbackTurnCompleteTimer(row.id);
+            }
+            recordFallbackLatestSession(row);
+          }
+        }
+        if (!pendingSelectedLookup) {
+          fallbackLocalReconnectPendingRef.current = false;
+        }
+      }
+      if (pendingSelectedLookup && currentSelected) {
         try {
           const fetched = await fetchSession(currentSelected);
           if (envRefreshEpochRef.current !== epoch) {
@@ -1432,6 +1561,9 @@ export function App() {
             ).has(getEndpointIdFromSessionId(currentSelected)) &&
             !removedSessionReasonsRef.current.has(fetched.id)
           ) {
+            if (!changes.updated.has(currentSelected)) {
+              recordFallbackLatestSession(fetched);
+            }
             setSessions((prev) => {
               const live = prev.find((s) => s.id === currentSelected);
               if (
@@ -1445,6 +1577,7 @@ export function App() {
               );
             });
           }
+          fallbackLocalReconnectPendingRef.current = false;
         } catch (err) {
           if (envRefreshEpochRef.current !== epoch) {
             return;
@@ -1459,6 +1592,7 @@ export function App() {
             !changes.updated.has(currentSelected)
           ) {
             handleDeadSelectedSession(currentSelected);
+            fallbackLocalReconnectPendingRef.current = false;
           }
         }
       }
@@ -1472,21 +1606,32 @@ export function App() {
         setSessionsLoading(false);
       }
     }
-  }, [checkAuth, applyPodiumSettings, handleDeadSelectedSession]);
+  }, [
+    checkAuth,
+    applyPodiumSettings,
+    cancelFallbackTurnCompleteTimer,
+    handleDeadSelectedSession,
+    recordFallbackLatestSession,
+    resetFallbackTrackingState,
+  ]);
 
   // A suspended tab can miss a terminal event without EventSource reporting an error.
   // Recreate both subscriptions, keeping the transcript cursor and draft receipts.
   const refreshLiveSession = useCallback(() => {
+    fallbackLocalReconnectPendingRef.current = true;
+    clearAllFallbackTurnCompleteTimers();
+    fallbackLatestSessionsRef.current.clear();
     connectionVersion.current++;
     verifiedPrimaryRef.current = undefined;
     verifyHosts(undefined);
     setGlobalConn("reconnecting");
     setLiveRetryNonce((n) => n + 1);
-  }, []);
+  }, [clearAllFallbackTurnCompleteTimers]);
 
   // Initial fetch + global SSE stream for session list updates.
   useEffect(() => {
     if (!isAuthorized) {
+      resetFallbackTrackingState();
       envRefreshEpochRef.current++;
       setEndpointAccess(undefined);
       setLiveRetryNonce(0);
@@ -1549,9 +1694,23 @@ export function App() {
             streamObserver.current?.(incoming);
             removedSessionReasonsRef.current.delete(incoming.id);
             clearPrunedSessionIdRef.current(incoming.id);
-            const prevSession = sessionsRef.current.find(
-              (s) => s.id === incoming.id,
+            const cachedPrev = fallbackLatestSessionsRef.current.get(
+              incoming.id,
             );
+            const prevSession =
+              cachedPrev ??
+              sessionsRef.current.find((s) => s.id === incoming.id);
+            // If local SSE dropped and the post-reconnect HTTP snapshot has not
+            // finished yet, a pre-disconnect `sessionsRef` row cannot safely serve
+            // as a completion baseline until either a fresh snapshot or a live
+            // delta on this connection re-establishes it in `fallbackLatestSessionsRef`.
+            const fallbackPrev =
+              epId === "local" &&
+              fallbackLocalReconnectPendingRef.current &&
+              !cachedPrev
+                ? undefined
+                : prevSession;
+            recordFallbackLatestSession(incoming);
             if (!prevSession || prevSession.title !== incoming.title) {
               sessionTitleVersionRef.current.set(
                 incoming.id,
@@ -1571,7 +1730,7 @@ export function App() {
               );
             }
             setSessions((prev) => upsertSession(prev, incoming));
-            maybeShowForegroundFallbackAlertRef.current(prevSession, incoming);
+            maybeShowForegroundFallbackAlertRef.current(fallbackPrev, incoming);
           } else if (delta.type === "session_removed") {
             sessionTitleVersionRef.current.set(
               delta.sessionId,
@@ -1581,10 +1740,12 @@ export function App() {
               delta.sessionId,
               (sessionConfigVersionRef.current.get(delta.sessionId) ?? 0) + 1,
             );
+            cancelFallbackTurnCompleteTimer(delta.sessionId);
+            const prevRemoved =
+              fallbackLatestSessionsRef.current.get(delta.sessionId) ??
+              sessionsRef.current.find((s) => s.id === delta.sessionId);
+            fallbackLatestSessionsRef.current.delete(delta.sessionId);
             if (delta.reason) {
-              const prevRemoved = sessionsRef.current.find(
-                (s) => s.id === delta.sessionId,
-              );
               maybeShowForegroundFallbackRemovedErrorRef.current(
                 delta.sessionId,
                 prevRemoved,
@@ -1628,10 +1789,16 @@ export function App() {
           if (deletedEndpointsRef.current.has(ev.endpointId)) {
             return;
           }
+          if (ev.status !== "connected" && ev.status !== "disabled") {
+            cancelEndpointFallbackTimersOnly(ev.endpointId);
+          }
           const known = endpointsRef.current.some(
             (ep) => ep.id === ev.endpointId,
           );
           if (!known) {
+            if (ev.status === "disabled") {
+              clearDisabledEndpointSelections(ev.endpointId);
+            }
             // Endpoint was added or replaced in another tab — fetch and merge
             // ONLY the missing endpoint so concurrent status updates for other
             // endpoints are never rolled back.
@@ -1723,9 +1890,28 @@ export function App() {
           // Only a current peer snapshot establishes a baseline. A cached offline replay cannot.
           const reconnect = syncedFallbackPeers.current.has(ev.endpointId);
           if (!ev.stale) syncedFallbackPeers.current.add(ev.endpointId);
+          const previous = new Map(sessionsRef.current.map((s) => [s.id, s]));
+          for (const [id, s] of fallbackLatestSessionsRef.current) {
+            previous.set(id, s);
+          }
+          if (!ev.stale) {
+            const presentIds = new Set(ev.sessions.map((row) => row.id));
+            const epPrefix = `ep:${ev.endpointId}:`;
+            for (const key of Array.from(
+              fallbackLatestSessionsRef.current.keys(),
+            )) {
+              if (key.startsWith(epPrefix) && !presentIds.has(key)) {
+                fallbackLatestSessionsRef.current.delete(key);
+                cancelFallbackTurnCompleteTimer(key);
+              }
+            }
+            for (const row of ev.sessions) {
+              cancelFallbackTurnCompleteTimer(row.id);
+              recordFallbackLatestSession(row);
+            }
+          }
           if (!ev.stale && (reconnect || ev.liveRequestKeys?.length)) {
             const live = reconnect ? "reconnect" : new Set(ev.liveRequestKeys);
-            const previous = new Map(sessionsRef.current.map((s) => [s.id, s]));
             for (const row of ev.sessions) {
               maybeShowForegroundFallbackAlertRef.current(
                 previous.get(row.id),
@@ -1842,6 +2028,9 @@ export function App() {
         // Reset settings version cursor before reconnect so a replacement
         // server instance with a lower version is never discarded.
         lastSettingsRef.current = null;
+        clearAllFallbackTurnCompleteTimers();
+        fallbackLatestSessionsRef.current.clear();
+        fallbackLocalReconnectPendingRef.current = true;
         source?.close();
         source = null;
         reconnectTimer = window.setTimeout(() => {
@@ -1855,6 +2044,7 @@ export function App() {
 
     return () => {
       closed = true;
+      clearAllFallbackTurnCompleteTimers();
       if (reconnectTimer !== undefined) {
         window.clearTimeout(reconnectTimer);
       }
@@ -1867,9 +2057,14 @@ export function App() {
     checkForUpdate,
     checkAuth,
     applyPodiumSettings,
+    cancelEndpointFallbackTimersOnly,
+    cancelFallbackTurnCompleteTimer,
+    clearAllFallbackTurnCompleteTimers,
     handleDeadSelectedSession,
     purgeEndpointState,
     clearDisabledEndpointSelections,
+    recordFallbackLatestSession,
+    resetFallbackTrackingState,
     retireDialogsForConfirmedDelete,
   ]);
 
@@ -3971,14 +4166,6 @@ export function App() {
       if (effectivePrefs.muted) {
         return;
       }
-      const isApproval =
-        params.kind === "approval" || params.kind === "question";
-      if (isApproval && !effectivePrefs.approval) {
-        return;
-      }
-      if (params.kind === "error" && !effectivePrefs.error) {
-        return;
-      }
       if (params.kind === "turn_complete" && !effectivePrefs.turnComplete) {
         return;
       }
@@ -4097,6 +4284,12 @@ export function App() {
           pushVapidMismatchRef.current,
         )
       ) {
+        cancelFallbackTurnCompleteTimer(incoming.id);
+        return;
+      }
+
+      if (isNotificationExcludedSession(incoming)) {
+        cancelFallbackTurnCompleteTimer(incoming.id);
         return;
       }
 
@@ -4178,7 +4371,10 @@ export function App() {
       }
 
       // A peer snapshot can include unrelated history alongside its buffered requests.
-      if (live) return;
+      if (live) {
+        cancelFallbackTurnCompleteTimer(incoming.id);
+        return;
+      }
       const enteredError =
         incoming.status === "error" && prev?.status !== "error";
       const newLastError =
@@ -4191,7 +4387,9 @@ export function App() {
             !Number.isFinite(updatedMs) || Date.now() - updatedMs <= 60_000
           );
         })();
-      if (isFreshWhenUntracked && (enteredError || newLastError)) {
+      const errorTriggered =
+        isFreshWhenUntracked && (enteredError || newLastError);
+      if (errorTriggered) {
         const now = Date.now();
         if (recordCooldown(`${incoming.id}:error`, now)) {
           emitForegroundFallbackNotification({
@@ -4203,29 +4401,71 @@ export function App() {
         }
       }
 
-      const foregroundPending = pending.filter((p) => !p.origin);
+      const isForegroundActive = (session: UnifiedSession): boolean =>
+        session.status === "running" ||
+        session.status === "waiting_approval" ||
+        session.status === "waiting_question" ||
+        notificationRequests(session).some((p) => !p.origin);
+
+      const nextForegroundActive = isForegroundActive(incoming);
       if (
-        prev !== undefined &&
-        prev.status === "running" &&
-        incoming.status === "idle" &&
-        foregroundPending.length === 0
+        incoming.status !== "idle" ||
+        nextForegroundActive ||
+        errorTriggered
       ) {
-        const now = Date.now();
-        if (recordCooldown(`${incoming.id}:turn_complete`, now)) {
-          emitForegroundFallbackNotification({
-            agentId: incoming.agentId,
-            kind: "turn_complete",
-            isRemote,
-            sessionId: incoming.id,
-          });
+        cancelFallbackTurnCompleteTimer(incoming.id);
+      } else if (prev !== undefined && isForegroundActive(prev)) {
+        if (prev.status === "running") {
+          cancelFallbackTurnCompleteTimer(incoming.id);
+          const now = Date.now();
+          if (recordCooldown(`${incoming.id}:turn_complete`, now)) {
+            emitForegroundFallbackNotification({
+              agentId: incoming.agentId,
+              kind: "turn_complete",
+              isRemote,
+              sessionId: incoming.id,
+            });
+          }
+        } else {
+          cancelFallbackTurnCompleteTimer(incoming.id);
+          const targetId = incoming.id;
+          const targetAgentId = incoming.agentId;
+          const timer = window.setTimeout(() => {
+            fallbackTurnCompleteTimersRef.current.delete(targetId);
+            const current =
+              fallbackLatestSessionsRef.current.get(targetId) ??
+              sessionsRef.current.find((s) => s.id === targetId);
+            if (
+              !current ||
+              isNotificationExcludedSession(current) ||
+              current.status !== "idle" ||
+              isForegroundActive(current)
+            ) {
+              return;
+            }
+            const now = Date.now();
+            if (recordCooldown(`${targetId}:turn_complete`, now)) {
+              emitForegroundFallbackNotification({
+                agentId: targetAgentId,
+                kind: "turn_complete",
+                isRemote,
+                sessionId: targetId,
+              });
+            }
+          }, 2_000);
+          fallbackTurnCompleteTimersRef.current.set(targetId, timer);
         }
       }
     },
-    [emitForegroundFallbackNotification],
+    [cancelFallbackTurnCompleteTimer, emitForegroundFallbackNotification],
   );
 
   const maybeShowForegroundFallbackRemovedError = useCallback(
     (sessionId: string, removedSession?: UnifiedSession) => {
+      cancelFallbackTurnCompleteTimer(sessionId);
+      if (isNotificationExcludedSession(removedSession)) {
+        return;
+      }
       const agentId =
         removedSession?.agentId ?? extractAgentIdFromSessionId(sessionId);
       if (!agentId) {
@@ -4241,7 +4481,7 @@ export function App() {
         isRemote,
       });
     },
-    [emitForegroundFallbackNotification],
+    [cancelFallbackTurnCompleteTimer, emitForegroundFallbackNotification],
   );
 
   const maybeShowForegroundFallbackAlertRef = useRef(
@@ -4712,6 +4952,7 @@ export function App() {
     } catch {
       // Best-effort cleanup on sign-out.
     }
+    resetFallbackTrackingState();
     fallbackNotifiedRequestsRef.current.clear();
     fallbackCooldownsRef.current.clear();
     for (const list of fallbackNotificationsRef.current.values()) {

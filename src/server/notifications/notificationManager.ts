@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type * as vscode from "vscode";
 import { z } from "zod";
 
+import { isNotificationExcludedSession } from "../../agents/backgroundTasks";
 import { isSafeNativeId } from "../../agents/drivers/pathSafety";
 import { notificationRequests } from "../../agents/interactionSignals";
 import type { SessionHub } from "../../agents/sessionHub";
@@ -62,6 +63,7 @@ const MAX_TRACKED_SESSIONS = 1_000;
 const MAX_NOTIFIED_REQUEST_KEYS = 500;
 const MAX_LOCAL_SYNC_BUFFER = 500;
 const SESSION_COOLDOWN_MS = 5_000;
+const DEFAULT_WAITING_TURN_COMPLETE_DEBOUNCE_MS = 2_000;
 const MUTATION_RATE_LIMIT_CAPACITY = 15;
 const MUTATION_RATE_LIMIT_WINDOW_MS = 60_000;
 const LOOKUP_RATE_LIMIT_CAPACITY = 60;
@@ -141,6 +143,8 @@ interface TrackedSessionState {
   lastError?: string;
   updatedAt: string;
   pendingRequestIds: Set<string>;
+  foregroundActive: boolean;
+  excluded: boolean;
 }
 
 interface QueuedPushJob {
@@ -175,14 +179,45 @@ export interface NotificationManagerOptions {
   now?: () => number;
   /** Cooldown window in ms for error/turnComplete per-session dedup (default 5_000ms). */
   cooldownMs?: number;
+  /** Debounce delay in ms before `waiting_* -> idle` emits `turn_complete` (default 2_000ms). */
+  waitingTurnCompleteDebounceMs?: number;
 }
 
 const DEFAULT_PREFERENCES: NotificationPreferences = {
   approval: true,
   error: true,
-  turnComplete: false,
+  turnComplete: true,
   muted: false,
 };
+
+/**
+ * Approvals & questions and session errors are always active whenever a device
+ * is unmuted (no longer individually toggleable in UI). Normalizing them to
+ * `true` prevents legacy stored `approval: false` / `error: false` preferences
+ * from silently stranding devices while preserving `turnComplete` and `muted`.
+ */
+function normalizeNotificationPreferences(
+  prefs: NotificationPreferences,
+): NotificationPreferences {
+  return {
+    approval: true,
+    error: true,
+    turnComplete: prefs.turnComplete,
+    muted: prefs.muted,
+  };
+}
+
+function isSessionForegroundActive(
+  session: Pick<UnifiedSession, "status">,
+  foregroundPendingCount: number,
+): boolean {
+  return (
+    session.status === "running" ||
+    session.status === "waiting_approval" ||
+    session.status === "waiting_question" ||
+    foregroundPendingCount > 0
+  );
+}
 
 const AGENT_LOCKSCREEN_LABELS: Record<AgentId, string> = {
   codex: "Codex",
@@ -380,6 +415,7 @@ export class NotificationManager {
   private readonly vapidSubject?: string;
   private readonly now: () => number;
   private readonly cooldownMs: number;
+  private readonly waitingTurnCompleteDebounceMs: number;
 
   private readonly subscriptions = new Map<
     string,
@@ -402,6 +438,10 @@ export class NotificationManager {
 
   // Baseline & trigger state
   private readonly trackedSessions = new Map<string, TrackedSessionState>();
+  private readonly pendingTurnCompleteTimers = new Map<
+    string,
+    NodeJS.Timeout
+  >();
   private readonly notifiedRequestKeys = new Set<string>();
   private readonly sessionCooldowns = new Map<string, number>();
   private readonly endpointSeeded = new Set<string>();
@@ -464,6 +504,9 @@ export class NotificationManager {
     this.vapidSubject = options.vapidSubject;
     this.now = options.now ?? (() => Date.now());
     this.cooldownMs = options.cooldownMs ?? SESSION_COOLDOWN_MS;
+    this.waitingTurnCompleteDebounceMs =
+      options.waitingTurnCompleteDebounceMs ??
+      DEFAULT_WAITING_TURN_COMPLETE_DEBOUNCE_MS;
   }
 
   /** Monotonic auth generation stamped synchronously in middleware before async body reads. */
@@ -618,9 +661,9 @@ export class NotificationManager {
   }
 
   /**
-   * Returns true ONLY when at least one unmuted, auth-matched, approval-enabled,
-   * zero-failure subscription has a gateway-accepted delivery within 7 days and
-   * a valid VAPID keypair is available.
+   * Returns true ONLY when at least one unmuted, auth-matched, zero-failure
+   * subscription has a gateway-accepted delivery within 7 days and a valid
+   * VAPID keypair is available.
    */
   hasActiveApprovalPushSubscriber(): boolean {
     if (!this.started) {
@@ -640,7 +683,6 @@ export class NotificationManager {
     for (const sub of this.subscriptions.values()) {
       if (
         !sub.preferences.muted &&
-        sub.preferences.approval &&
         this.isAuthMatched(sub) &&
         sub.consecutiveFailures === 0 &&
         this.isWithinResponderFreshness(sub)
@@ -1090,11 +1132,7 @@ export class NotificationManager {
       if (sub.preferences.muted || !this.isAuthMatched(sub)) {
         continue;
       }
-      if (
-        sub.preferences.approval &&
-        sub.consecutiveFailures === 0 &&
-        sub.lastAcceptedAt
-      ) {
+      if (sub.consecutiveFailures === 0 && sub.lastAcceptedAt) {
         const acceptedMs = Date.parse(sub.lastAcceptedAt);
         if (Number.isFinite(acceptedMs)) {
           const responderDeadline =
@@ -1165,6 +1203,7 @@ export class NotificationManager {
   private attachPortalWatchers(hub: SessionHub): void {
     const epoch = this.lifecycleEpoch;
     const attachGen = ++this.watcherAttachGeneration;
+    this.clearAllPendingTurnCompleteTimers();
     this.trackedSessions.clear();
     this.endpointSeeded.clear();
     this.endpointDisabled.clear();
@@ -1200,6 +1239,7 @@ export class NotificationManager {
             this.liveDuringSyncKeys = pendingLiveBeforeOverflow;
             for (const key of Array.from(this.trackedSessions.keys())) {
               if (!key.startsWith("ep:")) {
+                this.cancelPendingTurnCompleteTimer(key);
                 this.trackedSessions.delete(key);
               }
             }
@@ -1207,8 +1247,22 @@ export class NotificationManager {
             return;
           }
           for (const session of snapshot) {
+            const excluded = isNotificationExcludedSession(session);
+            if (excluded) {
+              this.setTrackedSession(session.id, {
+                status: session.status,
+                lastError: session.lastError,
+                updatedAt: session.updatedAt,
+                pendingRequestIds: new Set<string>(),
+                foregroundActive: false,
+                excluded: true,
+              });
+              continue;
+            }
+            const pending = notificationRequests(session);
+            const foregroundPending = pending.filter((p) => !p.origin);
             const seededPending = new Set<string>();
-            for (const interaction of notificationRequests(session)) {
+            for (const interaction of pending) {
               const reqKey = `${session.id}:${interaction.requestId}`;
               // Exclude interactions observed live during the snapshot scan from
               // both `seededPending` and `notifiedRequestKeys` so buffer drain emits them once.
@@ -1241,6 +1295,11 @@ export class NotificationManager {
               lastError: session.lastError,
               updatedAt: session.updatedAt,
               pendingRequestIds: seededPending,
+              foregroundActive: isSessionForegroundActive(
+                session,
+                foregroundPending.length,
+              ),
+              excluded: false,
             });
           }
           this.localSyncing = false;
@@ -1282,7 +1341,11 @@ export class NotificationManager {
           return;
         }
         if (this.localSyncing) {
-          if (delta.type === "session_upsert" && delta.session) {
+          if (
+            delta.type === "session_upsert" &&
+            delta.session &&
+            !isNotificationExcludedSession(delta.session)
+          ) {
             // Always record live pending request IDs even after buffer overflow so
             // the replacement snapshot emits still-pending approvals once instead of
             // silently marking them as baselined.
@@ -1330,6 +1393,7 @@ export class NotificationManager {
     this.localBuffer = [];
     this.localBufferOverflowed = false;
     this.liveDuringSyncKeys.clear();
+    this.clearAllPendingTurnCompleteTimers();
     this.trackedSessions.clear();
     this.endpointSeeded.clear();
     this.endpointDisabled.clear();
@@ -1375,7 +1439,10 @@ export class NotificationManager {
           0,
           MAX_PUSH_SUBSCRIPTIONS,
         )) {
-          loadedMap.set(item.id, item);
+          loadedMap.set(item.id, {
+            ...item,
+            preferences: normalizeNotificationPreferences(item.preferences),
+          });
         }
         this.subscriptions.clear();
         for (const [id, item] of loadedMap) {
@@ -2338,12 +2405,15 @@ export class NotificationManager {
       // preferences on an existing device). Apply `input.preferences` only on initial
       // creation (`!existing`), and update `label` on an existing device only when
       // the caller did not simply pass first-enrollment defaults via `previousEndpoint`.
-      const mergedPrefs: NotificationPreferences = existing
-        ? { ...existing.preferences }
-        : {
-            ...DEFAULT_PREFERENCES,
-            ...(input.preferences ?? {}),
-          };
+      const mergedPrefs: NotificationPreferences =
+        normalizeNotificationPreferences(
+          existing
+            ? { ...existing.preferences }
+            : {
+                ...DEFAULT_PREFERENCES,
+                ...(input.preferences ?? {}),
+              },
+        );
       const label = existing
         ? existing.label
         : input.label !== undefined
@@ -2502,10 +2572,10 @@ export class NotificationManager {
           patch.label !== undefined
             ? sanitizeDeviceLabel(patch.label, existing.endpointHost)
             : existing.label,
-        preferences: {
+        preferences: normalizeNotificationPreferences({
           ...existing.preferences,
           ...(patch.preferences ?? {}),
-        },
+        }),
         updatedAt: new Date(this.now()).toISOString(),
       };
 
@@ -2876,6 +2946,58 @@ export class NotificationManager {
   // EVENT DETECTION & REDACTED PAYLOAD GENERATION
   // ==========================================================================
 
+  private cancelPendingTurnCompleteTimer(sessionId: string): void {
+    const timer = this.pendingTurnCompleteTimers.get(sessionId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.pendingTurnCompleteTimers.delete(sessionId);
+    }
+  }
+
+  private clearAllPendingTurnCompleteTimers(): void {
+    for (const timer of this.pendingTurnCompleteTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingTurnCompleteTimers.clear();
+  }
+
+  private scheduleWaitingTurnComplete(session: UnifiedSession): void {
+    this.cancelPendingTurnCompleteTimer(session.id);
+    if (this.waitingTurnCompleteDebounceMs <= 0) {
+      if (!this.isSessionOnCooldown(session.id, "turn_complete")) {
+        this.enqueueSessionNotification(session, "turn_complete");
+      }
+      return;
+    }
+    const attachGen = this.watcherAttachGeneration;
+    const epoch = this.lifecycleEpoch;
+    const snapshot = session;
+    const timer = setTimeout(() => {
+      this.pendingTurnCompleteTimers.delete(snapshot.id);
+      if (
+        !this.started ||
+        epoch !== this.lifecycleEpoch ||
+        attachGen !== this.watcherAttachGeneration
+      ) {
+        return;
+      }
+      const current = this.trackedSessions.get(snapshot.id);
+      if (
+        !current ||
+        current.excluded ||
+        current.status !== "idle" ||
+        current.foregroundActive
+      ) {
+        return;
+      }
+      if (!this.isSessionOnCooldown(snapshot.id, "turn_complete")) {
+        this.enqueueSessionNotification(snapshot, "turn_complete");
+      }
+    }, this.waitingTurnCompleteDebounceMs);
+    timer.unref?.();
+    this.pendingTurnCompleteTimers.set(session.id, timer);
+  }
+
   private setTrackedSession(
     sessionId: string,
     state: TrackedSessionState,
@@ -2889,6 +3011,7 @@ export class NotificationManager {
       if (oldestKey === undefined) {
         break;
       }
+      this.cancelPendingTurnCompleteTimer(oldestKey);
       this.trackedSessions.delete(oldestKey);
     }
   }
@@ -2931,8 +3054,18 @@ export class NotificationManager {
     return false;
   }
 
+  private cancelEndpointPendingTurnCompleteTimers(endpointId: string): void {
+    const prefix = `ep:${endpointId}:`;
+    for (const key of Array.from(this.pendingTurnCompleteTimers.keys())) {
+      if (key.startsWith(prefix)) {
+        this.cancelPendingTurnCompleteTimer(key);
+      }
+    }
+  }
+
   private evictEndpointTrackedSessions(endpointId: string): void {
     const prefix = `ep:${endpointId}:`;
+    this.cancelEndpointPendingTurnCompleteTimers(endpointId);
     for (const key of Array.from(this.trackedSessions.keys())) {
       if (key.startsWith(prefix)) {
         this.trackedSessions.delete(key);
@@ -2948,6 +3081,11 @@ export class NotificationManager {
         this.evictEndpointTrackedSessions(frame.data.endpointId);
       } else {
         this.endpointDisabled.delete(frame.data.endpointId);
+        if (frame.data.status !== "connected") {
+          // Cancel pending waiting_* -> idle debounce timers when a peer drops
+          // out of `connected` while keeping trackedSessions intact for reconnect.
+          this.cancelEndpointPendingTurnCompleteTimers(frame.data.endpointId);
+        }
       }
       return;
     }
@@ -2985,8 +3123,22 @@ export class NotificationManager {
 
       if (isFirstSeed) {
         for (const session of sessions) {
+          const excluded = isNotificationExcludedSession(session);
+          if (excluded) {
+            this.setTrackedSession(session.id, {
+              status: session.status,
+              lastError: session.lastError,
+              updatedAt: session.updatedAt,
+              pendingRequestIds: new Set<string>(),
+              foregroundActive: false,
+              excluded: true,
+            });
+            continue;
+          }
+          const pending = notificationRequests(session);
+          const foregroundPending = pending.filter((p) => !p.origin);
           const pendingIds = new Set<string>();
-          for (const interaction of notificationRequests(session)) {
+          for (const interaction of pending) {
             const reqKey = `${session.id}:${interaction.requestId}`;
             pendingIds.add(interaction.requestId);
             if (liveKeys.has(reqKey) && !this.notifiedRequestKeys.has(reqKey)) {
@@ -3003,12 +3155,22 @@ export class NotificationManager {
             lastError: session.lastError,
             updatedAt: session.updatedAt,
             pendingRequestIds: pendingIds,
+            foregroundActive: isSessionForegroundActive(
+              session,
+              foregroundPending.length,
+            ),
+            excluded: false,
           });
         }
         this.endpointSeeded.add(endpointId);
         // Emit terminal failure alerts for any `session_removed` with `reason` that
         // arrived live in `syncBuffer` while the initial peer snapshot was in flight.
         for (const rem of bufferedRemovedErrors ?? []) {
+          if (rem.excluded) {
+            this.cancelPendingTurnCompleteTimer(rem.sessionId);
+            this.trackedSessions.delete(rem.sessionId);
+            continue;
+          }
           this.handleSessionDelta(
             {
               type: "session_removed",
@@ -3028,13 +3190,14 @@ export class NotificationManager {
         presentIds.add(session.id);
         this.processSessionUpsert(session, { suppressTurnComplete: true });
       }
-      const prefix = `ep:${endpointId}:`;
-      for (const key of Array.from(this.trackedSessions.keys())) {
-        if (key.startsWith(prefix) && !presentIds.has(key)) {
-          this.trackedSessions.delete(key);
-        }
-      }
+      // Handle buffered removal errors BEFORE evicting absent tracked sessions
+      // so `prev.excluded` / `prev.status === "error"` are preserved.
       for (const rem of bufferedRemovedErrors ?? []) {
+        if (rem.excluded) {
+          this.cancelPendingTurnCompleteTimer(rem.sessionId);
+          this.trackedSessions.delete(rem.sessionId);
+          continue;
+        }
         this.handleSessionDelta(
           {
             type: "session_removed",
@@ -3043,6 +3206,13 @@ export class NotificationManager {
           },
           endpointId,
         );
+      }
+      const prefix = `ep:${endpointId}:`;
+      for (const key of Array.from(this.trackedSessions.keys())) {
+        if (key.startsWith(prefix) && !presentIds.has(key)) {
+          this.cancelPendingTurnCompleteTimer(key);
+          this.trackedSessions.delete(key);
+        }
       }
       return;
     }
@@ -3067,7 +3237,12 @@ export class NotificationManager {
       return;
     }
     if (delta.type === "session_removed") {
+      this.cancelPendingTurnCompleteTimer(delta.sessionId);
       const prev = this.trackedSessions.get(delta.sessionId);
+      if (prev?.excluded) {
+        this.trackedSessions.delete(delta.sessionId);
+        return;
+      }
       const isRemote = scope !== "local";
       const parsed = parseFederatedSessionId(delta.sessionId);
       const inner = parsed
@@ -3104,8 +3279,26 @@ export class NotificationManager {
     options: { suppressTurnComplete: boolean },
   ): void {
     const prev = this.trackedSessions.get(session.id);
+    if (isNotificationExcludedSession(session)) {
+      this.cancelPendingTurnCompleteTimer(session.id);
+      this.setTrackedSession(session.id, {
+        status: session.status,
+        lastError: session.lastError,
+        updatedAt: session.updatedAt,
+        pendingRequestIds: new Set<string>(),
+        foregroundActive: false,
+        excluded: true,
+      });
+      return;
+    }
+
     const pending = notificationRequests(session);
     const nextPendingIds = new Set<string>();
+    const foregroundPending = pending.filter((p) => !p.origin);
+    const nextForegroundActive = isSessionForegroundActive(
+      session,
+      foregroundPending.length,
+    );
 
     // 1. Approval / Question notifications
     if (pending.length > 0) {
@@ -3155,27 +3348,33 @@ export class NotificationManager {
     const enteredError = session.status === "error" && prev?.status !== "error";
     const newLastError =
       Boolean(session.lastError) && session.lastError !== prev?.lastError;
-    if (
-      isFreshErrorWhenUntracked &&
-      (enteredError || newLastError) &&
-      !this.isSessionOnCooldown(session.id, "error")
-    ) {
+    const errorTriggered =
+      isFreshErrorWhenUntracked && (enteredError || newLastError);
+    if (errorTriggered && !this.isSessionOnCooldown(session.id, "error")) {
       this.enqueueSessionNotification(session, "error");
     }
 
-    // 3. Turn-complete notifications (opt-in; strictly observed running -> idle).
+    // 3. Turn-complete notifications (default on; immediate on `running -> idle`,
+    // debounced on foreground `waiting_* -> idle`, and mutually exclusive with error).
     // Filter to foreground pending interactions (`!p.origin`) so a concurrent
-    // subagent approval never suppresses a genuine parent turn completion push.
-    const foregroundPending = pending.filter((p) => !p.origin);
+    // subagent approval never suppresses a genuine parent turn completion push
+    // and never marks an idle parent as foreground-active.
     if (
-      !options.suppressTurnComplete &&
-      prev !== undefined &&
-      prev.status === "running" &&
-      session.status === "idle" &&
-      foregroundPending.length === 0 &&
-      !this.isSessionOnCooldown(session.id, "turn_complete")
+      session.status !== "idle" ||
+      nextForegroundActive ||
+      errorTriggered ||
+      options.suppressTurnComplete
     ) {
-      this.enqueueSessionNotification(session, "turn_complete");
+      this.cancelPendingTurnCompleteTimer(session.id);
+    } else if (prev !== undefined && prev.foregroundActive) {
+      if (prev.status === "running") {
+        this.cancelPendingTurnCompleteTimer(session.id);
+        if (!this.isSessionOnCooldown(session.id, "turn_complete")) {
+          this.enqueueSessionNotification(session, "turn_complete");
+        }
+      } else {
+        this.scheduleWaitingTurnComplete(session);
+      }
     }
 
     this.setTrackedSession(session.id, {
@@ -3183,6 +3382,8 @@ export class NotificationManager {
       lastError: session.lastError,
       updatedAt: session.updatedAt,
       pendingRequestIds: nextPendingIds,
+      foregroundActive: nextForegroundActive,
+      excluded: false,
     });
   }
 
@@ -3267,12 +3468,6 @@ export class NotificationManager {
       if (!this.isSubscriptionWatcherEligible(sub)) {
         continue;
       }
-      if (isApproval && !sub.preferences.approval) {
-        continue;
-      }
-      if (kind === "error" && !sub.preferences.error) {
-        continue;
-      }
       if (kind === "turn_complete" && !sub.preferences.turnComplete) {
         continue;
       }
@@ -3308,12 +3503,6 @@ export class NotificationManager {
     sub: StoredPushSubscriptionMeta,
     kind: PodiumNotificationKind,
   ): boolean {
-    if (kind === "approval" || kind === "question") {
-      return sub.preferences.approval;
-    }
-    if (kind === "error") {
-      return sub.preferences.error;
-    }
     if (kind === "turn_complete") {
       return sub.preferences.turnComplete;
     }

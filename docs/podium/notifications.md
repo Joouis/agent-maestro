@@ -22,7 +22,7 @@ The primary combines local and [paired session activity](endpoints.md#demand-and
 4. Registration records refer to a control authentication revision. Reloading VS Code with the same configuration can preserve enrollment. Changing the Admin credential can require re-enrollment. Follow the [control access policy](../../README.md#access-and-authentication) independently of model client settings. The browser signs in to the AM where the device is registered.
 5. Reconcile the current subscription with AM on return. A service worker can attempt a replacement on `pushsubscriptionchange`. An expired or revoked registration must not be silently recreated by a stale update. Explicitly enable again if recovery cannot match the device.
 
-Each device has a label, preferences and delivery health. Approval or input requests and errors are on by default. Turn completion is opt-in. Muting preserves registration. Removing a device revokes its subscription on AM. **Clear Podium Push Subscriptions** resets the registrations on the current port.
+Each device has a label, preferences and delivery health. Approvals, questions, errors and **Reply finished** are all on by default; **Reply finished** can be toggled off per device while approvals, questions and errors remain active whenever the device is unmuted. Muting preserves registration. Removing a device revokes its subscription on AM. **Clear Podium Push Subscriptions** resets the registrations on the current port.
 
 ## From a session update to a notification
 
@@ -44,7 +44,8 @@ sequenceDiagram
 ```
 
 - Establish a baseline before interpreting changes. Reconnecting a peer or receiving a cached snapshot must not announce the entire backlog. Track outstanding interaction IDs and prior session status to distinguish a new request from an unchanged card.
-- A new approval or question can notify the device. A transition into error or a new terminal error can report failure. A completion requires an observed running-to-idle transition without pending interactions. A first sighting of idle history is insufficient.
+- A new approval or question can notify the device. A transition into error or a new terminal error can report failure. A completion triggers immediately on an observed running-to-idle transition without foreground pending interactions, or after a short (~2 s) debounce on a foreground waiting-to-idle transition (cancelled if the session resumes running, waits again, or enters error). Error and completion alerts are mutually exclusive on the same update. A first sighting of idle history is insufficient.
+- Confirmed subagent sessions and programmatic (`exec`, `sdk`, `sdk-cli`) runs are excluded from all notification kinds; subagent approvals that bubble up onto a non-excluded parent session still notify on the parent. Claude Away Mode also passes through hooks for confirmed subagent and programmatic sessions so non-interactive callers are never held waiting on a filtered alert.
 - Bound tracked sessions, recent request keys, pending work and concurrent delivery. Apply cooldowns so repeated status updates do not flood the device. A stale result for a replaced registration must never overwrite the replacement's health.
 - Keep lock-screen text to an agent label and event type. Exclude session titles, paths, commands and prompts. The [service worker](../../web/public/sw.js) chooses a Podium destination on tap. It prefers an existing page, otherwise opens a new one. The page rechecks authentication and session state. The alert itself cannot approve a request.
 
@@ -52,7 +53,7 @@ The [Web Push implementation](../../src/server/notifications/webPushCrypto.ts) u
 
 ### Actionable and observed requests
 
-The [shared alert selector](../../src/agents/interactionSignals.ts) prefers live control requests. A driver can also report an [observed native prompt](drivers.md#recorded-interactions) in a running session. Use its stable ID and event kind for deduplication across timestamp changes, initial snapshot buffering and peer reconnects. Older peers can still report only a waiting status. The browser fallback and server push both distinguish questions from approvals and apply the same **Approvals & questions** preference.
+The [shared alert selector](../../src/agents/interactionSignals.ts) prefers live control requests. A driver can also report an [observed native prompt](drivers.md#recorded-interactions) in a running session. Use its stable ID and event kind for deduplication across timestamp changes, initial snapshot buffering and peer reconnects. Older peers can still report only a waiting status. Both server push and browser fallback distinguish questions from approvals and deliver them whenever the device or tab is unmuted.
 
 The first current peer snapshot establishes the notification baseline. Requests received live during that snapshot can still alert. Later reconnects compare pending requests against the previous state, including questions opened during the outage. A stale cache cannot establish a baseline. For overlapping Copilot approvals, the first observed ID and up to 127 additional IDs let each request alert separately.
 
@@ -62,11 +63,11 @@ Only the driver can establish a pending request. Rendering a historical card nev
 
 An enrolled device can justify keeping file watchers alive. Holding an external permission prompt requires stronger evidence that somebody could respond.
 
-| Decision                                     | Conditions                                                                                                                                                                                                      |
-| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Keep background watchers                     | An eligible, unmuted registration matches current authentication, has fewer than five consecutive failures and has been updated or accepted by the gateway within 30 days. Delivery keys must be usable.        |
-| Count a push device as an approval responder | The device is unmuted, approval-enabled and authorized, with working delivery keys, zero consecutive failures and a gateway acceptance within seven days. A newly saved registration by itself is insufficient. |
-| Hold a new local Claude permission hook      | The user enabled Away Mode on that host and it has an interactive browser subscriber, an eligible push responder, or a connected Primary signaling an active direct responder. The host must still be running.  |
+| Decision                                     | Conditions                                                                                                                                                                                                     |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Keep background watchers                     | An eligible, unmuted registration matches current authentication, has fewer than five consecutive failures and has been updated or accepted by the gateway within 30 days. Delivery keys must be usable.       |
+| Count a push device as an approval responder | The device is unmuted and authorized, with working delivery keys, zero consecutive failures and a gateway acceptance within seven days. A newly saved registration by itself is insufficient.                  |
+| Hold a new local Claude permission hook      | The user enabled Away Mode on that host and it has an interactive browser subscriber, an eligible push responder, or a connected Primary signaling an active direct responder. The host must still be running. |
 
 A push service accepting a message cannot prove that a person saw it. A failed delivery can remove the last approval responder while ordinary background monitoring remains active. The preference for Away Mode persists independently of its current effectiveness. Losing the last responder starts a short disconnect grace period for held requests, normally 15 seconds. A timely reconnect can cancel release. Otherwise let the native client handle the prompt. See [external approvals](drivers.md#claude-external-approvals).
 

@@ -117,7 +117,7 @@ In **Doctor → GitHub Copilot**, choose **Install** on the local machine or on 
 
 ### Install Podium and enable notifications
 
-On iPhone or iPad with iOS or iPadOS 16.4 or later, open Podium in Safari and choose **Share → Add to Home Screen**. Sign in again from the installed app. Use the bell to enable alerts for approvals, questions and errors. Lock-screen text shows only the agent and event type. [Notifications and updates](docs/user-guide.md#install-podium-and-enable-notifications)
+On iPhone or iPad with iOS or iPadOS 16.4 or later, open Podium in Safari and choose **Share → Add to Home Screen**. Sign in again from the installed app. Use the bell to enable alerts for approvals, questions, errors and finished replies. Lock-screen text shows only the agent and event type. [Notifications and updates](docs/user-guide.md#install-podium-and-enable-notifications)
 
 ### Connect another machine
 

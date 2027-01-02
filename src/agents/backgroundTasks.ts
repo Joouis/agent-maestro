@@ -56,6 +56,35 @@ export function isConfirmedSubagentSession(
 }
 
 /**
+ * True when a session was launched non-interactively (SDK / `codex exec` / `claude -p`).
+ * Mirrors `web/src/agentMeta.ts#isProgrammaticSource`.
+ */
+export function isProgrammaticSource(source: string | undefined): boolean {
+  if (!source) {
+    return false;
+  }
+  const kind = source.trim().toLowerCase();
+  return kind === "sdk" || kind === "sdk-cli" || kind === "exec";
+}
+
+/**
+ * Sessions excluded from all user-facing Podium notifications (approvals,
+ * questions, errors, removals, and reply-finished alerts): confirmed subagents
+ * and programmatic (`exec`/`sdk`/`sdk-cli`) runs. Parent sessions still notify
+ * when a child subagent's approval bubbles up onto the parent's `pendingInteractions`.
+ */
+export function isNotificationExcludedSession(
+  session: Pick<UnifiedSession, "lineage" | "source"> | undefined,
+): boolean {
+  if (!session) {
+    return false;
+  }
+  return (
+    isConfirmedSubagentSession(session) || isProgrammaticSource(session.source)
+  );
+}
+
+/**
  * Identifies transcript events that open a visible conversation turn.
  * Passive `agent_notice` events (`opensTurn !== true`) are turn-neutral;
  * autonomous follow-up notices (`opensTurn === true`) open a turn so windowing,

@@ -1628,6 +1628,465 @@ it("alerts only on live requests buffered during peer sync and deduplicates a re
   }
 });
 
+it("filters subagent/programmatic sessions and debounces waiting_* -> idle in foreground fallback alerts", async () => {
+  const alerts = vi.fn();
+  vi.stubGlobal(
+    "Notification",
+    class {
+      static permission = "granted";
+      constructor(title: string) {
+        alerts(title);
+      }
+      close() {}
+    },
+  );
+  localStorage.setItem("podium.browserFallbackNotifications", "1");
+  try {
+    const { row, global } = await renderLiveConversation();
+    // Subagent and programmatic sessions must never trigger foreground fallback alerts
+    const subagent = {
+      ...row,
+      id: "codex:sub-alert",
+      nativeId: "sub-alert",
+      lineage: { relation: "subagent" as const, parentSessionId: row.id },
+      status: "waiting_approval" as const,
+      pendingInteractions: [
+        {
+          requestId: "sub-req",
+          sessionId: "codex:sub-alert",
+          ts: "2026-12-12T00:01:00.000Z",
+          kind: "command_approval" as const,
+          title: "sub",
+        },
+      ],
+    };
+    const programmatic = {
+      ...row,
+      id: "codex:exec-alert",
+      nativeId: "exec-alert",
+      source: "exec",
+      status: "running" as const,
+    };
+    act(() => {
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: subagent.id,
+        session: subagent,
+      });
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: programmatic.id,
+        session: programmatic,
+      });
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: programmatic.id,
+        session: { ...programmatic, status: "idle" as const },
+      });
+      global.send("session_removed", {
+        type: "session_removed",
+        sessionId: programmatic.id,
+        reason: "exec failed",
+      });
+    });
+    expect(alerts).not.toHaveBeenCalled();
+
+    // Non-selected interactive session: waiting_approval -> idle triggers debounced turn_complete
+    vi.useFakeTimers();
+    const other = {
+      ...row,
+      id: "codex:other-wait",
+      nativeId: "other-wait",
+      status: "waiting_approval" as const,
+      pendingInteractions: [
+        {
+          requestId: "wait-req",
+          sessionId: "codex:other-wait",
+          ts: "2026-12-12T00:02:00.000Z",
+          kind: "command_approval" as const,
+          title: "run",
+        },
+      ],
+    };
+    act(() => {
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: other.id,
+        session: other,
+      });
+    });
+    expect(alerts).toHaveBeenCalledTimes(1);
+    expect(alerts).toHaveBeenLastCalledWith("Codex · Approval needed");
+
+    act(() => {
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: other.id,
+        session: { ...other, status: "idle" as const, pendingInteractions: [] },
+      });
+    });
+    // Still debouncing at 1500ms
+    act(() => {
+      vi.advanceTimersByTime(1500);
+    });
+    expect(alerts).toHaveBeenCalledTimes(1);
+    // Fires at 2000ms
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(alerts).toHaveBeenCalledTimes(2);
+    expect(alerts).toHaveBeenLastCalledWith("Codex · Reply finished");
+
+    // Error + running -> idle on the same upsert fires ONLY error (no double-buzz)
+    const errSession = {
+      ...row,
+      id: "codex:err-only",
+      nativeId: "err-only",
+      status: "running" as const,
+    };
+    act(() => {
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: errSession.id,
+        session: errSession,
+      });
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: errSession.id,
+        session: {
+          ...errSession,
+          status: "idle" as const,
+          lastError: "Model error",
+        },
+      });
+    });
+    expect(alerts).toHaveBeenCalledTimes(3);
+    expect(alerts).toHaveBeenLastCalledWith("Codex · Run error");
+
+    // waiting_question -> idle -> running bounce cancels pending debounce timer
+    const bounceSession = {
+      ...row,
+      id: "codex:wait-bounce",
+      nativeId: "wait-bounce",
+      status: "waiting_question" as const,
+      pendingInteractions: [
+        {
+          requestId: "q-bounce",
+          sessionId: "codex:wait-bounce",
+          ts: "2026-12-12T00:03:00.000Z",
+          kind: "user_input" as const,
+          title: "choose",
+        },
+      ],
+    };
+    act(() => {
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: bounceSession.id,
+        session: bounceSession,
+      });
+    });
+    expect(alerts).toHaveBeenCalledTimes(4);
+    expect(alerts).toHaveBeenLastCalledWith("Codex · Input needed");
+    act(() => {
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: bounceSession.id,
+        session: {
+          ...bounceSession,
+          status: "idle" as const,
+          pendingInteractions: [],
+        },
+      });
+      vi.advanceTimersByTime(500);
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: bounceSession.id,
+        session: {
+          ...bounceSession,
+          status: "running" as const,
+          pendingInteractions: [],
+        },
+      });
+      vi.advanceTimersByTime(2500);
+    });
+    expect(alerts).toHaveBeenCalledTimes(4);
+
+    // Parent running -> idle with child-origin approval still pending emits
+    // both approval and immediate turn_complete, while clearing child-origin
+    // approval on an already-idle parent emits no turn_complete.
+    const childApproval = {
+      requestId: "child-req-1",
+      sessionId: "codex:parent-child",
+      ts: "2026-12-12T00:04:00.000Z",
+      kind: "command_approval" as const,
+      title: "worker cmd",
+      origin: { taskId: "sub-1", label: "Worker" },
+    };
+    const parentRow = {
+      ...row,
+      id: "codex:parent-child",
+      nativeId: "parent-child",
+      status: "running" as const,
+      pendingInteractions: [childApproval],
+    };
+    act(() => {
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: parentRow.id,
+        session: parentRow,
+      });
+    });
+    expect(alerts).toHaveBeenCalledTimes(5);
+    expect(alerts).toHaveBeenLastCalledWith("Codex · Approval needed");
+
+    act(() => {
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: parentRow.id,
+        session: { ...parentRow, status: "idle" as const },
+      });
+    });
+    expect(alerts).toHaveBeenCalledTimes(6);
+    expect(alerts).toHaveBeenLastCalledWith("Codex · Reply finished");
+
+    act(() => {
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: parentRow.id,
+        session: {
+          ...parentRow,
+          status: "idle" as const,
+          pendingInteractions: [],
+        },
+      });
+      vi.advanceTimersByTime(2500);
+    });
+    expect(alerts).toHaveBeenCalledTimes(6);
+  } finally {
+    vi.useRealTimers();
+    localStorage.removeItem("podium.browserFallbackNotifications");
+  }
+});
+
+it("reconciles fallback snapshot cache after SSE reconnect and cancels pending debounce timers on SSE error", async () => {
+  const alerts = vi.fn();
+  vi.stubGlobal(
+    "Notification",
+    class {
+      static permission = "granted";
+      constructor(title: string) {
+        alerts(title);
+      }
+      close() {}
+    },
+  );
+  localStorage.setItem("podium.browserFallbackNotifications", "1");
+  try {
+    const view = await renderLiveConversation();
+    const { row } = view;
+    const otherRunning = {
+      ...row,
+      id: "codex:reconnect-idle",
+      nativeId: "reconnect-idle",
+      title: "Before reconnect",
+      status: "running" as const,
+    };
+    const otherWaiting = {
+      ...row,
+      id: "codex:reconnect-wait",
+      nativeId: "reconnect-wait",
+      status: "waiting_approval" as const,
+      pendingInteractions: [
+        {
+          requestId: "rw-err",
+          sessionId: "codex:reconnect-wait",
+          ts: "2026-12-12T00:05:00.000Z",
+          kind: "command_approval" as const,
+          title: "run",
+        },
+      ],
+    };
+
+    vi.useFakeTimers();
+    act(() => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: otherRunning.id,
+        session: otherRunning,
+      });
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: otherWaiting.id,
+        session: otherWaiting,
+      });
+      // Schedule waiting_approval -> idle debounce on otherWaiting
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: otherWaiting.id,
+        session: {
+          ...otherWaiting,
+          status: "idle" as const,
+          pendingInteractions: [],
+        },
+      });
+    });
+    expect(alerts).toHaveBeenCalledTimes(1);
+    expect(alerts).toHaveBeenLastCalledWith("Codex · Approval needed");
+
+    // Prepare a DEFERRED refreshed HTTP snapshot where `otherRunning` already
+    // settled to `idle` while disconnected, so we also exercise a live idle
+    // metadata upsert arriving BEFORE `fetchSessions()` resolves.
+    const refreshedIdle = { ...otherRunning, status: "idle" as const };
+    let resolveSessions!: (value: UnifiedSession[]) => void;
+    const fetchSessionsSpy = vi.spyOn(api, "fetchSessions").mockImplementation(
+      () =>
+        new Promise<UnifiedSession[]>((resolve) => {
+          resolveSessions = resolve;
+        }),
+    );
+
+    // SSE disconnects -> pending debounce timer on otherWaiting must be cancelled
+    await act(async () => {
+      view.currentGlobal().onerror?.();
+      await vi.advanceTimersByTimeAsync(2600);
+    });
+    expect(alerts).toHaveBeenCalledTimes(1);
+
+    // Reconnect opens and starts loadInitialData() (still in flight)
+    await act(async () => {
+      view.currentGlobal().onopen?.();
+    });
+    expect(fetchSessionsSpy).toHaveBeenCalled();
+
+    // Live idle metadata upsert arrives BEFORE the reconnect snapshot resolves:
+    // must NOT compare against the stale pre-disconnect `running` baseline.
+    act(() => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: refreshedIdle.id,
+        session: { ...refreshedIdle, title: "Mid-scan rename" },
+      });
+      vi.advanceTimersByTime(2500);
+    });
+    expect(alerts).toHaveBeenCalledTimes(1);
+
+    // Resolve the deferred snapshot
+    await act(async () => {
+      resolveSessions([row, refreshedIdle]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Subsequent metadata-only idle upsert after snapshot still stays silent
+    act(() => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: refreshedIdle.id,
+        session: { ...refreshedIdle, title: "Updated title" },
+      });
+      vi.advanceTimersByTime(2500);
+    });
+    expect(alerts).toHaveBeenCalledTimes(1);
+
+    // Remote peer transient disconnect (`connecting`) cancels pending debounce
+    // timers for that peer without firing a stale Reply finished alert.
+    const remoteWaiting = {
+      ...row,
+      id: "ep:peer-1:codex:r-wait",
+      nativeId: "r-wait",
+      endpointId: "peer-1",
+      status: "waiting_approval" as const,
+      pendingInteractions: [
+        {
+          requestId: "r-req-1",
+          sessionId: "ep:peer-1:codex:r-wait",
+          ts: "2026-12-12T00:06:00.000Z",
+          kind: "command_approval" as const,
+          title: "remote cmd",
+        },
+      ],
+    };
+    act(() => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: remoteWaiting.id,
+        session: remoteWaiting,
+      });
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: remoteWaiting.id,
+        session: {
+          ...remoteWaiting,
+          status: "idle" as const,
+          pendingInteractions: [],
+        },
+      });
+      view.currentGlobal().send("endpoint_status", {
+        endpointId: "peer-1",
+        status: "connecting",
+      });
+      vi.advanceTimersByTime(2500);
+    });
+    expect(alerts).toHaveBeenCalledTimes(2);
+    expect(alerts).toHaveBeenLastCalledWith("Remote · Codex · Approval needed");
+
+    // An ordinary same-connection refresh (`fetchSessions`) where a debouncing
+    // session remains `idle` must preserve its pending Reply finished alert.
+    const localWaitKeep = {
+      ...row,
+      id: "codex:refresh-keep",
+      nativeId: "refresh-keep",
+      status: "waiting_approval" as const,
+      pendingInteractions: [
+        {
+          requestId: "rk-1",
+          sessionId: "codex:refresh-keep",
+          ts: "2026-12-12T00:07:00.000Z",
+          kind: "command_approval" as const,
+          title: "keep cmd",
+        },
+      ],
+    };
+    const localWaitKeepIdle = {
+      ...localWaitKeep,
+      status: "idle" as const,
+      pendingInteractions: [],
+    };
+    fetchSessionsSpy.mockResolvedValue([row, localWaitKeepIdle]);
+    act(() => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: localWaitKeep.id,
+        session: localWaitKeep,
+      });
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: localWaitKeep.id,
+        session: localWaitKeepIdle,
+      });
+    });
+    expect(alerts).toHaveBeenCalledTimes(3);
+    // Trigger an ordinary sidebar refresh mid-debounce (at 500ms)
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+      fireEvent.click(screen.getByTitle("Refresh sessions"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    act(() => {
+      vi.advanceTimersByTime(1600);
+    });
+    expect(alerts).toHaveBeenCalledTimes(4);
+    expect(alerts).toHaveBeenLastCalledWith("Codex · Reply finished");
+
+    fetchSessionsSpy.mockRestore();
+  } finally {
+    vi.useRealTimers();
+    localStorage.removeItem("podium.browserFallbackNotifications");
+  }
+});
+
 it("preserves a managed answer after a 409 and retires the card on confirmed resolution", async () => {
   const { stream, row } = await renderLiveConversation({ managed: true });
   const respond = vi

@@ -65,9 +65,7 @@ const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
 const TRIGGER_PREFERENCE_ITEMS = [
-  { key: "approval", label: "Approvals & questions" },
-  { key: "error", label: "Session errors" },
-  { key: "turnComplete", label: "Reply finished (optional)" },
+  { key: "turnComplete", label: "Reply finished" },
 ] as const;
 
 function formatPermissionRejectedMessage(
@@ -153,7 +151,7 @@ function NotificationPreferenceControls({
           className="h-3.5 w-3.5 rounded accent-amber-600 disabled:cursor-not-allowed"
         />
       </label>
-      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+      <div className="space-y-1.5">
         {TRIGGER_PREFERENCE_ITEMS.map(({ key, label }) => {
           const itemDisabled = disabled || muted;
           return (
@@ -180,6 +178,9 @@ function NotificationPreferenceControls({
             </label>
           );
         })}
+        <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
+          Approvals, questions, and run errors are always sent while unmuted.
+        </p>
       </div>
     </div>
   );
