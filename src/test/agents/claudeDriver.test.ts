@@ -1588,6 +1588,76 @@ suite("ClaudeDriver Discovery, Normalizer & Live Tail Test Suite", () => {
         invalidatedJournalGen,
         "atomic-rename recovery must preserve turn journal generation without silent rotation",
       );
+
+      // 5) Oversized replacement -> 0-byte empty recovery -> live append with `turn_duration`
+      //    must NOT leave replay flags stuck: the fresh live `turn_duration` must resolve
+      //    the pending external hook interaction, and no duplicate reset should be emitted.
+      const tmpReplace4 = `${filePath}.tmp4`;
+      await fs.writeFile(
+        tmpReplace4,
+        `${JSON.stringify({
+          type: "assistant",
+          sessionId: sid,
+          uuid: "a-huge-4",
+          timestamp: "2026-12-10T03:05:00.000Z",
+          message: {
+            id: "msg_huge_4",
+            role: "assistant",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text: "W".repeat(1600) }],
+          },
+        })}\n`,
+        "utf8",
+      );
+      await fs.rename(tmpReplace4, filePath);
+      assert.deepStrictEqual(await driver.getEvents(sid, 0), []);
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        5,
+        "expected reset on third oversized replacement",
+      );
+      assert.strictEqual(
+        driver.getPendingInteractions(sid).length,
+        1,
+        "pending hook must survive oversized invalidation before empty recovery",
+      );
+
+      // Recover via a 0-byte empty file first, then append a live turn_duration.
+      const emptyJournalGen = driver.getTurnJournal(sid)?.generation;
+      await fs.writeFile(filePath, "", "utf8");
+      assert.deepStrictEqual(await driver.getEvents(sid, 0), []);
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        5,
+        "0-byte recovery after oversized invalidation must not emit a duplicate reset",
+      );
+      assert.strictEqual(
+        driver.getTurnJournal(sid)?.generation,
+        emptyJournalGen,
+        "0-byte recovery must preserve turn journal generation",
+      );
+
+      await fs.appendFile(
+        filePath,
+        `${JSON.stringify({
+          type: "system",
+          subtype: "turn_duration",
+          timestamp: "2026-12-10T03:05:05.000Z",
+          durationMs: 42,
+        })}\n`,
+        "utf8",
+      );
+      await driver.getEvents(sid, 0);
+      assert.strictEqual(
+        driver.getPendingInteractions(sid).length,
+        0,
+        "live turn_duration appended after 0-byte recovery must resolve pending hook interaction",
+      );
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        5,
+        "live append after 0-byte recovery must not emit a duplicate reset",
+      );
     } finally {
       ac.abort();
       await hookPromise?.catch(() => undefined);

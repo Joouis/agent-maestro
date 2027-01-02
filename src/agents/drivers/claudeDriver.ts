@@ -479,8 +479,10 @@ interface ActiveTailState {
   lastSize: number;
   /** True after at least one `readNewLines()` succeeded (guards against overwriting indexed metadata with an empty placeholder). */
   initialized: boolean;
-  /** True after an oversized-replacement invalidation already reset/emitted `reset`; cleared on the next successful non-empty read so recovery rebases hooks & runtime floor without emitting a duplicate `reset`. */
+  /** True after an oversized-replacement invalidation already reset/emitted `reset`; cleared on the next successful read (including 0-byte recovery) so live appends after empty recovery are never misclassified as historical replay. */
   pendingResetReplay?: boolean;
+  /** True while the tail holds no events/tasks after an invalidation reset; prevents duplicate `reset` emissions or silent journal rotations if the empty file is replaced again before any lines arrive. */
+  invalidatedEmpty?: boolean;
   reading: Promise<boolean> | null;
   pendingRead: boolean;
   pendingEmit: boolean;
@@ -551,8 +553,8 @@ interface ClaudeRuntimeState {
   /**
    * Set when an oversized-replacement invalidation reset `diskReadFloorOffset`
    * to 0; preserved on the runtime across `stopWatching()` tail teardown so the
-   * next non-empty replay re-establishes the floor without importing history as
-   * live background activity.
+   * next successful replay (including a 0-byte file) re-establishes the floor
+   * without importing history as live background activity.
    */
   pendingDiskFloorReset?: boolean;
   /** Monotonic turn epoch on this runtime (incremented when a new human or autonomous turn starts) so authoritative `background_tasks_changed` snapshots only supersede disk `turn_duration` within the same turn epoch. */
@@ -620,8 +622,8 @@ interface ClaudeChildTaskTail {
   events: UnifiedEvent[];
   lastMtimeMs: number;
   lastSize: number;
-  /** True after an oversized-replacement invalidation already reset/emitted `reset`; cleared on the next successful non-empty read so atomic-rename recovery does not emit a duplicate `reset`. */
-  pendingResetReplay?: boolean;
+  /** True while the child tail holds no events/tasks after an invalidation or path-switch reset; cleared once lines are read so empty-file transitions never emit duplicate resets or silently rotate the journal. */
+  invalidatedEmpty?: boolean;
   polling?: Promise<void>;
   initHolders: number;
   listeners: Set<(event: SessionStreamEvent) => void>;
@@ -6345,19 +6347,19 @@ export class ClaudeDriver implements AgentDriver {
         const hadPriorState =
           tail.events.length > 0 ||
           tail.taskProjection.getCached(tail.key) !== undefined;
-        const shouldEmitPathReset = hadPriorState && !tail.pendingResetReplay;
+        const shouldEmitPathReset = hadPriorState && !tail.invalidatedEmpty;
         tail.filePath = resolvedPath;
         tail.fileId = undefined;
         tail.tailer = new JsonlTailer(resolvedPath, this.tailerOptions);
         tail.lastMtimeMs = 0;
         tail.lastSize = 0;
         switchedPath = hadPriorState;
-        if (!tail.pendingResetReplay) {
+        if (!tail.invalidatedEmpty) {
           resetChildTailState(shouldEmitPathReset);
         }
         if (shouldEmitPathReset) {
           clearChildTaskProjection();
-          tail.pendingResetReplay = true;
+          tail.invalidatedEmpty = true;
         }
       }
       let openedInfo:
@@ -6423,10 +6425,10 @@ export class ClaudeDriver implements AgentDriver {
                 tail.lastMtimeMs = openedInfo.mtimeMs;
               }
             }
-            if (!switchedPath && !tail.pendingResetReplay) {
+            if (!switchedPath && !tail.invalidatedEmpty) {
               resetChildTailState(true);
               clearChildTaskProjection();
-              tail.pendingResetReplay = true;
+              tail.invalidatedEmpty = true;
             }
           }
         } else {
@@ -6442,13 +6444,13 @@ export class ClaudeDriver implements AgentDriver {
         result.devBigInt !== undefined && result.inoBigInt !== undefined
           ? { dev: result.devBigInt, ino: result.inoBigInt }
           : undefined;
-      const alreadyInvalidated = Boolean(tail.pendingResetReplay);
+      const alreadyInvalidated = Boolean(tail.invalidatedEmpty);
       const didReset = result.truncated;
       if (didReset && !alreadyInvalidated) {
         resetChildTailState(!switchedPath);
       }
       if (openedInfo !== undefined && result.lines.length > 0) {
-        tail.pendingResetReplay = false;
+        tail.invalidatedEmpty = false;
       }
       for (const line of result.lines) {
         const produced = tail.normalizer.feedLine(line);
@@ -12886,7 +12888,7 @@ export class ClaudeDriver implements AgentDriver {
               if (openedInfo.mtimeMs > 0) {
                 state.lastMtimeMs = openedInfo.mtimeMs;
               }
-              if (!state.pendingResetReplay) {
+              if (!state.invalidatedEmpty) {
                 const emitBatch = shouldEmit || state.pendingEmit;
                 const shouldEmitReset =
                   emitBatch || this.viewedNativeIds.has(state.nativeId);
@@ -12900,6 +12902,7 @@ export class ClaudeDriver implements AgentDriver {
                 state.lastTurnSignal = undefined;
                 state.initialized = false;
                 state.pendingResetReplay = true;
+                state.invalidatedEmpty = true;
                 state.session = state.normalizer.buildSession(
                   state.lastMtimeMs,
                   this.now(),
@@ -12954,12 +12957,14 @@ export class ClaudeDriver implements AgentDriver {
         // emit this batch too so lines already consumed by the non-emitting
         // read are never silently dropped before the queued iteration runs.
         const liveRuntime = this.runtimes.get(state.nativeId);
-        const alreadyInvalidated = Boolean(state.pendingResetReplay);
+        const alreadyInvalidated = Boolean(state.invalidatedEmpty);
+        const completingResetReplay = Boolean(state.pendingResetReplay);
         const emitBatch =
           shouldEmit ||
           state.pendingEmit ||
-          (alreadyInvalidated && this.viewedNativeIds.has(state.nativeId));
-        const isRebuild = result.truncated || alreadyInvalidated;
+          ((alreadyInvalidated || completingResetReplay) &&
+            this.viewedNativeIds.has(state.nativeId));
+        const isRebuild = result.truncated || completingResetReplay;
         const isRuntimeFloorRebuild =
           isRebuild || Boolean(liveRuntime?.pendingDiskFloorReset);
         const shouldEmitReset = result.truncated && !alreadyInvalidated;
@@ -12978,8 +12983,18 @@ export class ClaudeDriver implements AgentDriver {
             this.onEventCb?.(state.nativeId, { kind: "reset" });
           }
         }
-        if (openedInfo !== undefined && result.lines.length > 0) {
-          state.pendingResetReplay = false;
+        if (openedInfo !== undefined) {
+          // A successful read of the recovered file (including a 0-byte file)
+          // completes the replay phase so subsequent live appends are evaluated
+          // normally for hook resolution and background-agent counts. Keep
+          // `invalidatedEmpty` set until at least one line is read so repeated
+          // empty-file swaps still avoid duplicate resets and journal rotations.
+          if (result.lines.length > 0 || !state.tailer.hasPartialLine) {
+            state.pendingResetReplay = false;
+          }
+          if (result.lines.length > 0) {
+            state.invalidatedEmpty = false;
+          }
         }
 
         const newEvents: UnifiedEvent[] = [];
@@ -13037,7 +13052,10 @@ export class ClaudeDriver implements AgentDriver {
         if (liveRuntime) {
           if (isRuntimeFloorRebuild) {
             liveRuntime.diskReadFloorOffset = state.tailer.offset;
-            if (openedInfo !== undefined && result.lines.length > 0) {
+            if (
+              openedInfo !== undefined &&
+              (result.lines.length > 0 || !state.tailer.hasPartialLine)
+            ) {
               liveRuntime.pendingDiskFloorReset = false;
             }
             liveRuntime.diskTurnOpenersObserved = 0;
