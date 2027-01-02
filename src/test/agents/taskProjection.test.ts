@@ -959,16 +959,59 @@ suite("Phase 1 SessionTaskSnapshot projection, drivers & federation", () => {
         },
       };
       normalizer.feedLine(JSON.stringify(thirdNotifWithSummary));
-      assert.equal(
-        normalizer.getProjectedDiskTasks()[0].resultSummary,
-        "THIRD_SUMMARY",
-      );
+      const thirdDoneTasks = normalizer.getProjectedDiskTasks();
+      assert.equal(thirdDoneTasks[0].resultSummary, "THIRD_SUMMARY");
+      assert.equal(thirdDoneTasks[0].startedAt, undefined);
+      assert.equal(thirdDoneTasks[0].durationMs, undefined);
       normalizer.feedLine(JSON.stringify(fourthNotifNoSummary));
       const fourthDoneTasks = normalizer.getProjectedDiskTasks();
       assert.equal(fourthDoneTasks[0].state, "completed");
       assert.equal(fourthDoneTasks[0].resultSummary, undefined);
+      assert.equal(fourthDoneTasks[0].startedAt, undefined);
       assert.equal(fourthDoneTasks[0].durationMs, undefined);
       assert.equal(fourthDoneTasks[0].endedAt, "2027-01-01T12:06:47.000Z");
+
+      // A distinct terminal `CollabAgentToolCall` (e.g. `wait` observing a new
+      // failure after an earlier completion without an intervening `send_input`)
+      // must also clear stale `startedAt` and `durationMs`.
+      const normalizerDistinctWait = new CodexRolloutNormalizer(
+        parentId,
+        "2027-01-01T12:06:32.000Z",
+      );
+      for (const rec of [...spawnRecords, notifRecord]) {
+        normalizerDistinctWait.feedLine(JSON.stringify(rec));
+      }
+      normalizerDistinctWait.feedLine(
+        JSON.stringify({
+          timestamp: "2027-01-01T12:07:10.000Z",
+          ordinal: 42,
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            thread_id: parentId,
+            turn_id: "turn_v1_distinct_wait",
+            item: {
+              type: "CollabAgentToolCall",
+              id: "call_v1_wait_distinct_fail",
+              tool: "wait",
+              status: "completed",
+              sender_thread_id: parentId,
+              receiver_thread_ids: [childId],
+              agents_states: {
+                [childId]: { errored: "SECOND_RUN_FAILED" },
+              },
+            },
+            started_at_ms: 1798805230000,
+            completed_at_ms: 1798805230050,
+          },
+        }),
+      );
+      const distinctWaitTask =
+        normalizerDistinctWait.getProjectedDiskTasks()[0];
+      assert.equal(distinctWaitTask.state, "failed");
+      assert.equal(distinctWaitTask.resultSummary, "SECOND_RUN_FAILED");
+      assert.equal(distinctWaitTask.startedAt, undefined);
+      assert.equal(distinctWaitTask.durationMs, undefined);
 
       // Verify `resume_agent` returning an already-loaded child's unchanged
       // terminal status preserves the original timing and summary instead of

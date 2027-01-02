@@ -2580,7 +2580,7 @@ export class CodexRolloutNormalizer {
             spawnInfo?.detail ||
             (prompt ? truncateTaskSingleLine(prompt, 240) : undefined) ||
             model;
-          const startedAt = isSpawn
+          let startedAt: string | undefined = isSpawn
             ? (spawnInfo?.startedAt ?? startedIso)
             : isReopen || isNewRunTerminal
               ? startedIso
@@ -2636,6 +2636,12 @@ export class CodexRolloutNormalizer {
                   resultSummary = stateUpdate.resultSummary;
                 }
               } else {
+                if (existingIsTerminal && !isNewRunTerminal) {
+                  // Distinct terminal outcome without a preceding start record:
+                  // drop the previous run's `startedAt` so UI duration fallback
+                  // (`endedAt - startedAt`) does not span across runs.
+                  startedAt = undefined;
+                }
                 endedAt = completedIso;
                 durationMs = undefined;
                 resultSummary = stateUpdate.resultSummary;
@@ -3024,6 +3030,8 @@ export class CodexRolloutNormalizer {
             (!subNotif.update.resultSummary ||
               !existing.resultSummary ||
               existing.resultSummary === subNotif.update.resultSummary);
+          const isDistinctCompletion =
+            isPriorRunTerminal && !isDuplicateNotif && !isMirrorOfWait;
           const endedAt =
             isDuplicateNotif || isMirrorOfWait ? (existing.endedAt ?? ts) : ts;
           let durationMs: number | undefined;
@@ -3045,6 +3053,11 @@ export class CodexRolloutNormalizer {
             endedAt,
             lastTerminalItemId: notifKey,
           };
+          if (isDistinctCompletion) {
+            // Clear prior run's `startedAt` so UI fallback (`endedAt - startedAt`)
+            // does not compute a cross-run duration.
+            delete nextTask.startedAt;
+          }
           if (durationMs !== undefined) {
             nextTask.durationMs = durationMs;
           } else {
