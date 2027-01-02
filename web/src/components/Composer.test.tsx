@@ -104,27 +104,74 @@ describe("Composer", () => {
     );
   });
 
-  it("keeps owner checks inside an empty input and visible above an existing draft", () => {
-    const idle = makeSession();
-    const { rerenderWith } = renderComposer(idle, { ownerReady: false });
-    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
-    expect(input.placeholder).toBe("Checking the session…");
-    expect(
-      screen
-        .getByText(/Checking the session before sending/)
-        .classList.contains("sr-only"),
-    ).toBe(true);
-    rerenderWith(idle, { ownerReady: true });
-    expect(input.placeholder).toBe("Work with Claude");
-    fireEvent.change(input, { target: { value: "keep my draft" } });
-    rerenderWith(idle, { ownerReady: false });
-    expect(input.value).toBe("keep my draft");
-    expect(input.disabled).toBe(true);
-    expect(
-      screen
-        .getByText(/Checking the session before sending/)
-        .classList.contains("sr-only"),
-    ).toBe(false);
+  it("keeps owner checks inside an empty input, keeps an existing draft editable, and reveals the banner after 4s or on Enter", () => {
+    vi.useFakeTimers();
+    try {
+      const idle = makeSession();
+      const { props, rerenderWith } = renderComposer(idle, {
+        ownerReady: false,
+      });
+      const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+      expect(input.disabled).toBe(false);
+      expect(input.placeholder).toBe("Checking the session…");
+      expect(
+        screen
+          .getByText(/Checking the session before sending/)
+          .classList.contains("sr-only"),
+      ).toBe(true);
+      rerenderWith(idle, { ownerReady: true });
+      expect(input.placeholder).toBe("Work with Claude");
+      input.focus();
+      fireEvent.change(input, { target: { value: "keep my draft" } });
+      rerenderWith(idle, { ownerReady: false });
+      expect(input.value).toBe("keep my draft");
+      expect(input.disabled).toBe(false);
+      expect(document.activeElement).toBe(input);
+      // Transient reconnects stay quiet until the 4s delay elapses, and the
+      // disabled Send button still explains why dispatch is paused.
+      const sendBtn = screen.getByRole("button", {
+        name: "Send message",
+      }) as HTMLButtonElement;
+      expect(sendBtn.disabled).toBe(true);
+      expect(sendBtn.title).toBe("Checking the session before sending…");
+      expect(
+        screen.queryByText(/Checking the session before sending/),
+      ).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(3_999);
+      });
+      expect(
+        screen.queryByText(/Checking the session before sending/),
+      ).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(
+        screen
+          .getByText(/Checking the session before sending/)
+          .classList.contains("sr-only"),
+      ).toBe(false);
+
+      // Recovery resets the delayed banner; pressing Enter during a new check
+      // reveals it immediately without dispatching.
+      rerenderWith(idle, { ownerReady: true });
+      expect(
+        screen.queryByText(/Checking the session before sending/),
+      ).toBeNull();
+      rerenderWith(idle, { ownerReady: false });
+      expect(
+        screen.queryByText(/Checking the session before sending/),
+      ).toBeNull();
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(props.onSendMessage).not.toHaveBeenCalled();
+      expect(
+        screen
+          .getByText(/Checking the session before sending/)
+          .classList.contains("sr-only"),
+      ).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the placeholder blank until the session can accept a reply", () => {
@@ -1481,12 +1528,36 @@ describe("External client idle replies", () => {
     expect(send).not.toHaveBeenCalled();
     expect(screen.getByText(/Session changed/)).toBeTruthy();
   });
-  it("gates editing a deep link before the primary is verified", () => {
-    const { rerenderWith } = renderComposer(session, { ownerReady: false });
+  it("allows drafting a deep link before the primary is verified while gating dispatch", async () => {
+    const send = vi.fn().mockResolvedValue(undefined);
+    const { rerenderWith } = renderComposer(session, {
+      ownerReady: false,
+      onSendMessage: send,
+    });
     const input = screen.getByRole("textbox") as HTMLTextAreaElement;
-    expect(input.disabled).toBe(true);
-    rerenderWith(session, { ownerReady: true });
     expect(input.disabled).toBe(false);
+    fireEvent.change(input, { target: { value: "draft before verify" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).not.toHaveBeenCalled();
+    expect(
+      screen.getByText(/Checking the session before sending/),
+    ).toBeTruthy();
+    rerenderWith(session, { ownerReady: true, onSendMessage: send });
+    expect(input.disabled).toBe(false);
+    expect(
+      screen.queryByText(/Checking the session before sending/),
+    ).toBeNull();
+    expect(screen.queryByText(/Session changed/)).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledWith(
+        "draft before verify",
+        "externalReply",
+        "idle-token",
+        undefined,
+        expect.any(String),
+      ),
+    );
   });
   it("waits for a verified owner and checks again without resending, then accepts the host receipt", async () => {
     const check = vi
@@ -1822,11 +1893,358 @@ describe("External client idle replies", () => {
       listbox.remove();
     }
 
-    // Disabled composer does not steal focus.
-    rerenderWith(makeSession(), { ownerReady: false });
+    // Disabled composer (e.g. externally locked read-only session) does not steal focus.
+    rerenderWith(
+      makeSession({
+        lockState: "busy",
+        capabilities: makeReadOnlyCapabilities(),
+      }),
+    );
     expect(input.disabled).toBe(true);
     fireEvent.keyDown(window, { key: "/" });
     expect(document.activeElement).not.toBe(input);
+  });
+
+  it.each(["codex", "claude", "copilot", "antigravity"] as const)(
+    "preserves focus and uninterrupted typing across transient ownerReady drops for %s while gating Enter",
+    async (agentId) => {
+      const send = vi.fn().mockResolvedValue(undefined);
+      const liveSession = makeSession({
+        id: `${agentId}:owner-drop`,
+        agentId,
+        controlMode: "managed",
+      });
+      const { rerenderWith } = renderComposer(liveSession, {
+        onSendMessage: send,
+      });
+      const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+      input.focus();
+      fireEvent.change(input, { target: { value: "part one" } });
+      expect(document.activeElement).toBe(input);
+
+      rerenderWith(liveSession, { ownerReady: false, onSendMessage: send });
+      expect(input.disabled).toBe(false);
+      expect(document.activeElement).toBe(input);
+      expect(
+        screen.queryByText(/Checking the session before sending/),
+      ).toBeNull();
+
+      // User keeps typing during the owner check.
+      fireEvent.change(input, { target: { value: "part one and two" } });
+      expect(input.value).toBe("part one and two");
+
+      // Pressing Enter while unverified blocks dispatch and reveals the banner.
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(send).not.toHaveBeenCalled();
+      expect(
+        screen.getByText(/Checking the session before sending/),
+      ).toBeTruthy();
+
+      // Once verified again, Enter dispatches cleanly once without review prompt.
+      rerenderWith(liveSession, { ownerReady: true, onSendMessage: send });
+      expect(
+        screen.queryByText(/Checking the session before sending/),
+      ).toBeNull();
+      expect(screen.queryByText(/Session changed/)).toBeNull();
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+      expect(send).toHaveBeenCalledWith("part one and two", "start");
+    },
+  );
+
+  it("keeps an externally open Copilot draft editable and focused when ownerReady drops and the reply token falls back to the busy list row", async () => {
+    const send = vi.fn().mockResolvedValue(undefined);
+    const offeredCopilot = makeSession({
+      id: "copilot:ext-busy",
+      agentId: "copilot",
+      controlMode: "discovered",
+      status: "idle",
+      lockState: "busy",
+      lockReason: "Open in another Copilot window — live watch only",
+      externalReplyToken: "tok-1",
+      externalReplyContext: "ctx-1",
+      capabilities: makeReadOnlyCapabilities({
+        replyToExternalSession: true,
+        forkSession: true,
+      }),
+    });
+    const busyListRow = makeSession({
+      ...offeredCopilot,
+      externalReplyToken: undefined,
+      externalReplyContext: undefined,
+      capabilities: makeReadOnlyCapabilities({ forkSession: true }),
+    });
+    const { rerenderWith } = renderComposer(offeredCopilot, {
+      onSendMessage: send,
+    });
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    input.focus();
+    fireEvent.change(input, { target: { value: "keep typing copilot" } });
+    expect(document.activeElement).toBe(input);
+
+    // Simulate useExternalReply falling back to the busy list row while reconnecting.
+    rerenderWith(busyListRow, {
+      ownerReady: false,
+      deliveryReady: false,
+      onSendMessage: send,
+    });
+    expect(input.disabled).toBe(false);
+    expect(document.activeElement).toBe(input);
+    expect(
+      screen.queryByText(/Checking the session before sending/),
+    ).toBeNull();
+    fireEvent.change(input, {
+      target: { value: "keep typing copilot during probe" },
+    });
+    expect(input.value).toBe("keep typing copilot during probe");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).not.toHaveBeenCalled();
+    expect(
+      screen.getByText(/Checking the session before sending/),
+    ).toBeTruthy();
+
+    // Confirmed external lock once the probe finishes still disables the input.
+    rerenderWith(busyListRow, {
+      ownerReady: true,
+      deliveryReady: true,
+      onSendMessage: send,
+    });
+    expect(input.disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Discard draft" })).toBeTruthy();
+
+    // Recovering the external offer re-enables editing and dispatches cleanly.
+    rerenderWith(
+      { ...offeredCopilot, externalReplyToken: "tok-2" },
+      { ownerReady: true, deliveryReady: true, onSendMessage: send },
+    );
+    expect(input.disabled).toBe(false);
+    expect(screen.queryByText(/Session changed/)).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledWith(
+        "keep typing copilot during probe",
+        "externalReply",
+        "tok-2",
+        undefined,
+        expect.any(String),
+      ),
+    );
+  });
+
+  it("does not flash a non-neutral error notice during the 4s checking delay", async () => {
+    const idle = makeSession();
+    const replyDrafts = new ReplyDrafts();
+    replyDrafts.edit(idle.id, "retry me");
+    const { rerenderWith } = renderComposer(idle, {
+      replyDrafts,
+      onSendMessage: vi
+        .fn()
+        .mockRejectedValue(new ApiError(400, "Temporary error")),
+    });
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    // Trigger a non-neutral send error on the draft (ApiError 400 is definite, not uncertain).
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => {
+      expect(screen.getByText("Temporary error")).toBeTruthy();
+    });
+
+    vi.useFakeTimers();
+    try {
+      rerenderWith(idle, { ownerReady: false });
+      expect(screen.queryByText("Temporary error")).toBeNull();
+      expect(
+        screen.queryByText(/Checking the session before sending/),
+      ).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(4_000);
+      });
+      expect(screen.queryByText("Temporary error")).toBeNull();
+      expect(
+        screen.getByText(/Checking the session before sending/),
+      ).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("binds a new discovered Codex draft started while ownerReady=false cleanly when verified state arrives running (no spurious review)", async () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const codexDiscoveredIdle = makeSession({
+      id: "codex:disc-rebind",
+      agentId: "codex",
+      controlMode: "discovered",
+      status: "idle",
+      capabilities: {
+        ...makeSession().capabilities,
+        sendMessage: true,
+        queueMessage: true,
+      },
+    });
+    const codexRunning = makeSession({
+      ...codexDiscoveredIdle,
+      controlMode: "managed",
+      status: "running",
+      capabilities: {
+        ...makeSession().capabilities,
+        sendMessage: true,
+        queueMessage: true,
+        interruptTurn: true,
+      },
+    });
+    const { rerenderWith } = renderComposer(codexDiscoveredIdle, {
+      ownerReady: false,
+      deliveryReady: false,
+      onEnqueueMessage: enqueue,
+    });
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "fresh codex draft" } });
+
+    rerenderWith(codexRunning, {
+      ownerReady: true,
+      deliveryReady: true,
+      onEnqueueMessage: enqueue,
+    });
+    expect(screen.queryByText(/Session changed/)).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(enqueue).toHaveBeenCalledTimes(1));
+    expect(enqueue).toHaveBeenCalledWith(
+      "fresh codex draft",
+      expect.any(String),
+    );
+  });
+
+  it("reveals the checking banner on Enter for a running queue session while ownerReady=false and keeps secondary Queue gated on steerable Codex", () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const agyRunning = makeSession({
+      id: "antigravity:queue-check",
+      agentId: "antigravity",
+      controlMode: "managed",
+      status: "running",
+      capabilities: {
+        ...makeSession().capabilities,
+        queueMessage: true,
+        interruptTurn: true,
+      },
+    });
+    const { rerenderWith } = renderComposer(agyRunning, {
+      ownerReady: true,
+      onEnqueueMessage: enqueue,
+    });
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "queued while checking" } });
+    rerenderWith(agyRunning, { ownerReady: false, onEnqueueMessage: enqueue });
+    expect(
+      screen.queryByText(/Checking the session before sending/),
+    ).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(
+      screen.getByText(/Checking the session before sending/),
+    ).toBeTruthy();
+
+    const codexSteerable = makeSession({
+      id: "codex:sec-queue-gate",
+      agentId: "codex",
+      controlMode: "managed",
+      status: "running",
+      activeTurnId: "turn-1",
+      capabilities: {
+        ...makeSession().capabilities,
+        steerTurn: true,
+        queueMessage: true,
+      },
+    });
+    const secondary = renderComposer(codexSteerable, {
+      ownerReady: false,
+      onEnqueueMessage: enqueue,
+    });
+    const secInput = secondary.container.querySelector(
+      "textarea",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(secInput, { target: { value: "wait for owner" } });
+    const secQueueBtn = secondary.container.querySelector(
+      'button[aria-label="Queue message"]',
+    ) as HTMLButtonElement;
+    expect(secQueueBtn.disabled).toBe(true);
+  });
+
+  it("binds a new Agy draft started while ownerReady=false to queue when verification returns running (no spurious review)", async () => {
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const agyIdle = makeSession({
+      id: "antigravity:s-rebind",
+      agentId: "antigravity",
+      controlMode: "managed",
+      status: "idle",
+      capabilities: {
+        ...makeSession().capabilities,
+        queueMessage: true,
+        interruptTurn: true,
+      },
+    });
+    const agyRunning = { ...agyIdle, status: "running" as const };
+    const { rerenderWith } = renderComposer(agyIdle, {
+      ownerReady: false,
+      onEnqueueMessage: enqueue,
+    });
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "typed while reconnecting" } });
+
+    rerenderWith(agyRunning, { ownerReady: true, onEnqueueMessage: enqueue });
+    expect(screen.queryByText(/Session changed/)).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(enqueue).toHaveBeenCalledTimes(1));
+    expect(enqueue).toHaveBeenCalledWith(
+      "typed while reconnecting",
+      expect.any(String),
+    );
+  });
+
+  it("binds a new running Codex draft started while ownerReady=false to the verified active turn without spurious review, while still flagging real route changes on already-bound drafts", async () => {
+    const send = vi.fn().mockResolvedValue(undefined);
+    const codexTurn1 = makeSession({
+      id: "codex:s-rebind-turn",
+      agentId: "codex",
+      controlMode: "managed",
+      status: "running",
+      activeTurnId: "turn-1",
+      capabilities: {
+        ...makeSession().capabilities,
+        steerTurn: true,
+      },
+    });
+    const codexTurn2 = { ...codexTurn1, activeTurnId: "turn-2" };
+
+    // 1. Draft started while unverified binds to turn-2 once ownerReady returns.
+    const { rerenderWith } = renderComposer(codexTurn1, {
+      ownerReady: false,
+      onSendMessage: send,
+    });
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "steer newest turn" } });
+    rerenderWith(codexTurn2, { ownerReady: true, onSendMessage: send });
+    expect(screen.queryByText(/Session changed/)).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledWith(
+        "steer newest turn",
+        "steer",
+        undefined,
+        "turn-2",
+      ),
+    );
+
+    // 2. Draft already bound while verified STILL requires review if turn changes across a drop.
+    fireEvent.change(input, { target: { value: "bound to turn 2" } });
+    rerenderWith(codexTurn2, { ownerReady: false, onSendMessage: send });
+    rerenderWith(
+      { ...codexTurn2, activeTurnId: "turn-3" },
+      { ownerReady: true, onSendMessage: send },
+    );
+    expect(
+      screen.getByText(/Session changed\. Review your draft\./),
+    ).toBeTruthy();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it("does not spin the send button while a Codex external session is reconnecting with incomplete replay", () => {

@@ -4110,25 +4110,29 @@ export function registerPodiumRoutes(
       let offDispose: (() => void) | undefined;
       let resolveFinish: (() => void) | undefined;
 
+      const openedAt = Date.now();
       const outgoing = getNodeOutgoingResponse(c);
       let evicted = false;
       const tracker: ActiveSseTracker = {
         getQueuedBytes: () => queuedBytes,
         close: () => {
           evicted = true;
-          done();
+          done("evicted");
           outgoing?.destroy?.();
           void sseStream.close().catch(() => undefined);
         },
       };
 
-      const done = () => {
+      const done = (reason = "unknown") => {
         if (closed) {
           return;
         }
         closed = true;
         queuedBytes = 0;
         activeSseTrackers.delete(tracker);
+        logger.debug(
+          `Global SSE stream closed (${isPeer ? "peer" : "browser"}, reason=${reason}, age=${Date.now() - openedAt}ms, evicted=${evicted})`,
+        );
         if (keepAliveTimer) {
           clearInterval(keepAliveTimer);
           keepAliveTimer = undefined;
@@ -4137,8 +4141,8 @@ export function registerPodiumRoutes(
         unregisterClientCloser = undefined;
         offDispose?.();
         offDispose = undefined;
-        outgoing?.off?.("close", done);
-        c.req.raw.signal.removeEventListener("abort", done);
+        outgoing?.off?.("close", onOutgoingClose);
+        c.req.raw.signal.removeEventListener("abort", onSignalAbort);
         unsubscribePodiumState?.();
         unsubscribePodiumState = undefined;
         unsubscribeGlobal?.();
@@ -4151,6 +4155,11 @@ export function registerPodiumRoutes(
         unsubscribeEndpoints = undefined;
         resolveFinish?.();
       };
+      const onOutgoingClose = () => done("response_close");
+      const onSignalAbort = () => done("signal_abort");
+      const onStreamAbort = () => done("stream_abort");
+      const onHubDispose = () => done("hub_dispose");
+      const onClientCloser = () => done("client_closer");
 
       const finishPromise = new Promise<void>((resolve) => {
         resolveFinish = resolve;
@@ -4158,7 +4167,7 @@ export function registerPodiumRoutes(
 
       const enqueue = (chunk: string) => {
         if (closed || sseStream.aborted) {
-          done();
+          done("stream_aborted");
           return;
         }
         const chunkBytes = Buffer.byteLength(chunk, "utf8");
@@ -4167,7 +4176,7 @@ export function registerPodiumRoutes(
             "Closing stalled global SSE client after exceeding queued byte limit",
           );
           evicted = true;
-          done();
+          done("queue_overflow");
           outgoing?.destroy?.();
           void sseStream.close().catch(() => undefined);
           return;
@@ -4180,38 +4189,41 @@ export function registerPodiumRoutes(
         writeChain = writeChain
           .then(async () => {
             if (closed || sseStream.aborted) {
-              done();
+              done("stream_aborted");
               return;
             }
             await sseStream.write(chunk);
             queuedBytes = Math.max(0, queuedBytes - chunkBytes);
             if (sseStream.aborted) {
-              done();
+              done("stream_aborted");
             }
           })
           .catch((error) => {
             logger.debug("Global SSE stream write failed:", error);
-            done();
+            done("write_error");
           });
       };
 
       if (c.req.raw.signal.aborted || sseStream.aborted) {
-        done();
+        done("already_aborted");
         return;
       }
 
       try {
         activeSseTrackers.add(tracker);
-        unregisterClientCloser = registerClientSseCloser?.(c, done);
+        unregisterClientCloser = registerClientSseCloser?.(c, onClientCloser);
         if (registerClientSseCloser && !unregisterClientCloser) {
+          done("auth_rejected");
           return;
         }
-        offDispose = hub.onDispose(done);
-        sseStream.onAbort(done);
+        offDispose = hub.onDispose(onHubDispose);
+        sseStream.onAbort(onStreamAbort);
         // Bind Node ServerResponse `close` (never `incoming.close`, which fires
         // immediately on zero-body GET requests in Node 22+).
-        outgoing?.once?.("close", done);
-        c.req.raw.signal.addEventListener("abort", done, { once: true });
+        outgoing?.once?.("close", onOutgoingClose);
+        c.req.raw.signal.addEventListener("abort", onSignalAbort, {
+          once: true,
+        });
 
         keepAliveTimer = setInterval(() => {
           enqueue(isPeer ? PEER_SSE_HEARTBEAT : ": keep-alive\n\n");
@@ -4347,7 +4359,7 @@ export function registerPodiumRoutes(
         }
 
         if (c.req.raw.signal.aborted || sseStream.aborted) {
-          done();
+          done("already_aborted");
         } else if (!isPeer && settingsController && !closed) {
           // Push an initial `podium_state` snapshot reflecting post-subscribe
           // `activeClients` so slow startup GET responses cannot race ahead.
@@ -4371,7 +4383,7 @@ export function registerPodiumRoutes(
           await writeChain;
         }
       } finally {
-        done();
+        done("finally");
       }
     }) as never;
   });

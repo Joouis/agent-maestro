@@ -45,7 +45,7 @@ async function renderLiveConversation({
   forkable = false,
   deletable,
 }: {
-  agentId?: "codex" | "copilot";
+  agentId?: "codex" | "copilot" | "antigravity";
   steerable?: boolean;
   missingIdentity?: boolean;
   mode?: "running" | "idle" | "replaying";
@@ -134,7 +134,12 @@ async function renderLiveConversation({
       return Response.json([
         {
           id: row.agentId,
-          displayName: agentId === "copilot" ? "Copilot" : "Codex",
+          displayName:
+            agentId === "copilot"
+              ? "Copilot"
+              : agentId === "antigravity"
+                ? "Antigravity"
+                : "Codex",
           installed: true,
           cliAvailable: true,
           storageReadable: true,
@@ -2918,6 +2923,11 @@ it("runs Fork and Delete dialogs with default Cancel focus, in-flight Escape pro
   fireEvent.change(screen.getByLabelText("Message input"), {
     target: { value: "unsent draft text" },
   });
+  expect(document.querySelector("[data-reply-draft]")).toBeNull();
+  const sidebarRow = document.querySelector(
+    `[data-session-row="${view.row.id}"]`,
+  );
+  expect(sidebarRow?.textContent).not.toContain("Draft");
   fireEvent.click(screen.getByTestId("session-actions-button"));
   const forkMenuItem = await screen.findByRole("menuitem", { name: "Fork" });
   await waitFor(() =>
@@ -4539,6 +4549,122 @@ it("retires frozen parent running status on child terminal events, avoids false 
     ),
   );
   expect(screen.queryByText(/Waiting for messages/i)).toBeNull();
+});
+
+it("keeps an Antigravity draft editable and focused across global SSE reconnect and peer status flicker, while dropping it if primary nodeId changes", async () => {
+  const view = await renderLiveConversation({
+    agentId: "antigravity",
+    peer: true,
+    mode: "idle",
+    managed: true,
+  });
+  const input = (await screen.findByPlaceholderText(
+    "Work with Agy",
+  )) as HTMLTextAreaElement;
+  input.focus();
+  fireEvent.change(input, { target: { value: "typing continuously" } });
+  expect(document.activeElement).toBe(input);
+
+  // 1. Peer SSE flicker (`connecting` -> `connected`) must NOT disable input,
+  // drop focus, or flash the checking banner, while gating Send until connected.
+  act(() => {
+    view.currentGlobal().send("endpoint_status", {
+      endpointId: view.machine.id,
+      status: "connecting",
+      node: { nodeId: view.machine.nodeId },
+    });
+  });
+  expect(input.disabled).toBe(false);
+  expect(document.activeElement).toBe(input);
+  expect(
+    (screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+  expect(screen.queryByText(/Checking the session before sending/)).toBeNull();
+  fireEvent.change(input, {
+    target: { value: "typing continuously during peer blip" },
+  });
+  expect(input.value).toBe("typing continuously during peer blip");
+
+  act(() => {
+    view.currentGlobal().send("endpoint_status", {
+      endpointId: view.machine.id,
+      status: "connected",
+      node: { nodeId: view.machine.nodeId },
+    });
+  });
+  expect(input.disabled).toBe(false);
+  expect(
+    (screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(false);
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe("typing continuously during peer blip");
+
+  // 2. Global SSE drop (`onerror` -> reconnect `onopen`) must also preserve
+  // focus, enabled state, and draft text while staying quiet on brief reconnects
+  // and re-enabling Send once identity verification completes.
+  vi.useFakeTimers();
+  try {
+    act(() => {
+      view.currentGlobal().onerror?.();
+    });
+    expect(input.disabled).toBe(false);
+    expect(document.activeElement).toBe(input);
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Send message",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      screen.queryByText(/Checking the session before sending/),
+    ).toBeNull();
+    fireEvent.change(input, {
+      target: { value: "typing continuously during global blip" },
+    });
+    expect(input.value).toBe("typing continuously during global blip");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_600);
+    });
+    await act(async () => {
+      view.currentGlobal().onopen?.();
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+  await waitFor(() => {
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Send message",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(false);
+  });
+  expect(input.disabled).toBe(false);
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe("typing continuously during global blip");
+
+  // 3. If the reconnected primary host turns out to have a different nodeId,
+  // drafts are dropped (reopening the same session ID yields an empty composer).
+  await act(async () => {
+    await view.replace("different-primary-node");
+  });
+  await waitFor(() => {
+    expect(screen.queryByLabelText("Message input")).toBeNull();
+  });
+  const reopenedRow = document.querySelector(
+    `[data-session-row="${view.row.id}"]`,
+  ) as HTMLElement | null;
+  expect(reopenedRow).toBeTruthy();
+  fireEvent.click(reopenedRow!);
+  const reopenedInput = (await screen.findByLabelText(
+    "Message input",
+  )) as HTMLTextAreaElement;
+  expect(reopenedInput.value).toBe("");
 });
 
 it("wires global tunnel_auth_ready SSE into EndpointsModal to auto-continue waiting Test Connection", async () => {

@@ -8,7 +8,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
 
 import { notificationRequests } from "../../src/agents/interactionSignals";
@@ -563,7 +562,6 @@ export function App() {
     [],
   );
   const [drafts] = useState(() => new ReplyDrafts());
-  const draftIds = useSyncExternalStore(drafts.subscribe, drafts.markers);
   const connectionVersion = useRef(0);
   // Peer status changes can race a successful edit. Only a change of host or access retires it.
   const endpointScope = useRef(0);
@@ -4907,7 +4905,7 @@ export function App() {
         session,
         primaryNodeId: localNode.nodeId,
         owner,
-        hasUnsentDraft: draftIds.has(session.id),
+        hasUnsentDraft: drafts.markers().has(session.id),
         submitting: false,
         error: null,
         focusFallbackNextId:
@@ -4915,7 +4913,7 @@ export function App() {
         focusFallbackPrevId: idx > 0 ? visibleIds[idx - 1] : null,
       });
     },
-    [localNode?.nodeId, resolveOwnerForSession, draftIds],
+    [localNode?.nodeId, resolveOwnerForSession, drafts],
   );
 
   const handleForkSession = useCallback(
@@ -6262,7 +6260,6 @@ export function App() {
           <SessionSidebar
             sessions={pins.sessions}
             pins={pins}
-            draftIds={draftIds}
             retired={retired}
             streamObserver={streamObserver}
             onPendingChange={setPendingTargets}

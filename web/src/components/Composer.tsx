@@ -71,6 +71,7 @@ interface ComposerProps {
 }
 
 const STALLED_SESSION_MS = 30_000;
+const CHECKING_BANNER_DELAY_MS = 4_000;
 const noticeActionClass =
   "-mr-2 min-h-11 max-w-[42%] shrink-0 rounded-lg px-2 py-1 text-balance font-semibold underline decoration-current/40 underline-offset-4 hover:decoration-current focus-visible:-outline-offset-2";
 
@@ -176,6 +177,7 @@ export function Composer({
   const [error, setError] = useState<string | null>(null);
   const [lockNotice, setLockNotice] = useState<string | null>(null);
   const [retryUnlocked, setRetryUnlocked] = useState(false);
+  const [showCheckingBanner, setShowCheckingBanner] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const mountedRef = useRef(true);
   const sessionIdRef = useRef(session.id);
@@ -340,6 +342,9 @@ export function Composer({
           )
         : action.canSubmit && mode === "queue";
     if (!allowed) {
+      if (!retry && state.showChecking) {
+        setShowCheckingBanner(true);
+      }
       return;
     }
     const trimmed = draft.trim();
@@ -387,8 +392,12 @@ export function Composer({
       !(retry ? canResend : action.canSubmit) ||
       interrupting ||
       recheckingLock
-    )
+    ) {
+      if (!retry && state.showChecking) {
+        setShowCheckingBanner(true);
+      }
       return;
+    }
     const trimmed = draft.trim();
     const external =
       mode === "externalReply" && observation
@@ -516,6 +525,23 @@ export function Composer({
     !deliveryPending;
   const checking = state.showChecking && !review;
   const checkingInInput = checking && !draft && !waitingForTurnId;
+  const checkingAboveInput = checking && !checkingInInput;
+  useEffect(() => {
+    if (!checkingAboveInput) {
+      setShowCheckingBanner(false);
+      return;
+    }
+    if (waitingForTurnId || showCheckingBanner) {
+      return;
+    }
+    const timer = window.setTimeout(
+      () => setShowCheckingBanner(true),
+      CHECKING_BANNER_DELAY_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [checkingAboveInput, waitingForTurnId, showCheckingBanner]);
+  const checkingVisible =
+    checking && (checkingInInput || waitingForTurnId || showCheckingBanner);
   const lockHint =
     input.lockHint &&
     (session.externalReplyBlockedReason ??
@@ -679,7 +705,7 @@ export function Composer({
             {state.announcement}
           </span>
         )}
-        {checking && !neutral ? (
+        {checkingVisible && !neutral ? (
           <p
             className={
               checkingInInput
