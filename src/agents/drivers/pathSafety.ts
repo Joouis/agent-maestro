@@ -2,12 +2,7 @@ import * as fs from "fs";
 import * as fsPromises from "fs/promises";
 import * as path from "path";
 
-import {
-  AgentControlError,
-  type AuthorizedCwdIdentity,
-  MAX_SESSION_TITLE_LENGTH,
-  normalizeSessionTitle,
-} from "../types";
+import { AgentControlError, type AuthorizedCwdIdentity } from "../types";
 
 /**
  * Shared path, session-ID, and process-liveness safety helpers for local
@@ -77,24 +72,6 @@ export function parseSerializedCwdIdentity(
   } catch {
     return undefined;
   }
-}
-
-export function deriveForkTitle(
-  sourceTitle: string | undefined,
-  explicitTitle?: string,
-): string {
-  if (explicitTitle) {
-    const normalized = normalizeSessionTitle(explicitTitle);
-    if (normalized.length > 0) {
-      return normalized.slice(0, MAX_SESSION_TITLE_LENGTH);
-    }
-  }
-  const base = normalizeSessionTitle(sourceTitle ?? "") || "Untitled session";
-  const suffix = " (fork)";
-  const maxBaseLen = Math.max(1, MAX_SESSION_TITLE_LENGTH - suffix.length);
-  const clipped =
-    base.length > maxBaseLen ? base.slice(0, maxBaseLen).trimEnd() : base;
-  return `${clipped || "Session"}${suffix}`;
 }
 
 export function isPathWithinRoot(

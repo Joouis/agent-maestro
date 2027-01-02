@@ -48,6 +48,12 @@ import { type DiffChoices, DiffView } from "./DiffView";
 import { MarkdownContent } from "./MarkdownContent";
 import { type QuestionAction, RecordedQuestions } from "./RecordedQuestions";
 import { type RecordedPrompt, approvalText } from "./recordedInteractions";
+import {
+  type TaskLookup,
+  buildTaskLookup,
+  isCompletedInlineShellCall,
+  resolveTaskForCall,
+} from "./taskLookup";
 import type { EditLink } from "./turnChanges";
 import {
   type Turn,
@@ -916,65 +922,15 @@ function normalizeCompanionToolName(rawName: string): string {
   return withoutPrefix;
 }
 
-export interface TaskLookup {
-  byId: ReadonlyMap<string, SessionTask>;
-  byOriginCallId: ReadonlyMap<string, SessionTask>;
-  byNativeId: ReadonlyMap<string, SessionTask>;
-}
-
-export function buildTaskLookup(
-  snapshot: SessionTaskSnapshot | null | undefined,
-): TaskLookup | undefined {
-  if (!snapshot || snapshot.tasks.length === 0) {
-    return undefined;
-  }
-  const byId = new Map<string, SessionTask>();
-  const byOriginCallId = new Map<string, SessionTask>();
-  const byNativeId = new Map<string, SessionTask>();
-  for (const task of snapshot.tasks) {
-    byId.set(task.id, task);
-    if (task.originCallId && !byOriginCallId.has(task.originCallId)) {
-      byOriginCallId.set(task.originCallId, task);
-    }
-    if (task.nativeTaskId && !byNativeId.has(task.nativeTaskId)) {
-      byNativeId.set(task.nativeTaskId, task);
-    }
-  }
-  return { byId, byOriginCallId, byNativeId };
+function resolveStep(step: PairedToolStep, lookup: TaskLookup | undefined) {
+  return resolveTaskForCall(step.callId, step.task?.taskId, lookup);
 }
 
 function resolveStepTask(
   step: PairedToolStep,
   lookup: TaskLookup | undefined,
 ): SessionTask | undefined {
-  if (!lookup) {
-    return undefined;
-  }
-  const byOrigin = lookup.byOriginCallId.get(step.callId);
-  if (byOrigin) {
-    return byOrigin;
-  }
-  if (step.task?.taskId) {
-    const byId = lookup.byId.get(step.task.taskId);
-    if (byId && (!byId.originCallId || byId.originCallId === step.callId)) {
-      return byId;
-    }
-  }
-  return undefined;
-}
-
-function isSupersededStep(
-  step: PairedToolStep,
-  lookup: TaskLookup | undefined,
-): boolean {
-  if (!lookup || !step.task?.taskId) {
-    return false;
-  }
-  if (lookup.byOriginCallId.has(step.callId)) {
-    return false;
-  }
-  const byId = lookup.byId.get(step.task.taskId);
-  return Boolean(byId?.originCallId && byId.originCallId !== step.callId);
+  return resolveStep(step, lookup).task;
 }
 
 function isSubagentStep(
@@ -1004,16 +960,13 @@ function isUnresolvedBackgroundTask(
     return true;
   }
   if (step.task) {
-    // Completed Codex `CommandExecution` shells attach a `shell` taskRef with
-    // terminal status/exitCode and never set `backgrounded: true`; if evicted
-    // by the 20-item finished snapshot cap, do not treat them as unresolved.
-    const isCompletedInlineShell =
-      step.task.kind === "shell" &&
-      (step.exitCode !== undefined ||
-        step.isError === true ||
-        step.status === "done" ||
-        step.status === "error");
-    return !isCompletedInlineShell;
+    return !isCompletedInlineShellCall({
+      backgrounded: step.backgrounded,
+      task: step.task,
+      exitCode: step.exitCode,
+      isError: step.isError,
+      status: step.status,
+    });
   }
   return false;
 }
@@ -1961,10 +1914,10 @@ function groupTools(
     const calls: PairedToolStep[] = [];
     const separate: WorkStep[] = [];
     for (const step of steps) {
-      const task =
-        step.kind === "tool" ? resolveStepTask(step, taskLookup) : undefined;
-      const superseded =
-        step.kind === "tool" ? isSupersededStep(step, taskLookup) : false;
+      const resolved =
+        step.kind === "tool" ? resolveStep(step, taskLookup) : undefined;
+      const task = resolved?.task;
+      const superseded = resolved?.superseded ?? false;
       if (
         step.kind === "tool" &&
         (!previous || previous.has(step.seq) || step.orphan) &&
@@ -2005,10 +1958,10 @@ function groupTools(
       flushCalls();
       flushSubagents();
     }
-    const task =
-      step.kind === "tool" ? resolveStepTask(step, taskLookup) : undefined;
-    const superseded =
-      step.kind === "tool" ? isSupersededStep(step, taskLookup) : false;
+    const resolved =
+      step.kind === "tool" ? resolveStep(step, taskLookup) : undefined;
+    const task = resolved?.task;
+    const superseded = resolved?.superseded ?? false;
     if (step.kind === "tool" && isSubagentStep(step, task)) {
       flushCalls();
       if (!previous || previous.has(step.seq)) {
@@ -2077,7 +2030,7 @@ function summarizeSubagentGroup(
   let stopped = 0;
   let completed = 0;
   for (const call of calls) {
-    const task = resolveStepTask(call, taskLookup);
+    const { task, superseded } = resolveStep(call, taskLookup);
     if (task) {
       if (task.state === "running" && task.stateEvidence === "runtime") {
         running += 1;
@@ -2094,7 +2047,7 @@ function summarizeSubagentGroup(
       running += 1;
     } else if (call.status === "error") {
       failed += 1;
-    } else if (isSupersededStep(call, taskLookup)) {
+    } else if (superseded) {
       // Earlier superseded invocation whose taskId was reused: don't count as unverified or completed.
     } else if (call.unavailable || call.backgrounded || Boolean(call.task)) {
       unknown += 1;
@@ -2174,6 +2127,9 @@ function ToolGroupLabel({
     ? (toolIcons[calls[0].toolKind] ?? Wrench)
     : Layers;
   if (gap || (!open && pending.length === 1)) {
+    const pendingResolved = gap
+      ? undefined
+      : resolveStep(pending[0], taskLookup);
     return (
       <>
         {gap ? (
@@ -2182,8 +2138,8 @@ function ToolGroupLabel({
           <ToolLabel
             step={pending[0]}
             live={live}
-            task={resolveStepTask(pending[0], taskLookup)}
-            superseded={isSupersededStep(pending[0], taskLookup)}
+            task={pendingResolved?.task}
+            superseded={pendingResolved?.superseded}
             nowMs={nowMs}
           />
         )}
@@ -2388,8 +2344,10 @@ function InlineActivity({
       );
     }
     for (const [j, step] of calls.entries()) {
-      const stepTask = resolveStepTask(step, taskLookup);
-      const stepSuperseded = isSupersededStep(step, taskLookup);
+      const { task: stepTask, superseded: stepSuperseded } = resolveStep(
+        step,
+        taskLookup,
+      );
       const isSub = isSubagentStep(step, stepTask);
       const stepLive =
         liveTool === step && (!grouped || step.status === "running");

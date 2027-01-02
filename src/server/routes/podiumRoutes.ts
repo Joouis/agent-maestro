@@ -7,8 +7,6 @@ import * as path from "path";
 
 import {
   SUBAGENT_LIST_LIMIT,
-  isConfirmedSubagentSession,
-  isTurnOpener,
   taskSnapshotsStructurallyEqual,
 } from "../../agents/backgroundTasks";
 import {
@@ -33,6 +31,10 @@ import {
 import { isSafeNativeId } from "../../agents/drivers/pathSafety";
 import { notificationRequests } from "../../agents/interactionSignals";
 import type { SessionHub } from "../../agents/sessionHub";
+import {
+  isConfirmedSubagentSession,
+  isTurnOpener,
+} from "../../agents/sessionSemantics";
 import {
   AgentControlError,
   type AgentControlErrorCode,

@@ -15,7 +15,6 @@ import {
   SessionTaskProjectionStore,
   activitySummariesEqual,
   deriveSessionActivitySummary,
-  isTurnOpener,
   sanitizeTaskId,
   truncateTaskMultiline,
   truncateTaskSingleLine,
@@ -27,6 +26,7 @@ import {
   JsonlTailer,
   type JsonlTailerOptions,
 } from "../jsonlTailer";
+import { deriveForkTitle, isTurnOpener } from "../sessionSemantics";
 import {
   TurnJournal,
   createJournalFactory,
@@ -115,7 +115,6 @@ import {
   assertSafeDescendantDir,
   bigintNsToMs,
   checkExactCaseEntry,
-  deriveForkTitle,
   isCrossOsStorageHome,
   mapDescendantToCanonicalRoot,
   openSafeRegularFile,

@@ -1,11 +1,12 @@
+export {
+  MAX_SESSION_TITLE_LENGTH,
+  MAX_TASK_IDENTIFIER_LENGTH,
+  SAFE_TASK_ID_PATTERN,
+  normalizeSessionTitle,
+} from "./sessionSemantics";
+
 export const AGENT_IDS = ["codex", "claude", "copilot", "antigravity"] as const;
 export type AgentId = (typeof AGENT_IDS)[number];
-
-export const MAX_SESSION_TITLE_LENGTH = 140;
-
-export function normalizeSessionTitle(raw: string): string {
-  return raw.replace(/\s+/g, " ").trim();
-}
 
 export interface AgentCapabilities {
   discoverSessions: boolean;
@@ -335,8 +336,6 @@ export interface SessionActivitySummary {
 }
 
 export type SessionTaskKind = "shell" | "subagent" | "timer";
-
-export const SAFE_TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
 
 export type SessionTaskState =
   "running" | "idle" | "completed" | "failed" | "cancelled" | "unknown";
