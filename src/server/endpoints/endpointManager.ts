@@ -111,6 +111,7 @@ import {
   type TunnelProvider,
   type TunnelTicket,
   VSCodeTunnelProvider,
+  signInRequiredMessage,
 } from "./devTunnelAccess";
 import {
   type FleetBundlePayload,
@@ -161,6 +162,7 @@ const DEFAULT_CACHE_FRESH_MS = 10_000;
 const DEFAULT_UPSTREAM_IDLE_GRACE_MS = 5_000;
 const DEFAULT_PROBE_ERROR_FLOOR_MS = 250;
 const PROBE_RATE_LIMIT_CAPACITY = 15;
+const TUNNEL_AUTH_READY_DEBOUNCE_MS = 300;
 const PROBE_RATE_LIMIT_WINDOW_MS = 60_000;
 const RECONNECT_BACKOFF_BASE_MS = 1_000;
 const RECONNECT_BACKOFF_MAX_MS = 30_000;
@@ -201,18 +203,20 @@ export class EndpointOperationError extends Error {
   readonly status: PeerHttpStatus;
   readonly code: string;
   readonly sessionId?: string;
+  readonly awaitingSignIn?: boolean;
 
   constructor(
     status: PeerHttpStatus,
     code: string,
     message: string,
-    options?: { sessionId?: string },
+    options?: { sessionId?: string; awaitingSignIn?: boolean },
   ) {
     super(message);
     this.name = "EndpointOperationError";
     this.status = status;
     this.code = code;
     this.sessionId = options?.sessionId;
+    this.awaitingSignIn = options?.awaitingSignIn;
   }
 }
 
@@ -337,7 +341,8 @@ export type EndpointManagerEvent =
   | { event: "endpoint_sessions_sync"; data: EndpointSessionsSyncEvent }
   | { event: "endpoint_removed"; data: EndpointRemovedEvent }
   | { event: "session_upsert"; data: SessionDelta }
-  | { event: "session_removed"; data: SessionDelta };
+  | { event: "session_removed"; data: SessionDelta }
+  | { event: "tunnel_auth_ready"; data: { provider: TunnelAuthProvider } };
 
 export type EndpointEventListener = (frame: EndpointManagerEvent) => void;
 
@@ -373,6 +378,8 @@ export interface EndpointManagerOptions {
   responderRetryBaseMs?: number;
   /** Optional getter returning whether this host currently has a direct remote responder (interactive tab or verified approval push). */
   getDirectResponderActive?: () => boolean;
+  /** Trailing debounce before probing & broadcasting `tunnel_auth_ready` after GitHub auth resets (default 300ms; override in tests). */
+  tunnelAuthReadyDebounceMs?: number;
 }
 
 const HEALTH_BODY_SCHEMA = z.object({
@@ -638,6 +645,7 @@ export class EndpointManager {
   private readonly responderRetryBaseMs: number;
   private readonly now: () => number;
   private readonly getDirectResponderActive: () => boolean;
+  private readonly tunnelAuthReadyDebounceMs: number;
 
   private readonly tunnels: DevTunnelAccess;
   private nodeId: string;
@@ -651,6 +659,8 @@ export class EndpointManager {
   private stopEpoch = 0;
   private idleGraceTimer?: NodeJS.Timeout;
   private responderIdleTimer?: NodeJS.Timeout;
+  private authReadyTimer?: NodeJS.Timeout;
+  private signInWanted = false;
   private desiredPeerResponder = false;
   private discovery = new AbortController();
 
@@ -691,6 +701,8 @@ export class EndpointManager {
     this.now = options.now ?? (() => Date.now());
     this.getDirectResponderActive =
       options.getDirectResponderActive ?? (() => false);
+    this.tunnelAuthReadyDebounceMs =
+      options.tunnelAuthReadyDebounceMs ?? TUNNEL_AUTH_READY_DEBOUNCE_MS;
 
     this.tunnels = new DevTunnelAccess(
       options.tunnelProvider ?? new VSCodeTunnelProvider(),
@@ -705,6 +717,11 @@ export class EndpointManager {
   /** Only the active port owner (between `resume()` and `stop()`) manages peers. */
   get multiEndpointEnabled(): boolean {
     return !this.stopped;
+  }
+
+  /** Shares the host's tunnel provider so commands and notifications coordinate auth epochs. */
+  getTunnelProvider(): TunnelProvider {
+    return this.tunnels.getProvider();
   }
 
   private loadOrCreateNodeId(): string {
@@ -1056,6 +1073,11 @@ export class EndpointManager {
       clearTimeout(this.responderIdleTimer);
       this.responderIdleTimer = undefined;
     }
+    if (this.authReadyTimer) {
+      clearTimeout(this.authReadyTimer);
+      this.authReadyTimer = undefined;
+    }
+    this.signInWanted = false;
     for (const state of this.endpoints.values()) {
       this.stopEndpointUpstream(state);
       state.verifiedTicket = undefined;
@@ -1115,6 +1137,62 @@ export class EndpointManager {
         this.startEndpointUpstream(state);
       }
     }
+    if (!provider || provider === "github") {
+      this.scheduleTunnelAuthReady();
+    }
+  }
+
+  private scheduleTunnelAuthReady(): void {
+    if (!this.signInWanted || this.stopped) {
+      return;
+    }
+    if (this.authReadyTimer) {
+      clearTimeout(this.authReadyTimer);
+      this.authReadyTimer = undefined;
+    }
+    const timer = setTimeout(() => {
+      if (this.authReadyTimer === timer) {
+        this.authReadyTimer = undefined;
+      }
+      if (!this.signInWanted || this.stopped) {
+        return;
+      }
+      const generation = this.tunnels.generation;
+      void this.tunnels
+        .listActive(this.discovery.signal)
+        .then(
+          () => true,
+          (err) => {
+            if (
+              err instanceof TunnelAccessError &&
+              err.code === "tunnel_sign_in_required"
+            ) {
+              return false;
+            }
+            // Non-auth transient failure (e.g. offline management service) means
+            // the VS Code session exists; let waiting tabs retry directly.
+            return true;
+          },
+        )
+        .then((ready) => {
+          if (
+            !ready ||
+            !this.signInWanted ||
+            this.stopped ||
+            generation !== this.tunnels.generation
+          ) {
+            return;
+          }
+          this.signInWanted = false;
+          this.broadcast({
+            event: "tunnel_auth_ready",
+            data: { provider: "github" },
+          });
+        })
+        .catch(() => undefined);
+    }, this.tunnelAuthReadyDebounceMs);
+    timer.unref();
+    this.authReadyTimer = timer;
   }
 
   privateTunnelOrigins(): string[] {
@@ -1141,12 +1219,26 @@ export class EndpointManager {
       active = await this.tunnels.listActive(combinedSignal);
     } catch (err) {
       if (err instanceof TunnelAccessError) {
+        const reason = err.signInReason ?? "missing_session";
+        if (err.code === "tunnel_sign_in_required") {
+          this.signInWanted = true;
+          this.tunnels.requestSignInPrompt({
+            reason,
+            canApply: () => !this.stopped,
+            onSignedIn: () => this.resetPrivateAuthentication("github"),
+          });
+        }
         throw new EndpointOperationError(
           502,
           err.code === "tunnel_port_not_found"
             ? "tunnel_access_unavailable"
             : err.code,
-          err.message,
+          err.code === "tunnel_sign_in_required"
+            ? signInRequiredMessage(true, reason)
+            : err.message,
+          err.code === "tunnel_sign_in_required"
+            ? { awaitingSignIn: true }
+            : undefined,
         );
       }
       throw this.mapTransportError(err, false);
@@ -1219,6 +1311,13 @@ export class EndpointManager {
         this.tunnels.remove(origin);
       }
       if (!state) {
+        if (id && this.signInWanted && !this.stopped) {
+          this.signInWanted = false;
+          this.broadcast({
+            event: "tunnel_auth_ready",
+            data: { provider },
+          });
+        }
         return;
       }
       const previous = state.record;
@@ -1250,6 +1349,13 @@ export class EndpointManager {
         !this.stopped
       ) {
         this.startEndpointUpstream(state);
+      }
+      if (id && this.signInWanted && !this.stopped) {
+        this.signInWanted = false;
+        this.broadcast({
+          event: "tunnel_auth_ready",
+          data: { provider },
+        });
       }
     });
   }
@@ -1504,6 +1610,7 @@ export class EndpointManager {
     origin: string,
     rejected?: TunnelTicket,
     savedPrivateTunnel = false,
+    allowInteractiveSignInPrompt = false,
   ) {
     try {
       return await this.tunnels.ticket(origin, rejected);
@@ -1521,6 +1628,24 @@ export class EndpointManager {
             502,
             "tunnel_address_mismatch",
             err.message,
+          );
+        }
+        if (
+          err.code === "tunnel_sign_in_required" &&
+          allowInteractiveSignInPrompt
+        ) {
+          const reason = err.signInReason ?? "missing_session";
+          this.signInWanted = true;
+          this.tunnels.requestSignInPrompt({
+            reason,
+            canApply: () => !this.stopped,
+            onSignedIn: () => this.resetPrivateAuthentication("github"),
+          });
+          throw new EndpointOperationError(
+            502,
+            "tunnel_sign_in_required",
+            signInRequiredMessage(true, reason),
+            { awaitingSignIn: true },
           );
         }
         throw new EndpointOperationError(502, err.code, err.message);
@@ -1672,12 +1797,26 @@ export class EndpointManager {
       return { ...resolved, authGeneration };
     } catch (err) {
       if (err instanceof TunnelAccessError) {
+        const reason = err.signInReason ?? "missing_session";
+        if (err.code === "tunnel_sign_in_required") {
+          this.signInWanted = true;
+          this.tunnels.requestSignInPrompt({
+            reason,
+            canApply: () => !this.stopped,
+            onSignedIn: () => this.resetPrivateAuthentication("github"),
+          });
+        }
         throw new EndpointOperationError(
           502,
           err.code === "tunnel_port_not_found"
             ? "tunnel_address_mismatch"
             : err.code,
-          err.message,
+          err.code === "tunnel_sign_in_required"
+            ? signInRequiredMessage(true, reason)
+            : err.message,
+          err.code === "tunnel_sign_in_required"
+            ? { awaitingSignIn: true }
+            : undefined,
         );
       }
       throw err;
@@ -1699,6 +1838,7 @@ export class EndpointManager {
     options?: {
       signal?: AbortSignal;
       allowSilentTunnelObo?: boolean;
+      allowTunnelSignInPrompt?: boolean;
       forceSilentObo?: boolean;
       requireHealthNodeId?: string;
       missingNodeHashErrorCode?:
@@ -1718,6 +1858,10 @@ export class EndpointManager {
   }> {
     const isTunnel = Boolean(devTunnelAddress(normalized.baseUrl));
     const canObo = Boolean(options?.allowSilentTunnelObo && isTunnel);
+    const allowSignInPrompt = Boolean(
+      (options?.allowTunnelSignInPrompt ?? options?.allowSilentTunnelObo) &&
+      isTunnel,
+    );
 
     if (canObo && options?.forceSilentObo) {
       const ephemeral = await this.resolveEphemeralTunnelSilent(
@@ -1728,6 +1872,7 @@ export class EndpointManager {
       const res = await this.runHandshake(normalized, apiKey, {
         signal: options.signal,
         ...(ephemeral ? { ephemeralTicket: ephemeral.ticket } : {}),
+        ...(allowSignInPrompt ? { allowTunnelSignInPrompt: true } : {}),
         ...(options.requireHealthNodeId
           ? { requireHealthNodeId: options.requireHealthNodeId }
           : {}),
@@ -1741,6 +1886,7 @@ export class EndpointManager {
     try {
       return await this.runHandshake(normalized, apiKey, {
         signal: options?.signal,
+        ...(allowSignInPrompt ? { allowTunnelSignInPrompt: true } : {}),
         ...(options?.requireHealthNodeId
           ? { requireHealthNodeId: options.requireHealthNodeId }
           : {}),
@@ -1816,6 +1962,14 @@ export class EndpointManager {
        * `tunnel_offline` instead of terminal `auth_error`.
        */
       savedPrivateTunnel?: boolean;
+      /**
+       * When true (Admin-authenticated browser Test/Save), `tunnelTicket()`
+       * triggers the host-side GitHub sign-in notification and returns
+       * `awaitingSignIn: true` if an existing grant's token is missing or
+       * rejected. Background verification/renewal leaves this false so it
+       * stays silent.
+       */
+      allowTunnelSignInPrompt?: boolean;
     },
   ): Promise<{
     node: PodiumNodeInfo;
@@ -1854,6 +2008,7 @@ export class EndpointManager {
             origin,
             options?.rejected,
             Boolean(options?.savedPrivateTunnel),
+            Boolean(options?.allowTunnelSignInPrompt),
           )
         : undefined;
     const renew = () =>
@@ -2430,7 +2585,12 @@ export class EndpointManager {
       };
     } catch (err) {
       if (err instanceof EndpointOperationError) {
-        return { ok: false, code: err.code, message: err.message };
+        return {
+          ok: false,
+          code: err.code,
+          message: err.message,
+          ...(err.awaitingSignIn ? { awaitingSignIn: true } : {}),
+        };
       }
       return {
         ok: false,
@@ -2447,6 +2607,7 @@ export class EndpointManager {
       apiKey?: string;
       clearApiKey?: boolean;
       reconnectPrivateTunnel?: boolean;
+      dryRun?: boolean;
       allowSilentTunnelObo?: boolean;
     },
   ): Promise<EndpointTestResult> {
@@ -2504,7 +2665,10 @@ export class EndpointManager {
       options?.apiKey !== undefined && options.apiKey.trim().length > 0;
     const overrideClearKey = Boolean(options?.clearApiKey);
     const isNonMutatingCandidateProbe =
-      isUrlRotation || overrideKeyProvided || overrideClearKey;
+      Boolean(options?.dryRun) ||
+      isUrlRotation ||
+      overrideKeyProvided ||
+      overrideClearKey;
 
     if (isUrlRotation) {
       try {
@@ -2607,6 +2771,7 @@ export class EndpointManager {
           {
             signal: this.discovery.signal,
             allowSilentTunnelObo: allowObo,
+            allowTunnelSignInPrompt: Boolean(options?.allowSilentTunnelObo),
             forceSilentObo: forceObo,
             ...((reusingSavedKeyOnUrlChange || needsPendingHashGate) &&
             snapshotRecord.nodeId
@@ -2674,7 +2839,12 @@ export class EndpointManager {
         };
       } catch (err) {
         if (err instanceof EndpointOperationError) {
-          return { ok: false, code: err.code, message: err.message };
+          return {
+            ok: false,
+            code: err.code,
+            message: err.message,
+            ...(err.awaitingSignIn ? { awaitingSignIn: true } : {}),
+          };
         }
         return {
           ok: false,
@@ -2708,6 +2878,7 @@ export class EndpointManager {
         await this.runHandshakeWithSilentObo(normalized, apiKey, {
           signal: this.discovery.signal,
           allowSilentTunnelObo: forceReconnect,
+          allowTunnelSignInPrompt: Boolean(options?.allowSilentTunnelObo),
           forceSilentObo: forceReconnect,
           savedPrivateTunnel:
             Boolean(snapshotRecord.privateTunnelId) && !forceReconnect,
@@ -2916,7 +3087,12 @@ export class EndpointManager {
             }
           }
         }
-        return { ok: false, code: err.code, message: err.message };
+        return {
+          ok: false,
+          code: err.code,
+          message: err.message,
+          ...(err.awaitingSignIn ? { awaitingSignIn: true } : {}),
+        };
       }
       return {
         ok: false,
@@ -3234,6 +3410,7 @@ export class EndpointManager {
           effectiveApiKey,
           {
             allowSilentTunnelObo: allowObo,
+            allowTunnelSignInPrompt: Boolean(options?.allowSilentTunnelObo),
             forceSilentObo: forceObo,
             ...((reusingSavedKeyOnUrlChange || needsPendingHashGate) &&
             oldRecord.nodeId

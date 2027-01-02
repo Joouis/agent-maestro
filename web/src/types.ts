@@ -758,6 +758,7 @@ export interface TestSavedEndpointInput {
   apiKey?: string;
   clearApiKey?: boolean;
   reconnectPrivateTunnel?: boolean;
+  dryRun?: boolean;
 }
 
 export interface EndpointsListResponse {
@@ -779,6 +780,7 @@ export type EndpointTestResult =
       code: string;
       message: string;
       latencyMs?: number;
+      awaitingSignIn?: boolean;
     };
 
 export interface NotificationPreferences {

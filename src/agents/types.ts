@@ -924,6 +924,7 @@ export type EndpointTestResult =
       code: string;
       message: string;
       latencyMs?: number;
+      awaitingSignIn?: boolean;
     };
 
 export interface NotificationPreferences {
