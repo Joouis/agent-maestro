@@ -7912,17 +7912,10 @@ export class ClaudeDriver implements AgentDriver {
         );
       }
       if (owners.has(nativeId)) {
-        this.clearIdleTimer(currentRuntime);
-        this.clearActivityEmitTimer(currentRuntime);
-        currentRuntime.backgroundTasks.clear();
-        currentRuntime.liveTaskMeta.clear();
-        currentRuntime.lastEmittedActivity = undefined;
-        this.runtimes.delete(nativeId);
-        this.publishTaskSnapshot(nativeId);
-        this.runtimeConfigSnapshots.delete(nativeId);
-        this.unconfirmedFlushConfig.delete(nativeId);
-        this.retainClosingClient(nativeId, currentRuntime.client);
-        currentRuntime.client.close();
+        this.retireRuntime(currentRuntime, {
+          unconfirmedFlush: "clear",
+          closeClient: true,
+        });
         void this.emitSessionUpdateForThread(nativeId);
         throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
       }
@@ -7987,16 +7980,10 @@ export class ClaudeDriver implements AgentDriver {
           }
           if (postFlushOwners.has(nativeId)) {
             restoreUnconfirmedFlush();
-            this.clearIdleTimer(postFlushRuntime);
-            this.clearActivityEmitTimer(postFlushRuntime);
-            postFlushRuntime.backgroundTasks.clear();
-            postFlushRuntime.liveTaskMeta.clear();
-            postFlushRuntime.lastEmittedActivity = undefined;
-            this.runtimes.delete(nativeId);
-            this.publishTaskSnapshot(nativeId);
-            this.runtimeConfigSnapshots.delete(nativeId);
-            this.retainClosingClient(nativeId, postFlushRuntime.client);
-            postFlushRuntime.client.close();
+            this.retireRuntime(postFlushRuntime, {
+              unconfirmedFlush: "keep",
+              closeClient: true,
+            });
             void this.emitSessionUpdateForThread(nativeId);
             throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
           }
@@ -8065,16 +8052,10 @@ export class ClaudeDriver implements AgentDriver {
         ) {
           restoreUnconfirmedFlush();
           if (this.runtimes.get(nativeId) === runtime) {
-            this.clearIdleTimer(runtime);
-            this.clearActivityEmitTimer(runtime);
-            runtime.backgroundTasks.clear();
-            runtime.liveTaskMeta.clear();
-            runtime.lastEmittedActivity = undefined;
-            this.runtimes.delete(nativeId);
-            this.publishTaskSnapshot(nativeId);
-            this.runtimeConfigSnapshots.delete(nativeId);
-            this.retainClosingClient(nativeId, runtime.client);
-            runtime.client.close();
+            this.retireRuntime(runtime, {
+              unconfirmedFlush: "keep",
+              closeClient: true,
+            });
           }
           void this.emitSessionUpdateForThread(nativeId);
         } else {
@@ -9930,8 +9911,6 @@ export class ClaudeDriver implements AgentDriver {
         );
       }
       runtimeReleased = true;
-      this.clearIdleTimer(runtime);
-      this.clearActivityEmitTimer(runtime);
       for (const [reqId, entry] of Array.from(this.pendingInteractions)) {
         if (
           entry.nativeId === nativeId &&
@@ -9942,12 +9921,11 @@ export class ClaudeDriver implements AgentDriver {
           this.emitInteractionResolved(nativeId, reqId, "expired");
         }
       }
-      runtime.backgroundTasks.clear();
-      runtime.liveTaskMeta.clear();
-      runtime.lastEmittedActivity = undefined;
-      this.runtimes.delete(nativeId);
-      this.publishTaskSnapshot(nativeId);
-      this.runtimeConfigSnapshots.delete(nativeId);
+      this.retireRuntime(runtime, {
+        unconfirmedFlush: "keep",
+        retainClosing: false,
+        closeClient: false,
+      });
       this.silentClosingClients.add(runtime.client);
       const exited = await runtime.client
         .closeAndWait(CLAUDE_DELETE_CLOSE_TIMEOUT_MS)
@@ -10729,18 +10707,12 @@ export class ClaudeDriver implements AgentDriver {
             delete applied.model;
             delete applied.effort;
             delete applied.permissionMode;
-            this.clearIdleTimer(runtime);
-            this.clearActivityEmitTimer(runtime);
-            runtime.backgroundTasks.clear();
-            runtime.liveTaskMeta.clear();
-            runtime.lastEmittedActivity = undefined;
-            this.runtimes.delete(nativeId);
-            this.publishTaskSnapshot(nativeId);
-            this.runtimeConfigSnapshots.delete(nativeId);
-            this.unconfirmedFlushConfig.delete(nativeId);
-            this.retainClosingClient(nativeId, runtime.client);
-            runtime.client.close();
-            throw Object.assign(permErr, { runtimeEvicted: true });
+            const runtimeEvicted = this.runtimes.get(nativeId) === runtime;
+            this.retireRuntime(runtime, {
+              unconfirmedFlush: "clear",
+              closeClient: true,
+            });
+            throw Object.assign(permErr, { runtimeEvicted });
           }
           throw permErr;
         }
@@ -10792,17 +10764,10 @@ export class ClaudeDriver implements AgentDriver {
           delete applied.effort;
           delete applied.permissionMode;
           if (this.runtimes.get(nativeId) === runtime) {
-            this.clearIdleTimer(runtime);
-            this.clearActivityEmitTimer(runtime);
-            runtime.backgroundTasks.clear();
-            runtime.liveTaskMeta.clear();
-            runtime.lastEmittedActivity = undefined;
-            this.runtimes.delete(nativeId);
-            this.publishTaskSnapshot(nativeId);
-            this.runtimeConfigSnapshots.delete(nativeId);
-            this.unconfirmedFlushConfig.delete(nativeId);
-            this.retainClosingClient(nativeId, runtime.client);
-            runtime.client.close();
+            this.retireRuntime(runtime, {
+              unconfirmedFlush: "clear",
+              closeClient: true,
+            });
             runtimeEvicted = true;
           }
           throw Object.assign(
@@ -11807,16 +11772,10 @@ export class ClaudeDriver implements AgentDriver {
       this.createdSessions.has(nativeId) &&
       !this.hasActiveOrInflightHook(nativeId)
     ) {
-      this.clearIdleTimer(runtime);
-      this.clearActivityEmitTimer(runtime);
-      runtime.backgroundTasks.clear();
-      runtime.liveTaskMeta.clear();
-      runtime.lastEmittedActivity = undefined;
-      this.runtimes.delete(nativeId);
-      this.publishTaskSnapshot(nativeId);
-      this.runtimeConfigSnapshots.delete(nativeId);
-      this.retainClosingClient(nativeId, runtime.client);
-      runtime.client.close();
+      this.retireRuntime(runtime, {
+        unconfirmedFlush: "keep",
+        closeClient: true,
+      });
       await this.handlePostRuntimeClose(nativeId);
       return;
     }
@@ -11847,26 +11806,10 @@ export class ClaudeDriver implements AgentDriver {
 
     for (const [nativeId, runtime] of this.runtimes) {
       if (runtime.client === client) {
-        this.clearIdleTimer(runtime);
-        this.clearActivityEmitTimer(runtime);
-        runtime.backgroundTasks.clear();
-        runtime.liveTaskMeta.clear();
-        runtime.lastEmittedActivity = undefined;
-        this.runtimes.delete(nativeId);
-        this.publishTaskSnapshot(nativeId);
-        this.runtimeConfigSnapshots.delete(nativeId);
-        const unconfirmed = this.unconfirmedFlushConfig.get(nativeId);
-        this.unconfirmedFlushConfig.delete(nativeId);
-        if (unconfirmed && Object.keys(unconfirmed).length > 0) {
-          const restored = applySessionSelection(
-            unconfirmed,
-            this.pendingConfigOverrides.get(nativeId),
-          );
-          if (restored) {
-            this.pendingConfigOverrides.set(nativeId, restored);
-          }
-        }
-        this.retainClosingClient(nativeId, client);
+        this.retireRuntime(runtime, {
+          unconfirmedFlush: "restore",
+          closeClient: false,
+        });
         affectedThreads.add(nativeId);
         if (runtime.status === "running" && !runtime.interruptRequested) {
           const detail =
@@ -11965,6 +11908,70 @@ export class ClaudeDriver implements AgentDriver {
     if (runtime.idleTimer) {
       clearTimeout(runtime.idleTimer);
       runtime.idleTimer = undefined;
+    }
+  }
+
+  /**
+   * Consolidates the shared managed-runtime teardown steps across exit,
+   * eviction, deletion, and idle-release paths so timers, background task
+   * trackers, `runtimes` registration, task projection, config snapshots, and
+   * closing-client retention stay in lockstep. Excludes `createSession`
+   * initial-prompt failure, `dispose()` bulk shutdown, and closed-entry map
+   * pruning in `ensureSessionRuntime`.
+   */
+  private retireRuntime(
+    runtime: ClaudeRuntimeState,
+    options: {
+      rememberIdleConfig?: boolean;
+      unconfirmedFlush: "clear" | "restore" | "keep";
+      retainClosing?: boolean;
+      closeClient: boolean;
+    },
+  ): void {
+    const { nativeId } = runtime;
+    const isCurrentRuntime = this.runtimes.get(nativeId) === runtime;
+    this.clearIdleTimer(runtime);
+    if (runtime.activityEmitTimer) {
+      clearTimeout(runtime.activityEmitTimer);
+      runtime.activityEmitTimer = undefined;
+    }
+    runtime.backgroundTasks.clear();
+    runtime.liveTaskMeta.clear();
+    runtime.lastEmittedActivity = undefined;
+    if (isCurrentRuntime) {
+      this.clearSessionActivityEmitTimer(nativeId);
+      if (options.rememberIdleConfig) {
+        this.idleConfigs.remember(
+          nativeId,
+          runtime.idleMessageId,
+          this.runtimeConfigSnapshots.get(nativeId),
+        );
+      }
+      if (options.unconfirmedFlush === "clear") {
+        this.unconfirmedFlushConfig.delete(nativeId);
+      }
+      this.runtimes.delete(nativeId);
+      this.publishTaskSnapshot(nativeId);
+      this.runtimeConfigSnapshots.delete(nativeId);
+      if (options.unconfirmedFlush === "restore") {
+        const unconfirmed = this.unconfirmedFlushConfig.get(nativeId);
+        this.unconfirmedFlushConfig.delete(nativeId);
+        if (unconfirmed && Object.keys(unconfirmed).length > 0) {
+          const restored = applySessionSelection(
+            unconfirmed,
+            this.pendingConfigOverrides.get(nativeId),
+          );
+          if (restored) {
+            this.pendingConfigOverrides.set(nativeId, restored);
+          }
+        }
+      }
+    }
+    if (options.retainClosing ?? true) {
+      this.retainClosingClient(nativeId, runtime.client);
+    }
+    if (options.closeClient) {
+      runtime.client.close();
     }
   }
 
@@ -12075,22 +12082,11 @@ export class ClaudeDriver implements AgentDriver {
           logger.info(
             `External Claude Code owner detected for ${runtime.nativeId}; releasing idle managed runtime`,
           );
-          this.clearIdleTimer(runtime);
-          this.clearActivityEmitTimer(runtime);
-          runtime.backgroundTasks.clear();
-          runtime.liveTaskMeta.clear();
-          runtime.lastEmittedActivity = undefined;
-          this.idleConfigs.remember(
-            runtime.nativeId,
-            runtime.idleMessageId,
-            this.runtimeConfigSnapshots.get(runtime.nativeId),
-          );
-          this.unconfirmedFlushConfig.delete(runtime.nativeId);
-          this.runtimes.delete(runtime.nativeId);
-          this.publishTaskSnapshot(runtime.nativeId);
-          this.runtimeConfigSnapshots.delete(runtime.nativeId);
-          this.retainClosingClient(runtime.nativeId, runtime.client);
-          runtime.client.close();
+          this.retireRuntime(runtime, {
+            rememberIdleConfig: true,
+            unconfirmedFlush: "clear",
+            closeClient: true,
+          });
           void this.handlePostRuntimeClose(runtime.nativeId);
           return;
         }
@@ -12114,22 +12110,11 @@ export class ClaudeDriver implements AgentDriver {
       logger.debug(
         `Releasing idle managed Claude Code process for session ${runtime.nativeId}`,
       );
-      this.clearIdleTimer(runtime);
-      this.clearActivityEmitTimer(runtime);
-      runtime.backgroundTasks.clear();
-      runtime.liveTaskMeta.clear();
-      runtime.lastEmittedActivity = undefined;
-      this.idleConfigs.remember(
-        runtime.nativeId,
-        runtime.idleMessageId,
-        this.runtimeConfigSnapshots.get(runtime.nativeId),
-      );
-      this.unconfirmedFlushConfig.delete(runtime.nativeId);
-      this.runtimes.delete(runtime.nativeId);
-      this.publishTaskSnapshot(runtime.nativeId);
-      this.runtimeConfigSnapshots.delete(runtime.nativeId);
-      this.retainClosingClient(runtime.nativeId, runtime.client);
-      runtime.client.close();
+      this.retireRuntime(runtime, {
+        rememberIdleConfig: true,
+        unconfirmedFlush: "clear",
+        closeClient: true,
+      });
       void this.handlePostRuntimeClose(runtime.nativeId);
     };
 
