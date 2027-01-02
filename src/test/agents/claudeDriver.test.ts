@@ -10,6 +10,7 @@ import {
   isCrossOsClaudeMount,
   isForeignPidDomain,
 } from "../../agents/drivers/claudeDriver";
+import { openSafeRegularFile } from "../../agents/drivers/pathSafety";
 import type { SessionDelta, SessionStreamEvent } from "../../agents/types";
 
 async function writeClaudeSessionFile(
@@ -1058,6 +1059,610 @@ suite("ClaudeDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       } finally {
         driver.dispose();
       }
+    }
+  });
+
+  test("openSafeRegularFile mtimeMs matches fs.stat().mtimeMs for sub-millisecond timestamps", async () => {
+    const filePath = path.join(tmpDir, "mtime-precision.jsonl");
+    await fs.writeFile(filePath, '{"hello":"world"}\n', "utf8");
+    // Exercise several sub-millisecond timestamps where naive Number(mtimeNs)/1e6
+    // diverges from Node's Stats.mtimeMs due to 53-bit float rounding of ~1.7e18 ns.
+    for (const sec of [
+      1798898937.697852, 1798898937.123456, 1798898937.999744,
+    ]) {
+      await fs.utimes(filePath, sec, sec);
+      const nodeStat = await fs.stat(filePath);
+      const opened = await openSafeRegularFile(filePath, 1024);
+      try {
+        assert.strictEqual(
+          opened.mtimeMs,
+          nodeStat.mtimeMs,
+          `expected openSafeRegularFile mtimeMs to match fs.stat().mtimeMs for ${sec}`,
+        );
+      } finally {
+        await opened.fh.close();
+      }
+    }
+  });
+
+  test("main tail detects same-or-larger and equal-size/mtime inode replacements, preserves hooks across oversized recovery, and rotates tasks cleanly (D2)", async () => {
+    const sid = "33333333-3333-4333-8333-000000000d20";
+    const filePath = await writeClaudeSessionFile(
+      tmpDir,
+      "-workspace-inode-test",
+      sid,
+      [
+        {
+          type: "user",
+          sessionId: sid,
+          cwd: "/workspace/inode-test",
+          uuid: "u1",
+          timestamp: "2026-12-10T03:00:00.000Z",
+          message: { role: "user", content: "Original prompt" },
+        },
+        {
+          type: "assistant",
+          sessionId: sid,
+          uuid: "a1",
+          timestamp: "2026-12-10T03:00:01.000Z",
+          message: {
+            id: "msg_orig",
+            role: "assistant",
+            stop_reason: "tool_use",
+            content: [
+              { type: "text", text: "Original reply" },
+              {
+                type: "tool_use",
+                id: "call_main_bg_1",
+                name: "Bash",
+                input: { command: "sleep 60", run_in_background: true },
+              },
+            ],
+          },
+        },
+        {
+          type: "user",
+          sessionId: sid,
+          uuid: "u_tr_1",
+          timestamp: "2026-12-10T03:00:02.000Z",
+          toolUseResult: {
+            backgroundTaskId: "main-bg-1",
+            command: "sleep 60",
+          },
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "call_main_bg_1",
+                content: "started",
+              },
+            ],
+          },
+        },
+      ],
+    );
+
+    const streamed: SessionStreamEvent[] = [];
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      isAwayModeActive: () => true,
+      getHookSecretGeneration: () => 1,
+      fallbackPollMs: 60_000,
+      hookFollowUpPollDelayMs: 0,
+      tailerOptions: { maxUnreadBytes: 1200 },
+    });
+    driver.setOnTaskStateChanged((nativeId, snapshot) => {
+      if (nativeId === sid) {
+        streamed.push({ kind: "task_state", snapshot });
+      }
+    });
+    driver.startWatching(
+      () => undefined,
+      (nativeId, ev) => {
+        if (nativeId === sid) {
+          streamed.push(ev);
+        }
+      },
+    );
+
+    const ac = new AbortController();
+    let hookPromise: Promise<unknown> | undefined;
+    try {
+      driver.watchSession(sid);
+      const initial = await driver.getEvents(sid, 0);
+      assert.ok(
+        initial.some(
+          (e) => e.type === "assistant_text" && e.text === "Original reply",
+        ),
+        "expected initial transcript event",
+      );
+      const initialSnap = driver.getCachedTaskSnapshot(sid);
+      assert.ok(
+        initialSnap?.tasks.some((t) => t.id === "shell-main-bg-1"),
+        "expected initial cached main disk task",
+      );
+
+      // 1) Atomic rename replacement with a STRICTLY LARGER file (different inode)
+      //    must trigger `reset` and replay from seq 1 instead of reading a stale offset suffix.
+      const tmpReplace1 = `${filePath}.tmp1`;
+      const replacement1 = [
+        {
+          type: "user",
+          sessionId: sid,
+          cwd: "/workspace/inode-test",
+          uuid: "u-rep-1",
+          timestamp: "2026-12-10T03:01:00.000Z",
+          message: {
+            role: "user",
+            content:
+              "Replaced prompt with extra padding so new inode exceeds prior size and carries a task.",
+          },
+        },
+        {
+          type: "assistant",
+          sessionId: sid,
+          uuid: "a-rep-1",
+          timestamp: "2026-12-10T03:01:01.000Z",
+          message: {
+            id: "msg_rep_1",
+            role: "assistant",
+            stop_reason: "tool_use",
+            content: [
+              {
+                type: "text",
+                text: "Replaced reply after atomic rename with larger inode.",
+              },
+              {
+                type: "tool_use",
+                id: "call_main_bg_2",
+                name: "Bash",
+                input: { command: "sleep 90", run_in_background: true },
+              },
+            ],
+          },
+        },
+        {
+          type: "user",
+          sessionId: sid,
+          uuid: "u_tr_2",
+          timestamp: "2026-12-10T03:01:02.000Z",
+          toolUseResult: {
+            backgroundTaskId: "main-bg-2",
+            command: "sleep 90",
+          },
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "call_main_bg_2",
+                content: "started",
+              },
+            ],
+          },
+        },
+      ];
+      await fs.writeFile(
+        tmpReplace1,
+        replacement1.map((r) => JSON.stringify(r)).join("\n") + "\n",
+        "utf8",
+      );
+      await fs.rename(tmpReplace1, filePath);
+
+      const postReplace1 = await driver.getEvents(sid, 0);
+      assert.strictEqual(postReplace1[0]?.seq, 1);
+      assert.ok(
+        postReplace1.some(
+          (e) =>
+            e.type === "assistant_text" &&
+            e.text.includes("Replaced reply after atomic rename"),
+        ),
+        "expected replaced inode contents to be replayed from seq 1",
+      );
+      assert.strictEqual(
+        postReplace1.some(
+          (e) => e.type === "assistant_text" && e.text === "Original reply",
+        ),
+        false,
+        "old inode events must be cleared after atomic replacement",
+      );
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        1,
+        "expected reset event on larger-inode atomic replacement",
+      );
+
+      // 1b) Equal-size, equal-mtime atomic inode replacement must be detected by `runFallbackPoll`
+      //     (without relying on `fs.watch` or an explicit `getEvents()` poll).
+      const fixedSec = 1798898940;
+      await fs.utimes(filePath, fixedSec, fixedSec);
+      await driver.getEvents(sid, 0);
+      const preEqStat = await fs.stat(filePath, { bigint: true });
+      const eqContent = (await fs.readFile(filePath, "utf8")).replace(
+        "Replaced reply after atomic rename with larger inode.",
+        "Equal-sz reply after atomic rename with exact  bytes.",
+      );
+      assert.strictEqual(
+        BigInt(Buffer.byteLength(eqContent, "utf8")),
+        preEqStat.size,
+        "equal-size test fixture must preserve exact byte size",
+      );
+      const driverInternal = driver as unknown as {
+        dirWatchers: Map<string, { close(): void }>;
+        debounceTimers: Map<string, NodeJS.Timeout>;
+        runFallbackPoll(): Promise<void>;
+      };
+      for (const w of driverInternal.dirWatchers.values()) {
+        w.close();
+      }
+      driverInternal.dirWatchers.clear();
+      for (const t of driverInternal.debounceTimers.values()) {
+        clearTimeout(t);
+      }
+      driverInternal.debounceTimers.clear();
+      const tmpEq = `${filePath}.tmpeq`;
+      await fs.writeFile(tmpEq, eqContent, "utf8");
+      await fs.utimes(tmpEq, fixedSec, fixedSec);
+      await fs.rename(tmpEq, filePath);
+      const postEqStat = await fs.stat(filePath, { bigint: true });
+      assert.strictEqual(postEqStat.size, preEqStat.size);
+      assert.strictEqual(postEqStat.mtimeNs, preEqStat.mtimeNs);
+      assert.notStrictEqual(postEqStat.ino, preEqStat.ino);
+
+      const streamedBeforeEq = streamed.length;
+      await driverInternal.runFallbackPoll();
+      const eqStreamSlice = streamed.slice(streamedBeforeEq);
+      assert.ok(
+        eqStreamSlice.some((e) => e.kind === "reset"),
+        "runFallbackPoll itself must emit reset on equal-size/equal-mtime inode replacement",
+      );
+      assert.ok(
+        eqStreamSlice.some(
+          (e) =>
+            e.kind === "event" &&
+            e.event.type === "assistant_text" &&
+            e.event.text.includes("Equal-sz reply after atomic rename"),
+        ),
+        "runFallbackPoll itself must stream replaced events before any getEvents() call",
+      );
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        2,
+        "expected reset event on equal-size/equal-mtime atomic replacement",
+      );
+
+      const preOversizedSnap = driver.getCachedTaskSnapshot(sid);
+      assert.ok(
+        preOversizedSnap?.tasks.some((t) => t.id === "shell-main-bg-2"),
+        "expected cached main disk task before oversized replacement",
+      );
+      const preOversizedGen = preOversizedSnap!.generation;
+
+      // Register a pending external hook interaction before oversized replacement.
+      hookPromise = driver.handleExternalPermissionHook(
+        {
+          hook_event_name: "PermissionRequest",
+          session_id: sid,
+          cwd: "/workspace/inode-test",
+          tool_name: "Bash",
+          tool_input: { command: "echo stay-pending" },
+        },
+        1,
+        ac.signal,
+      );
+      for (
+        let i = 0;
+        i < 40 && driver.getPendingInteractions(sid).length === 0;
+        i++
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.strictEqual(
+        driver.getPendingInteractions(sid).length,
+        1,
+        "expected pending hook interaction before oversized replacement",
+      );
+
+      // 2) Atomic rename replacement with an OVERSIZED file (> maxUnreadBytes)
+      //    must invalidate obsolete cached events & task snapshot with a single `reset`
+      //    (reset before cleared task_state) and stay silent on repeated/subsequent oversized polls.
+      const eventsBeforeOversized = streamed.length;
+      const tmpReplace2 = `${filePath}.tmp2`;
+      await fs.writeFile(
+        tmpReplace2,
+        `${JSON.stringify({
+          type: "assistant",
+          sessionId: sid,
+          uuid: "a-huge",
+          timestamp: "2026-12-10T03:02:00.000Z",
+          message: {
+            id: "msg_huge",
+            role: "assistant",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text: "X".repeat(1600) }],
+          },
+        })}\n`,
+        "utf8",
+      );
+      await fs.rename(tmpReplace2, filePath);
+
+      const afterOversized = await driver.getEvents(sid, 0);
+      assert.deepStrictEqual(
+        afterOversized,
+        [],
+        "oversized inode replacement must clear obsolete main tail events",
+      );
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        3,
+        "expected a single reset on oversized inode replacement",
+      );
+      const afterOversizedSnap = driver.getCachedTaskSnapshot(sid);
+      assert.deepStrictEqual(
+        afterOversizedSnap?.tasks,
+        [],
+        "oversized replacement must clear cached main tasks",
+      );
+      assert.notStrictEqual(
+        afterOversizedSnap?.generation,
+        preOversizedGen,
+        "oversized replacement must rotate main task snapshot generation",
+      );
+      const oversizedSlice = streamed.slice(eventsBeforeOversized);
+      const resetIdx = oversizedSlice.findIndex((e) => e.kind === "reset");
+      const clearedSnapIdx = oversizedSlice.findIndex(
+        (e) =>
+          e.kind === "task_state" &&
+          e.snapshot.tasks.length === 0 &&
+          e.snapshot.generation !== preOversizedGen,
+      );
+      assert.ok(
+        resetIdx !== -1 && clearedSnapIdx > resetIdx,
+        "expected reset before cleared main task_state",
+      );
+      const invalidatedGen = afterOversizedSnap!.generation;
+
+      // Repeated poll over the same oversized inode AND replacement with another
+      // oversized inode must NOT emit another reset or rotate generation again.
+      assert.deepStrictEqual(await driver.getEvents(sid, 0), []);
+      const tmpReplace2b = `${filePath}.tmp2b`;
+      await fs.writeFile(
+        tmpReplace2b,
+        `${JSON.stringify({
+          type: "assistant",
+          sessionId: sid,
+          uuid: "a-huge-2",
+          timestamp: "2026-12-10T03:02:10.000Z",
+          message: {
+            id: "msg_huge_2",
+            role: "assistant",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text: "Y".repeat(1650) }],
+          },
+        })}\n`,
+        "utf8",
+      );
+      await fs.rename(tmpReplace2b, filePath);
+      assert.deepStrictEqual(await driver.getEvents(sid, 0), []);
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        3,
+        "repeated/subsequent oversized polls while invalidated must not re-emit reset",
+      );
+      assert.strictEqual(
+        driver.getCachedTaskSnapshot(sid)?.generation,
+        invalidatedGen,
+        "repeated oversized polls must keep task snapshot generation stable",
+      );
+
+      // 3) In-place rewrite back below maxUnreadBytes containing a historical
+      //    `turn_duration` must recover without emitting a duplicate reset AND
+      //    must rebase (NOT dismiss) the pending external hook prompt!
+      await fs.writeFile(
+        filePath,
+        [
+          {
+            type: "user",
+            sessionId: sid,
+            cwd: "/workspace/inode-test",
+            uuid: "u-rec",
+            timestamp: "2026-12-10T03:03:00.000Z",
+            message: { role: "user", content: "Recovered prompt" },
+          },
+          {
+            type: "assistant",
+            sessionId: sid,
+            uuid: "a-rec",
+            timestamp: "2026-12-10T03:03:01.000Z",
+            message: {
+              id: "msg_rec",
+              role: "assistant",
+              stop_reason: "end_turn",
+              content: [{ type: "text", text: "Recovered main transcript" }],
+            },
+          },
+          {
+            type: "system",
+            subtype: "turn_duration",
+            timestamp: "2026-12-10T03:03:02.000Z",
+            durationMs: 25,
+          },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join("\n") + "\n",
+        "utf8",
+      );
+      const recovered = await driver.getEvents(sid, 0);
+      assert.ok(
+        recovered.some(
+          (e) =>
+            e.type === "assistant_text" &&
+            e.text === "Recovered main transcript",
+        ),
+        "main tail must recover once file returns below maxUnreadBytes",
+      );
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        3,
+        "in-place recovery after oversized invalidation must not emit a duplicate reset",
+      );
+      assert.strictEqual(
+        driver.getCachedTaskSnapshot(sid)?.generation,
+        invalidatedGen,
+        "recovery after oversized invalidation must not rotate task generation again",
+      );
+      assert.strictEqual(
+        driver.getPendingInteractions(sid).length,
+        1,
+        "historical turn_duration in recovered transcript must NOT dismiss pending hook interaction",
+      );
+
+      // 4) Subsequent oversized replacement -> atomic-rename recovery (different inode)
+      //    must also recover without emitting a second reset or rotating the turn journal.
+      const tmpReplace3 = `${filePath}.tmp3`;
+      await fs.writeFile(
+        tmpReplace3,
+        `${JSON.stringify({
+          type: "assistant",
+          sessionId: sid,
+          uuid: "a-huge-3",
+          timestamp: "2026-12-10T03:04:00.000Z",
+          message: {
+            id: "msg_huge_3",
+            role: "assistant",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text: "Z".repeat(1600) }],
+          },
+        })}\n`,
+        "utf8",
+      );
+      await fs.rename(tmpReplace3, filePath);
+      assert.deepStrictEqual(await driver.getEvents(sid, 0), []);
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        4,
+        "expected reset on second oversized replacement",
+      );
+      const invalidatedJournalGen = driver.getTurnJournal(sid)?.generation;
+      assert.ok(
+        invalidatedJournalGen,
+        "expected turn journal generation after oversized invalidation",
+      );
+      const tmpRecoverAtomic = `${filePath}.tmpRec`;
+      await fs.writeFile(
+        tmpRecoverAtomic,
+        `${JSON.stringify({
+          type: "assistant",
+          sessionId: sid,
+          uuid: "a-rec-atomic",
+          timestamp: "2026-12-10T03:04:05.000Z",
+          message: {
+            id: "msg_rec_atomic",
+            role: "assistant",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text: "Atomic recovered transcript" }],
+          },
+        })}\n`,
+        "utf8",
+      );
+      await fs.rename(tmpRecoverAtomic, filePath);
+      const atomicRecovered = await driver.getEvents(sid, 0);
+      assert.ok(
+        atomicRecovered.some(
+          (e) =>
+            e.type === "assistant_text" &&
+            e.text === "Atomic recovered transcript",
+        ),
+        "expected atomic-rename recovery after oversized invalidation",
+      );
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        4,
+        "atomic-rename recovery after oversized invalidation must not emit a duplicate reset",
+      );
+      assert.strictEqual(
+        driver.getTurnJournal(sid)?.generation,
+        invalidatedJournalGen,
+        "atomic-rename recovery must preserve turn journal generation without silent rotation",
+      );
+
+      // 5) Oversized replacement -> 0-byte empty recovery -> live append with `turn_duration`
+      //    must NOT leave replay flags stuck: the fresh live `turn_duration` must resolve
+      //    the pending external hook interaction, and no duplicate reset should be emitted.
+      const tmpReplace4 = `${filePath}.tmp4`;
+      await fs.writeFile(
+        tmpReplace4,
+        `${JSON.stringify({
+          type: "assistant",
+          sessionId: sid,
+          uuid: "a-huge-4",
+          timestamp: "2026-12-10T03:05:00.000Z",
+          message: {
+            id: "msg_huge_4",
+            role: "assistant",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text: "W".repeat(1600) }],
+          },
+        })}\n`,
+        "utf8",
+      );
+      await fs.rename(tmpReplace4, filePath);
+      assert.deepStrictEqual(await driver.getEvents(sid, 0), []);
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        5,
+        "expected reset on third oversized replacement",
+      );
+      assert.strictEqual(
+        driver.getPendingInteractions(sid).length,
+        1,
+        "pending hook must survive oversized invalidation before empty recovery",
+      );
+
+      // Recover via a 0-byte empty file first, then append a live turn_duration.
+      const emptyJournalGen = driver.getTurnJournal(sid)?.generation;
+      await fs.writeFile(filePath, "", "utf8");
+      assert.deepStrictEqual(await driver.getEvents(sid, 0), []);
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        5,
+        "0-byte recovery after oversized invalidation must not emit a duplicate reset",
+      );
+      assert.strictEqual(
+        driver.getTurnJournal(sid)?.generation,
+        emptyJournalGen,
+        "0-byte recovery must preserve turn journal generation",
+      );
+
+      await fs.appendFile(
+        filePath,
+        `${JSON.stringify({
+          type: "system",
+          subtype: "turn_duration",
+          timestamp: "2026-12-10T03:05:05.000Z",
+          durationMs: 42,
+        })}\n`,
+        "utf8",
+      );
+      await driver.getEvents(sid, 0);
+      assert.strictEqual(
+        driver.getPendingInteractions(sid).length,
+        0,
+        "live turn_duration appended after 0-byte recovery must resolve pending hook interaction",
+      );
+      assert.strictEqual(
+        streamed.filter((e) => e.kind === "reset").length,
+        5,
+        "live append after 0-byte recovery must not emit a duplicate reset",
+      );
+    } finally {
+      ac.abort();
+      await hookPromise?.catch(() => undefined);
+      driver.unwatchSession(sid);
+      driver.dispose();
     }
   });
 });

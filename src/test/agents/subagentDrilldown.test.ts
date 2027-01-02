@@ -1532,6 +1532,360 @@ suite("Phase 3 Subagent Child Drill-Down & Show Subagents", () => {
           }
         });
       });
+
+      test("Claude child tail handles JsonlTailLimitError on oversized inode replacement, clears cached state with single reset, and recovers below limit (F2)", async () => {
+        await withTempDir("am-p3-claude-child-limit-", async (tmpDir) => {
+          const parentSid = "44444444-4444-4444-8444-444444444445";
+          const agentId = "a9b8c7d6e5f4";
+          const projectDir = path.join(tmpDir, "projects", "-workspace-limit");
+          const subDir = path.join(projectDir, parentSid, "subagents");
+          await fs.mkdir(subDir, { recursive: true });
+
+          const parentFile = path.join(projectDir, `${parentSid}.jsonl`);
+          await fs.writeFile(
+            parentFile,
+            jsonl(
+              {
+                type: "user",
+                sessionId: parentSid,
+                cwd: "/workspace/limit",
+                uuid: "p-u1",
+                timestamp: "2026-12-31T12:00:00.000Z",
+                message: { role: "user", content: "Run child task" },
+              },
+              {
+                type: "assistant",
+                sessionId: parentSid,
+                uuid: "p-a1",
+                timestamp: "2026-12-31T12:00:01.000Z",
+                message: {
+                  id: "msg_p1",
+                  role: "assistant",
+                  stop_reason: "tool_use",
+                  content: [
+                    {
+                      type: "tool_use",
+                      id: "toolu_child_limit",
+                      name: "Agent",
+                      input: { description: "Limit Audit" },
+                    },
+                  ],
+                },
+              },
+              {
+                type: "user",
+                sessionId: parentSid,
+                uuid: "p-tr1",
+                timestamp: "2026-12-31T12:00:02.000Z",
+                toolUseResult: {
+                  agentId,
+                  status: "async_launched",
+                },
+                message: {
+                  role: "user",
+                  content: [
+                    {
+                      type: "tool_result",
+                      tool_use_id: "toolu_child_limit",
+                      content: "Launched",
+                    },
+                  ],
+                },
+              },
+            ),
+            "utf8",
+          );
+
+          const childFile = path.join(subDir, `agent-${agentId}.jsonl`);
+          await fs.writeFile(
+            childFile,
+            jsonl(
+              {
+                type: "user",
+                isSidechain: true,
+                agentId,
+                sessionId: parentSid,
+                uuid: "c-u1",
+                timestamp: "2026-12-31T12:00:03.000Z",
+                message: { role: "user", content: "Audit limits" },
+              },
+              {
+                type: "assistant",
+                isSidechain: true,
+                agentId,
+                sessionId: parentSid,
+                uuid: "c-a1",
+                timestamp: "2026-12-31T12:00:04.000Z",
+                message: {
+                  id: "msg_c1",
+                  role: "assistant",
+                  stop_reason: "tool_use",
+                  content: [
+                    {
+                      type: "text",
+                      text: "Initial child analysis",
+                    },
+                    {
+                      type: "tool_use",
+                      id: "toolu_child_sh_1",
+                      name: "Bash",
+                      input: {
+                        command: "npm run watch",
+                        description: "Child watcher",
+                        run_in_background: true,
+                      },
+                    },
+                  ],
+                },
+              },
+              {
+                type: "user",
+                isSidechain: true,
+                agentId,
+                sessionId: parentSid,
+                uuid: "c-tr1",
+                timestamp: "2026-12-31T12:00:05.000Z",
+                toolUseResult: {
+                  backgroundTaskId: "child-bg-1",
+                  status: "running",
+                },
+                message: {
+                  role: "user",
+                  content: [
+                    {
+                      type: "tool_result",
+                      tool_use_id: "toolu_child_sh_1",
+                      content: "Started background shell",
+                    },
+                  ],
+                },
+              },
+            ),
+            "utf8",
+          );
+
+          const driver = new ClaudeDriver({
+            getClaudeHome: () => tmpDir,
+            checkCliAvailable: async () => true,
+            isPidAlive: () => false,
+            fallbackPollMs: 30,
+            tailerOptions: { maxUnreadBytes: 1200 },
+          });
+          try {
+            await driver.refreshTaskSnapshot(parentSid);
+            const streamed: SessionStreamEvent[] = [];
+            const unsub = await driver.subscribeTaskEvents(
+              parentSid,
+              `sub-${agentId}`,
+              (ev) => streamed.push(ev),
+            );
+            assert.ok(unsub);
+            try {
+              const initialEvents = await driver.getTaskEvents(
+                parentSid,
+                `sub-${agentId}`,
+              );
+              assert.ok(
+                initialEvents?.some(
+                  (e) =>
+                    e.type === "assistant_text" &&
+                    e.text === "Initial child analysis",
+                ),
+                "expected initial Claude child transcript event",
+              );
+              const initialSnap = driver.getCachedTaskChildSnapshot(
+                parentSid,
+                `sub-${agentId}`,
+              );
+              assert.ok(
+                initialSnap?.tasks.some((t) => t.id === "shell-child-bg-1"),
+                "expected initial cached Claude child background task",
+              );
+              const initialGen = initialSnap!.generation;
+
+              // Atomically replace child JSONL with an oversized inode (> maxUnreadBytes).
+              const tmpReplace = path.join(subDir, `agent-${agentId}.tmp`);
+              await fs.writeFile(
+                tmpReplace,
+                jsonl({
+                  type: "assistant",
+                  isSidechain: true,
+                  agentId,
+                  sessionId: parentSid,
+                  uuid: "c-huge",
+                  timestamp: "2026-12-31T12:01:00.000Z",
+                  message: {
+                    id: "msg_c_huge",
+                    role: "assistant",
+                    stop_reason: "end_turn",
+                    content: [{ type: "text", text: "H".repeat(1600) }],
+                  },
+                }),
+                "utf8",
+              );
+              await fs.rename(tmpReplace, childFile);
+
+              await waitFor(
+                () =>
+                  streamed.some((e) => e.kind === "reset") &&
+                  streamed.some(
+                    (e) =>
+                      e.kind === "task_state" &&
+                      e.snapshot.tasks.length === 0 &&
+                      e.snapshot.generation !== initialGen,
+                  ),
+              );
+              const resetIdx = streamed.findIndex((e) => e.kind === "reset");
+              const emptyStateIdx = streamed.findIndex(
+                (e) =>
+                  e.kind === "task_state" &&
+                  e.snapshot.tasks.length === 0 &&
+                  e.snapshot.generation !== initialGen,
+              );
+              assert.ok(
+                resetIdx !== -1 && emptyStateIdx > resetIdx,
+                "expected reset before cleared child task_state",
+              );
+              assert.deepEqual(
+                await driver.getTaskEvents(parentSid, `sub-${agentId}`),
+                [],
+                "oversized inode replacement must clear cached Claude child events",
+              );
+              assert.deepEqual(
+                driver.getCachedTaskChildSnapshot(parentSid, `sub-${agentId}`)
+                  ?.tasks,
+                [],
+                "oversized inode replacement must clear cached Claude child tasks",
+              );
+
+              const invalidatedGen = driver.getCachedTaskChildSnapshot(
+                parentSid,
+                `sub-${agentId}`,
+              )?.generation;
+              const invalidatedJournalGen = driver.getTaskTurnJournal(
+                parentSid,
+                `sub-${agentId}`,
+              )?.generation;
+              assert.ok(
+                invalidatedGen && invalidatedGen !== initialGen,
+                "expected rotated child task generation after oversized replacement",
+              );
+              assert.ok(
+                invalidatedJournalGen,
+                "expected child turn journal generation after oversized invalidation",
+              );
+
+              // Repeated failed polls (same oversized inode + replacement with another
+              // oversized inode) must NOT emit duplicate resets or rotate generation again.
+              assert.deepEqual(
+                await driver.getTaskEvents(parentSid, `sub-${agentId}`),
+                [],
+              );
+              const tmpReplace2 = path.join(subDir, `agent-${agentId}.tmp2`);
+              await fs.writeFile(
+                tmpReplace2,
+                jsonl({
+                  type: "assistant",
+                  isSidechain: true,
+                  agentId,
+                  sessionId: parentSid,
+                  uuid: "c-huge-2",
+                  timestamp: "2026-12-31T12:01:30.000Z",
+                  message: {
+                    id: "msg_c_huge_2",
+                    role: "assistant",
+                    stop_reason: "end_turn",
+                    content: [{ type: "text", text: "J".repeat(1650) }],
+                  },
+                }),
+                "utf8",
+              );
+              await fs.rename(tmpReplace2, childFile);
+              assert.deepEqual(
+                await driver.getTaskEvents(parentSid, `sub-${agentId}`),
+                [],
+              );
+              assert.equal(
+                streamed.filter((e) => e.kind === "reset").length,
+                1,
+                "repeated/subsequent oversized polls must emit only a single reset",
+              );
+              assert.equal(
+                driver.getCachedTaskChildSnapshot(parentSid, `sub-${agentId}`)
+                  ?.generation,
+                invalidatedGen,
+                "repeated oversized polls must keep child task generation stable",
+              );
+
+              // Atomic rename back below maxUnreadBytes -> child stream recovers cleanly
+              // without emitting a duplicate reset or rotating generation/journal again.
+              const tmpRecover = path.join(subDir, `agent-${agentId}.rec`);
+              await fs.writeFile(
+                tmpRecover,
+                jsonl({
+                  type: "assistant",
+                  isSidechain: true,
+                  agentId,
+                  sessionId: parentSid,
+                  uuid: "c-recovered",
+                  timestamp: "2026-12-31T12:02:00.000Z",
+                  message: {
+                    id: "msg_c_rec",
+                    role: "assistant",
+                    stop_reason: "end_turn",
+                    content: [
+                      { type: "text", text: "Claude child recovered cleanly" },
+                    ],
+                  },
+                }),
+                "utf8",
+              );
+              await fs.rename(tmpRecover, childFile);
+              await waitFor(() =>
+                streamed.some(
+                  (e) =>
+                    e.kind === "event" &&
+                    e.event.type === "assistant_text" &&
+                    e.event.text === "Claude child recovered cleanly",
+                ),
+              );
+              const recovered = await driver.getTaskEvents(
+                parentSid,
+                `sub-${agentId}`,
+              );
+              assert.ok(
+                recovered?.some(
+                  (e) =>
+                    e.type === "assistant_text" &&
+                    e.text === "Claude child recovered cleanly",
+                ),
+                "Claude child events must recover once file returns below maxUnreadBytes",
+              );
+              assert.equal(
+                streamed.filter((e) => e.kind === "reset").length,
+                1,
+                "atomic-rename recovery after oversized invalidation must not emit a duplicate reset",
+              );
+              assert.equal(
+                driver.getCachedTaskChildSnapshot(parentSid, `sub-${agentId}`)
+                  ?.generation,
+                invalidatedGen,
+                "atomic-rename recovery must not rotate child task generation again",
+              );
+              assert.equal(
+                driver.getTaskTurnJournal(parentSid, `sub-${agentId}`)
+                  ?.generation,
+                invalidatedJournalGen,
+                "atomic-rename recovery must preserve child turn journal generation",
+              );
+            } finally {
+              unsub();
+            }
+          } finally {
+            driver.dispose();
+          }
+        });
+      });
     },
   );
 

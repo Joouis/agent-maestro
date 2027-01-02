@@ -113,6 +113,7 @@ import {
   SAFE_NATIVE_ID_PATTERN,
   type SerializedCwdIdentity,
   assertSafeDescendantDir,
+  bigintNsToMs,
   checkExactCaseEntry,
   deriveForkTitle,
   isCrossOsStorageHome,
@@ -445,6 +446,7 @@ export interface ClaudeDriverOptions {
 interface IndexedFile {
   lastMessageId?: string;
   filePath: string;
+  fileId?: { dev: bigint; ino: bigint };
   nativeId: string;
   mtimeMs: number;
   size: number;
@@ -465,6 +467,7 @@ interface CachedProjectDir {
 
 interface ActiveTailState {
   filePath: string;
+  fileId?: { dev: bigint; ino: bigint };
   nativeId: string;
   tailer: JsonlTailer;
   normalizer: ClaudeTranscriptNormalizer;
@@ -476,6 +479,10 @@ interface ActiveTailState {
   lastSize: number;
   /** True after at least one `readNewLines()` succeeded (guards against overwriting indexed metadata with an empty placeholder). */
   initialized: boolean;
+  /** True after an oversized-replacement invalidation already reset/emitted `reset`; cleared on the next successful read (including 0-byte recovery) so live appends after empty recovery are never misclassified as historical replay. */
+  pendingResetReplay?: boolean;
+  /** True while the tail holds no events/tasks after an invalidation reset; prevents duplicate `reset` emissions or silent journal rotations if the empty file is replaced again before any lines arrive. */
+  invalidatedEmpty?: boolean;
   reading: Promise<boolean> | null;
   pendingRead: boolean;
   pendingEmit: boolean;
@@ -543,6 +550,13 @@ interface ClaudeRuntimeState {
    * lines are ignored while Turn 1 and post-disconnect appends are reconciled.
    */
   diskReadFloorOffset: number;
+  /**
+   * Set when an oversized-replacement invalidation reset `diskReadFloorOffset`
+   * to 0; preserved on the runtime across `stopWatching()` tail teardown so the
+   * next successful replay (including a 0-byte file) re-establishes the floor
+   * without importing history as live background activity.
+   */
+  pendingDiskFloorReset?: boolean;
   /** Monotonic turn epoch on this runtime (incremented when a new human or autonomous turn starts) so authoritative `background_tasks_changed` snapshots only supersede disk `turn_duration` within the same turn epoch. */
   turnEpoch: number;
   /** Turn epoch of the most recent authoritative `system/background_tasks_changed` snapshot. */
@@ -601,13 +615,15 @@ interface ClaudeChildTaskTail {
   agentId: string;
   taskId: string;
   filePath?: string;
-  fileId?: { dev: bigint | number; ino: bigint | number };
+  fileId?: { dev: bigint; ino: bigint };
   tailer?: JsonlTailer;
   normalizer: ClaudeTranscriptNormalizer;
   journal: TurnJournal;
   events: UnifiedEvent[];
   lastMtimeMs: number;
   lastSize: number;
+  /** True while the child tail holds no events/tasks after an invalidation or path-switch reset; cleared once lines are read so empty-file transitions never emit duplicate resets or silently rotate the journal. */
+  invalidatedEmpty?: boolean;
   polling?: Promise<void>;
   initHolders: number;
   listeners: Set<(event: SessionStreamEvent) => void>;
@@ -2536,7 +2552,7 @@ function nativeIdFromFilename(filePath: string): string {
  */
 async function scanClaudeSessionMetadata(
   filePath: string,
-  stat: fs.Stats,
+  stat: { size: number; mtimeMs: number; birthtimeMs: number },
 ): Promise<ScannedClaudeMetadata> {
   const fallbackIso = new Date(stat.birthtimeMs || stat.mtimeMs).toISOString();
   const meta: ScannedClaudeMetadata = {
@@ -6277,6 +6293,29 @@ export class ClaudeDriver implements AgentDriver {
         return;
       }
       const shouldEmit = emitToListeners || tail.listeners.size > 0;
+      const clearChildTaskProjection = () => {
+        if (tail.taskProjection.getCached(tail.key) === undefined) {
+          return;
+        }
+        const { snapshot, changed } = tail.taskProjection.publish(tail.key, {
+          sessionId: makeSessionId(
+            "claude",
+            `${tail.parentNativeId}:${tail.agentId}`,
+          ),
+          tasks: [],
+          rotateGeneration: true,
+          emit: false,
+        });
+        if (changed && shouldEmit) {
+          for (const listener of Array.from(tail.listeners)) {
+            try {
+              listener({ kind: "task_state", snapshot });
+            } catch {
+              // Ignore listener errors.
+            }
+          }
+        }
+      };
       const resetChildTailState = (emitReset: boolean) => {
         tail.normalizer = new ClaudeTranscriptNormalizer(
           tail.agentId,
@@ -6305,20 +6344,37 @@ export class ClaudeDriver implements AgentDriver {
       };
       let switchedPath = false;
       if (!tail.tailer || tail.filePath !== resolvedPath) {
-        const hadEvents = tail.events.length > 0;
+        const hadPriorState =
+          tail.events.length > 0 ||
+          tail.taskProjection.getCached(tail.key) !== undefined;
+        const shouldEmitPathReset = hadPriorState && !tail.invalidatedEmpty;
         tail.filePath = resolvedPath;
         tail.fileId = undefined;
         tail.tailer = new JsonlTailer(resolvedPath, this.tailerOptions);
         tail.lastMtimeMs = 0;
         tail.lastSize = 0;
-        switchedPath = hadEvents;
-        resetChildTailState(hadEvents);
+        switchedPath = hadPriorState;
+        if (!tail.invalidatedEmpty) {
+          resetChildTailState(shouldEmitPathReset);
+        }
+        if (shouldEmitPathReset) {
+          clearChildTaskProjection();
+          tail.invalidatedEmpty = true;
+        }
       }
+      let openedInfo:
+        { dev: bigint; ino: bigint; size: number; mtimeMs: number } | undefined;
       const safeOpenFile = async (filePath: string) => {
         const opened = await openSafeRegularFile(
           filePath,
           Number.MAX_SAFE_INTEGER,
         );
+        openedInfo = {
+          dev: opened.dev,
+          ino: opened.ino,
+          size: opened.size,
+          mtimeMs: opened.mtimeMs,
+        };
         return {
           fh: opened.fh,
           size: opened.size,
@@ -6327,6 +6383,7 @@ export class ClaudeDriver implements AgentDriver {
           ino: opened.ino,
         };
       };
+      const prevOffset = tail.tailer.offset;
       let result;
       try {
         result = await tail.tailer.readNewLines({
@@ -6348,6 +6405,32 @@ export class ClaudeDriver implements AgentDriver {
               error,
             );
           }
+          const isCurrentTail = this.childTaskTails.get(tail.key) === tail;
+          const fileReplacedOrShrank =
+            openedInfo !== undefined &&
+            ((tail.fileId !== undefined &&
+              (openedInfo.dev !== tail.fileId.dev ||
+                openedInfo.ino !== tail.fileId.ino)) ||
+              openedInfo.size < prevOffset);
+          if (isCurrentTail && (fileReplacedOrShrank || switchedPath)) {
+            // The previous file was replaced, truncated, or switched to a new
+            // path before growing past `maxUnreadBytes`; invalidate obsolete
+            // cached state and record the new file identity so repeated failed
+            // polls do not re-emit `reset`.
+            tail.tailer.reset();
+            if (openedInfo) {
+              tail.fileId = { dev: openedInfo.dev, ino: openedInfo.ino };
+              tail.lastSize = openedInfo.size;
+              if (openedInfo.mtimeMs > 0) {
+                tail.lastMtimeMs = openedInfo.mtimeMs;
+              }
+            }
+            if (!switchedPath && !tail.invalidatedEmpty) {
+              resetChildTailState(true);
+              clearChildTaskProjection();
+              tail.invalidatedEmpty = true;
+            }
+          }
         } else {
           logger.debug(
             `Failed to tail Claude child transcript ${resolvedPath}:`,
@@ -6360,12 +6443,14 @@ export class ClaudeDriver implements AgentDriver {
       const currentFileId =
         result.devBigInt !== undefined && result.inoBigInt !== undefined
           ? { dev: result.devBigInt, ino: result.inoBigInt }
-          : result.dev !== undefined && result.ino !== undefined
-            ? { dev: result.dev, ino: result.ino }
-            : undefined;
+          : undefined;
+      const alreadyInvalidated = Boolean(tail.invalidatedEmpty);
       const didReset = result.truncated;
-      if (didReset) {
+      if (didReset && !alreadyInvalidated) {
         resetChildTailState(!switchedPath);
+      }
+      if (openedInfo !== undefined && result.lines.length > 0) {
+        tail.invalidatedEmpty = false;
       }
       for (const line of result.lines) {
         const produced = tail.normalizer.feedLine(line);
@@ -6400,7 +6485,7 @@ export class ClaudeDriver implements AgentDriver {
               `${tail.parentNativeId}:${tail.agentId}`,
             ),
             tasks: childTasks,
-            rotateGeneration: didReset || switchedPath,
+            rotateGeneration: (didReset || switchedPath) && !alreadyInvalidated,
             emit: false,
           });
           if (changed && shouldEmit) {
@@ -12294,9 +12379,9 @@ export class ClaudeDriver implements AgentDriver {
       return undefined;
     }
 
-    let stat: fs.Stats;
+    let statBig: fs.BigIntStats;
     try {
-      stat = await fsPromises.stat(filePath);
+      statBig = await fsPromises.stat(filePath, { bigint: true });
     } catch {
       const existing = this.metaCache.get(filePath);
       if (existing) {
@@ -12308,7 +12393,12 @@ export class ClaudeDriver implements AgentDriver {
       return undefined;
     }
 
-    if (stat.size === 0) {
+    const statSize = Number(statBig.size);
+    const statMtimeMs = bigintNsToMs(statBig.mtimeNs);
+    const statBirthtimeMs = bigintNsToMs(statBig.birthtimeNs);
+    const statFileId = { dev: statBig.dev, ino: statBig.ino };
+
+    if (statSize === 0) {
       const existing = this.metaCache.get(filePath);
       if (existing) {
         this.metaCache.delete(filePath);
@@ -12320,16 +12410,25 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     const cached = this.metaCache.get(filePath);
+    const sameFileId =
+      cached?.fileId === undefined ||
+      (cached.fileId.dev === statFileId.dev &&
+        cached.fileId.ino === statFileId.ino);
     if (
       cached &&
-      cached.mtimeMs === stat.mtimeMs &&
-      cached.size === stat.size
+      cached.mtimeMs === statMtimeMs &&
+      cached.size === statSize &&
+      sameFileId
     ) {
       return cached;
     }
 
     try {
-      const meta = await scanClaudeSessionMetadata(filePath, stat);
+      const meta = await scanClaudeSessionMetadata(filePath, {
+        size: statSize,
+        mtimeMs: statMtimeMs,
+        birthtimeMs: statBirthtimeMs,
+      });
       if ((this.lastDeletedEpoch.get(meta.nativeId) ?? 0) > startDeleteEpoch) {
         return undefined;
       }
@@ -12349,14 +12448,15 @@ export class ClaudeDriver implements AgentDriver {
         ...(meta.config ? { config: meta.config } : {}),
         ...(meta.forkedFrom ? { forkedFrom: meta.forkedFrom } : {}),
         createdAt: meta.createdAt,
-        updatedAt: new Date(stat.mtimeMs).toISOString(),
+        updatedAt: new Date(statMtimeMs).toISOString(),
       };
       const indexed: IndexedFile = {
         filePath,
+        fileId: statFileId,
         lastMessageId: meta.lastMessageId,
         nativeId: meta.nativeId,
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
+        mtimeMs: statMtimeMs,
+        size: statSize,
         lastTurnSignal: meta.lastTurnSignal,
         ...(meta.forkedFrom ? { forkedFrom: meta.forkedFrom } : {}),
         ...(meta.forkSafeMode ? { forkSafeMode: meta.forkSafeMode } : {}),
@@ -12728,9 +12828,34 @@ export class ClaudeDriver implements AgentDriver {
         }
 
         const prevOffset = state.tailer.offset;
+        let openedInfo:
+          | { dev: bigint; ino: bigint; size: number; mtimeMs: number }
+          | undefined;
+        const safeOpenFile = async (filePath: string) => {
+          const opened = await openSafeRegularFile(
+            filePath,
+            Number.MAX_SAFE_INTEGER,
+          );
+          openedInfo = {
+            dev: opened.dev,
+            ino: opened.ino,
+            size: opened.size,
+            mtimeMs: opened.mtimeMs,
+          };
+          return {
+            fh: opened.fh,
+            size: opened.size,
+            mtimeMs: opened.mtimeMs,
+            dev: opened.dev,
+            ino: opened.ino,
+          };
+        };
         let result;
         try {
-          result = await state.tailer.readNewLines();
+          result = await state.tailer.readNewLines({
+            openFile: safeOpenFile,
+            expectedFileId: state.fileId,
+          });
           this.loggedTailErrors.delete(state.nativeId);
         } catch (error) {
           if (error instanceof JsonlTailLimitError) {
@@ -12745,6 +12870,65 @@ export class ClaudeDriver implements AgentDriver {
                 `Failed to tail Claude session ${state.filePath}:`,
                 error,
               );
+            }
+            const fileReplacedOrShrank =
+              openedInfo !== undefined &&
+              ((state.fileId !== undefined &&
+                (openedInfo.dev !== state.fileId.dev ||
+                  openedInfo.ino !== state.fileId.ino)) ||
+                openedInfo.size < prevOffset);
+            if (
+              this.activeTails.get(state.nativeId) === state &&
+              fileReplacedOrShrank &&
+              openedInfo
+            ) {
+              state.tailer.reset();
+              state.fileId = { dev: openedInfo.dev, ino: openedInfo.ino };
+              state.lastSize = openedInfo.size;
+              if (openedInfo.mtimeMs > 0) {
+                state.lastMtimeMs = openedInfo.mtimeMs;
+              }
+              if (!state.invalidatedEmpty) {
+                const emitBatch = shouldEmit || state.pendingEmit;
+                const shouldEmitReset =
+                  emitBatch || this.viewedNativeIds.has(state.nativeId);
+                const nowIso = new Date(this.now()).toISOString();
+                state.normalizer = new ClaudeTranscriptNormalizer(
+                  state.nativeId,
+                  nowIso,
+                );
+                state.events = [];
+                state.journal = this.attachJournal(state.nativeId);
+                state.lastTurnSignal = undefined;
+                state.initialized = false;
+                state.pendingResetReplay = true;
+                state.invalidatedEmpty = true;
+                state.session = state.normalizer.buildSession(
+                  state.lastMtimeMs,
+                  this.now(),
+                );
+                this.metaCache.delete(state.filePath);
+                const liveRuntime = this.runtimes.get(state.nativeId);
+                if (liveRuntime) {
+                  liveRuntime.diskReadFloorOffset = 0;
+                  liveRuntime.pendingDiskFloorReset = true;
+                  liveRuntime.diskTurnOpenersObserved = 0;
+                  liveRuntime.diskTurnOpenersAtLastUnstampedBgSnapshot =
+                    undefined;
+                  liveRuntime.unstampedBgSnapshotTurnEpoch = undefined;
+                  liveRuntime.unstampedBgSnapshotDiskTimestampFloorMs =
+                    undefined;
+                  liveRuntime.lastObservedDiskTurnDurationMs = undefined;
+                }
+                this.checkHookResolvedElsewhere(state, [], true);
+                if (shouldEmitReset) {
+                  this.onEventCb?.(state.nativeId, { kind: "reset" });
+                }
+                this.publishTaskSnapshot(state.nativeId, {
+                  emit: shouldEmitReset,
+                  rotateGeneration: true,
+                });
+              }
             }
           } else {
             logger.debug(
@@ -12761,12 +12945,31 @@ export class ClaudeDriver implements AgentDriver {
           return false;
         }
 
+        const currentFileId =
+          result.devBigInt !== undefined && result.inoBigInt !== undefined
+            ? { dev: result.devBigInt, ino: result.inoBigInt }
+            : undefined;
+        if (currentFileId) {
+          state.fileId = currentFileId;
+        }
+
         // If an emitting poll arrived while `readNewLines()` was in flight,
         // emit this batch too so lines already consumed by the non-emitting
         // read are never silently dropped before the queued iteration runs.
-        const emitBatch = shouldEmit || state.pendingEmit;
+        const liveRuntime = this.runtimes.get(state.nativeId);
+        const alreadyInvalidated = Boolean(state.invalidatedEmpty);
+        const completingResetReplay = Boolean(state.pendingResetReplay);
+        const emitBatch =
+          shouldEmit ||
+          state.pendingEmit ||
+          ((alreadyInvalidated || completingResetReplay) &&
+            this.viewedNativeIds.has(state.nativeId));
+        const isRebuild = result.truncated || completingResetReplay;
+        const isRuntimeFloorRebuild =
+          isRebuild || Boolean(liveRuntime?.pendingDiskFloorReset);
+        const shouldEmitReset = result.truncated && !alreadyInvalidated;
 
-        if (result.truncated) {
+        if (shouldEmitReset) {
           const nowIso = new Date(this.now()).toISOString();
           state.normalizer = new ClaudeTranscriptNormalizer(
             state.nativeId,
@@ -12780,18 +12983,30 @@ export class ClaudeDriver implements AgentDriver {
             this.onEventCb?.(state.nativeId, { kind: "reset" });
           }
         }
+        if (openedInfo !== undefined) {
+          // A successful read of the recovered file (including a 0-byte file)
+          // completes the replay phase so subsequent live appends are evaluated
+          // normally for hook resolution and background-agent counts. Keep
+          // `invalidatedEmpty` set until at least one line is read so repeated
+          // empty-file swaps still avoid duplicate resets and journal rotations.
+          if (result.lines.length > 0 || !state.tailer.hasPartialLine) {
+            state.pendingResetReplay = false;
+          }
+          if (result.lines.length > 0) {
+            state.invalidatedEmpty = false;
+          }
+        }
 
         const newEvents: UnifiedEvent[] = [];
-        const liveRuntime = this.runtimes.get(state.nativeId);
         const floor = liveRuntime?.diskReadFloorOffset ?? 0;
         const grewPastFloor =
           Boolean(liveRuntime) &&
-          !result.truncated &&
+          !isRuntimeFloorRebuild &&
           state.tailer.offset > floor;
         // Track exact byte position across `result.lines` when a tail was
         // rebuilt from byte 0 (e.g. after `stopWatching()`) so only lines past
         // `liveRuntime.diskReadFloorOffset` contribute live `pendingBackgroundAgentCount`.
-        let approxBytePos = result.truncated ? 0 : prevOffset;
+        let approxBytePos = isRuntimeFloorRebuild ? 0 : prevOffset;
         const diskEvidence: ClaudeRuntimeDiskEvidence = { shellLogPaths: [] };
         for (let i = 0; i < result.lines.length; i++) {
           const line = result.lines[i];
@@ -12835,8 +13050,14 @@ export class ClaudeDriver implements AgentDriver {
           approxBytePos = lineEndPos;
         }
         if (liveRuntime) {
-          if (result.truncated) {
+          if (isRuntimeFloorRebuild) {
             liveRuntime.diskReadFloorOffset = state.tailer.offset;
+            if (
+              openedInfo !== undefined &&
+              (result.lines.length > 0 || !state.tailer.hasPartialLine)
+            ) {
+              liveRuntime.pendingDiskFloorReset = false;
+            }
             liveRuntime.diskTurnOpenersObserved = 0;
             liveRuntime.diskTurnOpenersAtLastUnstampedBgSnapshot = undefined;
             liveRuntime.unstampedBgSnapshotTurnEpoch = undefined;
@@ -13059,6 +13280,7 @@ export class ClaudeDriver implements AgentDriver {
         const forkMeta = state.normalizer.forkMetadata;
         this.metaCache.set(state.filePath, {
           filePath: state.filePath,
+          ...(state.fileId ? { fileId: state.fileId } : {}),
           lastMessageId: state.normalizer.lastMessageId,
           nativeId: nextSession.nativeId,
           mtimeMs: state.lastMtimeMs,
@@ -13088,7 +13310,7 @@ export class ClaudeDriver implements AgentDriver {
 
         // Always evaluate hook local-resolution progression (outside `if (emitBatch)`)
         // so non-viewed hook-only tails still auto-clear locally answered prompts.
-        this.checkHookResolvedElsewhere(state, newEvents, result.truncated);
+        this.checkHookResolvedElsewhere(state, newEvents, isRebuild);
 
         if (emitBatch) {
           for (const ev of newEvents) {
@@ -13096,12 +13318,12 @@ export class ClaudeDriver implements AgentDriver {
           }
           this.publishTaskSnapshot(state.nativeId, {
             emit: true,
-            rotateGeneration: result.truncated,
+            rotateGeneration: shouldEmitReset,
           });
         } else {
           this.publishTaskSnapshot(state.nativeId, {
             emit: false,
-            rotateGeneration: result.truncated,
+            rotateGeneration: shouldEmitReset,
           });
         }
         state.journal.reconcile(
@@ -13111,7 +13333,7 @@ export class ClaudeDriver implements AgentDriver {
         );
         if (
           newEvents.length > 0 ||
-          result.truncated ||
+          isRebuild ||
           prevSession.updatedAt !== nextSession.updatedAt ||
           prevSession.title !== nextSession.title ||
           prevSession.config?.model !== nextSession.config?.model ||
@@ -13343,10 +13565,16 @@ export class ClaudeDriver implements AgentDriver {
         const active = this.activeTails.get(nativeId);
         if (active) {
           try {
-            const st = await fsPromises.stat(active.filePath);
+            const st = await fsPromises.stat(active.filePath, { bigint: true });
+            const stMtimeMs = bigintNsToMs(st.mtimeNs);
+            const stSize = Number(st.size);
+            const fileIdChanged =
+              active.fileId !== undefined &&
+              (st.dev !== active.fileId.dev || st.ino !== active.fileId.ino);
             if (
-              st.mtimeMs !== active.lastMtimeMs ||
-              st.size !== active.lastSize
+              stMtimeMs !== active.lastMtimeMs ||
+              stSize !== active.lastSize ||
+              fileIdChanged
             ) {
               await this.pollActiveTail(
                 active,
@@ -13391,10 +13619,17 @@ export class ClaudeDriver implements AgentDriver {
         }
 
         const active = this.activeTails.get(indexed.nativeId);
+        const activeFileIdChanged =
+          active !== undefined &&
+          active.fileId !== undefined &&
+          indexed.fileId !== undefined &&
+          (indexed.fileId.dev !== active.fileId.dev ||
+            indexed.fileId.ino !== active.fileId.ino);
         if (
           active &&
           (indexed.mtimeMs !== active.lastMtimeMs ||
-            indexed.size !== active.lastSize)
+            indexed.size !== active.lastSize ||
+            activeFileIdChanged)
         ) {
           await this.pollActiveTail(
             active,
@@ -13409,10 +13644,17 @@ export class ClaudeDriver implements AgentDriver {
           indexed.mtimeMs,
           owners.get(indexed.nativeId),
         );
+        const prevFileIdChanged =
+          prev !== undefined &&
+          prev.fileId !== undefined &&
+          indexed.fileId !== undefined &&
+          (prev.fileId.dev !== indexed.fileId.dev ||
+            prev.fileId.ino !== indexed.fileId.ino);
         if (
           !prev ||
           prev.mtimeMs !== indexed.mtimeMs ||
           prev.size !== indexed.size ||
+          prevFileIdChanged ||
           this.hasEmittedStateChanged(indexed.nativeId, decorated)
         ) {
           this.recordEmittedState(indexed.nativeId, decorated);
