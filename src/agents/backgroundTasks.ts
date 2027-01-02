@@ -7,6 +7,7 @@ import {
 } from "./drivers/pathSafety";
 import {
   type AgentCapabilities,
+  MAX_TASK_IDENTIFIER_LENGTH,
   SAFE_TASK_ID_PATTERN,
   type SessionActivitySummary,
   type SessionTask,
@@ -14,8 +15,6 @@ import {
   type SessionTaskSnapshot,
   type SessionTaskUsage,
   type TaskOutputResult,
-  type UnifiedEvent,
-  type UnifiedSession,
 } from "./types";
 
 /** Maximum child subagent rows returned by `GET /api/v1/sessions?includeSubagents=1` (separate from parent `limit`). */
@@ -37,54 +36,6 @@ export const READ_ONLY_SUBAGENT_CAPABILITIES: Readonly<AgentCapabilities> =
     createSession: false,
     deleteSession: false,
   });
-
-/**
- * True when a session is a confirmed subagent (including orphaned native
- * subagents without a resolved `lineage.parentSessionId`), which must stay
- * strictly read-only across all mutation paths and excluded from sidebar pins
- * and unread-result tracking.
- */
-export function isConfirmedSubagentSession(
-  session: Pick<UnifiedSession, "lineage" | "source"> | undefined,
-): boolean {
-  if (!session) {
-    return false;
-  }
-  return (
-    session.lineage?.relation === "subagent" || session.source === "subagent"
-  );
-}
-
-/**
- * Identifies transcript events that open a visible conversation turn.
- * Passive `agent_notice` events (`opensTurn !== true`) are turn-neutral;
- * autonomous follow-up notices (`opensTurn === true`) open a turn so windowing,
- * TurnJournal slicing, TurnPresentation grouping, and TurnChanges attribute
- * autonomous replies cleanly without polluting human-prompt indexing (`promptIndex`).
- */
-export type TurnOpenerEvent = Extract<
-  UnifiedEvent,
-  { type: "user_message" | "agent_notice" }
->;
-
-export function isTurnOpener<
-  T extends Pick<UnifiedEvent, "type"> & { opensTurn?: boolean },
->(event: T): event is Extract<T, { type: "user_message" | "agent_notice" }> {
-  return (
-    event.type === "user_message" ||
-    (event.type === "agent_notice" && event.opensTurn === true)
-  );
-}
-
-/**
- * True when an event is a passive `agent_notice` (completion or status notice
- * that did NOT wake the session into an autonomous follow-up turn).
- */
-export function isPassiveAgentNotice<
-  T extends Pick<UnifiedEvent, "type"> & { opensTurn?: boolean },
->(event: T): event is Extract<T, { type: "agent_notice" }> {
-  return event.type === "agent_notice" && event.opensTurn !== true;
-}
 
 /**
  * Default inactivity ceiling (30 minutes) for drivers without a live
@@ -897,11 +848,23 @@ function defaultLabelForTaskKind(kind: SessionTask["kind"]): string {
   }
 }
 
+function normalizeTaskIdentifier(raw: string | undefined): string | undefined {
+  if (
+    typeof raw !== "string" ||
+    raw.length === 0 ||
+    raw.length > MAX_TASK_IDENTIFIER_LENGTH
+  ) {
+    return undefined;
+  }
+  return raw;
+}
+
 function normalizeTaskForSnapshot(task: SessionTask): SessionTask {
   const id = SAFE_TASK_ID_PATTERN.test(task.id)
     ? task.id
     : sanitizeTaskId(task.kind, task.id || task.nativeTaskId || "item");
-  const nativeTaskId = truncateTaskSingleLine(task.nativeTaskId, 256) || id;
+  const nativeTaskId =
+    truncateTaskSingleLine(task.nativeTaskId, MAX_TASK_IDENTIFIER_LENGTH) || id;
   const label =
     truncateTaskSingleLine(task.label, MAX_TASK_LABEL_LENGTH) ||
     defaultLabelForTaskKind(task.kind);
@@ -915,28 +878,42 @@ function normalizeTaskForSnapshot(task: SessionTask): SessionTask {
     task.state === "running" && task.stateEvidence !== "runtime"
       ? "unknown"
       : task.state;
+  const originCallId = normalizeTaskIdentifier(task.originCallId);
+  const childSessionId = normalizeTaskIdentifier(task.childSessionId);
+  const activeChildTurnId = normalizeTaskIdentifier(task.activeChildTurnId);
   const pendingIds = task.pendingInteractionIds
     ? Array.from(
         new Set(
           task.pendingInteractionIds.filter(
-            (v) => typeof v === "string" && v.length > 0,
+            (v) =>
+              typeof v === "string" &&
+              v.length > 0 &&
+              v.length <= MAX_TASK_IDENTIFIER_LENGTH,
           ),
         ),
       )
     : [];
   let usage: SessionTaskUsage | undefined;
   if (task.usage) {
-    const toolCalls =
+    const rawToolCalls =
       typeof task.usage.toolCalls === "number" &&
       Number.isFinite(task.usage.toolCalls) &&
       task.usage.toolCalls >= 0
         ? Math.floor(task.usage.toolCalls)
         : undefined;
-    const tokens =
+    const toolCalls =
+      rawToolCalls !== undefined && Number.isSafeInteger(rawToolCalls)
+        ? rawToolCalls
+        : undefined;
+    const rawTokens =
       typeof task.usage.tokens === "number" &&
       Number.isFinite(task.usage.tokens) &&
       task.usage.tokens >= 0
         ? Math.floor(task.usage.tokens)
+        : undefined;
+    const tokens =
+      rawTokens !== undefined && Number.isSafeInteger(rawTokens)
+        ? rawTokens
         : undefined;
     if (toolCalls !== undefined || tokens !== undefined) {
       usage = {
@@ -945,14 +922,18 @@ function normalizeTaskForSnapshot(task: SessionTask): SessionTask {
       };
     }
   }
-  const durationMs =
+  const rawDurationMs =
     typeof task.durationMs === "number" &&
     Number.isFinite(task.durationMs) &&
     task.durationMs >= 0
       ? Math.round(task.durationMs)
       : undefined;
+  const durationMs =
+    rawDurationMs !== undefined && Number.isSafeInteger(rawDurationMs)
+      ? rawDurationMs
+      : undefined;
   const exitCode =
-    typeof task.exitCode === "number" && Number.isInteger(task.exitCode)
+    typeof task.exitCode === "number" && Number.isSafeInteger(task.exitCode)
       ? task.exitCode
       : undefined;
 
@@ -963,11 +944,9 @@ function normalizeTaskForSnapshot(task: SessionTask): SessionTask {
     label,
     ...(detail !== undefined ? { detail } : {}),
     ...(resultSummary !== undefined ? { resultSummary } : {}),
-    ...(task.originCallId ? { originCallId: task.originCallId } : {}),
-    ...(task.childSessionId ? { childSessionId: task.childSessionId } : {}),
-    ...(task.activeChildTurnId
-      ? { activeChildTurnId: task.activeChildTurnId }
-      : {}),
+    ...(originCallId ? { originCallId } : {}),
+    ...(childSessionId ? { childSessionId } : {}),
+    ...(activeChildTurnId ? { activeChildTurnId } : {}),
     state,
     stateEvidence: task.stateEvidence,
     ...(task.startedAt ? { startedAt: task.startedAt } : {}),

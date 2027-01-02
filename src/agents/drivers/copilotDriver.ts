@@ -34,6 +34,7 @@ import {
   JsonlTailer,
   type JsonlTailerOptions,
 } from "../jsonlTailer";
+import { deriveForkTitle } from "../sessionSemantics";
 import {
   TurnJournal,
   createJournalFactory,
@@ -102,7 +103,6 @@ import {
   O_NOFOLLOW_FLAG,
   assertSafeDescendantDir,
   checkExactCaseEntry,
-  deriveForkTitle,
   isCrossOsStorageHome,
   isPidAlive,
   isSafeNativeId,

@@ -3,8 +3,59 @@ import { z } from "@hono/zod-openapi";
 import { MAX_TASK_OUTPUT_BYTES } from "../../agents/drivers/pathSafety";
 import {
   AGENT_IDS,
+  type AgentCapabilities,
+  type AgentInfo,
+  type ClaudeHookStatus,
+  type CreateSessionInput,
+  type CreateSessionResult,
+  type DiscoveredDevTunnel,
+  type EndpointPublicView,
+  type EndpointTestResult,
+  type EndpointsListResponse,
+  type EnqueueSessionMessageInput,
+  type EnqueueSessionMessageResult,
+  type ForkSessionInput,
+  type ForkSessionResult,
+  type InteractionReply,
+  type InteractionResolution,
   MAX_SESSION_TITLE_LENGTH,
+  MAX_TASK_IDENTIFIER_LENGTH,
+  type NotificationPreferences,
+  type NotificationsConfigResponse,
+  type PendingInteraction,
+  type PendingInteractionOrigin,
+  type PodiumNodeInfo,
+  type PodiumSettings,
+  type PushSubscriptionPublicView,
+  type PushTestResult,
+  type QueuedMessageItem,
+  type ReadTaskOutputOptions,
+  type ReplyLookup,
+  type ReplyStatus,
+  type ResumeSessionQueueInput,
   SAFE_TASK_ID_PATTERN,
+  type SendMessageInput,
+  type SendMessageResult,
+  type SessionActivitySummary,
+  type SessionConfig,
+  type SessionConfigOption,
+  type SessionConfigOptions,
+  type SessionDelta,
+  type SessionLineage,
+  type SessionQueueSnapshot,
+  type SessionTask,
+  type SessionTaskCapabilities,
+  type SessionTaskSnapshot,
+  type SessionTaskUsage,
+  type StopTaskInput,
+  type StopTaskResult,
+  type TaskOutputResult,
+  type ToolTaskRef,
+  type TurnOutcome,
+  type UnifiedEvent,
+  type UnifiedSession,
+  type UpdateSessionConfigInput,
+  type UpdateSessionQueueItemResult,
   normalizeSessionTitle,
 } from "../../agents/types";
 
@@ -394,13 +445,21 @@ export const SessionTaskSchema = z
   .object({
     id: z.string().regex(SAFE_TASK_ID_PATTERN),
     kind: SessionTaskKindSchema,
-    nativeTaskId: z.string().min(1).max(256),
+    nativeTaskId: z.string().min(1).max(MAX_TASK_IDENTIFIER_LENGTH),
     label: z.string().min(1).max(200),
     detail: z.string().max(320).optional(),
     resultSummary: z.string().max(4000).optional(),
-    originCallId: z.string().min(1).max(256).optional(),
-    childSessionId: z.string().min(1).max(256).optional(),
-    activeChildTurnId: z.string().min(1).max(256).optional(),
+    originCallId: z.string().min(1).max(MAX_TASK_IDENTIFIER_LENGTH).optional(),
+    childSessionId: z
+      .string()
+      .min(1)
+      .max(MAX_TASK_IDENTIFIER_LENGTH)
+      .optional(),
+    activeChildTurnId: z
+      .string()
+      .min(1)
+      .max(MAX_TASK_IDENTIFIER_LENGTH)
+      .optional(),
     state: SessionTaskStateSchema,
     stateEvidence: SessionTaskStateEvidenceSchema,
     startedAt: z.string().optional(),
@@ -408,7 +467,9 @@ export const SessionTaskSchema = z
     durationMs: z.number().int().nonnegative().optional(),
     exitCode: z.number().int().optional(),
     usage: SessionTaskUsageSchema.optional(),
-    pendingInteractionIds: z.array(z.string().min(1).max(256)).optional(),
+    pendingInteractionIds: z
+      .array(z.string().min(1).max(MAX_TASK_IDENTIFIER_LENGTH))
+      .optional(),
     capabilities: SessionTaskCapabilitiesSchema,
   })
   .openapi("SessionTask");
@@ -1566,3 +1627,304 @@ export const PushTestResponseSchema = z
     }),
   ])
   .openapi("PushTestResponse");
+
+// ============================================================================
+// COMPILE-TIME CONTRACT ASSERTIONS (agents/types.ts <-> schemas/podium.ts)
+// ============================================================================
+// Prevents silent schema stripping when a new optional field is added to a
+// shared TypeScript wire contract in `src/agents/types.ts` (or vice versa)
+// while keeping permissive `.preprocess` compatibility untouched.
+
+type AssertTrue<T extends true> = T;
+type ExactKeys<A, B> = [Exclude<keyof A, keyof B>] extends [never]
+  ? [Exclude<keyof B, keyof A>] extends [never]
+    ? true
+    : false
+  : false;
+type ExactObject<A, B> =
+  ExactKeys<A, B> extends true
+    ? {
+        [K in keyof A & keyof B]: ExactShape<A[K], B[K]>;
+      }[keyof A & keyof B] extends true
+      ? true
+      : false
+    : false;
+type ExactNonUndefined<A, B> = [A] extends [readonly (infer AI)[]]
+  ? [B] extends [readonly (infer BI)[]]
+    ? ExactShape<AI, BI>
+    : false
+  : [A] extends [object]
+    ? [B] extends [object]
+      ? ExactObject<A, B>
+      : false
+    : true;
+type IsUnion<T, U = T> = T extends unknown
+  ? [U] extends [T]
+    ? false
+    : true
+  : false;
+type ExactShape<A, B> = [A] extends [B]
+  ? [B] extends [A]
+    ? IsUnion<Exclude<A, undefined>> extends true
+      ? true
+      : IsUnion<Exclude<B, undefined>> extends true
+        ? true
+        : ExactNonUndefined<Exclude<A, undefined>, Exclude<B, undefined>>
+    : false
+  : false;
+type ExactDiscriminatedUnion<
+  A extends Record<K, string | boolean>,
+  B extends Record<K, string | boolean>,
+  K extends keyof A & keyof B,
+> = [Exclude<A[K], B[K]>] extends [never]
+  ? [Exclude<B[K], A[K]>] extends [never]
+    ? (
+        A[K] extends infer V
+          ? V extends A[K] & B[K]
+            ? [Extract<A, Record<K, V>>] extends [never]
+              ? false
+              : [Extract<B, Record<K, V>>] extends [never]
+                ? false
+                : ExactShape<Extract<A, Record<K, V>>, Extract<B, Record<K, V>>>
+            : false
+          : never
+      ) extends true
+      ? true
+      : false
+    : false
+  : false;
+type WireCreateSessionInput = Omit<CreateSessionInput, "cwdIdentity"> & {
+  endpointId?: string;
+};
+type WireReadTaskOutputRequest = ReadTaskOutputOptions & {
+  ownerNodeId: string;
+};
+type WireStopTaskRequest = StopTaskInput & {
+  ownerNodeId: string;
+};
+type WirePodiumNodeInfo = Omit<PodiumNodeInfo, "platform"> & {
+  platform: string;
+};
+type WireEndpointsListResponse = Omit<EndpointsListResponse, "local"> & {
+  local: WirePodiumNodeInfo;
+};
+type WireEndpointTestResult =
+  | (Omit<Extract<EndpointTestResult, { ok: true }>, "node"> & {
+      node: WirePodiumNodeInfo;
+    })
+  | Extract<EndpointTestResult, { ok: false }>;
+
+// Compile-time self-check verifying the assertion helpers reject optional-field
+// drift and non-discriminated objects passed to `ExactDiscriminatedUnion`.
+type _ContractHelperSelfCheck = [
+  // @ts-expect-error missing optional property must fail ExactShape
+  AssertTrue<ExactShape<{ a: string }, { a: string; b?: number }>>,
+  AssertTrue<
+    // @ts-expect-error missing nested optional property must fail ExactShape
+    ExactShape<{ nested?: { x: string } }, { nested?: { x: string; y?: true } }>
+  >,
+  AssertTrue<
+    // @ts-expect-error non-discriminated union tag must fail ExactDiscriminatedUnion
+    ExactDiscriminatedUnion<
+      { type: "a" | "b"; x?: string },
+      { type: "a" | "b"; y?: number },
+      "type"
+    >
+  >,
+];
+
+type _ContractAssertions = [
+  _ContractHelperSelfCheck,
+  AssertTrue<
+    ExactShape<z.infer<typeof AgentCapabilitiesSchema>, AgentCapabilities>
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof SessionConfigOptionSchema>, SessionConfigOption>
+  >,
+  AssertTrue<ExactShape<z.infer<typeof SessionConfigSchema>, SessionConfig>>,
+  AssertTrue<
+    ExactShape<z.infer<typeof SessionConfigOptionsSchema>, SessionConfigOptions>
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof UpdateSessionConfigRequestSchema>,
+      UpdateSessionConfigInput
+    >
+  >,
+  AssertTrue<ExactShape<z.infer<typeof AgentInfoSchema>, AgentInfo>>,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof PendingInteractionOriginSchema>,
+      PendingInteractionOrigin
+    >
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof PendingInteractionSchema>, PendingInteraction>
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof InteractionResolutionSchema>,
+      InteractionResolution
+    >
+  >,
+  AssertTrue<
+    ExactDiscriminatedUnion<
+      z.infer<typeof InteractionReplyRequestSchema>,
+      InteractionReply,
+      "kind"
+    >
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof SessionActivitySummarySchema>,
+      SessionActivitySummary
+    >
+  >,
+  AssertTrue<ExactShape<z.infer<typeof ToolTaskRefSchema>, ToolTaskRef>>,
+  AssertTrue<
+    ExactShape<z.infer<typeof SessionTaskUsageSchema>, SessionTaskUsage>
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof SessionTaskCapabilitiesSchema>,
+      SessionTaskCapabilities
+    >
+  >,
+  AssertTrue<ExactShape<z.infer<typeof SessionTaskSchema>, SessionTask>>,
+  AssertTrue<
+    ExactShape<z.infer<typeof SessionTaskSnapshotSchema>, SessionTaskSnapshot>
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof ReadTaskOutputRequestSchema>,
+      WireReadTaskOutputRequest
+    >
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof ReadTaskOutputResponseSchema>, TaskOutputResult>
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof StopTaskRequestSchema>, WireStopTaskRequest>
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof StopTaskResponseSchema>, StopTaskResult>
+  >,
+  AssertTrue<ExactShape<z.infer<typeof SessionLineageSchema>, SessionLineage>>,
+  AssertTrue<ExactShape<z.infer<typeof UnifiedSessionSchema>, UnifiedSession>>,
+  AssertTrue<ExactShape<z.infer<typeof ReplyLookupSchema>, ReplyLookup>>,
+  AssertTrue<
+    ExactShape<z.infer<typeof ReplyStatusSchema>, { status: ReplyStatus }>
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof SendMessageRequestSchema>, SendMessageInput>
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof SendMessageResponseSchema>, SendMessageResult>
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof CreateSessionRequestSchema>,
+      WireCreateSessionInput
+    >
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof CreateSessionResponseSchema>, CreateSessionResult>
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof ForkSessionRequestSchema>, ForkSessionInput>
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof ForkSessionResponseSchema>, ForkSessionResult>
+  >,
+  AssertTrue<ExactShape<z.infer<typeof TurnOutcomeSchema>, TurnOutcome>>,
+  AssertTrue<
+    ExactDiscriminatedUnion<
+      z.infer<typeof UnifiedEventSchema>,
+      UnifiedEvent,
+      "type"
+    >
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof ClaudeHookStatusSchema>, ClaudeHookStatus>
+  >,
+  AssertTrue<ExactShape<z.infer<typeof PodiumSettingsSchema>, PodiumSettings>>,
+  AssertTrue<
+    ExactShape<z.infer<typeof QueuedMessageItemSchema>, QueuedMessageItem>
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof SessionQueueSnapshotSchema>, SessionQueueSnapshot>
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof EnqueueSessionMessageRequestSchema>,
+      EnqueueSessionMessageInput
+    >
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof EnqueueSessionMessageResponseSchema>,
+      EnqueueSessionMessageResult
+    >
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof UpdateSessionQueueItemResponseSchema>,
+      UpdateSessionQueueItemResult
+    >
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof ResumeSessionQueueRequestSchema>,
+      ResumeSessionQueueInput
+    >
+  >,
+  AssertTrue<ExactShape<z.infer<typeof SessionDeltaSchema>, SessionDelta>>,
+  AssertTrue<
+    ExactShape<z.infer<typeof PodiumNodeInfoSchema>, WirePodiumNodeInfo>
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof EndpointPublicViewSchema>, EndpointPublicView>
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof EndpointsListResponseSchema>,
+      WireEndpointsListResponse
+    >
+  >,
+  AssertTrue<
+    ExactDiscriminatedUnion<
+      z.infer<typeof EndpointTestResponseSchema>,
+      WireEndpointTestResult,
+      "ok"
+    >
+  >,
+  AssertTrue<
+    ExactShape<z.infer<typeof DiscoveredDevTunnelSchema>, DiscoveredDevTunnel>
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof NotificationPreferencesSchema>,
+      NotificationPreferences
+    >
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof PushSubscriptionPublicViewSchema>,
+      PushSubscriptionPublicView
+    >
+  >,
+  AssertTrue<
+    ExactShape<
+      z.infer<typeof NotificationsConfigResponseSchema>,
+      NotificationsConfigResponse
+    >
+  >,
+  AssertTrue<
+    ExactDiscriminatedUnion<
+      z.infer<typeof PushTestResponseSchema>,
+      PushTestResult,
+      "ok"
+    >
+  >,
+];
+void (undefined as unknown as _ContractAssertions);

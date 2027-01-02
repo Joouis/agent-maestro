@@ -11,12 +11,14 @@ import {
   DEFAULT_BACKGROUND_IDLE_MAX_MS,
   ManagedBackgroundTaskTracker,
   activitySummariesEqual,
-  isPassiveAgentNotice,
-  isTurnOpener,
 } from "../../agents/backgroundTasks";
 import type { AgentDriver } from "../../agents/driver";
 import { notificationRequests } from "../../agents/interactionSignals";
 import { SessionHub } from "../../agents/sessionHub";
+import {
+  isPassiveAgentNotice,
+  isTurnOpener,
+} from "../../agents/sessionSemantics";
 import { TurnJournal } from "../../agents/turnJournal";
 import {
   AgentControlError,

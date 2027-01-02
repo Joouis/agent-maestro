@@ -16,7 +16,6 @@ import {
   SessionTaskProjectionStore,
   activitySummariesEqual,
   deriveSessionActivitySummary,
-  isConfirmedSubagentSession,
   sanitizeTaskId,
   truncateTaskMultiline,
   truncateTaskSingleLine,
@@ -32,6 +31,10 @@ import {
   JsonlTailer,
   type JsonlTailerOptions,
 } from "../jsonlTailer";
+import {
+  deriveForkTitle,
+  isConfirmedSubagentSession,
+} from "../sessionSemantics";
 import { type TurnJournal, createJournalFactory } from "../turnJournal";
 import {
   type AgentCapabilities,
@@ -125,7 +128,6 @@ import {
   FORK_SOURCE_MAX_BYTES,
   type SerializedCwdIdentity,
   assertSafeDescendantDir,
-  deriveForkTitle,
   isCrossOsMount,
   isCrossOsStorageHome,
   isSafeNativeId,

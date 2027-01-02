@@ -69,7 +69,6 @@ import {
   type TaskTranscriptTarget,
   TranscriptBlockView,
   UserMessageBubble,
-  buildTaskLookup,
   buildTranscriptBlocks,
 } from "./TranscriptItem";
 import { TurnFiles } from "./TurnFiles";
@@ -78,6 +77,7 @@ import { promptIndex } from "./promptIndex";
 import type { RecordedPrompt } from "./recordedInteractions";
 import { ReplyDrafts, requestSignature } from "./replyDrafts";
 import type { PendingTarget } from "./sessionViews";
+import { buildTaskLookup } from "./taskLookup";
 import { type ChangeCache, type EditLink, collectChanges } from "./turnChanges";
 import { type TurnEvidence, indexTurns } from "./turnPresentation";
 import type { EarlierTurns } from "./useEarlierTurns";

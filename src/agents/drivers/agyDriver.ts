@@ -34,6 +34,7 @@ import {
   JsonlTailer,
   type JsonlTailerOptions,
 } from "../jsonlTailer";
+import { MAX_SESSION_TITLE_LENGTH, deriveForkTitle } from "../sessionSemantics";
 import {
   TurnJournal,
   createJournalFactory,
@@ -100,7 +101,6 @@ import {
   type SerializedCwdIdentity,
   assertSafeDescendantDir,
   checkExactCaseEntry,
-  deriveForkTitle,
   isCrossOsStorageHome,
   isSafeNativeId,
   parseSerializedCwdIdentity,
@@ -274,7 +274,7 @@ const ACP_LIST_CACHE_MS = 60_000;
 const ACP_LIST_FAILURE_BACKOFF_MS = 60_000;
 const CLI_MODELS_FAILURE_BACKOFF_MS = 30_000;
 const SUMMARY_DB_FAILURE_BACKOFF_MS = 5_000;
-const MAX_TITLE_LENGTH = 140;
+const MAX_TITLE_LENGTH = MAX_SESSION_TITLE_LENGTH;
 const AGY_FORK_MARKER_FILENAME = ".podium-fork.json";
 
 function agyPermissionRank(mode: string | undefined): number {

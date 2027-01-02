@@ -5,12 +5,14 @@ import { z } from "zod";
 
 import {
   SUBAGENT_LIST_LIMIT,
-  isConfirmedSubagentSession,
-  isTurnOpener,
   reboundTaskSnapshotToByteCeiling,
 } from "../../agents/backgroundTasks";
 import { MAX_TASK_OUTPUT_BYTES } from "../../agents/drivers/pathSafety";
 import { notificationRequests } from "../../agents/interactionSignals";
+import {
+  isConfirmedSubagentSession,
+  isTurnOpener,
+} from "../../agents/sessionSemantics";
 import {
   type AgentId,
   type AgentInfo,

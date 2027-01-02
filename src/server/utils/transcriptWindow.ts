@@ -1,4 +1,4 @@
-import { isTurnOpener } from "../../agents/backgroundTasks";
+import { isTurnOpener } from "../../agents/sessionSemantics";
 import type { UnifiedEvent } from "../../agents/types";
 
 export interface TranscriptWindow {

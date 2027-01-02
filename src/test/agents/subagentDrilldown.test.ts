@@ -10,7 +10,6 @@ import * as vscode from "vscode";
 import {
   READ_ONLY_SUBAGENT_CAPABILITIES,
   SUBAGENT_LIST_LIMIT,
-  isConfirmedSubagentSession,
 } from "../../agents/backgroundTasks";
 import type { AgentDriver } from "../../agents/driver";
 import { AgyDriver } from "../../agents/drivers/agyDriver";
@@ -27,6 +26,7 @@ import {
   normalizeCopilotChildEventLine,
 } from "../../agents/drivers/copilotDriver";
 import { SessionHub } from "../../agents/sessionHub";
+import { isConfirmedSubagentSession } from "../../agents/sessionSemantics";
 import { TurnJournal } from "../../agents/turnJournal";
 import {
   AgentControlError,

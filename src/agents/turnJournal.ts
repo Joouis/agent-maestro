@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { isPassiveAgentNotice, isTurnOpener } from "./backgroundTasks";
+import { isPassiveAgentNotice, isTurnOpener } from "./sessionSemantics";
 import type {
   AgentId,
   SessionStreamEvent,

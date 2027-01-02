@@ -14,14 +14,11 @@ import {
   mergeSessionTaskSnapshot,
 } from "../App";
 import type { SessionTask, SessionTaskSnapshot, UnifiedEvent } from "../types";
-import {
-  TranscriptBlockView,
-  buildTaskLookup,
-  buildTranscriptBlocks,
-} from "./TranscriptItem";
+import { TranscriptBlockView, buildTranscriptBlocks } from "./TranscriptItem";
 import { TranscriptPane } from "./TranscriptPane";
 import { promptIndex } from "./promptIndex";
 import { ReplyDrafts } from "./replyDrafts";
+import { buildTaskLookup } from "./taskLookup";
 import { makeTestSession } from "./testFixtures";
 import { collectChanges } from "./turnChanges";
 import { activityGroups, indexTurns } from "./turnPresentation";

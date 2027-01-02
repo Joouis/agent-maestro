@@ -2,16 +2,14 @@ import * as os from "node:os";
 
 import { PodiumQueueStore } from "../server/utils/podiumQueueStore";
 import { logger } from "../utils/logger";
-import {
-  SUBAGENT_LIST_LIMIT,
-  isConfirmedSubagentSession,
-} from "./backgroundTasks";
+import { SUBAGENT_LIST_LIMIT } from "./backgroundTasks";
 import type { AgentDriver, ProbeOptions } from "./driver";
 import { ExternalReplies } from "./externalReplies";
 import {
   SessionQueueManager,
   type SessionQueueManagerOptions,
 } from "./sessionQueue";
+import { isConfirmedSubagentSession } from "./sessionSemantics";
 import {
   AgentControlError,
   type AgentId,
