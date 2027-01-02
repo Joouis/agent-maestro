@@ -5398,6 +5398,64 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         ),
         "closing a visible unreadable managed session must emit session_removed",
       );
+      // Even if a fork transcript fits within maxUnreadBytes, a skipped oversized
+      // line (`hasSkippedLines`) could have hidden a post-fork `user.message`, so
+      // `requireVerifiedForkTail` must fail closed instead of trusting turn count.
+      const skippedForkId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f207";
+      const { dir: skippedForkDir, yamlPath: skippedForkYaml } =
+        await seedCopilotForkSession(tmpDir, skippedForkId, workspaceDir, {
+          forkedFrom: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+          safeMode: "off",
+          explicitMode: "on",
+          name: "Skipped-Line Fork",
+        });
+      await fs.appendFile(
+        skippedForkYaml,
+        "podium_fork_base_user_turns: 1\npodium_fork_base_user_turns_version: 2\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(skippedForkDir, "events.jsonl"),
+        [
+          JSON.stringify({
+            type: "user.message",
+            id: "u-skip-base",
+            timestamp: "2026-12-10T04:25:00.000Z",
+            data: { content: "Base" },
+          }),
+          JSON.stringify({
+            type: "user.message",
+            id: "u-skip-over",
+            timestamp: "2026-12-10T04:25:05.000Z",
+            data: { content: "S".repeat(300) },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const { driver: skippedLineDriver, transports: skippedLineTransports } =
+        makeCopilotDriver(tmpDir, {
+          idleTimeoutMs: 60_000,
+          tailerOptions: { maxLineBytes: 256, maxUnreadBytes: 4096 },
+          createTransport: (spawnIdx) =>
+            new ScriptedAcpTransport({
+              pid: 9490 + spawnIdx,
+              config: {
+                state: { allow_all: "off" },
+                build: copilotConfigOptions,
+              },
+            }),
+        });
+      try {
+        await assert.rejects(
+          skippedLineDriver.sendMessage(skippedForkId, {
+            text: "Must reject fork with skipped oversized line",
+          }),
+          isControlError("runtime_unavailable"),
+        );
+        assert.strictEqual(skippedLineTransports.length, 0);
+      } finally {
+        skippedLineDriver.dispose();
+      }
       driver.stopWatching();
     } finally {
       driver.dispose();

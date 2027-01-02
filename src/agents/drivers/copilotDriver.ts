@@ -5713,6 +5713,8 @@ export class CopilotDriver implements AgentDriver {
     if (
       !tail ||
       tail.lastReadError !== undefined ||
+      tail.lastMtimeMs === 0 ||
+      tail.tailer.hasSkippedLines ||
       !s ||
       s.status !== "idle" ||
       !meta.cwd ||
@@ -8423,6 +8425,7 @@ export class CopilotDriver implements AgentDriver {
       }
       if (
         tail.lastReadError === undefined &&
+        !tail.tailer.hasSkippedLines &&
         (outcome === "verified" ||
           (tail.tailer.hasPartialLine && tail.lastMtimeMs > 0))
       ) {
@@ -9134,6 +9137,10 @@ export class CopilotDriver implements AgentDriver {
           : undefined;
       }
     }
+    // Record visibility before suppressing stale initial observed-request alerts
+    // because the session is already visible in `listSessions()` and must emit
+    // `session_removed` if it later transitions to hidden.
+    this.emittedVisibleSessions.add(nativeId);
     // The initial list already includes this request. Only later writes are live alerts.
     if (
       !previous &&
@@ -9144,7 +9151,6 @@ export class CopilotDriver implements AgentDriver {
     ) {
       return;
     }
-    this.emittedVisibleSessions.add(nativeId);
     this.onSessionCb({
       type: "session_upsert",
       sessionId: session.id,

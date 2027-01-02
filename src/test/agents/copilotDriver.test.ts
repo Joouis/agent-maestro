@@ -1045,6 +1045,110 @@ suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
         recoveredList.some((s) => s.nativeId === goodId),
         true,
       );
+
+      // A session whose initial live upsert was suppressed by the stale
+      // observed-request guard must still be tracked as visible so a subsequent
+      // transition to hidden unreadable emits `session_removed`.
+      const staleReqId = "44444444-4444-4444-8444-444444444444";
+      const staleReqDir = path.join(tmpDir, "session-state", staleReqId);
+      await fs.mkdir(staleReqDir, { recursive: true });
+      await fs.writeFile(
+        path.join(staleReqDir, "workspace.yaml"),
+        `cwd: /repo/stale-req\nname: Stale Request Session\n`,
+        "utf8",
+      );
+      const staleReqEventsPath = path.join(staleReqDir, "events.jsonl");
+      await fs.writeFile(
+        staleReqEventsPath,
+        `${JSON.stringify({
+          type: "assistant.turn_start",
+          id: "turn-stale-req",
+          timestamp: "2026-12-10T03:00:00.000Z",
+          data: { turnId: "t-stale" },
+        })}\n${JSON.stringify({
+          type: "tool.execution_start",
+          id: "t-stale-ask",
+          timestamp: "2026-12-10T03:00:01.000Z",
+          data: {
+            toolCallId: "ask-stale-1",
+            toolName: "ask_user",
+            arguments: { question: "Continue?" },
+          },
+        })}\n`,
+        "utf8",
+      );
+      // Set mtime strictly before startWatching's `watchingSince` so the initial
+      // emitSessionUpdate suppresses the stale observedRequestId alert.
+      const beforeWatch = new Date(Date.now() - 60_000);
+      await fs.utimes(staleReqEventsPath, beforeWatch, beforeWatch);
+      await fs.writeFile(
+        path.join(staleReqDir, `inuse.${process.pid}.lock`),
+        "",
+        "utf8",
+      );
+      const staleDeltas: SessionDelta[] = [];
+      const staleDriver = new CopilotDriver({
+        getCopilotHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => true,
+        pollIntervalMs: 30,
+        tailerOptions: { maxUnreadBytes: 512 },
+      });
+      try {
+        const listedStale = await staleDriver.listSessions(10);
+        const staleSession = listedStale.find((s) => s.nativeId === staleReqId);
+        assert.strictEqual(staleSession?.observedRequestId, "ask-stale-1");
+        staleDriver.startWatching(
+          (delta) => staleDeltas.push(delta),
+          () => undefined,
+        );
+        await (
+          staleDriver as unknown as { triggerRescan(): Promise<void> }
+        ).triggerRescan();
+        assert.strictEqual(
+          staleDeltas.some(
+            (d) =>
+              d.type === "session_upsert" &&
+              d.sessionId === `copilot:${staleReqId}`,
+          ),
+          false,
+          "initial stale observedRequestId alert should remain suppressed",
+        );
+        // Replace with an oversized transcript -> must emit session_removed.
+        const staleTmp = path.join(staleReqDir, "events.jsonl.tmp");
+        await fs.writeFile(
+          staleTmp,
+          `${JSON.stringify({
+            type: "user.message",
+            id: "u-stale-huge",
+            timestamp: "2026-12-10T04:30:00.000Z",
+            data: { content: "X".repeat(1024) },
+          })}\n`,
+          "utf8",
+        );
+        await fs.rename(staleTmp, staleReqEventsPath);
+        const staleRemoveDeadline = Date.now() + 1_000;
+        while (
+          !staleDeltas.some(
+            (d) =>
+              d.type === "session_removed" &&
+              d.sessionId === `copilot:${staleReqId}`,
+          ) &&
+          Date.now() < staleRemoveDeadline
+        ) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        assert.ok(
+          staleDeltas.some(
+            (d) =>
+              d.type === "session_removed" &&
+              d.sessionId === `copilot:${staleReqId}`,
+          ),
+          "session with suppressed initial stale-request alert must still emit session_removed when hidden",
+        );
+      } finally {
+        staleDriver.dispose();
+      }
     } finally {
       driver.dispose();
     }
