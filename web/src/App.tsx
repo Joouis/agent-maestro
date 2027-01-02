@@ -45,6 +45,7 @@ import {
   isAuthOrOriginError,
   logoutSession,
   lookupPushSubscription,
+  probeTaskTranscript,
   renameSession,
   reorderSessionQueue,
   respondToInteraction,
@@ -865,7 +866,11 @@ export function App() {
 
   const authRetry = useRef<number | undefined>(undefined);
   const checkAuth = useCallback(
-    async function refreshAuth(reconnecting = false) {
+    async function refreshAuth(
+      reconnecting = false,
+    ): Promise<
+      "authenticated" | "unauthenticated" | "superseded" | "preserved"
+    > {
       window.clearTimeout(authRetry.current);
       const epoch = ++authEpoch.current;
       try {
@@ -891,9 +896,11 @@ export function App() {
             verifyHosts(undefined);
           }
           setAuthStatus(status);
+          return status.authenticated ? "authenticated" : "unauthenticated";
         }
+        return "superseded";
       } catch (error) {
-        if (authEpoch.current !== epoch) return;
+        if (authEpoch.current !== epoch) return "superseded";
         // Only a previously verified view reconnects. Preserve its unsent work
         // through a transport or gateway outage. Auth and key-store errors lock it.
         if (
@@ -902,9 +909,10 @@ export function App() {
             (error instanceof ApiError &&
               (error.status === 502 || error.status === 504)))
         )
-          return;
+          return "preserved";
         setAuthStatus("unavailable");
         authRetry.current = window.setTimeout(refreshAuth, 5000);
+        return "unauthenticated";
       }
     },
     [drafts],
@@ -1581,7 +1589,7 @@ export function App() {
               delta.sessionId,
               (sessionConfigVersionRef.current.get(delta.sessionId) ?? 0) + 1,
             );
-            if (delta.reason) {
+            if (delta.reason && delta.reason.trim().length > 0) {
               const prevRemoved = sessionsRef.current.find(
                 (s) => s.id === delta.sessionId,
               );
@@ -2881,10 +2889,18 @@ export function App() {
     let closed = false;
     let source: EventSource | null = null;
     let reconnectTimer: number | undefined;
+    let probeController: AbortController | null = null;
     let dropRetryAttempt = 0;
     let errorRetryAttempt = 0;
     let initialReplayDone = !viewChanged && childHighestSeqRef.current > 0;
     const isRemote = activeChildOwnerSessionId.startsWith("ep:");
+
+    const abortProbe = () => {
+      if (probeController) {
+        probeController.abort();
+        probeController = null;
+      }
+    };
 
     setChildStreamError(null);
     setChildConn("reconnecting");
@@ -2902,6 +2918,7 @@ export function App() {
 
     const openChildStream = (afterSeq: number) => {
       if (closed) return;
+      abortProbe();
       if (!afterSeq) {
         initialReplayDone = false;
       }
@@ -2945,15 +2962,23 @@ export function App() {
         }
       };
 
-      const resetChild = () => {
-        if (closed || source !== stream) return;
+      const resetChild = (requireActiveStream = false) => {
+        if (closed) return;
+        if (requireActiveStream && source !== stream) return;
+        if (!requireActiveStream && childSubscription.current !== epoch) return;
         closed = true;
+        abortProbe();
+        if (reconnectTimer !== undefined) {
+          window.clearTimeout(reconnectTimer);
+          reconnectTimer = undefined;
+        }
         activityMemory.current.delete(childViewKey);
         childSubscription.current = {};
         setChildHistory({ outcomes: [] });
         window.clearTimeout(batchTimer);
         batch = [];
         source?.close();
+        source = null;
         childHighestSeqRef.current = 0;
         setChildReplay({ viewKey: childViewKey, complete: false });
         setChildReplayEpoch((n) => n + 1);
@@ -2962,9 +2987,9 @@ export function App() {
         setChildEventsLoading(true);
         setChildStreamRetryNonce((n) => n + 1);
       };
-      epoch.reset = resetChild;
+      epoch.reset = () => resetChild(false);
 
-      source.addEventListener("reset", resetChild);
+      source.addEventListener("reset", () => resetChild(true));
       source.addEventListener("turn_outcome", (raw: MessageEvent) => {
         if (closed || stream !== source) return;
         try {
@@ -3103,7 +3128,7 @@ export function App() {
             (gen && !epoch.first) ||
             (epoch.outcomePages && marker.outcomePages !== true))
         ) {
-          resetChild();
+          resetChild(true);
           return;
         }
         epoch.generation = gen;
@@ -3183,39 +3208,49 @@ export function App() {
         };
 
         // Probe once via JSON GET to surface 404/501/403 instead of spinning forever.
-        const probeUrl = `/api/v1/sessions/${encodeURIComponent(activeChildOwnerSessionId)}/tasks/${encodeURIComponent(activeChildTaskId)}/events?turnLimit=1&includeNotices=1`;
-        void fetch(probeUrl, {
-          credentials: "same-origin",
-          headers: { Accept: "application/json" },
-        })
-          .then(async (res) => {
-            if (closed) return;
-            if (res.ok) {
-              scheduleRetry();
-              return;
-            }
-            let message = `Request failed (${res.status})`;
-            let code: string | undefined;
-            try {
-              const body = (await res.json()) as {
-                message?: string;
-                code?: string;
-              };
-              if (body.message) message = body.message;
-              if (body.code) code = body.code;
-            } catch {
-              // Ignore body parse failure.
-            }
-            if (res.status === 401) {
-              void checkAuth();
+        abortProbe();
+        const controller = new AbortController();
+        probeController = controller;
+        const isStaleProbe = () =>
+          closed ||
+          controller.signal.aborted ||
+          probeController !== controller ||
+          activeChildRef.current?.viewKey !== childViewKey;
+
+        void probeTaskTranscript(
+          activeChildOwnerSessionId,
+          activeChildTaskId,
+          controller.signal,
+        )
+          .then(() => {
+            if (isStaleProbe()) return;
+            probeController = null;
+            scheduleRetry();
+          })
+          .catch((err) => {
+            if (isStaleProbe()) return;
+            probeController = null;
+            if (isAuthOrOriginError(err)) {
+              setChildConn("reconnecting");
+              void checkAuth().then((outcome) => {
+                if (
+                  (outcome === "authenticated" || outcome === "superseded") &&
+                  !closed &&
+                  activeChildRef.current?.viewKey === childViewKey &&
+                  childSubscription.current === epoch
+                ) {
+                  scheduleRetry();
+                }
+              });
               return;
             }
             if (
-              res.status === 404 ||
-              res.status === 501 ||
-              res.status === 403 ||
-              res.status === 502 ||
-              res.status === 503
+              err instanceof ApiError &&
+              (err.status === 404 ||
+                err.status === 501 ||
+                err.status === 403 ||
+                err.status === 502 ||
+                err.status === 503)
             ) {
               terminalPeerError = true;
               setChildConn("offline");
@@ -3223,19 +3258,16 @@ export function App() {
               setChildStreamError({
                 viewKey: childViewKey,
                 code:
-                  code ??
-                  (res.status === 501
+                  err.code ??
+                  (err.status === 501
                     ? "endpoint_feature_unsupported"
-                    : res.status === 404
+                    : err.status === 404
                       ? "task_not_found"
                       : "endpoint_unreachable"),
-                message,
+                message: err.message,
               });
               return;
             }
-            scheduleRetry();
-          })
-          .catch(() => {
             scheduleRetry();
           });
       };
@@ -3247,6 +3279,7 @@ export function App() {
       if (!closed && activeChildRef.current?.viewKey === childViewKey) flush();
       else window.clearTimeout(batchTimer);
       closed = true;
+      abortProbe();
       if (reconnectTimer !== undefined) {
         window.clearTimeout(reconnectTimer);
       }
@@ -4082,6 +4115,23 @@ export function App() {
     [handleSelectSession],
   );
 
+  const recordFallbackCooldown = useCallback((key: string, now: number) => {
+    const map = fallbackCooldownsRef.current;
+    const last = map.get(key);
+    if (last !== undefined && now - last < 5_000) {
+      return false;
+    }
+    map.set(key, now);
+    if (map.size > 500) {
+      for (const [k, ts] of map) {
+        if (now - ts >= 5_000) {
+          map.delete(k);
+        }
+      }
+    }
+    return true;
+  }, []);
+
   const maybeShowForegroundFallbackAlert = useCallback(
     (
       prev: UnifiedSession | undefined,
@@ -4113,23 +4163,6 @@ export function App() {
           }
           set.delete(oldest);
         }
-      };
-
-      const recordCooldown = (key: string, now: number): boolean => {
-        const map = fallbackCooldownsRef.current;
-        const last = map.get(key) ?? 0;
-        if (now - last < 5_000) {
-          return false;
-        }
-        map.set(key, now);
-        if (map.size > 500) {
-          for (const [k, ts] of map) {
-            if (now - ts >= 5_000) {
-              map.delete(k);
-            }
-          }
-        }
-        return true;
       };
 
       const isRemote =
@@ -4193,7 +4226,7 @@ export function App() {
         })();
       if (isFreshWhenUntracked && (enteredError || newLastError)) {
         const now = Date.now();
-        if (recordCooldown(`${incoming.id}:error`, now)) {
+        if (recordFallbackCooldown(`${incoming.id}:error`, now)) {
           emitForegroundFallbackNotification({
             agentId: incoming.agentId,
             kind: "error",
@@ -4211,7 +4244,7 @@ export function App() {
         foregroundPending.length === 0
       ) {
         const now = Date.now();
-        if (recordCooldown(`${incoming.id}:turn_complete`, now)) {
+        if (recordFallbackCooldown(`${incoming.id}:turn_complete`, now)) {
           emitForegroundFallbackNotification({
             agentId: incoming.agentId,
             kind: "turn_complete",
@@ -4221,14 +4254,29 @@ export function App() {
         }
       }
     },
-    [emitForegroundFallbackNotification],
+    [emitForegroundFallbackNotification, recordFallbackCooldown],
   );
 
   const maybeShowForegroundFallbackRemovedError = useCallback(
     (sessionId: string, removedSession?: UnifiedSession) => {
+      if (
+        !fallbackEnabledRef.current ||
+        isPushSubscriptionHealthyAndActive(
+          currentPushSubRef.current,
+          pushVapidMismatchRef.current,
+        )
+      ) {
+        return;
+      }
+      if (removedSession?.status === "error") {
+        return;
+      }
       const agentId =
         removedSession?.agentId ?? extractAgentIdFromSessionId(sessionId);
       if (!agentId) {
+        return;
+      }
+      if (!recordFallbackCooldown(`${sessionId}:error`, Date.now())) {
         return;
       }
       const isRemote = removedSession
@@ -4241,7 +4289,7 @@ export function App() {
         isRemote,
       });
     },
-    [emitForegroundFallbackNotification],
+    [emitForegroundFallbackNotification, recordFallbackCooldown],
   );
 
   const maybeShowForegroundFallbackAlertRef = useRef(

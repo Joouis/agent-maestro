@@ -9,6 +9,7 @@ import {
   generateClientRequestId,
   isAuthOrOriginError,
   isDeliveryUncertain,
+  probeTaskTranscript,
   reorderSessionQueue,
   resumeSessionQueue,
   updateWorkspaceAccess,
@@ -202,6 +203,43 @@ describe("api error and idempotency helpers", () => {
 
       fetchSpy.mockResolvedValueOnce(Response.json({ queue: snap }));
       expect(await clearSessionQueue("claude:q1")).toEqual(snap);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("probes child task transcripts with cache no-store, AbortSignal, and ApiError parsing", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const controller = new AbortController();
+      fetchSpy.mockResolvedValueOnce(Response.json([]));
+      await probeTaskTranscript(
+        "ep:peer:codex:one",
+        "sub-child-1",
+        controller.signal,
+      );
+      expect(fetchSpy).toHaveBeenCalledWith(
+        "/api/v1/sessions/ep%3Apeer%3Acodex%3Aone/tasks/sub-child-1/events?turnLimit=1&includeNotices=1",
+        expect.objectContaining({
+          credentials: "same-origin",
+          cache: "no-store",
+          signal: controller.signal,
+        }),
+      );
+
+      fetchSpy.mockResolvedValueOnce(
+        Response.json(
+          { message: "Outside workspace", code: "workspace_forbidden" },
+          { status: 403 },
+        ),
+      );
+      await expect(
+        probeTaskTranscript("codex:one", "sub-child-1"),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "workspace_forbidden",
+        message: "Outside workspace",
+      });
     } finally {
       fetchSpy.mockRestore();
     }
